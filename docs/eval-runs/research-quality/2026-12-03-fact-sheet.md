@@ -151,5 +151,6 @@ recheck. The agent's reading loop gets one sentence per company saying what is a
 2. **Segments.** #783.
 3. **Breadth.** All the answers and checks come from one model family, and so do the scores.
 
-The run files and their traces stay under `.dev/` in the lane-fact-sheet checkout. The pairings are committed under
-`pairs/`.
+Each pairing under `pairs/` keeps its blind packet, scores and reveal. The arms' run files and reports, the traces and
+the stack's logs, which the figure counts, cost and latency come from, are kept outside git (3.8 MB compressed), so
+this round adds about 1.4 MB to the repo instead of 14 MB.
