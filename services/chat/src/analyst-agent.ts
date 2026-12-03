@@ -446,14 +446,17 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
       .catch((reason: unknown) => {
         if (!isUnavailableRead(reason)) throw reason;
         console.warn("[chat] a fact sheet's filed explanations could not be read; the analyst agent reads without them", reason);
-        return [];
+        return null;
       });
     return { issuer, runId: sheet.runId, read: sheet.read, explained };
   };
   const sheets = deps.prose ? (await Promise.all(job.named.map((subject) => factSheet(issuerOf(subject))))).flatMap((sheet) => sheet ?? []) : [];
   // In the order the turn names its companies, so figure ids do not depend on which sheet finished first.
   certified.push(...sheets.map((sheet) => sheet.read));
-  const sheeted = new Set(sheets.map((sheet) => sheet.issuer));
+  const sheeted = new Map(sheets.map((sheet) => [sheet.issuer, sheet] as const));
+  // An explanation read that failed is a gap, never "none filed".
+  const unexplained = sheets.filter((sheet) => sheet.explained === null).map((sheet) => labelOf(sheet.issuer));
+  if (unexplained.length > 0) notes.push(`${labelList(unexplained)}: management's explanations of the quarters shown could not be read just now.`);
 
   // The same ask read twice is read once, whatever order it names its companies in.
   const pricing = new Map<string, Promise<ToolLoopOutput>>();
@@ -581,7 +584,10 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
           role: "user",
           content: JSON.stringify({
             question: job.question,
-            companies: job.named.map((subject) => ({ ...companyEntry(subject, job.carried, labelOf), ...(sheeted.has(issuerOf(subject)) ? { already_read: SHEET_READ } : {}) })),
+            companies: job.named.map((subject) => {
+              const sheet = sheeted.get(issuerOf(subject));
+              return { ...companyEntry(subject, job.carried, labelOf), ...(sheet ? { already_read: sheetRead(sheet.explained !== null) } : {}) };
+            }),
             conversation,
           }),
         },
@@ -606,13 +612,20 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
   const read = job.noFilingAsOfCutoff ? datedNoFiling(analyst, asOf, labelOf) : { analyst, notes: [] };
   const priced = priceReads.flatMap((entry) => entry.priced ?? []);
   const labels = new Map([...known.keys()].map((issuer) => [issuer, labelOf(issuer)]));
-  const explained = sheets.flatMap((sheet) => sheet.explained);
+  const explained = sheets.flatMap((sheet) => sheet.explained ?? []);
   const explanations = explained.flatMap((evidence) => evidence.claims);
   const merged = mergePackets({
     engine: certified.map((entry) => entry.packet),
     prices: priced.flatMap((entry) => entry.figures),
-    ...(explanations.length > 0
-      ? { route: buildEvidencePacket({ factBlocks: [], cutoff: asOf, claims: { claims: explanations, truncated: explained.some((evidence) => evidence.truncated) }, labels }) }
+    ...(explanations.length > 0 || unexplained.length > 0
+      ? {
+        route: buildEvidencePacket({
+          factBlocks: [],
+          cutoff: asOf,
+          claims: { claims: explanations, truncated: explained.some((evidence) => evidence.truncated), ...(unexplained.length > 0 ? { unavailable: true } : {}) },
+          labels,
+        }),
+      }
       : {}),
     analyst: read.analyst,
     figuresAskedFor: [...askedFor].map(labelOf),
@@ -628,7 +641,7 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
     status: "ok",
     bundle_id: ANALYST_AGENT_BUNDLE_ID,
     arguments: { subject_ref: { kind: "issuer", id: sheet.issuer } },
-    result: { status: "published", run_id: sheet.runId, claim_refs: sheet.explained.flatMap((evidence) => evidence.claim_refs) },
+    result: { status: "published", run_id: sheet.runId, claim_refs: (sheet.explained ?? []).flatMap((evidence) => evidence.claim_refs) },
   }));
   const logged = [...sheetCalls, ...toolCalls];
   // A reading that failed or was cut off hands the turn on as it did before the sheets: they answer only beside one the model finished.
@@ -884,9 +897,10 @@ const TOPIC: Readonly<Record<string, string>> = {
 type CertifyingTool = "certified_financials" | "get_findings";
 // Not a tool the model calls: the read a checked prose turn makes of each named company before its loop.
 const SHEET = "fact_sheet";
-const SHEET_READ = `its last ${QUARTERS_SHOWN} quarters of revenue, gross profit, operating income, net income and gross, operating and net margins, `
-  + "with management's filed explanations of them, are read: spend your reads on other figures, periods and claims";
-type FactSheet = Readonly<{ issuer: string; runId: string; read: Certified; explained: ReadonlyArray<LocalRuntimeEvidence> }>;
+const sheetRead = (explained: boolean) => `its last ${QUARTERS_SHOWN} quarters of revenue, gross profit, operating income, net income and gross, operating and net margins`
+  + `${explained ? ", with management's filed explanations of them," : ""} are read: spend your reads on other figures, periods and claims`;
+// explained is null when its read failed, as against none filed.
+type FactSheet = Readonly<{ issuer: string; runId: string; read: Certified; explained: ReadonlyArray<LocalRuntimeEvidence> | null }>;
 const figureKey = (figure: PacketFigure, packet: EvidencePacket) => JSON.stringify([figure.company ?? packet.companies[0], figure.metric, figure.period, figure.value]);
 type AgentTool = AnalystToolName | CertifyingTool | typeof PRICE_TOOL;
 type Published = Extract<CertifiedFinancials, { status: "published" }>;

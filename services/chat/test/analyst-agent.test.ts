@@ -1912,13 +1912,13 @@ test("a checked prose turn reads each named company's last eight quarters and ma
   const resolveAmd = async (mention: string) => ({
     status: "resolved", input_text: mention, subject_ref: { kind: "issuer", id: amd.issuer_id }, display_label: amd.legal_name, handoff: { display_labels: { ticker: "AMD" } },
   }) as unknown as ChatSubjectPreResolution;
-  type WrittenPacket = { figures: Array<{ metric: string; period?: string; value?: string; ranking?: true }>; claims: Array<{ id: string; text: string; company?: string; predicate: string }> };
+  type WrittenPacket = { figures: Array<{ metric: string; period?: string; value?: string; ranking?: true }>; claims: Array<{ id: string; text: string; company?: string; predicate: string }>; claims_status?: string; gaps?: string[] };
 
   // The writer quotes the MI308 explanation by the id its packet gives it.
-  const agentOf = (router: ControlledRouter) => {
+  const agentOf = (router: ControlledRouter, db: typeof pool = pool) => {
     const made = { planned: 0, written: [] as WrittenPacket[] };
     const agent = analystAgentRunner({
-      financial: { pool, evidence: createEvidenceFinancialPort, resolveMention: resolveAmd },
+      financial: { pool: db, evidence: createEvidenceFinancialPort, resolveMention: resolveAmd },
       router: async (beforeModelCall) => metered(router, beforeModelCall),
       planner: (beforeModelCall) => meteredPlanner(async () => {
         made.planned += 1;
@@ -2011,6 +2011,29 @@ test("a checked prose turn reads each named company's last eight quarters and ma
     });
     assert.deepEqual(told, [undefined]);
     assert.equal(made.written.length, 0, "nothing was written from the sheet alone");
+  });
+
+  await t.test("explanations whose read fails are a gap the writer is told of, never none filed", async () => {
+    // The database drops the explanation read alone (loadPeriodClaimEvidence), after the sheet has published.
+    const dropping = new Proxy(pool, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target);
+        if (property !== "query") return typeof value === "function" ? value.bind(target) : value;
+        return (text: unknown, ...rest: unknown[]) => (typeof text === "string" && text.includes("with bound as")
+          ? Promise.reject(Object.assign(new Error("terminating connection due to administrator command"), { code: "57P01" }))
+          : (value as (...args: unknown[]) => unknown).call(target, text, ...rest));
+      },
+    });
+    const router = scripted([{ text: "DONE" }]);
+    const { agent, made } = agentOf(router, dropping);
+    await ask(agent, () => assert.fail("the agent takes the turn"));
+    const [packet] = made.written;
+    assert.equal(marginPeriods(packet!).length, 8, "the sheet's figures are still read");
+    assert.equal(packet!.claims ?? undefined, undefined);
+    assert.equal(packet!.claims_status, "unavailable");
+    assert.ok(packet!.gaps?.some((gap) => gap === "AMD: management's explanations of the quarters shown could not be read just now."), JSON.stringify(packet!.gaps));
+    const [company] = (JSON.parse(router.sent[0]!.messages[1]!.content) as { companies: Array<{ already_read?: string }> }).companies;
+    assert.doesNotMatch(company?.already_read ?? "", /explanations/u);
   });
 });
 
