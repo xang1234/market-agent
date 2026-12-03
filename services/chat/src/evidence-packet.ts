@@ -576,6 +576,8 @@ export function buildEvidencePacket(input: {
   factBlocks: ReadonlyArray<Block>;
   cutoff: string;
   claims?: ClaimEvidence;
+  // By issuer, the name a claim gives its company when neither the scope nor a block names it.
+  labels?: ReadonlyMap<string, string>;
 }): EvidencePacket {
   const blockSources = new Map(input.factBlocks.flatMap((block) =>
     typeof block.id === "string" ? [[block.id, sourceIds(block)] as const] : []
@@ -621,7 +623,7 @@ export function buildEvidencePacket(input: {
     },
     // A claim names its company as coverage does; one matched outside the
     // scope by the block's label.
-    ...packetClaims(input.claims, (issuer) => scopeLabels.get(issuer) ?? blockLabels.get(issuer)),
+    ...packetClaims(input.claims, (issuer) => scopeLabels.get(issuer) ?? blockLabels.get(issuer) ?? input.labels?.get(issuer)),
     ...(input.scope?.metrics.some((metric) => !metric.available)
       ? { unavailable_metrics: input.scope.metrics.filter((metric) => !metric.available).map((metric) => metric.label) }
       : {}),

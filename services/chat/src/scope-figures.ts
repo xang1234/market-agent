@@ -41,6 +41,8 @@ export type PlanChoice =
   | Readonly<{ kind: "cash_resilience" }>
   // The standout-finding detectors' plan for one company (standout-findings.ts); only the analyst agent's get_findings asks it.
   | Readonly<{ kind: "findings" }>
+  // One company's last quarters of income lines and margins (company-overview.ts planCompanyHistory); only the analyst agent's fact sheet asks it.
+  | Readonly<{ kind: "history" }>
   | Readonly<{ kind: "planner" }>;
 
 const PLANNER: PlanChoice = { kind: "planner" };

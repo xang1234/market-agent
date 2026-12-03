@@ -12,7 +12,9 @@ import type { SqlExecutor } from "../../financial-engine/src/ports.ts";
 import type { FinancialAnswerContent } from "../../financial-core/src/index.ts";
 import { enginePacket, figureCompanies } from "../src/evidence-packet.ts";
 import { IDS, seedReportedFact } from "../../financial-engine/test/db-fixtures.ts";
+import { certifiedFinancials, chatAuthority } from "../src/financial-runtime.ts";
 import { proposedMetric, resolveResearchScope, type ResearchScope, type ScopeProposal } from "../src/research-scope.ts";
+import { LATEST, type PlanChoice } from "../src/scope-figures.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "../src/subjects.ts";
 import { chatDatabase, chatHarness, completed, FY2023_REVENUE, METRIC_READING, NO_ASKS, readingOf, resolveMention, revenueModel } from "./financial-fixtures.ts";
 
@@ -746,5 +748,59 @@ test("a question about one company that asks for no figure is answered with its 
       ["out_revenue_growth_yoy", "Q1 FY2024 (ended 2024-03-31) vs Q1 FY2023 (ended 2023-03-31)", "verified", "100.00%"],
       ...window("Q2 FY2022 (ended 2022-06-30) to Q1 FY2024 (ended 2024-03-31)", "Q1 FY2024 (ended 2024-03-31)", "Q2 FY2022 (ended 2022-06-30)"),
     ], "growth after a first quarter compares with the fourth quarter before it and the first a year earlier");
+  });
+
+  // The analyst agent's fact sheet: one company's quarters read with no model, whatever the question.
+  let planned = 0;
+  const unasked: PlanningModel = async () => {
+    planned += 1;
+    throw new Error("the planner should not be asked");
+  };
+  const certifiedRows = async (ticker: string, issuer: string, choice: PlanChoice) => {
+    const turnId = randomUUID();
+    const outcome = await certifiedFinancials({ pool, planningModel: unasked, evidence: createEvidenceFinancialPort }, {
+      context: { threadId, runId: turnId, turnId, userId: IDS.owner, userIntent: `${ticker}'s quarters`, bundleId: "analyst_agent", emit: (() => undefined) as never },
+      subjects: [{ mention: ticker, resolution: { status: "resolved", subject_ref: { kind: "issuer", id: issuer }, label: ticker } }],
+      choice,
+      labels: new Map([[issuer, ticker]]),
+      authority: chatAuthority(IDS.owner, threadId, turnId),
+      requestKey: `sheet:${turnId}`,
+      persistParent: async () => {},
+    });
+    if (outcome.status !== "published") return outcome.status;
+    const { results, labels } = outcome.content;
+    return results.map((result) => [result.output_id, labels[result.period_label_id]!.text, result.disposition, result.presented.kind === "gap" ? result.presented.reason_code : result.presented.text]);
+  };
+  const HISTORY: PlanChoice = { kind: "history" };
+  const QUARTER_IDS = REVENUE.map(([year, quarter]) => `fy${year}_q${quarter}`);
+  const LINES = ["revenue", "gross_profit", "operating_income", "net_income", "gross_margin", "operating_margin", "net_margin"];
+  const RANKED = ["gross_margin", "operating_margin", "net_margin"].flatMap((margin) => [`out_${margin}_highest`, `out_${margin}_lowest`]);
+
+  await t.test("a company's history is its last eight quarters of income lines and margins and each margin's high and low, planned with no model", async () => {
+    planned = 0;
+    const rows = await certifiedRows("MRGN", COMPANIES.MRGN!, HISTORY);
+    assert.ok(Array.isArray(rows), `published, not ${rows}`);
+    assert.deepEqual(rows.map(([outputId]) => outputId).sort(), [...LINES.flatMap((line) => QUARTER_IDS.map((quarter) => `out_${line}_${quarter}`)), ...RANKED].sort());
+    assert.deepEqual(rows.filter(([, , disposition]) => disposition !== "verified"), []);
+    assert.deepEqual(rows.filter(([outputId]) => outputId!.startsWith("out_operating_margin_fy")).map(([, , , text]) => text), QUARTER_IDS.map((_, index) => (index === 7 ? "25.00%" : "10.00%")));
+    assert.equal(planned, 0);
+  });
+
+  await t.test("a history with a quarter missing shows it where the margin trend does, and a company with no quarters gets none, asking no model", async () => {
+    planned = 0;
+    const GAPQ = "4f000000-0000-4000-8000-0000000000f1";
+    await db.query(`insert into issuers (issuer_id, legal_name) values ($1, 'GAPQ Corp')`, [GAPQ]);
+    for (const [index, [year, quarter, revenue]] of REVENUE.entries()) {
+      if (year === 2023 && quarter === 2) continue;
+      await quarterly(GAPQ, "revenue", year, quarter, revenue);
+      for (const [metric, values] of Object.entries(MRGN_LINES)) await quarterly(GAPQ, metric, year, quarter, values[index]!);
+    }
+    const trend = await certifiedRows("GAPQ", GAPQ, { kind: "trend", period: LATEST });
+    const history = await certifiedRows("GAPQ", GAPQ, HISTORY);
+    assert.ok(Array.isArray(trend) && Array.isArray(history));
+    assert.deepEqual(trend.map((row) => history.find(([outputId]) => outputId === row[0])), trend, "every margin and ranking as the trend shows it");
+    assert.deepEqual(history.filter(([outputId]) => outputId!.endsWith("_fy2023_q2")).map(([outputId, , disposition]) => [outputId, disposition === "verified"]), LINES.map((line) => [`out_${line}_fy2023_q2`, false]));
+    assert.equal(await certifiedRows("NOQS", COMPANIES.NOQS!, HISTORY), "declined");
+    assert.equal(planned, 0);
   });
 });

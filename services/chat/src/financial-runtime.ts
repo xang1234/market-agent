@@ -62,7 +62,7 @@ import { findingsDraft } from "./standout-findings.ts";
 import { callTurn, readCallAsk } from "./call.ts";
 import { mayAskScenario, planEpsScenarios, priorScenario, SCENARIO_DECLINE, SCENARIO_GAP, SCENARIO_INPUTS, scenarioAnswer, turnScenarioAsk, type ScenarioAsk } from "./eps-scenarios.ts";
 import { asksCause, filedCauses, namedFigures, NOT_ASKED, type FiledCause } from "./filed-cause.ts";
-import { allResolved, overviewOmissions, overviewPeers, planCompanyOverview, planMarginTrend, reportsFiscalYear, UNPLANNED, type PeersOf } from "./company-overview.ts";
+import { allResolved, overviewOmissions, overviewPeers, planCompanyHistory, planCompanyOverview, planMarginTrend, reportsFiscalYear, UNPLANNED, type PeersOf } from "./company-overview.ts";
 import { logUnreadMessage, readChatMessage, type ChatReadMessage } from "./messages.ts";
 import { companyKey, extractSubjectMentions } from "./subject-extraction.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
@@ -457,7 +457,15 @@ export type CertifiedFinancials =
   // A notice about the run: running, answered otherwise, cancelled, or not this parent's.
   | Readonly<{ status: "gap"; reason: ChatGap }>;
 
-/** Plans the request on the engine and publishes it, or says why not. A failed commit throws, and a retry under the key publishes it. */
+/** A commit the engine stopped for a transient fault (publishRequest); a retry under the request key publishes it. */
+export class UncommittedAnswer extends Error {
+  constructor() {
+    super("the financial answer could not be committed");
+    this.name = "UncommittedAnswer";
+  }
+}
+
+/** Plans the request on the engine and publishes it, or says why not. A failed commit throws UncommittedAnswer, and a retry under the key publishes it. */
 export async function certifiedFinancials(
   deps: Pick<ChatFinancialRuntimeDeps, "pool" | "planningModel" | "evidence" | "clock">,
   request: CertifiedFinancialsRequest,
@@ -488,7 +496,7 @@ export async function certifiedFinancials(
     case "clarification":
       return { status: "clarification", clarification: outcome.clarification, planned_subjects };
     case "gap":
-      if (outcome.reason === "publication_failed") throw new Error("the financial answer could not be committed");
+      if (outcome.reason === "publication_failed") throw new UncommittedAnswer();
       return DECLINES[outcome.reason] ? declined(outcome.reason) : { status: "gap", reason: outcome.reason };
     case "driven": {
       const [unit] = outcome.report?.finalized ?? [];
@@ -831,6 +839,9 @@ async function planTurn(
   if (choice.kind === "scenario") return turn.planScenario(planningContext(subjects), turnScenarioAsk(text, subjects) ?? choice.ask);
   if (choice.kind === "cash_resilience") return planCashResilience(planningContext(subjects), text);
   if (choice.kind === "findings") return planFindings(planningContext(subjects));
+  if (choice.kind === "history") {
+    return (subjects.length === 1 && allResolved(subjects) && await planCompanyHistory(planningContext(subjects), turn.evidence)) || UNQUARTERED_TREND;
+  }
   if (choice.kind === "segments_gap" || choice.kind === "named_gap") {
     return { outcome: "unsupported", reason: choice.kind === "segments_gap" ? "segments" : choice.reason, issues: [], model_calls: 0 };
   }
