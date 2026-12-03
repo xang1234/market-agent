@@ -2001,6 +2001,17 @@ test("a checked prose turn reads each named company's last eight quarters and ma
     assert.deepEqual(told, [true]);
     assert.equal(made.written.length, 0, "nothing was written from the sheet alone");
   });
+
+  await t.test("a reading cut off before any read hands the turn on, though the sheet was read", async () => {
+    const told: Array<boolean | undefined> = [];
+    const { agent, made } = agentOf({ complete: async () => ({ text: "", truncated: true, deployment: { channel: "openai", model: "o3" } }) });
+    await ask(agent, async (context) => {
+      told.push(context.modelFailed);
+      context.emit("turn.completed", {});
+    });
+    assert.deepEqual(told, [undefined]);
+    assert.equal(made.written.length, 0, "nothing was written from the sheet alone");
+  });
 });
 
 async function savingMessages(t: TestContext, url: string): Promise<ChatAssistantMessagePersistence & { logToolCalls: AnalystAgentDeps["logToolCalls"] }> {

@@ -28,6 +28,7 @@ import {
   leftOutNotes,
   requestedSubjects,
   requestKeyFor,
+  UncommittedAnswer,
   type CertifiedFinancials,
   type ChatFinancialRuntimeDeps,
   type ChatFinancialTurnContext,
@@ -436,7 +437,8 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
         return { fields: {}, kept: false };
       }, []);
     } catch (reason) {
-      if (!isUnavailableRead(reason)) throw reason;
+      // A commit the engine stopped, or the database out of reach by its code; an engine defect, which carries none, throws.
+      if (!(reason instanceof UncommittedAnswer) && !(reason instanceof Error && "code" in reason && isUnavailableRead(reason))) throw reason;
       console.warn("[chat] a company's fact sheet could not be read; the analyst agent reads without it", reason);
     }
     if (sheet.runId === undefined || sheet.read === undefined) return null;
@@ -629,8 +631,8 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
     result: { status: "published", run_id: sheet.runId, claim_refs: sheet.explained.flatMap((evidence) => evidence.claim_refs) },
   }));
   const logged = [...sheetCalls, ...toolCalls];
-  // A reading that failed falls back as it did before the sheets: they answer only beside one that finished.
-  const answerable = toolCalls.some((entry) => entry.status === "ok") || (loop !== null && sheets.length > 0);
+  // A reading that failed or was cut off hands the turn on as it did before the sheets: they answer only beside one the model finished.
+  const answerable = toolCalls.some((entry) => entry.status === "ok") || (loop?.stop === "final" && sheets.length > 0);
   if (answerable) await job.logToolCalls?.(logged);
   const readCalls = logged.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   return { conversation, toolCalls, answerable, readCalls, explanations, certified, priced, analyst, packet, covered, labelOf, modelFailed };

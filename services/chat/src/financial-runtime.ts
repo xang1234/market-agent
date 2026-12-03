@@ -457,7 +457,15 @@ export type CertifiedFinancials =
   // A notice about the run: running, answered otherwise, cancelled, or not this parent's.
   | Readonly<{ status: "gap"; reason: ChatGap }>;
 
-/** Plans the request on the engine and publishes it, or says why not. A failed commit throws, and a retry under the key publishes it. */
+/** A commit the engine stopped for a routine fault (publishRequest's publication_failed); a retry under the request key publishes it. */
+export class UncommittedAnswer extends Error {
+  constructor() {
+    super("the financial answer could not be committed");
+    this.name = "UncommittedAnswer";
+  }
+}
+
+/** Plans the request on the engine and publishes it, or says why not. A failed commit throws UncommittedAnswer, and a retry under the key publishes it. */
 export async function certifiedFinancials(
   deps: Pick<ChatFinancialRuntimeDeps, "pool" | "planningModel" | "evidence" | "clock">,
   request: CertifiedFinancialsRequest,
@@ -488,7 +496,7 @@ export async function certifiedFinancials(
     case "clarification":
       return { status: "clarification", clarification: outcome.clarification, planned_subjects };
     case "gap":
-      if (outcome.reason === "publication_failed") throw new Error("the financial answer could not be committed");
+      if (outcome.reason === "publication_failed") throw new UncommittedAnswer();
       return DECLINES[outcome.reason] ? declined(outcome.reason) : { status: "gap", reason: outcome.reason };
     case "driven": {
       const [unit] = outcome.report?.finalized ?? [];
