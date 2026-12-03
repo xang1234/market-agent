@@ -12,7 +12,7 @@ import type { AnalystToolResult } from "../src/analyst-tools.ts";
 import { answerTurn } from "../src/answer-trace.ts";
 import { checkedProseModels } from "../src/checked-prose.ts";
 import type { AssertionReport } from "../src/assertions.ts";
-import { createChatCoordinator, resolveTurnSubjects, type ChatAssistantMessagePersistence, type ChatTurnInput } from "../src/coordinator.ts";
+import { createChatCoordinator, resolveTurnSubjects, type ChatAssistantMessagePersistence, type ChatTurnInput, type ChatTurnRunner } from "../src/coordinator.ts";
 import { figureCompanies, mergePackets, type EvidencePacket, type PacketClaim, type PacketFigure } from "../src/evidence-packet.ts";
 import { chatAuthority, chatGapText, createChatFinancialRuntime, requestedSubjects, type ChatFinancialRuntime } from "../src/financial-runtime.ts";
 import { ANSWER_DEADLINES, composeAnalystBlocksWithLlm } from "../src/llm-runtime.ts";
@@ -1915,17 +1915,13 @@ test("a checked prose turn reads each named company's last eight quarters and ma
   type WrittenPacket = { figures: Array<{ metric: string; period?: string; value?: string; ranking?: true }>; claims: Array<{ id: string; text: string; company?: string; predicate: string }> };
 
   // The writer quotes the MI308 explanation by the id its packet gives it.
-  const turn = async (loop: Step[]) => {
-    const threadId = randomUUID();
-    await client.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, OWNER]);
-    let planned = 0;
-    const written: WrittenPacket[] = [];
-    const router = scripted(loop);
+  const agentOf = (router: ControlledRouter) => {
+    const made = { planned: 0, written: [] as WrittenPacket[] };
     const agent = analystAgentRunner({
       financial: { pool, evidence: createEvidenceFinancialPort, resolveMention: resolveAmd },
       router: async (beforeModelCall) => metered(router, beforeModelCall),
       planner: (beforeModelCall) => meteredPlanner(async () => {
-        planned += 1;
+        made.planned += 1;
         throw new Error("no planner in this turn");
       }, beforeModelCall),
       read: noRead,
@@ -1935,7 +1931,7 @@ test("a checked prose turn reads each named company's last eight quarters and ma
         const opening = request.messages[0]!.content;
         if (opening.startsWith("Write a concise investment research answer for the chat user in Markdown")) {
           const packet = (JSON.parse(request.messages[1]!.content) as { evidence_packet: WrittenPacket }).evidence_packet;
-          written.push(packet);
+          made.written.push(packet);
           const quoted = packet.claims.find((claim) => claim.text === AMD_Q2_2025_RELEASE.text);
           return { text: `Management tied the drop to export controls: [${quoted?.id ?? "C0"}]` };
         }
@@ -1945,12 +1941,23 @@ test("a checked prose turn reads each named company's last eight quarters and ma
       asOf: () => GOLDEN_AS_OF,
       logToolCalls: persist.logToolCalls,
     });
-    const coordinator = createChatCoordinator({ analystAgent: agent, persistAssistantMessage: persist, runner: () => assert.fail("the agent takes the turn") });
+    return { agent, made };
+  };
+  const ask = async (agent: ReturnType<typeof analystAgentRunner>, runner: ChatTurnRunner) => {
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, OWNER]);
+    const coordinator = createChatCoordinator({ analystAgent: agent, persistAssistantMessage: persist, runner });
     const turnId = randomUUID();
     const handle = coordinator.getOrCreateTurn({ threadId, userId: OWNER, turnId, runId: turnId, userIntent: "How have AMD's operating margins trended over the last eight quarters?" });
     await handle.completed;
+    return handle;
+  };
+  const turn = async (loop: Step[]) => {
+    const router = scripted(loop);
+    const { agent, made } = agentOf(router);
+    const handle = await ask(agent, () => assert.fail("the agent takes the turn"));
     const blocks = (completed(handle.events).message as { blocks: Array<Record<string, unknown>> }).blocks;
-    return { blocks, router, packet: written[0]!, planned };
+    return { blocks, router, packet: made.written[0]!, planned: made.planned };
   };
   const quarters = amd.quarters.map((quarter) => `${quarter.fiscal_period} FY${quarter.fiscal_year} (ended ${quarter.period_end})`);
   const marginPeriods = (packet: WrittenPacket) => packet.figures.filter((figure) => /^operating margin/iu.test(figure.metric) && !figure.ranking).map((figure) => figure.period);
@@ -1982,6 +1989,17 @@ test("a checked prose turn reads each named company's last eight quarters and ma
     assert.deepEqual(marginPeriods(packet), quarters);
     assert.equal(packet.figures.length, 8 * 7 + 6);
     assert.deepEqual(blocks.map((block) => block.kind), ["financial_answer", "rich_text"]);
+  });
+
+  await t.test("a reading whose model fails hands the turn on as before, though the sheet was read", async () => {
+    const told: Array<boolean | undefined> = [];
+    const { agent, made } = agentOf({ complete: async () => { throw new LlmRouterError("all_deployments_failed", "every deployment failed", []); } });
+    await ask(agent, async (context) => {
+      told.push(context.modelFailed);
+      context.emit("turn.completed", {});
+    });
+    assert.deepEqual(told, [true]);
+    assert.equal(made.written.length, 0, "nothing was written from the sheet alone");
   });
 });
 

@@ -334,13 +334,14 @@ export async function reReadExplained(db: QueryExecutor, threadId: string): Prom
 const EXPLANATIONS_PER_QUARTER = 3;
 
 /**
- * Management's explanations (management.explanation.*) of each fiscal quarter
- * the run a request published bound its inputs to, newest quarter first, as of
- * its plan's cutoff. None when the request has no plan.
+ * Management's explanations of the margins, their income lines and revenue
+ * (causeFamilies, never "other"), for each fiscal quarter the run a request
+ * published bound its inputs to, newest quarter first, as of the turn's
+ * cutoff. None when the request has no plan.
  */
 export async function quarterExplanations(
   db: QueryExecutor,
-  input: Readonly<{ authority: FinancialRuntimeAuthority; requestKey: string; runId: string; issuer: string }>,
+  input: Readonly<{ authority: FinancialRuntimeAuthority; requestKey: string; runId: string; issuer: string; asOf: string }>,
 ): Promise<LocalRuntimeEvidence[]> {
   const plan = await findPlanForRequest(db, { authority: input.authority, request_key: input.requestKey });
   if (plan === null) return [];
@@ -349,9 +350,9 @@ export async function quarterExplanations(
   return Promise.all([...quarters.values()].sort((left, right) => right.end.localeCompare(left.end)).map((period) => loadPeriodClaimEvidence(db, {
     issuer_id: input.issuer,
     period,
-    predicate_prefixes: ["management.explanation."],
+    predicate_prefixes: causeFamilies([...MARGINS]),
     user_id: input.authority.owner_user_id,
-    as_of: plan.time.knowledge_cutoff,
+    as_of: input.asOf,
     limit: EXPLANATIONS_PER_QUARTER,
   })));
 }
