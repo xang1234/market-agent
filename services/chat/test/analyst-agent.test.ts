@@ -10,7 +10,6 @@ import { LlmClientError, LlmProviderError, LlmRouterError, type ControlledRouter
 import { analystAgentRouter, analystAgentRunner, analystSectionRunner, certifiedAsk, priceAsk, statusNote, stepLabel, stopNotes, withTurnDeadline, type AnalystAgentDeps } from "../src/analyst-agent.ts";
 import type { AnalystToolResult } from "../src/analyst-tools.ts";
 import { answerTurn } from "../src/answer-trace.ts";
-import { checkedProseModels } from "../src/checked-prose.ts";
 import type { AssertionReport } from "../src/assertions.ts";
 import { createChatCoordinator, resolveTurnSubjects, type ChatAssistantMessagePersistence, type ChatTurnInput, type ChatTurnRunner } from "../src/coordinator.ts";
 import { figureCompanies, mergePackets, type EvidencePacket, type PacketClaim, type PacketFigure } from "../src/evidence-packet.ts";
@@ -286,11 +285,9 @@ test("a turn whose claim-started reading spent its deadline starts already abort
   }
 });
 
-test("the time a turn has left, which gates checked prose's rewrite, counts from the claim-started reading (#800, #803)", async () => {
-  const left = (deps: Parameters<typeof withTurnDeadline>[0]) => withTurnDeadline(deps, async (_signal, remainingMs) => remainingMs(), performance.now() - 100_000);
-  const prose = await left({ prose: (() => { throw new Error("unused"); }) as never });
-  assert.ok(prose <= 80_000 && prose > 70_000, `checked prose's 180s turn, 100s spent: ${prose}`);
-  assert.ok((await left({ deadlines: { readMs: 30_000, turnMs: 104_000 } })) <= 4_000);
+test("the time a turn has left counts from a reading started before it", async () => {
+  const left = await withTurnDeadline({ deadlines: { readMs: 30_000, turnMs: 104_000 } }, async (_signal, remainingMs) => remainingMs(), performance.now() - 100_000);
+  assert.ok(left <= 4_000 && left > 0, `a 104s turn, 100s spent: ${left}`);
 });
 
 test("a statement ask is keyed by its own words, never by the turn's reading, which only decides whether the planner reads it", () => {
@@ -499,32 +496,6 @@ test("the agent's production wiring meters its reading, router, planner and answ
   }
 });
 
-test("checked prose's draft and checks are metered like the agent's other calls, and on unless CHAT_CHECKED_PROSE=0 (#800)", async () => {
-  const { meteredAgentDeps } = await import("../src/local-runtime.ts");
-  assert.equal(meteredAgentDeps({ ...LLM_ENV, CHAT_CHECKED_PROSE: "0" }, () => async () => assert.fail("no call")).prose, undefined);
-  let attempts = 0;
-  const deps = meteredAgentDeps({ ...LLM_ENV, CHAT_TRACE_DIR: "/tmp/traces" }, () => async () => {
-    attempts += 1;
-    return { text: "Revenue was $1.0B." };
-  });
-  let metered = 0;
-  let refuse = false;
-  const meter = () => {
-    if (refuse) throw new LlmClientError("spent");
-    metered += 1;
-  };
-  const prose = deps.prose!(meter);
-  assert.equal(prose.traceDir, "/tmp/traces");
-  for (const call of [prose.write, prose.check]) {
-    assert.equal((await call({ messages: [{ role: "user", content: "AAA" }] }, { attemptMs: 1_000, totalMs: 2_000 })).outcome, "replied");
-    assert.deepEqual([metered, attempts], [1, 1], "one metered attempt");
-    refuse = true;
-    assert.equal((await call({ messages: [{ role: "user", content: "AAA" }] }, { attemptMs: 1_000, totalMs: 2_000 })).outcome, "failed");
-    assert.equal(attempts, 1, "a refused attempt reaches no deployment");
-    [metered, attempts, refuse] = [0, 0, false];
-  }
-});
-
 test("the analyst agent", { timeout: 300_000 }, async (t) => {
   if (!dockerAvailable()) {
     t.skip("docker is not available");
@@ -591,51 +562,6 @@ test("the analyst agent", { timeout: 300_000 }, async (t) => {
     const proofs = (done.message as { block_proofs: Record<string, { calculation: string }> }).block_proofs;
     assert.deepEqual(blocks.slice(0, 2).map((block) => proofs[block.id as string]?.calculation), ["verified", "verified"]);
     assert.ok(router.sent[0]!.tools!.map((tool) => tool.name).includes("certified_financials"));
-  });
-
-  // Checked prose (#800) on scripted models: the draft as given, every number of it a name
-  // but the ones labelled here, and no relation finding.
-  const proseOf = (draft: string, labels: Readonly<Record<string, string>> | Error): AnalystAgentDeps["prose"] => (beforeModelCall) => checkedProseModels(LLM_ENV, () => async (_deployment, request) => {
-    beforeModelCall();
-    const opening = request.messages[0]!.content;
-    if (opening.startsWith("Write a concise investment research answer for the chat user in Markdown")) return { text: draft };
-    if (opening.startsWith("You check the comparisons")) return { text: "```findings\n[]\n```" };
-    if (labels instanceof Error) throw labels;
-    const numbers = [...request.messages[1]!.content.matchAll(/⟦(n\d+):([^⟧]*)⟧/gu)];
-    return { text: `\`\`\`labels\n${JSON.stringify({
-      labels: numbers.filter((match) => !(match[2]! in labels)).map((match) => match[1]),
-      figures: numbers.filter((match) => match[2]! in labels).map((match) => ({ id: match[1], basis: "reported", source: labels[match[2]!], sign: null, scale: null })),
-    })}\n\`\`\`` };
-  });
-  const proseAgent = (prose: AnalystAgentDeps["prose"]) => analystAgentRunner({
-    financial: { pool, evidence: createEvidenceFinancialPort, resolveMention },
-    router: async () => scripted([{ toolCalls: [call("certified_financials", REVENUE)] }, { text: "DONE" }]),
-    planner: (beforeModelCall) => meteredPlanner(revenueModel(["AAA"]), beforeModelCall),
-    read: noRead,
-    compose: () => assert.fail("checked prose writes the answer"),
-    prose,
-    asOf: () => new Date().toISOString(),
-    logToolCalls: persist.logToolCalls,
-  });
-  const proseCard = (done: Record<string, unknown>) => (done.message as { blocks: Array<Record<string, unknown>> }).blocks.find((block) => block.analyst_commentary === true)!;
-
-  await t.test("checked prose: a whole turn through the coordinator seals, its figure linked to the result it was checked against (#800)", async () => {
-    const events = await run(proseAgent(proseOf("AAA's revenue reached $383.0B in fiscal 2023.", { "$383.0B": "F1" })), { ...base, turnId: randomUUID(), userIntent: "AAA revenue" });
-    const done = completed(events);
-    const blocks = (done.message as { blocks: Array<Record<string, unknown> & { financial?: { results: Array<{ result_id: string; presented: { text: string } }> } }> }).blocks;
-    const result = blocks[0]!.financial!.results.find((entry) => entry.presented.text === "$383.0B")!;
-    const segments = proseCard(done).segments as Array<Record<string, unknown>>;
-    assert.deepEqual(segments.filter((segment) => segment.type === "figure").map((segment) => [segment.text, (segment.sources as Array<{ ref_id: string }>)[0]!.ref_id]), [["$383.0B", result.result_id]]);
-    assert.deepEqual(events.filter((event) => event.type === "tool.completed").map((event) => [event.tool_name, event.label, event.status]).slice(1), [
-      ["write_answer", "Writing the answer", "ok"],
-      ["check_answer", "Checking 2 figures and the comparisons", "ok"],
-    ]);
-  });
-
-  await t.test("checked prose: a labeller failure leaves the figures plain under a note, and the turn still seals (#800)", async () => {
-    const done = completed(await run(proseAgent(proseOf("AAA's revenue reached $383.0B in fiscal 2023.", new LlmProviderError("provider_failed", "labeller down"))), { ...base, turnId: randomUUID(), userIntent: "AAA revenue" }));
-    const segments = proseCard(done).segments as Array<Record<string, unknown>>;
-    assert.deepEqual(segments, [{ type: "text", text: "AAA's revenue reached $383.0B in fiscal 2023.\n\n_Figures in this text that are not linked could not be checked against the sources just now._" }]);
   });
 
   await t.test("the answer's trace lists the tools the agent called", async () => {
@@ -1357,7 +1283,7 @@ test("the analyst agent", { timeout: 300_000 }, async (t) => {
 
   const lane = () => {
     const taken: string[] = [];
-    return { taken, runtime: { take: async (context: { userIntent?: string; companiesByReading?: true }) => (taken.push(`${context.userIntent ?? ""}${context.companiesByReading ? " (by reading)" : ""}`), null), claim: async () => null, everyOfferedChoice: async () => null, assertReady: async () => {} } };
+    return { taken, runtime: { take: async (context: { userIntent?: string; companiesByReading?: true }) => (taken.push(`${context.userIntent ?? ""}${context.companiesByReading ? " (by reading)" : ""}`), null), everyOfferedChoice: async () => null, assertReady: async () => {} } };
   };
 
   await t.test("a comparison naming a company still to be picked goes to the financial lane, which asks, with a page's company or without", async () => {
@@ -1895,147 +1821,6 @@ test("the analyst agent", { timeout: 300_000 }, async (t) => {
   });
 });
 
-test("a checked prose turn reads each named company's last eight quarters and management's explanations of them before its loop", { timeout: 300_000 }, async (t) => {
-  if (!dockerAvailable()) {
-    t.skip("docker is not available");
-    return;
-  }
-  const OWNER = "10000000-0000-4000-8000-000000000001";
-  const { databaseUrl } = await bootstrapDatabase(t, "chat-agent-sheet");
-  const client = await connectedClient(t, databaseUrl);
-  await client.query(`insert into users (user_id, email) values ($1::uuid, 'sheet@chat.example.test')`, [OWNER]);
-  await seedGoldenDataset(client);
-  const pool = await connectedPool(t, databaseUrl);
-  const persist = await savingMessages(t, databaseUrl);
-  const amd = GOLDEN_COMPANIES.find((company) => company.ticker === "AMD")!;
-  const { rows: [mi308] } = await client.query<{ claim_id: string }>(`select claim_id::text as claim_id from claims where text_canonical = $1`, [AMD_Q2_2025_RELEASE.text]);
-  const resolveAmd = async (mention: string) => ({
-    status: "resolved", input_text: mention, subject_ref: { kind: "issuer", id: amd.issuer_id }, display_label: amd.legal_name, handoff: { display_labels: { ticker: "AMD" } },
-  }) as unknown as ChatSubjectPreResolution;
-  type WrittenPacket = { figures: Array<{ metric: string; period?: string; value?: string; ranking?: true }>; claims: Array<{ id: string; text: string; company?: string; predicate: string }>; claims_status?: string; gaps?: string[] };
-
-  // The writer quotes the MI308 explanation by the id its packet gives it.
-  const agentOf = (router: ControlledRouter, db: typeof pool = pool) => {
-    const made = { planned: 0, written: [] as WrittenPacket[] };
-    const agent = analystAgentRunner({
-      financial: { pool: db, evidence: createEvidenceFinancialPort, resolveMention: resolveAmd },
-      router: async (beforeModelCall) => metered(router, beforeModelCall),
-      planner: (beforeModelCall) => meteredPlanner(async () => {
-        made.planned += 1;
-        throw new Error("no planner in this turn");
-      }, beforeModelCall),
-      read: noRead,
-      compose: () => assert.fail("checked prose writes the answer"),
-      prose: (beforeModelCall) => checkedProseModels(LLM_ENV, () => async (_deployment, request) => {
-        beforeModelCall();
-        const opening = request.messages[0]!.content;
-        if (opening.startsWith("Write a concise investment research answer for the chat user in Markdown")) {
-          const packet = (JSON.parse(request.messages[1]!.content) as { evidence_packet: WrittenPacket }).evidence_packet;
-          made.written.push(packet);
-          const quoted = packet.claims.find((claim) => claim.text === AMD_Q2_2025_RELEASE.text);
-          return { text: `Management tied the drop to export controls: [${quoted?.id ?? "C0"}]` };
-        }
-        if (opening.startsWith("You check the comparisons")) return { text: "```findings\n[]\n```" };
-        return { text: '```labels\n{"labels":[],"figures":[]}\n```' };
-      }),
-      asOf: () => GOLDEN_AS_OF,
-      logToolCalls: persist.logToolCalls,
-    });
-    return { agent, made };
-  };
-  const ask = async (agent: ReturnType<typeof analystAgentRunner>, runner: ChatTurnRunner) => {
-    const threadId = randomUUID();
-    await client.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, OWNER]);
-    const coordinator = createChatCoordinator({ analystAgent: agent, persistAssistantMessage: persist, runner });
-    const turnId = randomUUID();
-    const handle = coordinator.getOrCreateTurn({ threadId, userId: OWNER, turnId, runId: turnId, userIntent: "How have AMD's operating margins trended over the last eight quarters?" });
-    await handle.completed;
-    return handle;
-  };
-  const turn = async (loop: Step[]) => {
-    const router = scripted(loop);
-    const { agent, made } = agentOf(router);
-    const handle = await ask(agent, () => assert.fail("the agent takes the turn"));
-    const blocks = (completed(handle.events).message as { blocks: Array<Record<string, unknown>> }).blocks;
-    return { blocks, router, packet: made.written[0]!, planned: made.planned };
-  };
-  const quarters = amd.quarters.map((quarter) => `${quarter.fiscal_period} FY${quarter.fiscal_year} (ended ${quarter.period_end})`);
-  const marginPeriods = (packet: WrittenPacket) => packet.figures.filter((figure) => /^operating margin/iu.test(figure.metric) && !figure.ranking).map((figure) => figure.period);
-
-  await t.test("the writer holds every quarter and the filed explanation, the loop is told so, and nothing was planned by a model", async () => {
-    const { blocks, router, packet, planned } = await turn([{ text: "DONE" }]);
-    assert.deepEqual(marginPeriods(packet), quarters);
-    assert.equal(packet.figures.length, 8 * 7 + 6);
-    assert.deepEqual(packet.claims.map(({ text, company, predicate }) => ({ text, company, predicate })), [
-      { text: AMD_Q2_2025_RELEASE.text, company: "AMD", predicate: "management.explanation.gross_margin" },
-    ]);
-    const [company] = (JSON.parse(router.sent[0]!.messages[1]!.content) as { companies: Array<{ label: string; already_read?: string }> }).companies;
-    assert.equal(company?.label, "AMD");
-    assert.match(company?.already_read ?? "", /last 8 quarters.*explanations/u);
-    assert.deepEqual([router.sent.length, planned], [1, 0], "one reading step, and no planning model");
-    assert.deepEqual(blocks.map((block) => block.kind), ["financial_answer", "rich_text"]);
-    assert.deepEqual(blocks[1]!.claim_refs, [mi308!.claim_id], "the quote is sealed with its claim");
-  });
-
-  await t.test("a figure the sheet holds, asked for again, is not shown or packed twice", async () => {
-    const again = call("certified_financials", {
-      subject_refs: [{ kind: "issuer", id: amd.issuer_id }],
-      metrics: ["operating_margin"],
-      period: { kind: "fiscal_quarter", fiscal_period: "Q2", fiscal_year: 2025 },
-      question: "AMD's operating margin in Q2 FY2025",
-    });
-    const { blocks, router, packet } = await turn([{ toolCalls: [again] }, { text: "DONE" }]);
-    assert.match(router.sent[1]!.messages.at(-1)!.content, /"status":"published"/u, "the read still answers the model");
-    assert.deepEqual(marginPeriods(packet), quarters);
-    assert.equal(packet.figures.length, 8 * 7 + 6);
-    assert.deepEqual(blocks.map((block) => block.kind), ["financial_answer", "rich_text"]);
-  });
-
-  await t.test("a reading whose model fails hands the turn on as before, though the sheet was read", async () => {
-    const told: Array<boolean | undefined> = [];
-    const { agent, made } = agentOf({ complete: async () => { throw new LlmRouterError("all_deployments_failed", "every deployment failed", []); } });
-    await ask(agent, async (context) => {
-      told.push(context.modelFailed);
-      context.emit("turn.completed", {});
-    });
-    assert.deepEqual(told, [true]);
-    assert.equal(made.written.length, 0, "nothing was written from the sheet alone");
-  });
-
-  await t.test("a reading cut off before any read hands the turn on, though the sheet was read", async () => {
-    const told: Array<boolean | undefined> = [];
-    const { agent, made } = agentOf({ complete: async () => ({ text: "", truncated: true, deployment: { channel: "openai", model: "o3" } }) });
-    await ask(agent, async (context) => {
-      told.push(context.modelFailed);
-      context.emit("turn.completed", {});
-    });
-    assert.deepEqual(told, [undefined]);
-    assert.equal(made.written.length, 0, "nothing was written from the sheet alone");
-  });
-
-  await t.test("explanations whose read fails are a gap the writer is told of, never none filed", async () => {
-    // The database drops the explanation read alone (loadPeriodClaimEvidence), after the sheet has published.
-    const dropping = new Proxy(pool, {
-      get(target, property) {
-        const value = Reflect.get(target, property, target);
-        if (property !== "query") return typeof value === "function" ? value.bind(target) : value;
-        return (text: unknown, ...rest: unknown[]) => (typeof text === "string" && text.includes("with bound as")
-          ? Promise.reject(Object.assign(new Error("terminating connection due to administrator command"), { code: "57P01" }))
-          : (value as (...args: unknown[]) => unknown).call(target, text, ...rest));
-      },
-    });
-    const router = scripted([{ text: "DONE" }]);
-    const { agent, made } = agentOf(router, dropping);
-    await ask(agent, () => assert.fail("the agent takes the turn"));
-    const [packet] = made.written;
-    assert.equal(marginPeriods(packet!).length, 8, "the sheet's figures are still read");
-    assert.equal(packet!.claims ?? undefined, undefined);
-    assert.equal(packet!.claims_status, "unavailable");
-    assert.ok(packet!.gaps?.some((gap) => gap === "AMD: management's explanations of the quarters shown could not be read just now."), JSON.stringify(packet!.gaps));
-    const [company] = (JSON.parse(router.sent[0]!.messages[1]!.content) as { companies: Array<{ already_read?: string }> }).companies;
-    assert.doesNotMatch(company?.already_read ?? "", /explanations/u);
-  });
-});
 
 async function savingMessages(t: TestContext, url: string): Promise<ChatAssistantMessagePersistence & { logToolCalls: AnalystAgentDeps["logToolCalls"] }> {
   const previous = process.env.CHAT_DATABASE_URL;

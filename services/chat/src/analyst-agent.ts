@@ -11,16 +11,13 @@ import { isRecord } from "../../shared/src/http.ts";
 import type { FinancialAnswerBlock } from "../../snapshot/src/financial-verifier.ts";
 import { createTurnToolPolicy, loadToolRegistry, type ToolRegistry } from "../../tools/src/index.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
-import { CLAIM_PREDICATES, isAnalystToolName, isUnavailableRead, type AnalystToolName, type AnalystToolResult } from "./analyst-tools.ts";
-import { answerPath, answerTurn, writeTurnTrace, type AnsweredTurn, type AnswerTraceInput, type TurnTrace } from "./answer-trace.ts";
+import { CLAIM_PREDICATES, isAnalystToolName, type AnalystToolName, type AnalystToolResult } from "./analyst-tools.ts";
+import { answerPath, answerTurn, type AnsweredTurn, type AnswerTraceInput, type TurnTrace } from "./answer-trace.ts";
 import { isUuid, noteBlock } from "./chat-ids.ts";
 import { COMMENTARY_UNAVAILABLE } from "./engine-commentary.ts";
 import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatAnalystAgent, type ChatAnalystToolRuntimeResult, type ChatAnalystToolRuntimeToolCall, type ChatTurnEmit, type ChatTurnRunContext } from "./coordinator.ts";
-import { checkedProse, proseSegments, quotedClaims, type CheckedProseModels, type ProseStep } from "./checked-prose.ts";
-import type { LocalRuntimeClaimEvidence, LocalRuntimeEvidence } from "../../evidence/src/local-runtime-evidence.ts";
-import { buildEvidencePacket, mergePackets, type EvidencePacket, type PacketFigure } from "./evidence-packet.ts";
-import { quarterExplanations } from "./filed-cause.ts";
+import { mergePackets, type EvidencePacket } from "./evidence-packet.ts";
 import {
   certifiedFinancials,
   chatAuthority,
@@ -28,16 +25,13 @@ import {
   leftOutNotes,
   requestedSubjects,
   requestKeyFor,
-  UncommittedAnswer,
   type CertifiedFinancials,
   type ChatFinancialRuntimeDeps,
   type ChatFinancialTurnContext,
 } from "./financial-runtime.ts";
 import { perfDisclosureBlocks, requestedListingsOf } from "./perf-block.ts";
-import { QUARTERS_SHOWN } from "./research-scope.ts";
 import { PRICE_RULES, PRICE_TOOL, readPrices, type Priced } from "./price-tool.ts";
 import { claimSources } from "./render-assertions.ts";
-import { createSealer } from "./prose-refs.ts";
 import { segmentRefs } from "../../snapshot/src/figure-segments.ts";
 import { ANSWER_DEADLINES, renderedAnswer, withDeadlines, type AnswerInput, type DroppedClaims } from "./llm-runtime.ts";
 import { ENGINE_READS_BY_CATALOG_METRIC, INCOME_LINE_READS, LATEST, type PlanChoice, type ReadPeriod } from "./scope-figures.ts";
@@ -52,10 +46,6 @@ const TURN_CALLS = 8;
 const ANSWER_CALLS = 3;
 const SECTION_CALLS = MAX_STEPS + ANSWER_CALLS;
 const DEADLINES = { readMs: 75_000, turnMs: 120_000 };
-// Checked prose (#800) makes up to six calls, the draft, two checks, the rewrite and its two checks, so
-// its turn reserves six where an assertion answer reserves three, and runs to 180 s.
-const PROSE_CALLS = 6;
-const PROSE_DEADLINES = { ...DEADLINES, turnMs: 180_000 };
 
 type AgentModels = Readonly<{
   // Each model-facing dep calls beforeModelCall before every model attempt it makes; it throws once the turn has made its calls.
@@ -63,8 +53,6 @@ type AgentModels = Readonly<{
   planner?: (beforeModelCall: () => void) => PlanningModel;
   read: (name: AnalystToolName, args: Readonly<Record<string, JsonValue>>, turn: { as_of: string; user_id: string | null }) => Promise<AnalystToolResult>;
   compose: (input: AnswerTraceInput, turn: Pick<TurnTrace, "thread_id" | "run_id" | "turn_id" | "question">, onAnswered: (deployment: string) => void, beforeModelCall: () => void) => Promise<AnsweredTurn>;
-  // With it, the answer is written as checked prose (checked-prose.ts) instead of an assertion list.
-  prose?: (beforeModelCall: () => void) => CheckedProseModels & Readonly<{ traceDir?: string }>;
   registry?: ToolRegistry;
   deadlines?: Readonly<{ readMs: number; turnMs: number }>;
 }>;
@@ -165,12 +153,10 @@ type AgentAsk = Readonly<{
 type Gathered = Readonly<{
   conversation: ReadonlyArray<{ role: string; text: string }>;
   toolCalls: ChatAnalystToolRuntimeToolCall[];
-  // Whether the turn read enough to answer: an ok tool call, or a fact sheet beside a reading that finished.
+  // Whether the turn read enough to answer: an ok tool call.
   answerable: boolean;
-  // The logged reads the answer rests on: the loop's ok tool calls and each fact sheet's read.
+  // The logged reads the answer rests on: the loop's ok tool calls.
   readCalls: ReadonlyArray<string>;
-  // The filed explanations the fact sheets read, which the answer may quote.
-  explanations: ReadonlyArray<LocalRuntimeClaimEvidence>;
   certified: ReadonlyArray<Certified>;
   priced: ReadonlyArray<Priced>;
   analyst: ReadonlyArray<AnalystToolResult>;
@@ -189,7 +175,7 @@ type Answered = Pick<ChatAnalystToolRuntimeResult, "blocks"> & Readonly<{
 }>;
 
 export function analystAgentRunner(deps: AnalystAgentDeps): ChatAnalystAgent {
-  const answerCalls = deps.prose ? PROSE_CALLS : ANSWER_CALLS;
+  const answerCalls = ANSWER_CALLS;
   const agentTurn = async (context: ChatTurnRunContext, signal: AbortSignal, remainingMs: () => number): ReturnType<ChatAnalystAgent> => {
     if (!context.userId || !isUuid(context.threadId)) return null;
     const question = context.userIntent ?? "";
@@ -319,9 +305,9 @@ export function analystSectionRunner(deps: AnalystSectionDeps): (input: AnalystS
 }
 
 // `since` is a performance.now() reading. A turn whose earlier reading spent its time starts aborted, with no timer.
-export async function withTurnDeadline<T>(deps: Pick<AgentModels, "deadlines" | "prose">, run: (signal: AbortSignal, remainingMs: () => number) => Promise<T>, since = performance.now()): Promise<T> {
+export async function withTurnDeadline<T>(deps: Pick<AgentModels, "deadlines">, run: (signal: AbortSignal, remainingMs: () => number) => Promise<T>, since = performance.now()): Promise<T> {
   const deadline = new AbortController();
-  const endsAt = since + (deps.deadlines ?? (deps.prose ? PROSE_DEADLINES : DEADLINES)).turnMs;
+  const endsAt = since + (deps.deadlines ?? DEADLINES).turnMs;
   const remainingMs = endsAt - performance.now();
   const timer = remainingMs > 0 ? setTimeout(() => deadline.abort(new TurnDeadline()), remainingMs) : undefined;
   if (timer === undefined) deadline.abort(new TurnDeadline());
@@ -347,6 +333,8 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
     audience: "analyst",
     classification: { bundle_id: ANALYST_AGENT_BUNDLE_ID, reason: "analyst_agent" },
     user_turn: job.question,
+    // Twenty local reads of each kind, so a comparison never starves at the registry's default of four.
+    budget: { low: 20, medium: 20, high: 8 },
   });
   if (!policy.ok) throw new Error(policy.message);
 
@@ -382,8 +370,7 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
   })).then((lists) => lists.flat());
 
   // One engine request per ask: what the tool returns of a published one is `read`'s, and its figures join the answer when `read` keeps them.
-  // A fact sheet passes its own `said`, so its gap notes never reach the answer; that filings are still loading does.
-  const certify = (tool: CertifyingTool | typeof SHEET, ask: CertifiedAsk, read: (published: Published, packet: EvidencePacket) => { fields: JsonObject; kept: boolean }, said = notes): Promise<ToolLoopOutput> => {
+  const certify = (tool: CertifyingTool, ask: CertifiedAsk, read: (published: Published, packet: EvidencePacket) => { fields: JsonObject; kept: boolean }): Promise<ToolLoopOutput> => {
     const prior = asked.get(ask.fingerprint);
     if (prior) return prior;
     // Only an ask for figures can say a company has none; a findings run that keeps none says so in its note.
@@ -409,7 +396,7 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
         persistParent: async () => {},
       });
       if (outcome.status === "declined" && outcome.reason === "planning_unavailable" && plannerRefused) {
-        said.push(`${who}: the figures were not computed, as the turn reached its limit of model calls.`);
+        notes.push(`${who}: the figures were not computed, as the turn reached its limit of model calls.`);
         return { content: JSON.stringify({ tool, status: "declined", reason: "turn_call_limit" }) };
       }
       return certifiedOutput(tool, outcome, who, async (published) => {
@@ -417,46 +404,11 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
         const { fields, kept } = read(published, packet);
         if (kept) certified.push({ block: published.block, packet, subjects: ask.subjects });
         return fields;
-      }, said);
+      }, notes);
     })();
     asked.set(ask.fingerprint, answer);
     return answer;
   };
-
-  // A company's fact sheet: its history certified with no model, then the explanations filed for the quarters it bound.
-  // The database out of reach leaves the company without one, or without its explanations.
-  const sheetFigures = new Set<string>();
-  const factSheet = async (issuer: string): Promise<FactSheet | null> => {
-    const fingerprint = `history:${issuer}`;
-    const sheet: { runId?: string; read?: Certified } = {};
-    try {
-      await certify(SHEET, { subjects: [issuer], choice: { kind: "history" }, question: "The company's last quarters of income lines and margins", fingerprint }, (published, packet) => {
-        sheet.runId = published.run_id;
-        sheet.read = { block: published.block, packet, subjects: [issuer] };
-        for (const figure of packet.figures) sheetFigures.add(figureKey(figure, packet));
-        return { fields: {}, kept: false };
-      }, []);
-    } catch (reason) {
-      // A commit the engine stopped, or the database out of reach by its code; an engine defect, which carries none, throws.
-      if (!(reason instanceof UncommittedAnswer) && !(reason instanceof Error && "code" in reason && isUnavailableRead(reason))) throw reason;
-      console.warn("[chat] a company's fact sheet could not be read; the analyst agent reads without it", reason);
-    }
-    if (sheet.runId === undefined || sheet.read === undefined) return null;
-    const explained = await quarterExplanations(deps.financial.pool, { authority: job.authority, requestKey: job.requestKey(fingerprint), runId: sheet.runId, issuer, asOf })
-      .catch((reason: unknown) => {
-        if (!isUnavailableRead(reason)) throw reason;
-        console.warn("[chat] a fact sheet's filed explanations could not be read; the analyst agent reads without them", reason);
-        return null;
-      });
-    return { issuer, runId: sheet.runId, read: sheet.read, explained };
-  };
-  const sheets = deps.prose ? (await Promise.all(job.named.map((subject) => factSheet(issuerOf(subject))))).flatMap((sheet) => sheet ?? []) : [];
-  // In the order the turn names its companies, so figure ids do not depend on which sheet finished first.
-  certified.push(...sheets.map((sheet) => sheet.read));
-  const sheeted = new Map(sheets.map((sheet) => [sheet.issuer, sheet] as const));
-  // An explanation read that failed is a gap, never "none filed".
-  const unexplained = sheets.filter((sheet) => sheet.explained === null).map((sheet) => labelOf(sheet.issuer));
-  if (unexplained.length > 0) notes.push(`${labelList(unexplained)}: management's explanations of the quarters shown could not be read just now.`);
 
   // The same ask read twice is read once, whatever order it names its companies in.
   const pricing = new Map<string, Promise<ToolLoopOutput>>();
@@ -510,9 +462,8 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
     certified_financials: async (args) => {
       const ask = certifiedAsk(args, known, job.incomeLines);
       if ("invalid" in ask) return invalid("certified_financials", ask.invalid);
-      // A read whose every result a fact sheet already holds is neither shown nor packed again.
-      return certify("certified_financials", ask, (published, packet) => ({
-        kept: !(packet.figures.length === published.content.results.length && packet.figures.length > 0 && packet.figures.every((figure) => sheetFigures.has(figureKey(figure, packet)))),
+      return certify("certified_financials", ask, (_published, packet) => ({
+        kept: true,
         fields: {
           figures: packet.figures.map((figure) => ({
             ...(figure.company ? { company: figure.company } : {}),
@@ -584,10 +535,7 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
           role: "user",
           content: JSON.stringify({
             question: job.question,
-            companies: job.named.map((subject) => {
-              const sheet = sheeted.get(issuerOf(subject));
-              return { ...companyEntry(subject, job.carried, labelOf), ...(sheet ? { already_read: sheetRead(sheet.explained !== null) } : {}) };
-            }),
+            companies: job.named.map((subject) => companyEntry(subject, job.carried, labelOf)),
             conversation,
           }),
         },
@@ -612,21 +560,9 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
   const read = job.noFilingAsOfCutoff ? datedNoFiling(analyst, asOf, labelOf) : { analyst, notes: [] };
   const priced = priceReads.flatMap((entry) => entry.priced ?? []);
   const labels = new Map([...known.keys()].map((issuer) => [issuer, labelOf(issuer)]));
-  const explained = sheets.flatMap((sheet) => sheet.explained ?? []);
-  const explanations = explained.flatMap((evidence) => evidence.claims);
   const merged = mergePackets({
     engine: certified.map((entry) => entry.packet),
     prices: priced.flatMap((entry) => entry.figures),
-    ...(explanations.length > 0 || unexplained.length > 0
-      ? {
-        route: buildEvidencePacket({
-          factBlocks: [],
-          cutoff: asOf,
-          claims: { claims: explanations, truncated: explained.some((evidence) => evidence.truncated), ...(unexplained.length > 0 ? { unavailable: true } : {}) },
-          labels,
-        }),
-      }
-      : {}),
     analyst: read.analyst,
     figuresAskedFor: [...askedFor].map(labelOf),
     notes: [...new Set([...notes, ...(readCompetition ? heldCompetitorNotes : []), ...read.notes])],
@@ -634,25 +570,14 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
     cutoff: asOf,
   });
   const packet = withFindings(merged, found);
-  // A fact sheet's read is logged as a tool call's is, so a snapshot quoting what it read has its provenance.
-  const sheetCalls = sheets.map((sheet): ChatAnalystToolRuntimeToolCall => ({
-    tool_call_id: randomUUID(),
-    tool_name: SHEET,
-    status: "ok",
-    bundle_id: ANALYST_AGENT_BUNDLE_ID,
-    arguments: { subject_ref: { kind: "issuer", id: sheet.issuer } },
-    result: { status: "published", run_id: sheet.runId, claim_refs: (sheet.explained ?? []).flatMap((evidence) => evidence.claim_refs) },
-  }));
-  const logged = [...sheetCalls, ...toolCalls];
-  // A reading that failed or was cut off hands the turn on as it did before the sheets: they answer only beside one the model finished.
-  const answerable = toolCalls.some((entry) => entry.status === "ok") || (loop?.stop === "final" && sheets.length > 0);
-  if (answerable) await job.logToolCalls?.(logged);
-  const readCalls = logged.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
-  return { conversation, toolCalls, answerable, readCalls, explanations, certified, priced, analyst, packet, covered, labelOf, modelFailed };
+  const answerable = toolCalls.some((entry) => entry.status === "ok");
+  if (answerable) await job.logToolCalls?.(toolCalls);
+  const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
+  return { conversation, toolCalls, answerable, readCalls, certified, priced, analyst, packet, covered, labelOf, modelFailed };
 }
 
 async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promise<Answered> {
-  const { conversation, toolCalls, readCalls, explanations, certified, priced, analyst, packet, covered } = gathered;
+  const { conversation, toolCalls, readCalls, certified, priced, analyst, packet, covered } = gathered;
   const figured = certified.length > 0 || priced.length > 0;
   const { snapshotId, asOf, question } = job;
   const subjectRefs = covered.map((id) => ({ kind: "issuer" as const, id }));
@@ -676,42 +601,18 @@ async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promis
     ...withFindingsRule(WRITING[job.writing](figured), packet),
   };
   const { emit } = job.planningContext;
-  let quoted: ReadonlyArray<string> = [];
   try {
-    if (deps.prose) {
-      const prose = deps.prose(job.meter(0, () => {
-        answerRefused = true;
-      }));
-      const step: ProseStep = (tool, label, run) => inStep(emit, { tool_call_id: randomUUID(), tool_name: tool, label }, run);
-      const checked = await checkedProse({ question, conversation, packet, remainingMs: job.remainingMs }, prose, step);
-      if (checked === null) {
-        console.warn("[chat] the analyst agent's checked prose could not be drafted; the turn answers with what it read alone");
-        failed = true;
-        written = UNWRITTEN;
-      } else {
-        const cardOf = (dropped?: DroppedClaims) => {
-          const sealer = createSealer(noted);
-          const segments = proseSegments(checked, packet, sealer, dropped);
-          return { ...card, segments, source_refs: sealer.sealed().source_refs };
-        };
-        written = { assertions: null, blocks: [cardOf()], without: (dropped) => ({ blocks: [cardOf(dropped)] }) };
-        answeredBy = checked.written_by;
-        quoted = quotedClaims(checked);
-        await writeTurnTrace(prose.traceDir, { version: 2, ...job.trace, question, recorded_at: new Date().toISOString(), input, exchange: null, assertions: null, blocks: written.blocks, checked });
-      }
-    } else {
-      written = await inStep(emit, { tool_call_id: randomUUID(), tool_name: "write_answer", label: "Writing the answer" }, () => deps.compose(input, { ...job.trace, question }, (deployment) => {
-        answeredBy = deployment;
-      }, job.meter(0, () => {
-        answerRefused = true;
-      })));
-      const { judging } = written;
-      if (judging) {
-        const judged = await inStep(emit, { tool_call_id: randomUUID(), tool_name: "judge_answer", label: "Checking the answer's inferences" }, () => judging.done);
-        written = { ...written, assertions: judged.assertions };
-      }
-      if (written.assertions) written = withoutStance(input, packet, written.assertions) ?? written;
+    written = await inStep(emit, { tool_call_id: randomUUID(), tool_name: "write_answer", label: "Writing the answer" }, () => deps.compose(input, { ...job.trace, question }, (deployment) => {
+      answeredBy = deployment;
+    }, job.meter(0, () => {
+      answerRefused = true;
+    })));
+    const { judging } = written;
+    if (judging) {
+      const judged = await inStep(emit, { tool_call_id: randomUUID(), tool_name: "judge_answer", label: "Checking the answer's inferences" }, () => judging.done);
+      written = { ...written, assertions: judged.assertions };
     }
+    if (written.assertions) written = withoutStance(input, packet, written.assertions) ?? written;
   } catch (reason) {
     if (!isModelFailure(reason)) throw reason;
     console.warn("[chat] the analyst agent's answer could not be written; the turn answers with what it read alone", reason);
@@ -719,8 +620,8 @@ async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promis
     written = UNWRITTEN;
   }
 
-  const claims = [...analyst.flatMap((result) => (result.status === "ok" && "claims" in result ? result.claims : [])), ...explanations];
-  const cited = citedSources([...(written.assertions?.accepted ?? []).flatMap((entry) => entry.evidence), ...quoted], packet);
+  const claims = analyst.flatMap((result) => (result.status === "ok" && "claims" in result ? result.claims : []));
+  const cited = citedSources((written.assertions?.accepted ?? []).flatMap((entry) => entry.evidence), packet);
   const certifiedBlocks = certified.map((entry, i) => ({ ...entry.block, id: `${entry.block.id}-${job.scopedKey(String(i + 1))}` }) as Record<string, unknown>);
   const charts = priced.map((entry) => entry.chart);
   const priceBlocks = [...charts, ...perfDisclosureBlocks(...charts)];
@@ -730,7 +631,7 @@ async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promis
     tool_call_ids: readCalls,
   }];
   const turnBlocks = (blocks: ReadonlyArray<Record<string, unknown>>) => {
-    const shown = blocks.filter(deps.prose ? hasSegments : rendered).map((block) => ({ ...withRefs(block, claims, cited), tool_call_ids: readCalls }));
+    const shown = blocks.filter(rendered).map((block) => ({ ...withRefs(block, claims, cited), tool_call_ids: readCalls }));
     const spent = answerRefused && shown.length > 0 ? [{ ...noteBlock({ snapshotId, asOf }, job.scopedKey("agent:calls-spent"), ANALYSIS_LEFT_OUT), subject_refs: subjectRefs, tool_call_ids: readCalls }] : [];
     const own = [...shown, ...(failed ? unwritten : []), ...noted, ...spent];
     return [...certifiedBlocks, ...priceBlocks, ...(own.length > 0 ? own : unwritten)];
@@ -895,13 +796,6 @@ const TOPIC: Readonly<Record<string, string>> = {
 };
 
 type CertifyingTool = "certified_financials" | "get_findings";
-// Not a tool the model calls: the read a checked prose turn makes of each named company before its loop.
-const SHEET = "fact_sheet";
-const sheetRead = (explained: boolean) => `its last ${QUARTERS_SHOWN} quarters of revenue, gross profit, operating income, net income and gross, operating and net margins`
-  + `${explained ? ", with management's filed explanations of them," : ""} are read: spend your reads on other figures, periods and claims`;
-// explained is null when its read failed, as against none filed.
-type FactSheet = Readonly<{ issuer: string; runId: string; read: Certified; explained: ReadonlyArray<LocalRuntimeEvidence> | null }>;
-const figureKey = (figure: PacketFigure, packet: EvidencePacket) => JSON.stringify([figure.company ?? packet.companies[0], figure.metric, figure.period, figure.value]);
 type AgentTool = AnalystToolName | CertifyingTool | typeof PRICE_TOOL;
 type Published = Extract<CertifiedFinancials, { status: "published" }>;
 type PlanStep = Readonly<{ tool_call_id: string; tool_name: string; label: string }>;
@@ -1045,7 +939,7 @@ function readPeriod(value: JsonValue | undefined): ReadPeriod | null {
 }
 
 async function certifiedOutput(
-  tool: CertifyingTool | typeof SHEET,
+  tool: CertifyingTool,
   outcome: CertifiedFinancials,
   who: string,
   keep: (published: Published) => Promise<JsonObject>,
@@ -1193,8 +1087,6 @@ function statusOf(content: string): string {
 const UNWRITTEN: Pick<AnsweredTurn, "assertions" | "blocks" | "without"> = { assertions: null, blocks: [], without: () => ({ blocks: [] }) };
 
 const rendered = (block: Record<string, unknown>) => Array.isArray(block.commentary) && block.commentary.length > 0;
-// Checked prose is shown as its segments, with no commentary parts.
-const hasSegments = (block: Record<string, unknown>) => Array.isArray(block.segments) && block.segments.length > 0;
 
 // The sources of the claims an answer cites by packet id that have no claim row to seal.
 function citedSources(ids: ReadonlyArray<string>, packet: EvidencePacket): ReadonlyArray<string> {

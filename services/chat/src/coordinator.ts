@@ -423,13 +423,13 @@ export function createChatCoordinator(
     renderSubjectClarification: options.renderSubjectClarification,
   });
   const { financialRuntime } = options;
-  // Without the analyst agent the financial lane takes its turns and hands the rest to subjectAware. With it, the lane first
-  // claims the fixed asks it answers with no model (#715, #803), and every other turn is the agent's, a fixed ask the lane
-  // gives back included. A company the agent leaves to be picked goes to the lane's take, which hands on to subjectAware, never back.
+  // Without the analyst agent the financial lane takes its turns and hands the rest to subjectAware. With it, every turn
+  // is the agent's, Calls and valuation comparisons included, so no single-ticker ask is taken from it first. A company
+  // the agent leaves to be picked goes to the lane's take, which hands on to subjectAware, never back.
   const financialLane = financialAwareRunner(subjectAware, { take: financialRuntime?.take, persistAssistantMessage });
-  const agentSeat = options.analystAgent
-    && analystAgentSeat({ next: subjectAware, picking: financialLane }, options.analystAgent, { persistAssistantMessage, verificationMode: options.verificationMode ?? "strict" });
-  const seat: ChatTurnRunner = agentSeat ? financialAwareRunner(agentSeat, { take: financialRuntime?.claim, persistAssistantMessage }) : financialLane;
+  const seat: ChatTurnRunner = options.analystAgent
+    ? analystAgentSeat({ next: subjectAware, picking: financialLane }, options.analystAgent, { persistAssistantMessage, verificationMode: options.verificationMode ?? "strict" })
+    : financialLane;
   const runner = workSummaryRunner(threadTitleGenerationRunner(runActivityReportingRunner(offeredChoicesRunner(readingRunner(seat, options.readQuestion), options.financialRuntime), options.runActivity), {
     generateThreadTitle: options.generateThreadTitle,
     onThreadTitleGenerationError: options.onThreadTitleGenerationError,
