@@ -28,6 +28,7 @@ import { restateToReference, splitHistoryCovers, splitReferenceDate, type Record
 import { fixed } from "../../financial-core/src/value-text.ts";
 import { SHARE_COUNT_MAX_AGE_DAYS, SHARE_COUNT_SPLIT_WINDOW_DAYS } from "../../financial-engine/src/select-inputs.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
+import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
 type IsoDate = string;
@@ -196,6 +197,8 @@ export type PriceRead = Readonly<{
   // The date the close's split basis is as of, for a bar; null when already on the reference date's basis.
   as_filed_on: IsoDate | null;
   currency: string;
+  // Explicit frozen-data-mode opt-in allowing a historical bar older than the last completed session.
+  frozen?: boolean;
 }>;
 
 export type PerfFigure = Readonly<{ metric: string; period?: string; value: string; quantity?: { kind: string; value: number }; series_ref?: string; source_ids: ReadonlyArray<string> }>;
@@ -785,6 +788,10 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const notes: string[] = [];
   const values: Partial<Record<ValuationMetric, string>> = {};
   const reference = splitReferenceDate(asOf, zone);
+  if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
+    const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), notes: [text] } };
+  }
   const splits = read.splits?.status === "ok" && splitHistoryCovers(read.splits.checked_at, reference, zone) ? read.splits : null;
   const restate = (native: ExactRational, kind: MetricValueKind, filedOn: IsoDate): ExactRational | null => {
     if (filedOn > reference) return null;

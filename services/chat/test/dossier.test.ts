@@ -491,3 +491,20 @@ test("P/E still computes with no share count on file, and conflicting period fac
   assert.equal(quarters.data[0]!.values.gross_profit, undefined);
   assert.equal(quarters.data[0]!.values.gross_margin, undefined);
 });
+
+test("a stale cached bar declines valuation in live mode, while frozen-data mode explicitly permits historical bars", () => {
+  const staleBarData = { value: "178.40", trade_date: "2026-08-28", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-28", currency: "USD" };
+  const live = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: ok(staleBarData), splits: SPLITS_NONE })] });
+  assert.equal(live.companies[0]!.valuation.status, "ok");
+  assert.equal(live.companies[0]!.valuation.data.values.price, undefined);
+  assert.equal(live.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(live.companies[0]!.valuation.data.values.pe, undefined);
+  assert.equal(live.companies[0]!.valuation.data.inputs, null);
+  assert.equal(live.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(live.companies[0]!.valuation.data.reverse_dcf.reason_code, "stale_input");
+
+  const frozen = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: ok({ ...staleBarData, frozen: true }), splits: SPLITS_NONE })] });
+  assert.equal(frozen.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(frozen, frozen.companies[0]!.valuation.data.values.price).value_text, "$178.40");
+  assert.equal(entry(frozen, frozen.companies[0]!.valuation.data.values.pe).value_text, "44.60x");
+});

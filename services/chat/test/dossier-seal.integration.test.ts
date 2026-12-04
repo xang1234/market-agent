@@ -19,8 +19,8 @@ import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import { STAGED_SNAPSHOT_MANIFEST, type SnapshotManifestDraft } from "../../snapshot/src/manifest-staging.ts";
 import { sealSnapshotInTransaction, snapshotTransactionClient } from "../../snapshot/src/snapshot-sealer.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
-import { renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
-import { loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
+import { buildTurnDossier, renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
+import { loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
 import { computeValuation } from "../src/valuation-tool.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -724,6 +724,123 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     }
     const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
     assert.equal(segments.some((row) => row.fact_id === noPubSegId || row.fact_id === latePubSegId), false, "unproven or post-cutoff segment facts are excluded");
+  });
+
+  await t.test("loadLatestPrice uses range fetched_at as the split-adjustment basis and enforces bar freshness in live mode", async () => {
+    const nvdpInstrument = randomUUID();
+    const nvdpListing = randomUUID();
+    await client.query(`insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_c')`, [nvdpInstrument, NVDA]);
+    await client.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1::uuid, $2::uuid, 'XNAS', 'NVDP', 'USD', 'America/New_York')`, [nvdpListing, nvdpInstrument]);
+    await client.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, $2::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`, [nvdpListing, GOLDEN_AS_OF]);
+    // 2:1 split executing on Monday 2026-08-31; range's last bar is Friday 2026-08-28 (as_of = 2026-08-28),
+    // but it was fetched on Monday morning 2026-08-31 (fetched_at = 2026-08-31T14:00:00Z), so close=$100 is already split-adjusted.
+    await client.query(
+      `insert into listing_splits (listing_id, execution_date, split_from, split_to, source_id)
+       values ($1::uuid, '2026-08-31'::date, 1, 2, '00000000-0000-4000-a000-000000000009'::uuid)`,
+      [nvdpListing],
+    );
+    const rangeId = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'polygon', '1d', 'split_adjusted',
+               '2026-08-01T04:00:00Z', '2026-08-28T04:00:00Z', '2026-08-28T04:00:00Z', 'eod', 'USD',
+               '2026-08-31T14:00:00Z', '2126-08-31T14:00:00Z')
+       returning bar_range_id::text as id`,
+      [nvdpListing],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2026-08-28T04:00:00Z', 100, 100, 100, 100, 1000)`,
+      [rangeId],
+    );
+    const listing = { id: nvdpListing, label: "NVDP", timezone: "America/New_York" };
+    // Live Monday 11:00 AM EDT: Friday 2026-08-28 is the last completed session, and as_filed_on is 2026-08-31 (fetched_at) so $100 is not halved again.
+    const mondayMorning = "2026-08-31T15:00:00.000Z";
+    const freshBar = await loadLatestPrice(client, { issuer_id: NVDA, as_of: mondayMorning, user_id: USER_ID, listing_id: nvdpListing }, listing, false);
+    assert.equal(freshBar.status, "ok");
+    assert.equal(freshBar.data.trade_date, "2026-08-28");
+    assert.equal(freshBar.data.as_filed_on, "2026-08-31");
+    assert.equal(freshBar.data.frozen, undefined);
+    const mondayDossier = buildTurnDossier({
+      as_of: mondayMorning,
+      companies: [{
+        issuer_id: NVDA,
+        company: "NVDP",
+        profile: { status: "ok", data: { ticker: "NVDP", legal_name: "NVIDIA", cik: null, sector: null, industry: null, listing_id: nvdpListing, exchange: "XNAS", listing_timezone: "America/New_York" } },
+        facts: { status: "ok", data: [] },
+        segments: { status: "not_on_file" },
+        price: freshBar,
+        splits: { status: "ok", listing_id: nvdpListing, timezone: "America/New_York", checked_at: GOLDEN_AS_OF, splits: [{ execution_date: "2026-08-31", split_from: "1", split_to: "2", provider_ref: null }] },
+        perf: { status: "not_on_file" },
+        guidance: { status: "not_on_file" },
+        non_gaap: { status: "not_on_file" },
+        insiders: { status: "not_on_file" },
+        holders: { status: "not_on_file" },
+        events: { status: "not_on_file" },
+        filing_claims: { status: "not_on_file" },
+        consensus: { status: "not_on_file" },
+      }],
+    });
+    const mondayVal = mondayDossier.companies[0]!.valuation;
+    assert.equal(mondayVal.status, "ok");
+    const priceEntry = mondayDossier.entries.get(mondayVal.data.values.price!)!;
+    assert.equal(priceEntry.kind === "derived" ? priceEntry.value_text : null, "$100.00", "already split-adjusted close is not double-halved");
+
+    // After Monday 2026-08-31 closes (GOLDEN_AS_OF), Friday's bar is stale in live mode, but allowed in frozen mode.
+    const liveStale = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: nvdpListing }, listing, false);
+    assert.equal(liveStale.status, "not_on_file");
+    const frozenOk = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: nvdpListing }, listing, true);
+    assert.equal(frozenOk.status, "ok");
+    assert.equal(frozenOk.data.frozen, true);
+
+    // At Friday's historical cutoff (before Monday's fetch/split), the Monday-fetched range is skipped rather than leaking post-split prices.
+    const beforeFetch = await loadLatestPrice(client, { issuer_id: NVDA, as_of: "2026-08-28T21:00:00.000Z", user_id: USER_ID, listing_id: nvdpListing }, listing, false);
+    assert.equal(beforeFetch.status, "not_on_file");
+
+    // Conversely, a range fetched before the Monday split (fetched_at = Friday, close = $200) keeps its pre-split basis
+    // and IS restated once to $100 at Monday's cutoff.
+    await client.query(`delete from market_bar_ranges where bar_range_id = $1::uuid`, [rangeId]);
+    const preSplitRange = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'polygon', '1d', 'split_adjusted',
+               '2026-08-01T04:00:00Z', '2026-08-28T04:00:00Z', '2026-08-28T04:00:00Z', 'eod', 'USD',
+               '2026-08-28T21:00:00Z', '2126-08-28T21:00:00Z')
+       returning bar_range_id::text as id`,
+      [nvdpListing],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2026-08-28T04:00:00Z', 200, 200, 200, 200, 1000)`,
+      [preSplitRange],
+    );
+    const preSplitBar = await loadLatestPrice(client, { issuer_id: NVDA, as_of: mondayMorning, user_id: USER_ID, listing_id: nvdpListing }, listing, false);
+    assert.equal(preSplitBar.status, "ok");
+    assert.equal(preSplitBar.data.as_filed_on, "2026-08-28");
+    const restatedDossier = buildTurnDossier({
+      as_of: mondayMorning,
+      companies: [{
+        issuer_id: NVDA,
+        company: "NVDP",
+        profile: { status: "ok", data: { ticker: "NVDP", legal_name: "NVIDIA", cik: null, sector: null, industry: null, listing_id: nvdpListing, exchange: "XNAS", listing_timezone: "America/New_York" } },
+        facts: { status: "ok", data: [] },
+        segments: { status: "not_on_file" },
+        price: preSplitBar,
+        splits: { status: "ok", listing_id: nvdpListing, timezone: "America/New_York", checked_at: GOLDEN_AS_OF, splits: [{ execution_date: "2026-08-31", split_from: "1", split_to: "2", provider_ref: null }] },
+        perf: { status: "not_on_file" },
+        guidance: { status: "not_on_file" },
+        non_gaap: { status: "not_on_file" },
+        insiders: { status: "not_on_file" },
+        holders: { status: "not_on_file" },
+        events: { status: "not_on_file" },
+        filing_claims: { status: "not_on_file" },
+        consensus: { status: "not_on_file" },
+      }],
+    });
+    const restatedVal = restatedDossier.companies[0]!.valuation;
+    assert.equal(restatedVal.status, "ok");
+    const restatedPrice = restatedDossier.entries.get(restatedVal.data.values.price!)!;
+    assert.equal(restatedPrice.kind === "derived" ? restatedPrice.value_text : null, "$100.00", "pre-split-fetched close is restated once across Monday's 2:1 split");
   });
 });
 

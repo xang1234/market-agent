@@ -17,8 +17,10 @@ import { BALANCE_COMPONENTS, resolveMetricDefinition } from "../../financial-cor
 import { derivationIssue } from "../../financial-core/src/derivation.ts";
 import { conservativeAvailability, localDateOf, publicAtCutoff, type PublicationTiming } from "../../financial-core/src/public-time.ts";
 import { compareRationals } from "../../financial-core/src/rational.ts";
+import { splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
+import { completedSessionsEnd, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
@@ -199,7 +201,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const quarterEnds = facts.status === "ok" ? latestQuarterEnds(facts.data) : [];
   const [splits, price, perf, filing_claims] = await runAll([
     () => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) })),
-    () => (listing === null ? Promise.resolve<SectionStatus<PriceRead>>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing))),
+    () => (listing === null ? Promise.resolve<SectionStatus<PriceRead>>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false))),
     () => (listing === null ? Promise.resolve<SectionStatus<PerfRead>>({ status: "not_on_file" }) : section(() => loadPerformance(db, read, listing, turn))),
     () => section(async () => listed(await loadFilingClaims(db, read, quarterEnds))),
   ] as const);
@@ -664,7 +666,7 @@ type Listing = Readonly<{ id: string; label: string; timezone: string }>;
  * development database often has only bars). Either is restated to the
  * cutoff's split basis by the dossier, from its split history.
  */
-export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<PriceRead>> {
+export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing, frozenPrices = false): Promise<SectionStatus<PriceRead>> {
   const port = createEvidenceFinancialPort(db);
   const splitSubject = read.listing_id && listing.id === read.listing_id
     ? { kind: "listing" as const, id: listing.id }
@@ -700,34 +702,55 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
       };
     }
   }
-  const { rows } = await db.query<{ close: string; ts: Date; range_as_of: Date; source_id: string; currency: string }>(
-    `select b.close::text as close, b.ts, r.as_of as range_as_of, r.source_id::text as source_id, r.currency
-       from market_bar_ranges r
-       join market_bars b on b.bar_range_id = r.bar_range_id
-       join sources s on s.source_id = r.source_id
-      where r.listing_id = $1::uuid
-        and r.interval = '1d'
-        and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
-        and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
-        and r.as_of <= $2::timestamptz
-        and b.ts <= $2::timestamptz
-        and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-      order by b.ts desc, r.adjustment_basis = 'split_adjusted' desc, r.fetched_at desc, r.bar_range_id
-      limit 1`,
-    [listing.id, read.as_of, read.user_id],
+  const completedEnd = completedSessionsEnd(read.as_of, listing.timezone);
+  const { rows } = await db.query<{ close: string; ts: Date | string; range_as_of: Date | string; fetched_at: Date | string; source_id: string; currency: string }>(
+    `with latest_per_range as (
+       select distinct on (r.bar_range_id)
+              b.close::text as close, b.ts, r.as_of as range_as_of, r.fetched_at,
+              r.source_id::text as source_id, r.currency, r.adjustment_basis, r.bar_range_id
+         from market_bar_ranges r
+         join market_bars b on b.bar_range_id = r.bar_range_id
+         join sources s on s.source_id = r.source_id
+        where r.listing_id = $1::uuid
+          and r.interval = '1d'
+          and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
+          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+          and r.as_of <= $2::timestamptz
+          and b.ts <= $2::timestamptz
+          and b.ts < $4::timestamptz
+          and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
+        order by r.bar_range_id, b.ts desc
+     )
+     select close, ts, range_as_of, fetched_at, source_id, currency
+       from latest_per_range
+      order by ts desc, adjustment_basis = 'split_adjusted' desc, fetched_at desc, bar_range_id`,
+    [listing.id, read.as_of, read.user_id, completedEnd],
   );
-  const bar = rows[0];
-  if (bar === undefined) return { status: "not_on_file" };
+  // Providers (Polygon, Stooq) stamp r.as_of with the last bar's timestamp while split-adjusting
+  // the returned closes as of r.fetched_at, so the split basis date is the range's fetch date
+  // (never earlier than the bar or r.as_of) and must not postdate the cutoff's reference date.
+  const referenceDate = splitReferenceDate(read.as_of, listing.timezone);
+  const picked = rows
+    .map((row) => ({
+      row,
+      basisDate: localDateOf(Math.max(Date.parse(iso(row.ts)), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
+    }))
+    .find((entry) => entry.basisDate <= referenceDate);
+  if (picked === undefined) return { status: "not_on_file" };
+  const tradeDate = localDateOf(Date.parse(iso(picked.row.ts)), listing.timezone);
+  if (!frozenPrices && tradeDate < lastRegularSessionDate(read.as_of, listing.timezone)) {
+    return { status: "not_on_file" };
+  }
   return {
     status: "ok",
     data: {
-      value: bar.close,
-      trade_date: localDateOf(bar.ts.getTime(), listing.timezone),
-      source_id: bar.source_id,
+      value: picked.row.close,
+      trade_date: tradeDate,
+      source_id: picked.row.source_id,
       kind: "market_bar",
-      // A bar is on the split basis its range was fetched at.
-      as_filed_on: localDateOf(bar.range_as_of.getTime(), listing.timezone),
-      currency: bar.currency,
+      as_filed_on: picked.basisDate,
+      currency: picked.row.currency,
+      ...(frozenPrices ? { frozen: true } : {}),
     },
   };
 }
