@@ -740,6 +740,36 @@ test("a relation finding about citations alone sends nothing back", async () => 
   assert.equal(shown(segments), "Revenue reached {$62.1B}.");
 });
 
+test("a relation finding that strikes nothing a reader sees sends nothing back", async () => {
+  // Its quote and correction differ only in citations.
+  const recited = await lane({
+    draft: `Revenue reached $62.1B [${REVENUE}].`,
+    labels: { "$62.1B": reported(REVENUE) },
+    findings: [{ quote: `Revenue reached $62.1B [${REVENUE}]`, problem: "it cites the wrong entry", correction: `Revenue reached $62.1B [${YEAR_AGO}]` }],
+    edits: new Error("rewrite down"),
+  });
+  assert.deepEqual(recited.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(recited.segments), "Revenue reached {$62.1B}.");
+  // Its quote cuts inside a citation.
+  const cut = await lane({
+    draft: `Revenue grew 58% [${YEAR_AGO}, ${REVENUE}].`,
+    labels: { "58%": derived("growth", [YEAR_AGO], [REVENUE]) },
+    findings: [{ quote: `${REVENUE}]`, problem: "it cites the wrong entry", correction: "F9]" }],
+    edits: new Error("rewrite down"),
+  });
+  assert.deepEqual(cut.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(cut.segments), "Revenue grew {58%}.");
+});
+
+test("an edit that rewrites an unsettled figure's form, not its value, is kept", async () => {
+  const { segments } = await lane({
+    draft: "Operating margin was 15.00% [F41] and revenue reached $72.1B [F8].",
+    labels: { "15.00%": reported("F42"), "15%": reported("F42"), "$72.1B": reported(REVENUE), "$62.1B": reported(REVENUE) },
+    edits: () => [{ sentence: "s1", text: "Operating margin was 15% [F41] and revenue reached $62.1B [F8]." }],
+  }, { packet: SPREAD });
+  assert.equal(shown(segments), "Operating margin was 15% and revenue reached {$62.1B}.\n\n_1 figure could not be traced to the sources read._");
+});
+
 test("a draft the model could not write is no answer", async () => {
   const createClient = () => async (): Promise<LlmChatResult> => {
     throw new Error("down");

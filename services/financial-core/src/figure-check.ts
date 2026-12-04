@@ -328,10 +328,12 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
   const values = boundOperands(label, valueOf);
   const [{ kind }] = values as [Quantity];
   if (!oneKind(values)) return { kind: "not_checkable", reason: `a ${label.derivation} over changes and levels` };
-  // An unsigned bound over amounts that are all negative reads two ways: "losses stayed under
-  // $200M" bounds their size, "operating income stayed above $100M" their value. It reads no
-  // word, so it judges neither; a bound otherwise compares signed, as "above 5%" over -6% fails.
-  if (!numeral.signed && kind === "amount" && values.every((value) => value.value < 0)) return { kind: "not_checkable", reason: `a ${label.derivation} over losses, unsigned` };
+  // An unsigned bound over amounts that are losses, or break even, reads two ways: "losses
+  // stayed under $200M" bounds their size, "operating income stayed above $100M" their value.
+  // It reads no word, so it judges neither; a bound otherwise compares signed, as "above 5%"
+  // over -6% fails.
+  const losses = values.every((value) => value.value <= 0) && values.some((value) => value.value < 0);
+  if (!numeral.signed && kind === "amount" && losses) return { kind: "not_checkable", reason: `a ${label.derivation} over losses, unsigned` };
   // One written form for every operand: a bare number bounds only amounts, since "10" may be
   // 10% or 0.10.
   const written = values.map((value) => writtenAs(value, numeral.unit));

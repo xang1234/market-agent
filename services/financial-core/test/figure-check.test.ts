@@ -362,6 +362,8 @@ test("a bound compares signed whatever sign the labeller gives it, and judges no
   assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("b")], { sign: "-" }), losses), unsigned, "losses stayed under $200M");
   assert.deepEqual(verdictFor(numeral("$100M"), derived("floor", [of("a"), of("b")]), losses), { ...unsigned, reason: "a floor over losses, unsigned" }, "operating income stayed above $100M");
   assert.deepEqual(verdictFor(numeral("-$100M"), derived("floor", [of("a"), of("b")]), losses), { kind: "wrong", expected: amount(-180e6) }, "a signed bound compares signed");
+  const breakEven: ValueOf<string> = (ref) => amount(({ a: -134e6, z: 0 } as Record<string, number>)[ref]!);
+  assert.deepEqual(verdictFor(numeral("$100M"), derived("ceiling", [of("a"), of("z")]), breakEven), unsigned, "a quarter at break-even is no gain");
   // Only an amount reads as a loss stated by its size: negative margins compare signed.
   const negativeMargins: ValueOf<string> = (ref) => fraction(({ q1: -0.06, q2: -0.08 } as Record<string, number>)[ref]!);
   assert.deepEqual(verdictFor(numeral("5%"), derived("floor", [of("q1"), of("q2")]), negativeMargins), { kind: "wrong", expected: fraction(-0.08) }, "above 5% breaks on -6% and -8%");

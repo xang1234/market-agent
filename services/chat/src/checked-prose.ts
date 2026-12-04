@@ -242,6 +242,20 @@ const citedFor = (cited: ReadonlyArray<Citation>, numeral: Numeral) => uniqueRef
 // The text with its citations dropped, as a reader sees it.
 const unmarked = (text: string, packet: EvidencePacket) => citations(text, packet).reduceRight((rest, { start, end }) => rest.slice(0, start) + rest.slice(end), text);
 
+// What a relation finding strikes in its sentence: its quote, grown over any citation it cuts,
+// shown without citations, and its correction likewise. null when either is empty without
+// citations or the two say the same, as a finding about citations alone does; such a finding
+// strikes nothing and sends nothing back.
+function findingSpan(text: string, finding: RelationFinding, cited: ReadonlyArray<Citation>, packet: EvidencePacket) {
+  let start = text.indexOf(finding.quote);
+  if (start === -1) return null;
+  let end = start + finding.quote.length;
+  for (const citation of cited) if (citation.start < end && start < citation.end) [start, end] = [Math.min(start, citation.start), Math.max(end, citation.end)];
+  const quoted = cited.filter((citation) => citation.start >= start && citation.end <= end).reduceRight((rest, citation) => rest.slice(0, citation.start - start) + rest.slice(citation.end - start), text.slice(start, end));
+  const [struck, reason] = [quoted.trim(), unmarked(finding.correction, packet).trim()];
+  return struck === "" || reason === "" || struck === reason ? null : { start, end, quoted, struck, reason };
+}
+
 // How the labeller's label and the writer's citation settle a figure. With no citation, or
 // when they agree (the citation names exactly the label's entries: a reported source, or a
 // derivation's operands), the label stands, so a wrong figure is struck and sent back. A
@@ -327,8 +341,8 @@ async function checkRound(
       text,
       numerals: numbered.flatMap((entry, i) =>
         entry.part === part.id ? [{ numeral: entry.numeral, ...settle(entry.numeral, labels?.get(ids[i]!) ?? null, citedFor(cited, entry.numeral), packet) }] : []),
-      // A finding about citations alone ("[F4]" for "[F8]") reads nothing the reader sees.
-      findings: (findings ?? []).filter((finding) => text.includes(finding.quote) && unmarked(finding.quote, packet).trim() !== "" && unmarked(finding.correction, packet).trim() !== ""),
+      // A finding is kept only where it strikes something the reader sees (findingSpan).
+      findings: (findings ?? []).filter((finding) => findingSpan(text, finding, cited, packet) !== null),
       stance: statesStance(text),
     };
   }
@@ -353,10 +367,13 @@ const isUntraced = (numeral: CheckedNumeral) => numeral.label?.kind === "figure"
 // check cannot evaluate. An untraced figure is settled, as a problem.
 const isUnsettled = (numeral: CheckedNumeral) => numeral.label === null || (numeral.verdict?.kind === "not_checkable" && !isUntraced(numeral));
 // Whether an edit leaves a figure unsettled that its draft did not, matched by text.
+// Matched by value and unit, so a rewrite that writes "$200 million" as "$200M" adds none.
+// ponytail: two figures of one value in a sentence can trade places unnoticed.
 function newlyUnsettled(before: Version, after: Version): boolean {
-  const left = before.numerals.filter(isUnsettled).map((entry) => entry.numeral.text);
+  const key = ({ numeral }: CheckedNumeral) => `${numeral.unit}:${numeral.value}`;
+  const left = before.numerals.filter(isUnsettled).map(key);
   return after.numerals.filter(isUnsettled).some((entry) => {
-    const at = left.indexOf(entry.numeral.text);
+    const at = left.indexOf(key(entry));
     if (at === -1) return true;
     left.splice(at, 1);
     return false;
@@ -632,12 +649,9 @@ export function proseSegments(checked: CheckedProse, packet: EvidencePacket, sea
     // any citation it cuts, and shown without its citations; one that is only citations is not.
     // ponytail: of two overlapping quotes the first is struck alone; merge them if that shows up.
     for (const finding of version.findings) {
-      let start = text.indexOf(finding.quote);
-      let end = start + finding.quote.length;
-      for (const citation of cited) if (citation.start < end && start < citation.end) [start, end] = [Math.min(start, citation.start), Math.max(end, citation.end)];
-      const quoted = cited.filter((citation) => citation.start >= start && citation.end <= end).reduceRight((rest, citation) => rest.slice(0, citation.start - start) + rest.slice(citation.end - start), text.slice(start, end));
-      const [struck, reason] = [quoted.trim(), unmarked(finding.correction, packet).trim()];
-      if (struck === "" || reason === "" || overlaps(start, end)) continue;
+      const span = findingSpan(text, finding, cited, packet);
+      if (span === null || overlaps(span.start, span.end)) continue;
+      const { start, end, quoted, struck, reason } = span;
       const [lead, trail] = [/^\s*/u.exec(quoted)![0], /\s*$/u.exec(quoted)![0]];
       spans.push({ start, end, segments: [{ type: "text", text: lead }, { type: "struck", text: struck, reason }, { type: "text", text: trail }] });
     }
