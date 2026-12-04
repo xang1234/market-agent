@@ -74,8 +74,15 @@ export type RelationFinding = Readonly<{ quote: string; problem: string; correct
 // One sentence's text and what the checks found in it; offsets are within the text.
 export type Version = Readonly<{ text: string; numerals: ReadonlyArray<CheckedNumeral>; findings: ReadonlyArray<RelationFinding>; stance: boolean }>;
 type Outcome = Readonly<{ ok: true }> | Readonly<{ ok: false; error: string }>;
-// A round of the two checks over some of the sentences.
-export type CheckRound = Readonly<{ labelled: Outcome; related: Outcome; versions: Readonly<Record<string, Version>> }>;
+// A round of the two checks over some of the sentences, with each check's reply as written
+// (null when it made no call or the call failed), so a round that labels nothing can be read.
+// CheckedProse is stored only in the turn trace (analyst-agent.ts), so the replies are too.
+export type CheckRound = Readonly<{
+  labelled: Outcome;
+  related: Outcome;
+  replies: Readonly<{ labeller: string | null; relation: string | null }>;
+  versions: Readonly<Record<string, Version>>;
+}>;
 
 // What can go back. A near figure has no kind here, so it cannot be sent.
 type Problem =
@@ -299,6 +306,7 @@ async function checkRound(
   return {
     labelled: labelled === null || labels !== null ? { ok: true } : { ok: false, error: labelled.outcome === "replied" ? "unreadable labels" : labelled.reason },
     related: findings !== null ? { ok: true } : { ok: false, error: related.outcome === "replied" ? "unreadable findings" : related.reason },
+    replies: { labeller: labelled?.outcome === "replied" ? labelled.exchange.text : null, relation: related.outcome === "replied" ? related.exchange.text : null },
     versions,
   };
 }

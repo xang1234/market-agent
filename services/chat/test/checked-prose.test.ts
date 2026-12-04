@@ -590,6 +590,19 @@ test("a labeller failure still links the cited figures that hold, and strikes no
   assert.equal(shown(segments), `Revenue reached {$62.1B}, up from $39.3B, and gross margin was 75.0%.${UNCHECKED}`);
 });
 
+// The #800 eval had two turns that labelled no figure, and no reply kept to say why.
+test("each round keeps the labeller's and the relation check's replies as written", async () => {
+  const { checked } = await lane({
+    draft: "Revenue reached $72.1B.",
+    labels: { "$72.1B": reported(REVENUE), "$62.1B": reported(REVENUE) },
+    edits: () => [{ sentence: "s1", text: "Revenue reached $62.1B." }],
+    recheck: { labels: new Error("labeller down") },
+  });
+  assert.equal(checked.draft.replies.labeller, fence("labels", { labels: [], figures: [{ id: "n1", ...reported(REVENUE) }] }));
+  assert.equal(checked.draft.replies.relation, fence("findings", []));
+  assert.deepEqual(checked.rewrite?.recheck?.replies, { labeller: null, relation: fence("findings", []) }, "a failed call wrote no reply");
+});
+
 test("a draft the model could not write is no answer", async () => {
   const createClient = () => async (): Promise<LlmChatResult> => {
     throw new Error("down");
