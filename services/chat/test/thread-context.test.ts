@@ -163,16 +163,19 @@ test("recent conversation is the last messages' text, oldest first", async () =>
   ]);
 });
 
-test("an answer's cited figures and quotes read as they show, so a follow-up sees them", async () => {
+test("an answer's cited figures and quotes read as they show when includeRefs is enabled, while default narrativeText keeps legacy traces stable", async () => {
   const blocks = [{ kind: "rich_text", segments: [
-    { type: "text", text: "Revenue was" },
+    { type: "text", text: "Revenue was " },
     { type: "ref", ref_kind: "fact", ref_id: "f", format: "$62.10B" },
-    { type: "text", text: ". Its 10-K says:" },
+    { type: "text", text: ". Its 10-K says: " },
     { type: "ref", ref_kind: "claim", ref_id: "c", format: "We compete with AMD." },
   ] }];
   const db = { query: fakeQuery(() => ({ rows: [{ role: "assistant", blocks }] })) };
+  assert.deepEqual(await loadRecentConversation(db, { threadId: THREAD_ID, limit: 6, includeRefs: true }), [
+    { role: "assistant", text: "Revenue was $62.10B. Its 10-K says: We compete with AMD." },
+  ]);
   assert.deepEqual(await loadRecentConversation(db, { threadId: THREAD_ID, limit: 6 }), [
-    { role: "assistant", text: "Revenue was $62.10B . Its 10-K says: We compete with AMD." },
+    { role: "assistant", text: "Revenue was   . Its 10-K says:" },
   ]);
 });
 

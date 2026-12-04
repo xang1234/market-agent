@@ -201,10 +201,27 @@ test("tight precision rejects near-miss numbers, corrects wrong clause figures b
   assert.equal(plain(nearMiss.segments), "Revenue was {$100.00M}.");
   assert.deepEqual(nearMiss.warnings.map((w) => [w.kind, w.id]), [["corrected", "F10"]]);
 
-  // A wrong figure before a trailing fiscal label must be corrected in place.
+  // A wrong figure before a trailing fiscal label or descriptive text must be corrected in place.
   const wrongBeforePeriod = resolveDossierCitations("Revenue was $130M in FY2025 [F10].", custom);
   assert.equal(plain(wrongBeforePeriod.segments), "Revenue was {$100.00M} in FY2025.");
   assert.deepEqual(wrongBeforePeriod.warnings.map((w) => [w.kind, w.id]), [["corrected", "F10"]]);
+
+  const wrongBeforeWords = resolveDossierCitations("Revenue was $130M last quarter [F10].", custom);
+  assert.equal(plain(wrongBeforeWords.segments), "Revenue was {$100.00M} last quarter.");
+  assert.deepEqual(wrongBeforeWords.warnings.map((w) => [w.kind, w.id]), [["corrected", "F10"]]);
+
+  const wrongMarginBeforeWords = resolveDossierCitations("Margin was 64% last quarter [D1].", custom);
+  assert.equal(plain(wrongMarginBeforeWords.segments), "Margin was 74.40% last quarter.");
+  assert.deepEqual(wrongMarginBeforeWords.warnings.map((w) => [w.kind, w.id]), [["corrected", "D1"]]);
+
+  // Filing names and bare counts in the clause must not be treated as wrong financial figures.
+  const filingName = resolveDossierCitations("Its 10-K reported revenue of [F1].", custom);
+  assert.equal(plain(filingName.segments), "Its 10-K reported revenue of {$62.10B}.");
+  assert.deepEqual(filingName.warnings, []);
+
+  const bareCount = resolveDossierCitations("Over 5 years, revenue reached [F1].", custom);
+  assert.equal(plain(bareCount.segments), "Over 5 years, revenue reached {$62.10B}.");
+  assert.deepEqual(bareCount.warnings, []);
 
   // A trailing date that does not match the entry's period attaches no provenance.
   const mismatchedDate = resolveDossierCitations("Period ended 2024-01-01 [F10].", custom);

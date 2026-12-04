@@ -49,7 +49,7 @@ const TAG = /\[\s*([FDCP]\d+(?:\s*,\s*[FDCP]\d+)*)\s*\]/gu;
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
 const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
 const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
-const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
+const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?![\w%]|-[A-Za-z])(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
 const NUMBER_ANY = new RegExp(NUMBER_CORE, "gu");
 const MONTH = String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)`;
@@ -125,7 +125,9 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
     if (!written || isUnmatchedCalendarYear(written, numeric)) continue;
     const entry = numeric.find((candidate) => writtenMatches(written, candidate));
     if (entry) matched = { start, end, written, entry };
-    else unmatched = { start, end, written };
+    else if (written.kind !== "plain" || written.token.includes(".") || written.token.includes(",") || numeric.some((candidate) => candidate.unit === "number")) {
+      unmatched = { start, end, written };
+    }
   }
   return { matched, unmatched };
 }
@@ -274,29 +276,28 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
-      } else if (written === null && (calendarYear || ENDS_WITH_DATE_OR_PERIOD.test(before))) {
-        const wrong = clause?.unmatched ?? null;
-        if (wrong !== null) {
-          // A wrong figure earlier in the same clause ("$130M in FY2025 [F1]") is corrected in place rather than surviving unchecked.
-          const owner = numeric[0]!;
-          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
-          const prefix = before.slice(0, wrong.start);
-          const tail = before.slice(wrong.end);
-          const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
-          const segment = numericSegment(owner, owner.value_text);
-          if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
-            warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
-          }
-          before = prefix;
-          out.push(segment);
-          if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
-          if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
-          numeric.filter((entry) => entry !== owner).forEach(provenance);
-        } else {
-          // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
-          numeric.filter((entry) => periodMatchesEntry(before, entry)).forEach(provenance);
-          if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+      } else if (clause?.unmatched) {
+        // A wrong figure earlier in the same clause ("$130M in FY2025 [F1]", "$130M last quarter [F1]")
+        // is corrected in place rather than surviving unchecked or being duplicated at the tag.
+        const wrong = clause.unmatched;
+        const owner = numeric[0]!;
+        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+        const prefix = before.slice(0, wrong.start);
+        const tail = before.slice(wrong.end);
+        const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
+        const segment = numericSegment(owner, owner.value_text);
+        if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
+          warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
         }
+        before = prefix;
+        out.push(segment);
+        if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
+        if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+        numeric.filter((entry) => entry !== owner).forEach(provenance);
+      } else if (written === null && (calendarYear || ENDS_WITH_DATE_OR_PERIOD.test(before))) {
+        // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
+        numeric.filter((entry) => periodMatchesEntry(before, entry)).forEach(provenance);
+        if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
       } else {
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
         const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;

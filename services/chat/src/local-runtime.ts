@@ -561,7 +561,7 @@ export const analystAgent = cachedAnalystRunner({
   router: () => analystAgentRouter(process.env),
   asOf: () => turnNow(process.env),
   frozenPrices: frozenDataMode(process.env),
-  conversation: (threadId) => loadRecentConversation(pool(), { threadId, limit: CONVERSATION_MESSAGES }),
+  conversation: (threadId) => loadRecentConversation(pool(), { threadId, limit: CONVERSATION_MESSAGES, includeRefs: true }),
   logToolCalls: writeLocalToolCallLogs,
 });
 
