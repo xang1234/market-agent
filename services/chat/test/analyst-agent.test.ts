@@ -499,11 +499,11 @@ test("the agent's production wiring meters its reading, router, planner and answ
   }
 });
 
-test("checked prose's draft and checks are metered like the agent's other calls, and only with CHAT_CHECKED_PROSE=1 (#800)", async () => {
+test("checked prose's draft and checks are metered like the agent's other calls, and on unless CHAT_CHECKED_PROSE=0 (#800)", async () => {
   const { meteredAgentDeps } = await import("../src/local-runtime.ts");
-  assert.equal(meteredAgentDeps(LLM_ENV, () => async () => assert.fail("no call")).prose, undefined);
+  assert.equal(meteredAgentDeps({ ...LLM_ENV, CHAT_CHECKED_PROSE: "0" }, () => async () => assert.fail("no call")).prose, undefined);
   let attempts = 0;
-  const deps = meteredAgentDeps({ ...LLM_ENV, CHAT_CHECKED_PROSE: "1", CHAT_TRACE_DIR: "/tmp/traces" }, () => async () => {
+  const deps = meteredAgentDeps({ ...LLM_ENV, CHAT_TRACE_DIR: "/tmp/traces" }, () => async () => {
     attempts += 1;
     return { text: "Revenue was $1.0B." };
   });

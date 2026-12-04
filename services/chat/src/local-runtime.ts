@@ -548,8 +548,9 @@ export const meteredAgentDeps = (env: NodeJS.ProcessEnv, base: () => Promise<Llm
   planner: (beforeModelCall: () => void) => planningModelWith({ createClient: guardedClient(beforeModelCall, base) }, env),
   compose: ((input, turn, onAnswered, beforeModelCall) =>
     answerTurn(input, turn, { env, traceDir: env.CHAT_TRACE_DIR?.trim(), onAnswered, createClient: guardedClient(beforeModelCall, base) })) satisfies AnalystAgentDeps["compose"],
-  // Checked prose (#800) in the answer's place; runtime.ts refuses it without the agent.
-  ...(env.CHAT_CHECKED_PROSE?.trim() === "1"
+  // Checked prose (#800) in the answer's place, on unless CHAT_CHECKED_PROSE=0; runtime.ts
+  // refuses CHAT_CHECKED_PROSE=1 without the agent.
+  ...(env.CHAT_CHECKED_PROSE?.trim() !== "0"
     ? { prose: ((beforeModelCall) => ({ ...checkedProseModels(env, guardedClient(beforeModelCall, base)), traceDir: env.CHAT_TRACE_DIR?.trim() })) satisfies NonNullable<AnalystAgentDeps["prose"]> }
     : {}),
 });

@@ -7,7 +7,8 @@ export type ChatRuntimeEnv = {
   CHAT_VERIFICATION_MODE?: string;
   // "1" answers chat with the analyst agent (analyst-agent.ts) in the financial lane's seat.
   CHAT_ANALYST_AGENT?: string;
-  // "1" writes the agent's answer as checked prose (checked-prose.ts); it needs CHAT_ANALYST_AGENT=1.
+  // The agent writes its answer as checked prose (checked-prose.ts) unless this is "0". "1"
+  // without CHAT_ANALYST_AGENT=1 refuses to start, since the lane writes from the agent's packet.
   CHAT_CHECKED_PROSE?: string;
   NODE_ENV?: string;
 };
