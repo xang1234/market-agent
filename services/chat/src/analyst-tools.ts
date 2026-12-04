@@ -32,6 +32,23 @@ export type ConsensusValue = {
 
 type Reads = Omit<FilingClaimRead, "claims">;
 
+// One stored segment revenue fact, in the currency's native units; parent is the parent
+// segment's name.
+export type SegmentRevenue = Readonly<{
+  fact_id: string;
+  source_id: string;
+  segment: string;
+  axis: "business" | "geography";
+  parent: string | null;
+  unit: "currency";
+  currency: string;
+  value: number;
+  period_kind: "fiscal_q" | "fiscal_y";
+  fiscal_year: number;
+  fiscal_period: string;
+  period_end: string;
+}>;
+
 // Every peer has a visible industry source known at the cutoff; one without
 // is no peer. Its market cap source is null when no cap fact ranks it.
 export type PeerEntry = { issuer_id: string; label: string; industry_source_id: string; market_cap_source_id: string | null };
@@ -52,9 +69,11 @@ export type AnalystToolResult =
   | { tool: "get_analyst_consensus"; status: "no_consensus" }
   | ({ tool: "get_non_gaap_history"; status: "ok"; company: string } & NonGaapHistory)
   | { tool: "get_non_gaap_history"; status: "no_releases" }
+  | { tool: "get_segments"; status: "ok"; company: string; segments: ReadonlyArray<SegmentRevenue> }
+  | { tool: "get_segments"; status: "no_segments" }
   | { tool: AnalystToolName; status: "no_subject" | "invalid_arguments" | "unavailable"; reason: string };
 
-export const ANALYST_TOOL_NAMES = ["get_company_profile", "get_claims", "get_peer_set", "get_analyst_consensus", "get_non_gaap_history"] as const;
+export const ANALYST_TOOL_NAMES = ["get_company_profile", "get_claims", "get_peer_set", "get_analyst_consensus", "get_non_gaap_history", "get_segments"] as const;
 export type AnalystToolName = (typeof ANALYST_TOOL_NAMES)[number];
 
 type Executor = (db: RowQueryExecutor, input: AnalystToolInput) => Promise<AnalystToolResult>;
@@ -128,6 +147,13 @@ const EXECUTORS: Readonly<Record<AnalystToolName, Executor>> = {
     const [company] = await issuerLabels(db, [issuerId], input.as_of);
     return { tool: "get_non_gaap_history", status: "ok", company: company!.label, ...history };
   },
+  get_segments: async (db, input) => {
+    const issuerId = input.issuer_ids[0]!;
+    const segments = await segmentRevenue(db, issuerId, input);
+    if (segments.length === 0) return { tool: "get_segments", status: "no_segments" };
+    const [company] = await issuerLabels(db, [issuerId], input.as_of);
+    return { tool: "get_segments", status: "ok", company: company!.label, segments };
+  },
 };
 
 export function isAnalystToolName(name: string): name is AnalystToolName {
@@ -198,6 +224,7 @@ const READ_ARGUMENTS: Readonly<Record<AnalystToolName, ReadonlySet<string>>> = {
   get_peer_set: new Set(["query", "subject_ref", "criteria", "n"]),
   get_analyst_consensus: new Set(["query", "subject_ref"]),
   get_non_gaap_history: new Set(["query", "subject_ref"]),
+  get_segments: new Set(["query", "subject_ref"]),
 };
 
 // The database out of reach: SQLSTATE connection, resource, operator and
@@ -278,6 +305,39 @@ async function sameIndustry(db: RowQueryExecutor, issuerId: string, input: Analy
       order by ev.issuer_id = $1::uuid desc, cap.value_num desc nulls last, ev.issuer_id
       limit $4::int + 1`,
     [issuerId, input.as_of, input.user_id ?? null, input.peer_limit ?? DEFAULT_PEER_LIMIT],
+  );
+  return rows;
+}
+
+// ponytail: two years back from the newest period on file, so a long history cannot crowd
+// the packet; take a period argument when a question needs older segments.
+const SEGMENT_YEARS = 2;
+
+// The issuer's segment revenue facts known at the cutoff, from sources the user may see: one
+// per axis, segment name and period, of the newest definition, then the newest fact.
+async function segmentRevenue(db: RowQueryExecutor, issuerId: string, input: AnalystToolInput): Promise<SegmentRevenue[]> {
+  const { rows } = await db.query<SegmentRevenue>(
+    `with visible as (
+       select distinct on (s.axis, s.name, f.period_kind, f.fiscal_year, f.fiscal_period)
+              f.fact_id, f.source_id, s.name, s.axis, s.parent_segment_id, f.currency, (f.value_num * f.scale)::float8 as value,
+              f.period_kind, f.fiscal_year, f.fiscal_period, f.period_end
+         from facts f
+         join segments s on s.segment_id = f.subject_id
+         join metrics m on m.metric_id = f.metric_id
+         join sources src on src.source_id = f.source_id
+        where f.subject_kind = 'segment' and s.issuer_id = $1::uuid and m.metric_key = 'revenue'
+          and f.unit = 'currency' and f.currency is not null and f.value_num is not null
+          and f.period_kind in ('fiscal_q', 'fiscal_y') and f.fiscal_year is not null and f.fiscal_period is not null and f.period_end is not null
+          and ${factKnownAtSql("f", "$2::timestamptz")} and (src.user_id is null or src.user_id = $3::uuid)
+        order by s.axis, s.name, f.period_kind, f.fiscal_year, f.fiscal_period, s.definition_as_of desc, f.as_of desc, f.created_at desc, f.fact_id
+     )
+     select v.fact_id::text as fact_id, v.source_id::text as source_id, v.name as segment, v.axis, parent.name as parent,
+            'currency' as unit, v.currency, v.value, v.period_kind, v.fiscal_year, v.fiscal_period, v.period_end::text as period_end
+       from visible v
+       left join segments parent on parent.segment_id = v.parent_segment_id
+      where v.period_end >= (select max(period_end) from visible) - make_interval(years => $4::int)
+      order by v.axis, v.period_end desc, v.value desc, v.name, v.fact_id`,
+    [issuerId, input.as_of, input.user_id ?? null, SEGMENT_YEARS],
   );
   return rows;
 }

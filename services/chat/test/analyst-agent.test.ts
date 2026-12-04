@@ -80,6 +80,7 @@ test("the agent's tools name companies as the agent takes them, by issuer", () =
     ["get_non_gaap_history", [["issuer"]]],
     ["get_peer_set", [["issuer"]]],
     ["get_price_performance", [["issuer"]]],
+    ["get_segments", [["issuer"]]],
   ]);
 });
 

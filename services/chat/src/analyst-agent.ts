@@ -763,6 +763,7 @@ const GATHER_RULES = [
   "get_analyst_consensus reads attributed analyst consensus, which is what analysts expect: no certified figure stands in for it.",
   "get_non_gaap_history reads the GAAP to non-GAAP reconciliations of a company's stored earnings releases over its last 8 quarters:",
   "the diluted EPS and operating margin spreads, each add-back's count of quarters, and stock-based compensation's share of non-GAAP net income.",
+  "get_segments reads a company's revenue by business and geographic segment for the fiscal periods on file.",
   "A question about competitors reads the business.competition claims and the company's industry peers.",
   "get_findings checks one company's own history for standout findings: its operating margin at the highest or lowest of its last 10 fiscal years,",
   "its cash conversion at the lowest of its last 10, and its stock-based compensation as a multiple of free cash flow at the highest of its last 5;",
@@ -890,6 +891,7 @@ const TOPIC: Readonly<Record<string, string>> = {
   get_peer_set: "Industry peers",
   get_analyst_consensus: "Analyst consensus",
   get_non_gaap_history: "Non-GAAP reconciliations",
+  get_segments: "Segment revenue",
   get_price_performance: "Price returns",
   get_findings: "Standout findings",
 };
@@ -930,6 +932,7 @@ const STEP_LABELS: Readonly<Record<AgentTool, (args: JsonObject, who: string) =>
   get_peer_set: (_args, who) => `Finding ${who}'s industry peers`,
   get_analyst_consensus: (_args, who) => `Reading analyst consensus for ${who}`,
   get_non_gaap_history: (_args, who) => `Reading ${who}'s non-GAAP reconciliations`,
+  get_segments: (_args, who) => `Reading ${who}'s segment revenue`,
   get_findings: (_args, who) => `Checking ${who}'s history for standout findings`,
   get_price_performance: (args, who) =>
     `Reading ${who}'s price ${argIssuers(args).length > 1 ? "returns" : "return"}${isPricePeriod(args.period) ? ` ${PERIOD_WORDS[args.period].step}` : ""}`,
@@ -1137,6 +1140,13 @@ function readSummary(result: AnalystToolResult): JsonObject {
       add_backs: result.categories.map((category) => ({ label: category.label, quarters: category.quarters, of: category.of, recurring: category.recurring })),
     };
   }
+  if (result.tool === "get_segments" && result.status === "ok") {
+    return {
+      ...base,
+      company: result.company,
+      segments: result.segments.map(({ segment, axis, parent, fiscal_year, fiscal_period, value, currency }) => ({ segment, axis, parent, fiscal_year, fiscal_period, value, currency })),
+    };
+  }
   return base;
 }
 
@@ -1154,6 +1164,8 @@ export function statusNote(result: AnalystToolResult, who: string, competitor = 
       return `${who}: no analyst consensus captured in the 7 days to the cutoff is on file.`;
     case "no_releases":
       return `${who}: no earnings release read for its GAAP to non-GAAP reconciliation is on file.`;
+    case "no_segments":
+      return `${who}: no segment revenue is on file.`;
     case "unavailable":
       return `${who}: the stored sources could not be read just now, so this says nothing about what is on file.`;
     case "incomplete_read":

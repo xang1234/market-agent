@@ -2,10 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { isUnavailableRead, runAnalystTool, runRegisteredAnalystTool } from "../src/analyst-tools.ts";
+import { isUnavailableRead, runAnalystTool, runRegisteredAnalystTool, type AnalystToolResult, type SegmentRevenue } from "../src/analyst-tools.ts";
 import { parseCliArgs, entryLine } from "../src/analyst-tools-cli.ts";
 import { statusNote } from "../src/analyst-agent.ts";
-import { analystPacketEntries, mergePackets } from "../src/evidence-packet.ts";
+import { analystPacketEntries, mergePackets, packetForModel, type EvidencePacket } from "../src/evidence-packet.ts";
 import { citable } from "../src/render-assertions.ts";
 import { fakeQuery } from "./fake-query.ts";
 
@@ -212,6 +212,39 @@ test("non-GAAP history is each quarter's reconciled figures and each add-back's 
   assert.equal(statusNote(undated, "INTC"), "INTC: 1 stored earnings release could not be dated to a quarter, so its reconciliation is not shown.");
 });
 
+const [DATA_CENTER, GAMING, DATA_CENTER_YEAR] = ["f0000000-0000-4000-8000-000000000001", "f0000000-0000-4000-8000-000000000002", "f0000000-0000-4000-8000-000000000003"];
+const segmentRow = (fact_id: string, segment: string, value: number, period: Partial<SegmentRevenue> = {}): SegmentRevenue => ({
+  fact_id, source_id: SEC, segment, axis: "business", parent: null, unit: "currency", currency: "USD", value,
+  period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25", ...period,
+});
+const SEGMENTS: AnalystToolResult = {
+  tool: "get_segments", status: "ok", company: "NVDA",
+  segments: [
+    segmentRow(DATA_CENTER, "Data Center", 51_215_000_000),
+    segmentRow(GAMING, "Gaming", 2_500_000_000),
+    segmentRow(DATA_CENTER_YEAR, "Data Center", 115_186_000_000, { period_kind: "fiscal_y", fiscal_period: "FY" }),
+  ],
+};
+
+test("segment revenue is packet figures after the engine's and the prices', each naming its fact, which the model never sees (#783)", () => {
+  const engine: EvidencePacket = {
+    route: "financial_engine", cutoff: AS_OF, companies: ["NVDA"],
+    figures: [{ id: "F1", metric: "Revenue", period: "Q4 FY2026 (ended 2026-01-25)", value: "$57.0B", result_id: "r0000000-0000-4000-8000-000000000001", source_ids: [] }],
+    coverage: [{ company: "NVDA", status: "shown" }], gaps: [], query_bounds: {}, claims: [], disagreements: [], claims_status: "none", claims_truncated: false,
+  };
+  const price = { company: "NVDA", metric: "Price return", period: "1y", value: "+30.0%", series_ref: "s0000000-0000-4000-8000-000000000001", source_ids: [] };
+  // The same read twice is one set of figures.
+  const packet = mergePackets({ engine: [engine], prices: [price], analyst: [SEGMENTS, SEGMENTS], figuresAskedFor: [], notes: [], labels: new Map(), cutoff: AS_OF });
+  assert.deepEqual(packet.figures.map((figure) => figure.id), ["F1", "F2", "F3", "F4", "F5"]);
+  assert.deepEqual(packet.figures.slice(2), [
+    { id: "F3", company: "NVDA", segment: "Data Center", metric: "Revenue", period: "Q4 FY2026", period_end: "2026-01-25", value: "$51.2B", exact: "USD 51215000000", quantity: { kind: "amount", value: 51_215_000_000 }, fact_id: DATA_CENTER, source_ids: [SEC] },
+    { id: "F4", company: "NVDA", segment: "Gaming", metric: "Revenue", period: "Q4 FY2026", period_end: "2026-01-25", value: "$2.5B", exact: "USD 2500000000", quantity: { kind: "amount", value: 2_500_000_000 }, fact_id: GAMING, source_ids: [SEC] },
+    { id: "F5", company: "NVDA", segment: "Data Center", metric: "Revenue", period: "FY2026", period_end: "2026-01-25", value: "$115.2B", exact: "USD 115186000000", quantity: { kind: "amount", value: 115_186_000_000 }, fact_id: DATA_CENTER_YEAR, source_ids: [SEC] },
+  ]);
+  assert.deepEqual((packetForModel(packet).figures as unknown[])[2], { id: "F3", company: "NVDA", segment: "Data Center", metric: "Revenue", period: "Q4 FY2026", period_end: "2026-01-25", value: "$51.2B" });
+  assert.equal(statusNote({ tool: "get_segments", status: "no_segments" }, "AMD"), "AMD: no segment revenue is on file.");
+});
+
 // Each key the value has that its registry schema closes out, or lacks that it requires.
 type Schema = { properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean; items?: Schema };
 function schemaGaps(value: unknown, schema: Schema, path = "$"): string[] {
@@ -232,6 +265,13 @@ test("non-GAAP history's result has exactly the fields its registry output schem
   const result = await runAnalystTool(stackDb(), "get_non_gaap_history", { issuer_ids: [NVDA], as_of: AS_OF });
   assert.deepEqual(schemaGaps(result, schema), []);
   assert.ok(JSON.stringify(result).includes('"superseded":[{'), "a superseded release is walked too");
+});
+
+test("segment revenue's result has exactly the fields its registry output schema names", () => {
+  const registry = JSON.parse(readFileSync(new URL("../../../spec/finance_research_tool_registry.json", import.meta.url), "utf8")) as { tools: Array<{ name: string; output_json_schema: Schema }> };
+  const schema = registry.tools.find((tool) => tool.name === "get_segments")!.output_json_schema;
+  assert.deepEqual(schemaGaps(SEGMENTS, schema), []);
+  assert.deepEqual(schemaGaps({ ...SEGMENTS, segments: [{ ...segmentRow(GAMING, "Gaming", 1), extra: 1 }] }, schema), ["$.segments[0].extra not in schema"], "the schema closes each row");
 });
 
 test("each tool says when no stored source exists, as a typed status", async () => {

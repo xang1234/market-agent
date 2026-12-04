@@ -51,6 +51,7 @@ test("the analyst_agent bundle holds certified financials and the stored-source 
     "get_analyst_consensus",
     "get_findings",
     "get_non_gaap_history",
+    "get_segments",
     "get_price_performance",
     "get_claims",
     "get_peer_set",

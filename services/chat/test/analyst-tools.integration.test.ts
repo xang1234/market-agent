@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import { runAnalystTool, runRegisteredAnalystTool } from "../src/analyst-tools.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import { GOLDEN_AS_OF, GOLDEN_COMPANIES, seedGoldenDataset } from "./golden/dataset.ts";
 
 const AAPL = "d1111111-1111-4111-8111-111111111111";
 const FINVIZ = "00000000-0000-4000-a000-000000000015";
@@ -142,4 +143,63 @@ test("each peer cites the industry sources and the market cap fact it is ranked 
   assert.deepEqual((await peers("2026-10-31T00:00:00Z") as unknown[])[1], [
     { issuer_id: WDC, label: "Western Digital", industry_source_id: PROFILE_OLD, market_cap_source_id: null },
   ], "WDC's Nov 1 cap fact is not known on Oct 31");
+});
+
+test("segment revenue is each segment's newest fact known at the cutoff, from sources the user may see (#783)", async (t) => {
+  if (!dockerAvailable()) return t.skip("docker unavailable");
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-analyst-segments");
+  const db = await connectedClient(t, databaseUrl);
+  await seedGoldenDataset(db);
+  const [nvda, amd] = ["NVDA", "AMD"].map((ticker) => GOLDEN_COMPANIES.find((company) => company.ticker === ticker)!);
+  const read = async (as_of: string, user_id: string | null = null) => {
+    const result = await runAnalystTool(db, "get_segments", { issuer_ids: [nvda!.issuer_id], as_of, user_id });
+    assert.equal(result.status, "ok", JSON.stringify(result));
+    return result.tool === "get_segments" && result.status === "ok" ? result : assert.fail();
+  };
+  const { rows: stored } = await db.query<{ name: string; fact_id: string; source_id: string }>(
+    `select s.name, f.fact_id::text as fact_id, f.source_id::text as source_id from facts f join segments s on s.segment_id = f.subject_id where f.subject_kind = 'segment'`,
+  );
+  const storedFact = new Map(stored.map((row) => [row.name, row]));
+  // The golden quarter's five business segments, largest first, in USD.
+  const golden = [...nvda!.segments!.revenue].sort((a, b) => b[1] - a[1]).map(([segment, millions]) => ({
+    fact_id: storedFact.get(segment)!.fact_id, source_id: storedFact.get(segment)!.source_id,
+    segment, axis: "business", parent: null, unit: "currency", currency: "USD", value: millions * 1e6,
+    period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25",
+  }));
+  const shown = await read(GOLDEN_AS_OF);
+  assert.equal(shown.company, "NVDA");
+  assert.deepEqual(shown.segments, golden);
+  assert.deepEqual(await runAnalystTool(db, "get_segments", { issuer_ids: [amd!.issuer_id], as_of: GOLDEN_AS_OF }), { tool: "get_segments", status: "no_segments" });
+
+  const [OWNER, OTHER, PRIVATE] = ["d5555555-5555-4555-8555-555555555551", "d5555555-5555-4555-8555-555555555552", "d5555555-5555-4555-8555-555555555553"];
+  await db.query(`insert into users (user_id, email) values ($1, 'owner@example.invalid'), ($2, 'other@example.invalid')`, [OWNER, OTHER]);
+  await db.query(`insert into sources (source_id, provider, kind, trust_tier, license_class, retrieved_at, user_id) values ($1, 'upload', 'filing', 'secondary', 'private', now(), $2)`, [PRIVATE, OWNER]);
+  const fact = (segment: string, quarter: [number, string, string, string], value: number, known: string, source = stored[0]!.source_id) => db.query<{ fact_id: string }>(
+    `insert into facts (subject_kind, subject_id, metric_id, period_kind, fiscal_year, fiscal_period, period_start, period_end, value_num, unit, currency, scale,
+                        as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+     select 'segment', s.segment_id, m.metric_id, 'fiscal_q', $3, $4, $5::date, $6::date, $7, 'currency', 'USD', 1,
+            $8::timestamptz, $8::timestamptz, $8::timestamptz, $9::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+       from segments s, metrics m where s.issuer_id = $1::uuid and s.name = $2 and m.metric_key = 'revenue'
+     returning fact_id::text as fact_id`,
+    [nvda!.issuer_id, segment, ...quarter, value, known, source],
+  );
+  // The owner's own filing restates Gaming at the cutoff, so it is the newer fact, for them alone.
+  const { rows: [owned] } = await fact("Gaming", [2026, "Q4", "2025-10-27", "2026-01-25"], 4.4e9, GOLDEN_AS_OF, PRIVATE);
+  const gaming = (result: Awaited<ReturnType<typeof read>>) => result.segments.find((row) => row.segment === "Gaming");
+  assert.deepEqual(gaming(await read(GOLDEN_AS_OF, OTHER)), golden.find((row) => row.segment === "Gaming"), "another user's private fact is not read");
+  const own = gaming(await read(GOLDEN_AS_OF, OWNER));
+  assert.deepEqual([own?.fact_id, own?.source_id, own?.value], [owned!.fact_id, PRIVATE, 4.4e9], "its owner reads it, as the newer fact");
+
+  // A later quarter's fact reported after the cutoff is not read at it, and is read once known.
+  const later = "2026-10-01T00:00:00.000Z";
+  const { rows: [next] } = await fact("Data Center", [2027, "Q1", "2026-01-26", "2026-04-26"], 6e10, later);
+  assert.deepEqual(await read(GOLDEN_AS_OF), shown, "a fact known after the cutoff is not read");
+  assert.deepEqual((await read(later)).segments[0], { ...golden[0]!, fact_id: next!.fact_id, value: 6e10, fiscal_year: 2027, fiscal_period: "Q1", period_end: "2026-04-26" }, "and is read once known");
+
+  // Two years before the newest period on file is as far back as it reads.
+  await fact("Data Center", [2025, "Q4", "2024-10-28", "2025-01-26"], 3e10, GOLDEN_AS_OF);
+  await fact("Data Center", [2023, "Q4", "2022-10-31", "2023-01-29"], 4e9, GOLDEN_AS_OF);
+  assert.deepEqual((await read(GOLDEN_AS_OF)).segments.map((row) => `${row.segment} ${row.fiscal_period} FY${row.fiscal_year}`).slice(4), [
+    "Automotive Q4 FY2026", "Data Center Q4 FY2025",
+  ]);
 });

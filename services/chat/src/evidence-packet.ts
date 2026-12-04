@@ -13,10 +13,12 @@
 
 import { dependencyClosure, type FinancialAnswerContent, type FinancialPlan } from "../../financial-core/src/index.ts";
 import { presentedQuantity, statedFigures, statedQuantity, type Numeral, type Quantity } from "../../financial-core/src/figure-check.ts";
+import { parseExactDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { formatValue } from "../../financial-core/src/value-text.ts";
 import { returnLabel } from "../../market/src/perf-points.ts";
 import { QUARTERS_SHOWN, type ResearchScope, type ScopeQuarter } from "./research-scope.ts";
 import { isRecord } from "../../shared/src/http.ts";
-import type { AnalystToolResult } from "./analyst-tools.ts";
+import type { AnalystToolResult, SegmentRevenue } from "./analyst-tools.ts";
 import { HISTORY_QUARTERS, RECURRING_QUARTERS, type NonGaapQuarter, type SbcBasis, type TableScale } from "../../evidence/src/non-gaap-history.ts";
 import type { FilingItemRead, TenKFiling } from "../../evidence/src/local-runtime-evidence.ts";
 
@@ -220,12 +222,41 @@ function resultEntries(result: AnalystToolResult): Array<readonly [string, Unnum
           ...(peer.market_cap_source_id === null ? [] : [{ source_id: peer.market_cap_source_id, company: peer.label, what: "market cap source" as const }]),
         ],
       }] as const);
+    // Figures, which mergePackets numbers (segmentFigures).
+    case "get_segments":
+      return [];
   }
+}
+
+// Each stored segment revenue fact read, once, as a figure in the engine's words: its fiscal
+// period as the engine names one, and its amount as the engine prints one ("$51.2B").
+function segmentFigures(results: ReadonlyArray<AnalystToolResult>): Array<Omit<PacketFigure, "id">> {
+  const rows = new Map<string, readonly [string, SegmentRevenue]>();
+  for (const result of results) {
+    if (result.tool !== "get_segments" || result.status !== "ok") continue;
+    for (const row of result.segments) if (!rows.has(row.fact_id)) rows.set(row.fact_id, [result.company, row]);
+  }
+  return [...rows.values()].map(([company, row]) => {
+    const { text, full_text } = formatValue(parseExactDecimal(String(row.value))!, { kind: "currency", currency: row.currency });
+    return {
+      company,
+      segment: row.segment,
+      metric: "Revenue",
+      period: row.period_kind === "fiscal_y" ? `FY${row.fiscal_year}` : `${row.fiscal_period} FY${row.fiscal_year}`,
+      period_end: row.period_end,
+      value: text,
+      exact: full_text,
+      quantity: { kind: "amount", value: row.value },
+      fact_id: row.fact_id,
+      source_ids: [row.source_id],
+    };
+  });
 }
 
 export function mergePackets(input: {
   engine: ReadonlyArray<EvidencePacket>;
-  // The figures the analyst agent's price charts show (#678), numbered after the engine's.
+  // The figures the analyst agent's price charts show (#678), numbered after the engine's,
+  // then the segment revenue its reads returned (#783).
   prices?: ReadonlyArray<Omit<PacketFigure, "id">>;
   route?: EvidencePacket;
   analyst: ReadonlyArray<AnalystToolResult>;
@@ -235,6 +266,7 @@ export function mergePackets(input: {
   cutoff: string;
 }): EvidencePacket {
   let figureCount = 0;
+  const read = [...(input.prices ?? []), ...segmentFigures(input.analyst)];
   const figures = input.engine.flatMap((packet) => {
     const ids = new Map(packet.figures.map((figure) => [figure.id, `F${++figureCount}`]));
     const renumbered = (id: string) => ids.get(id) ?? id;
@@ -245,7 +277,7 @@ export function mergePackets(input: {
       id: renumbered(figure.id),
       ...(derived_from ? { derived_from: [renumbered(derived_from[0]), renumbered(derived_from[1])] as const } : {}),
     }));
-  }).concat((input.prices ?? []).map((figure) => ({ ...figure, id: `F${++figureCount}` })));
+  }).concat(read.map((figure) => ({ ...figure, id: `F${++figureCount}` })));
   const entries = analystPacketEntries(input.analyst.map((result) => relabelled(result, input.labels)));
   const routeClaims = input.route?.claims ?? [];
   const claims: PacketClaim[] = [];
@@ -260,7 +292,7 @@ export function mergePackets(input: {
   const companies = [...new Set([
     ...input.figuresAskedFor,
     ...input.engine.flatMap((packet) => packet.companies),
-    ...(input.prices ?? []).flatMap((figure) => (figure.company === undefined ? [] : [figure.company])),
+    ...read.flatMap((figure) => (figure.company === undefined ? [] : [figure.company])),
     ...(input.route?.companies ?? []),
     ...claims.flatMap((claim) => (claim.company === undefined ? [] : [claim.company])),
   ])];
