@@ -20,6 +20,7 @@ const GROWTH = [
 ] as const;
 export const UNPLANNED = "[chat] the company overview could not be planned; the planner answers";
 const TREND_UNPLANNED = "[chat] the margin trend could not be planned; the planner answers";
+const HISTORY_UNPLANNED = "[chat] the company's quarterly history could not be planned; the analyst agent reads without it";
 
 type Node = Record<string, unknown> & { node_id: string };
 export type PeersOf = (issuer: FinancialSubjectRef) => Promise<ReadonlyArray<RequestedSubject>>;
@@ -78,6 +79,14 @@ export async function planCompanyOverview(context: PlanningContext, evidence: Fi
 export async function planMarginTrend(context: PlanningContext, evidence: FinancialEvidencePort, period: ReadPeriod): Promise<ReadyPlan | null> {
   const companies = await planningQuarters(context, evidence, TREND_UNPLANNED, period);
   return companies && planned(context, marginTrendDraft(companies[0]!), TREND_UNPLANNED);
+}
+
+/** One company's income lines and margins over the quarters charted to its latest, each margin with its high and low, every one shown. Null as for planCompanyOverview. */
+export async function planCompanyHistory(context: PlanningContext, evidence: FinancialEvidencePort): Promise<ReadyPlan | null> {
+  const companies = await planningQuarters(context, evidence, HISTORY_UNPLANNED, { kind: "latest", period: null });
+  if (!companies) return null;
+  const { operations } = marginTrendDraft(companies[0]!);
+  return planned(context, { operations, outputs: operations }, HISTORY_UNPLANNED);
 }
 
 /** Whether the context's one company reported revenue for the fiscal year, or for any with none named, by the cutoff; false when it cannot be read. */

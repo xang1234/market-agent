@@ -5,12 +5,13 @@
 // the answer's. What a cause would explain comes from the plan and the periods
 // its inputs bound to, never from the question's words or a date window.
 
-import { boundPeriodText, dependencyClosure, type BoundPeriod, type FinancialPlan, type LocalId, type OperationNode } from "../../financial-core/src/index.ts";
+import { boundPeriodText, dependencyClosure, type BoundPeriod, type FinancialPlan, type FinancialRuntimeAuthority, type LocalId, type OperationNode } from "../../financial-core/src/index.ts";
 import type { ClaimPeriod } from "../../evidence/src/claim-repo.ts";
 import { loadPeriodClaimEvidence, lockCitableClaims, type LocalRuntimeEvidence } from "../../evidence/src/local-runtime-evidence.ts";
 import type { ParentPublication } from "../../financial-engine/src/finalize.ts";
 import type { FencedTx } from "../../financial-engine/src/lease.ts";
 import { readClosureInputs } from "../../financial-engine/src/read-model.ts";
+import { findPlanForRequest } from "../../financial-engine/src/run-repo.ts";
 import { writeToolCallLog } from "../../observability/src/tool-call.ts";
 import { writeVerifierFailLog } from "../../observability/src/verifier-fail.ts";
 import { isRecord, type QueryExecutor } from "../../shared/src/http.ts";
@@ -327,6 +328,33 @@ export async function reReadExplained(db: QueryExecutor, threadId: string): Prom
   // A company merged away since is the one the follow-up covers now.
   const current = await currentIssuerIds(db, explained.map((company) => company.issuer));
   return explained.map((company) => ({ ...company, issuer: current.get(company.issuer)! }));
+}
+
+// ponytail: each quarter's first three explanations, newest first; raise it if one falls past them.
+const EXPLANATIONS_PER_QUARTER = 3;
+
+/**
+ * Management's explanations of the margins, their income lines and revenue
+ * (causeFamilies, never "other"), for each fiscal quarter the run a request
+ * published bound its inputs to, newest quarter first, as of the turn's
+ * cutoff. None when the request has no plan.
+ */
+export async function quarterExplanations(
+  db: QueryExecutor,
+  input: Readonly<{ authority: FinancialRuntimeAuthority; requestKey: string; runId: string; issuer: string; asOf: string }>,
+): Promise<LocalRuntimeEvidence[]> {
+  const plan = await findPlanForRequest(db, { authority: input.authority, request_key: input.requestKey });
+  if (plan === null) return [];
+  const periods = await boundPeriods(db, input.authority.owner_user_id, input.runId, plan);
+  const quarters = new Map([...periods.values()].flatMap((period) => (period.kind === "fiscal_q" ? [[period.end, period] as const] : [])));
+  return Promise.all([...quarters.values()].sort((left, right) => right.end.localeCompare(left.end)).map((period) => loadPeriodClaimEvidence(db, {
+    issuer_id: input.issuer,
+    period,
+    predicate_prefixes: causeFamilies([...MARGINS]),
+    user_id: input.authority.owner_user_id,
+    as_of: input.asOf,
+    limit: EXPLANATIONS_PER_QUARTER,
+  })));
 }
 
 // Each reported node's fiscal period, as its certified input bound it.
