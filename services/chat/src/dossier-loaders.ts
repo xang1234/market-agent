@@ -92,10 +92,9 @@ export type TurnDossierInput = Readonly<{
   frozen_prices?: boolean;
 }>;
 
-// A pg Pool runs queries concurrently across pooled clients; a single PoolClient
-// (such as inside a transaction or test helper) warns in pg@8 and errors in pg@9
-// if queried concurrently, so run sequentially when db has no Pool.connect().
-const canParallelize = (db: QueryExecutor): boolean => typeof (db as { connect?: unknown }).connect === "function";
+// A pg Pool (identifiable by numeric totalCount) runs queries concurrently across pooled clients;
+// a single PoolClient warns in pg@8 and errors in pg@9 if queried concurrently, so run sequentially on one.
+const canParallelize = (db: QueryExecutor): boolean => typeof (db as { totalCount?: unknown }).totalCount === "number";
 
 async function mapWork<T, R>(items: ReadonlyArray<T>, parallel: boolean, fn: (item: T) => Promise<R>): Promise<R[]> {
   if (parallel) return Promise.all(items.map(fn));
@@ -268,10 +267,15 @@ type Listing = Readonly<{ id: string; label: string; timezone: string }>;
  */
 export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<PriceRead>> {
   const port = createEvidenceFinancialPort(db);
-  const [history, page] = await Promise.all([
-    port.readSplitHistory({ subject: { kind: "issuer", id: read.issuer_id }, as_of: read.as_of }),
-    port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
-  ]);
+  const [history, page] = canParallelize(db)
+    ? await Promise.all([
+      port.readSplitHistory({ subject: { kind: "issuer", id: read.issuer_id }, as_of: read.as_of }),
+      port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
+    ])
+    : [
+      await port.readSplitHistory({ subject: { kind: "issuer", id: read.issuer_id }, as_of: read.as_of }),
+      await port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
+    ];
   if (history.status === "ok" && page.status === "ok") {
     const selected = selectPrice(page, history, { knowledge_cutoff: read.as_of, allowed_source_classes: ["market_data"] });
     if (selected.status === "selected") {
