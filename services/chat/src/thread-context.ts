@@ -193,7 +193,8 @@ export function narrativeText(blocks: unknown): string {
     // Commentary appended to an answer is not what the answer said.
     .filter((block) => block?.kind === "rich_text" && Array.isArray(block.segments) && block.analyst_commentary !== true)
     .flatMap((block) => [
-      ...block.segments.map((segment: { text?: unknown }) => (typeof segment?.text === "string" ? segment.text : "")),
+      // A cited figure or quote is a ref segment, which shows its format.
+      ...block.segments.map((segment: { text?: unknown; format?: unknown }) => (typeof segment?.text === "string" ? segment.text : typeof segment?.format === "string" ? segment.format : "")),
       // A clarification's text is its question; the options it offered are saved beside it.
       ...(Array.isArray(block.clarification_choices) ? [block.clarification_choices.join("; ")] : []),
     ])

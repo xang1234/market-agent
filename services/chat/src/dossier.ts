@@ -404,15 +404,26 @@ export function periodLabel(row: Pick<FactRow, "period_kind" | "fiscal_year" | "
   return `${row.period_start} to ${row.period_end}`;
 }
 
-type Unnumbered<E> = E extends DossierEntry ? Omit<E, "id"> : never;
+export type Unnumbered<E> = E extends DossierEntry ? Omit<E, "id"> : never;
+
+// The key that makes an entry added twice one entry; a derived value has none.
+const entryKey = (entry: Unnumbered<DossierEntry>): string | undefined =>
+  entry.kind === "fact" ? `fact:${entry.fact_id}` : entry.kind === "claim" ? `claim:${entry.claim_id}` : entry.kind === "series" ? `series:${entry.series_ref}:${entry.label}` : undefined;
 
 // Numbers entries F1, D1, C1, P1 in the order added, so the same reads give the same ids. A fact or claim added twice is one entry.
-function entryBook() {
-  const entries = new Map<string, DossierEntry>();
+// Seeded with a dossier's entries, it numbers on after them and never renumbers one already issued.
+function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
+  const entries = new Map(prior);
   const counts = { fact: 0, derived: 0, claim: 0, series: 0 };
   const prefix = { fact: "F", derived: "D", claim: "C", series: "P" } as const;
   const seen = new Map<string, string>();
-  const add = (entry: Unnumbered<DossierEntry>, key?: string): string => {
+  for (const [id, entry] of prior) {
+    counts[entry.kind] = Math.max(counts[entry.kind], Number(id.slice(1)));
+    const key = entryKey(entry);
+    if (key !== undefined) seen.set(key, id);
+  }
+  const add = (entry: Unnumbered<DossierEntry>): string => {
+    const key = entryKey(entry);
     const known = key === undefined ? undefined : seen.get(key);
     if (known !== undefined) return known;
     counts[entry.kind] += 1;
@@ -431,7 +442,7 @@ function entryBook() {
         metric_key: row.metric_key, label: label ?? FACT_LABELS[row.metric_key] ?? row.metric_key, period: periodLabel(row), period_end: row.period_end,
         value_text: displayValue(value, unit, row.currency ?? "USD"), numeric_value: canonicalDecimalString(roundRational(value, 10)), unit,
         ...(row.currency ? { currency: row.currency } : {}),
-      }, `fact:${row.fact_id}`);
+      });
     },
     derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string> }) =>
       add({
@@ -447,26 +458,47 @@ function entryBook() {
       add({
         kind: "claim", claim_id: row.claim_id, source_id: row.source_id, document_id: row.document_id, category, company: company.label,
         issuer_id: company.issuer_id, period: row.period, published_at: row.published_at, text: row.text,
-      }, `claim:${row.claim_id}`),
-    series: (entry: Unnumbered<SeriesEntry>) => add(entry, `series:${entry.series_ref}:${entry.label}`),
+      }),
+    series: (entry: Unnumbered<SeriesEntry>) => add(entry),
   };
 }
 
 type Book = ReturnType<typeof entryBook>;
-type Company = Readonly<{ issuer_id: string; label: string }>;
+export type Company = Readonly<{ issuer_id: string; label: string }>;
 
 // ---------------------------------------------------------------------------
 // Assembly
 
 /** The dossier of a turn from its companies' reads, entries numbered in company order. */
 export function buildTurnDossier(input: Readonly<{ as_of: string; companies: ReadonlyArray<CompanyRead> }>): TurnDossier {
-  const book = entryBook();
-  const companies = input.companies.map((read) => companyDossier(read, book, input.as_of));
+  return extendTurnDossier({ as_of: input.as_of, companies: [], entries: new Map(), chart_blocks: [] }, { companies: input.companies }).dossier;
+}
+
+export type ClaimAddition = Readonly<{ row: ClaimRow; company: Company; category: string }>;
+
+/**
+ * The dossier with more companies, claims and price series added mid-turn, each numbered after
+ * the entries it already holds, so no id the writer was shown changes. A fact, claim or series
+ * it holds keeps its id. Returns the ids of the claims and series added, in the order given.
+ */
+export function extendTurnDossier(
+  prior: TurnDossier,
+  more: Readonly<{ companies?: ReadonlyArray<CompanyRead>; claims?: ReadonlyArray<ClaimAddition>; series?: ReadonlyArray<Unnumbered<SeriesEntry>> }>,
+): { dossier: TurnDossier; claims: string[]; series: string[] } {
+  const book = entryBook(prior.entries);
+  const reads = more.companies ?? [];
+  const companies = reads.map((read) => companyDossier(read, book, prior.as_of));
+  const claims = (more.claims ?? []).map(({ row, company, category }) => book.claim(row, company, category));
+  const series = (more.series ?? []).map(book.series);
   return {
-    as_of: input.as_of,
-    companies,
-    entries: book.entries,
-    chart_blocks: input.companies.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : [])),
+    dossier: {
+      as_of: prior.as_of,
+      companies: [...prior.companies, ...companies],
+      entries: book.entries,
+      chart_blocks: [...prior.chart_blocks, ...reads.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : []))],
+    },
+    claims,
+    series,
   };
 }
 
@@ -793,7 +825,8 @@ function performanceSection(read: PerfRead, company: Company, book: Book): Secti
   return ytd === null && close === null && oneYear === null ? { status: "not_on_file" } : { status: "ok", data: { ytd_return: ytd, last_close: close, one_year_return: oneYear, notes } };
 }
 
-function numericOf(figure: PerfFigure, percent: boolean): string {
+/** A chart figure's exact value: a return, a fraction, in percent. */
+export function numericOf(figure: Pick<PerfFigure, "quantity">, percent: boolean): string {
   const value = figure.quantity === undefined ? null : rational(String(figure.quantity.value));
   return value === null ? "" : decimalText(percent ? mul(value, HUNDRED)! : value);
 }

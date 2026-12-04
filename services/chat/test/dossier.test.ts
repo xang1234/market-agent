@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { stableUuid } from "../src/chat-ids.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
@@ -168,4 +169,25 @@ test("a consensus capture with no number is left out, never read as zero, and a 
   assert.deepEqual(section.data.map((id) => entry(dossier, id).value_text), ["1.80"]);
   const none = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share")]) })] });
   assert.equal(none.companies[0]!.consensus.status, "not_on_file");
+});
+
+test("a dossier extended mid-turn numbers on after its entries, and an entry it holds keeps its id", () => {
+  const first = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] });
+  const peer = stableUuid("dossier-test:peer");
+  const peerRows = QUARTERS.map((row) => ({ ...row, fact_id: stableUuid(`peer:${row.fact_id}`) }));
+  const claim = { claim_id: stableUuid("dossier-test:claim"), source_id: SOURCE, document_id: stableUuid("dossier-test:doc"), predicate: "risk.factor", text: "We depend on foundries.", published_at: null, period: "10-K" };
+  const { dossier, claims } = extendTurnDossier(first, {
+    companies: [companyRead(peerRows, { issuer_id: peer, company: "PEER" })],
+    claims: [{ row: claim, company: { issuer_id: peer, label: "PEER" }, category: "risk.factor" }],
+  });
+  for (const [id, held] of first.entries) assert.deepEqual(dossier.entries.get(id), held, `${id} is unchanged`);
+  const max = (book: TurnDossier, prefix: string) => Math.max(0, ...[...book.entries.keys()].filter((id) => id.startsWith(prefix)).map((id) => Number(id.slice(1))));
+  const added = [...dossier.entries.keys()].filter((id) => !first.entries.has(id));
+  assert.ok(added.length > 0);
+  assert.ok(added.every((id) => Number(id.slice(1)) > max(first, id[0]!)), `new ids follow the old: ${added.join(" ")}`);
+  assert.deepEqual(dossier.companies.map((company) => company.company), ["ACME", "PEER"]);
+  // The same claim added again is the same entry.
+  const again = extendTurnDossier(dossier, { claims: [{ row: claim, company: { issuer_id: peer, label: "PEER" }, category: "risk.factor" }] });
+  assert.deepEqual(again.claims, claims);
+  assert.equal(again.dossier.entries.size, dossier.entries.size);
 });

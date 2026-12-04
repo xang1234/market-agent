@@ -105,15 +105,18 @@ async function mapWork<T, R>(items: ReadonlyArray<T>, parallel: boolean, fn: (it
 
 /** Every named company's dossier, read at the cutoff, companies in the order named. */
 export async function loadTurnDossier(db: QueryExecutor, input: TurnDossierInput): Promise<TurnDossier> {
-  const uniqueIds = [...new Set(input.issuer_ids)];
-  const parallel = canParallelize(db);
-  const companies = await mapWork(uniqueIds, parallel, (issuer_id) =>
-    loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id }, input, parallel),
-  );
-  const dossier = buildTurnDossier({ as_of: input.as_of, companies });
+  const dossier = buildTurnDossier({ as_of: input.as_of, companies: await loadCompanyReads(db, input) });
   // One disclosure covers every chart of a snapshot (perf-block.ts), so it is built once, for all of them.
   const charts = dossier.chart_blocks.filter((block) => block.kind === "perf_comparison");
   return charts.length === 0 ? dossier : { ...dossier, chart_blocks: [...charts, ...perfDisclosureBlocks(...charts)] };
+}
+
+/** Each named company's reads at the cutoff, in the order named, for a dossier to build or extend (extendTurnDossier). */
+export async function loadCompanyReads(db: QueryExecutor, input: TurnDossierInput): Promise<CompanyRead[]> {
+  const parallel = canParallelize(db);
+  return mapWork([...new Set(input.issuer_ids)], parallel, (issuer_id) =>
+    loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id }, input, parallel),
+  );
 }
 
 async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDossierInput, parallel: boolean): Promise<CompanyRead> {

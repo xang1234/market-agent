@@ -1,0 +1,293 @@
+// The prompt-cached analyst on Postgres: the golden dataset plus the dossier's
+// synthetic NVIDIA rows, read at the golden cutoff, with scripted model replies
+// that cite the tags the system prompt shows them. The last case runs a whole
+// turn through the coordinator and the chat seal in strict mode.
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+
+import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import type { ControlledRouter, LlmChatRequest, LlmToolCall, LlmUsage } from "../../llm/src/router.ts";
+import { cachedAnalystRunner, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { chartSeriesRefs } from "../src/citation-resolver.ts";
+import { createChatCoordinator, type ChatAnalystToolRuntimeResult, type ChatAnalystToolRuntimeToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
+import type { ChatSubjectPreResolution } from "../src/subjects.ts";
+import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
+import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
+
+type Reply = { text?: string; toolCalls?: LlmToolCall[] };
+type Step = (request: LlmChatRequest) => Reply;
+
+const USAGE: LlmUsage = { inputTokens: 12_000, outputTokens: 600, totalTokens: 12_600, cacheReadTokens: 0, cacheWriteTokens: 11_000 };
+const CACHED: LlmUsage = { inputTokens: 13_000, outputTokens: 400, totalTokens: 13_400, cacheReadTokens: 11_000, cacheWriteTokens: 1_500 };
+
+function scripted(steps: ReadonlyArray<Step>): ControlledRouter & { sent: LlmChatRequest[] } {
+  const sent: LlmChatRequest[] = [];
+  return {
+    sent,
+    complete: async (request) => {
+      sent.push(request);
+      const step = steps[sent.length - 1];
+      if (!step) throw new Error(`no reply scripted for call ${sent.length}`);
+      const reply = step(request);
+      return { text: reply.text ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: { channel: "anthropic", model: "claude-sonnet-5-5" } };
+    },
+  };
+}
+
+const call = (name: string, args: Record<string, unknown>): LlmToolCall => ({ id: `call-${randomUUID()}`, name, arguments: args as LlmToolCall["arguments"] });
+const system = (request: LlmChatRequest) => request.messages[0]!.content;
+const toolResult = (request: LlmChatRequest, name: string) => {
+  const found = request.messages.find((message) => message.role === "toolResult" && message.toolName === name);
+  assert.ok(found, `the request carries ${name}'s result`);
+  return found.content;
+};
+// The first "<value> [<tag>]" after a label, as the dossier prints it.
+const tagged = (text: string, label: RegExp): { value: string; tag: string } => {
+  const match = new RegExp(`${label.source}.*?([-+$\\d.,]+[%BMTx]?) \\[([FDCP]\\d+)\\]`, "u").exec(text);
+  assert.ok(match, `the text tags ${label}`);
+  return { value: match[1]!, tag: match[2]! };
+};
+const quoted = (text: string, start: string): string => {
+  const match = new RegExp(`"${start}[^"]*" \\[(C\\d+)\\]`, "u").exec(text);
+  assert.ok(match, `the text quotes "${start}…"`);
+  return match[1]!;
+};
+const maxId = (text: string, prefix: string) => Math.max(0, ...[...text.matchAll(new RegExp(`\\[${prefix}(\\d+)\\]`, "gu"))].map((match) => Number(match[1])));
+
+type Segment = { type: string; text?: string; ref_kind?: string; ref_id?: string; format?: string };
+const segmentsOf = (block: Record<string, unknown>) => block.segments as Segment[];
+const prose = (block: Record<string, unknown>) => segmentsOf(block).map((segment) => segment.text ?? segment.format ?? "").join("");
+
+const resolved = (mention: string, id: string, ticker: string) => ({
+  status: "resolved", input_text: mention, subject_ref: { kind: "issuer", id }, display_label: ticker, handoff: { display_labels: { ticker } },
+}) as unknown as ChatSubjectPreResolution;
+const resolveMention = async (mention: string): Promise<ChatSubjectPreResolution> => {
+  const known: Record<string, [string, string]> = { NVDA: [NVDA, "NVDA"], AMD: [AMD, "AMD"] };
+  const hit = known[mention.trim().toUpperCase()];
+  return hit ? resolved(mention, hit[0], hit[1]) : { status: "not_found", input_text: mention } as unknown as ChatSubjectPreResolution;
+};
+
+test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-cached-analyst");
+  const client = await connectedClient(t, databaseUrl);
+  for (const [id, email] of [[USER_ID, "cached@chat.example.test"], [OTHER_USER, "other@chat.example.test"]]) {
+    await client.query(`insert into users (user_id, email) values ($1::uuid, $2)`, [id, email]);
+  }
+  await seedGoldenDataset(client);
+  await seedNvdaRows(client);
+  const pool = await connectedPool(t, databaseUrl);
+
+  const logged: ChatAnalystToolRuntimeToolCall[] = [];
+  const agentOf = (router: ControlledRouter, extra: Partial<CachedAnalystDeps> = {}) => cachedAnalystRunner({
+    db: () => pool,
+    financial: { pool, resolveMention },
+    router: async () => router,
+    asOf: () => GOLDEN_AS_OF,
+    frozenPrices: true,
+    logToolCalls: async (_threadId, calls) => {
+      logged.push(...calls);
+    },
+    ...extra,
+  });
+  const ask = async (router: ControlledRouter, question: string) => {
+    logged.length = 0;
+    const events: Array<Record<string, unknown>> = [];
+    const context: ChatTurnRunContext = {
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, bundleId: "analyst_agent",
+      emit: (type, payload) => {
+        events.push({ type, ...payload });
+        return { type } as never;
+      },
+    };
+    const result = await agentOf(router)(context);
+    assert.ok(result !== null && typeof result === "object", `the agent answered: ${String(result)}`);
+    return { result: result as ChatAnalystToolRuntimeResult, events };
+  };
+
+  await t.test("a dossier that holds the answer is answered in one cached call, prose first, its figures and quote clickable", async () => {
+    const router = scripted([(request) => {
+      const prompt = system(request);
+      const revenue = tagged(prompt, /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      const growth = tagged(prompt, /FCF growth the price requires/u);
+      const competition = quoted(prompt, "We compete with AMD");
+      return { text: `**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenue.value} [${revenue.tag}], and the price requires ${growth.value} [${growth.tag}] FCF growth a year.\n\nIts 10-K says: [${competition}]` };
+    }]);
+    const { result, events } = await ask(router, "How does NVDA look on valuation?");
+    assert.equal(router.sent.length, 1);
+    const [request] = router.sent;
+    assert.equal(request!.cacheRetention, "short");
+    assert.equal(request!.maxTokens, 4096);
+    assert.deepEqual(request!.tools!.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
+    assert.match(system(request!), /Verdict \/ Trade-off[\s\S]*# Company dossier, as of/u, "the instructions lead, then the dossier");
+    assert.deepEqual(request!.messages.map((message) => message.role), ["system", "user"]);
+
+    assert.equal(result.blocks[0]!.kind, "rich_text", "the prose comes first");
+    assert.equal(result.blocks.filter((block) => block.kind === "financial_answer").length, 0);
+    assert.equal(result.blocks.length, 1, "no chart for a question about valuation that cites none");
+    const refs = segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "ref");
+    assert.deepEqual(refs.map((segment) => segment.ref_kind), ["fact", "claim"], "the reverse DCF rests on no one filed fact, so its growth shows as text");
+    assert.ok(segmentsOf(result.blocks[0]!).every((segment) => !segment.text?.includes("[")), "no raw tag is left");
+    assert.deepEqual(result.answer_usage, { input_tokens: 12_000, output_tokens: 600, cache_read_tokens: 0, cache_write_tokens: 11_000, llm_calls: 1 });
+    assert.equal(result.answered_by, "anthropic/claude-sonnet-5-5");
+
+    assert.deepEqual(logged.map((entry) => [entry.tool_name, entry.status]), [["load_company_dossier", "ok"]]);
+    assert.deepEqual(result.blocks[0]!.tool_call_ids, [logged[0]!.tool_call_id], "the seal has an ok logged call to rest on");
+    assert.deepEqual((logged[0]!.result as { companies: string[] }).companies, ["NVDA"]);
+    assert.deepEqual(events.filter((event) => event.type === "tool.started" || event.type === "tool.completed").map((event) => [event.type, event.tool_name, event.status ?? null]), [
+      ["tool.started", "load_company_dossier", null],
+      ["tool.completed", "load_company_dossier", "ok"],
+    ]);
+  });
+
+  await t.test("tools add a peer, a valuation and a chart over several cached steps, the same prefix each time, ids never reused", async () => {
+    const router = scripted([
+      () => ({ toolCalls: [call("compute_valuation", { tickers_or_issuers: ["NVDA"], exit_multiples: [15, 20], required_return: 0.12 }), call("get_company_dossier", { company: "AMD" })] }),
+      () => ({
+        toolCalls: [
+          call("get_price_performance", { companies: ["NVDA", "AMD"], period: "ytd" }),
+          call("get_insider_trades", { company: "NVDA" }),
+          call("get_material_events", { company: "NVDA" }),
+          call("search_filings", { company: "NVDA", query: "10-K" }),
+          call("get_peer_set", { company: "NVDA" }),
+        ],
+      }),
+      (request) => {
+        const amd = tagged(toolResult(request, "get_company_dossier"), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+        const returns = JSON.parse(toolResult(request, "get_price_performance")) as { figures: Array<{ company: string; metric: string; value: string; tag: string }> };
+        const nvdaReturn = returns.figures.find((figure) => figure.company === "NVDA" && figure.metric === "Price return")!;
+        const valuation = JSON.parse(toolResult(request, "compute_valuation")) as { companies: Array<{ status: string; required_return: string }> };
+        assert.equal(valuation.companies[0]!.status, "ok");
+        const event = JSON.parse(toolResult(request, "get_material_events")) as { events: Array<{ tag: string }> };
+        return { text: `AMD's latest quarterly revenue was ${amd.value} [${amd.tag}]. NVDA is ${nvdaReturn.value} [${nvdaReturn.tag}] this year, at a ${valuation.companies[0]!.required_return} hurdle. An 8-K reported: [${event.events[0]!.tag}]` };
+      },
+    ]);
+    const { result } = await ask(router, "Is NVDA a better buy than its peers?");
+    assert.equal(router.sent.length, 3);
+    assert.equal(result.answer_usage?.llm_calls, 3);
+    assert.deepEqual(result.answer_usage, { input_tokens: 38_000, output_tokens: 1_400, cache_read_tokens: 22_000, cache_write_tokens: 14_000, llm_calls: 3 });
+    for (const request of router.sent.slice(1)) {
+      assert.deepEqual(request.tools, router.sent[0]!.tools, "the same tools on every call");
+      assert.equal(system(request), system(router.sent[0]!), "the same system prompt on every call");
+    }
+
+    const initial = system(router.sent[0]!);
+    const amdSection = toolResult(router.sent[2]!, "get_company_dossier");
+    assert.match(amdSection, /## AMD/u);
+    // Past the header, whose citation example is [F1].
+    const amdFacts = [...amdSection.slice(amdSection.indexOf("## AMD")).matchAll(/\[(F\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
+    assert.ok(amdFacts.length > 0 && amdFacts.every((id) => id > maxId(initial, "F")), "the peer's ids follow every id the model was shown");
+
+    assert.deepEqual(logged.map((entry) => entry.tool_name), [
+      "load_company_dossier", "compute_valuation", "get_company_dossier",
+      "get_price_performance", "get_insider_trades", "get_material_events", "search_filings", "get_peer_set",
+    ], "the dossier and seven tool calls, past the old cap of four, logged in the order asked");
+    assert.equal(new Set(logged.map((entry) => entry.tool_call_id)).size, 8);
+    assert.ok(logged.every((entry) => entry.status === "ok"), JSON.stringify(logged.map((entry) => [entry.tool_name, entry.status, entry.result])));
+
+    const [card, ...rest] = result.blocks;
+    const charts = rest.filter((block) => block.kind === "perf_comparison");
+    assert.equal(charts.length, 1, "the tool's chart; the dossier's own, neither cited nor asked about, stays out");
+    const series = segmentsOf(card!).find((segment) => segment.ref_kind === "series");
+    assert.ok(series && chartSeriesRefs(charts).has(series.ref_id!), "the return's chip is a line of a chart the message ships");
+    assert.ok(rest.some((block) => block.kind !== "perf_comparison"), "the charts' disclosure ships beside them");
+    assert.deepEqual(segmentsOf(card!).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "series", "claim"]);
+  });
+
+  await t.test("the analyst's verdict, comparison and conviction reach the reader as written", async () => {
+    const router = scripted([(request) => {
+      const growth = tagged(system(request), /FCF growth the price requires/u);
+      return {
+        text: [
+          "**Verdict / Trade-off:** Choose NVDA over AMD if you believe data-center demand keeps compounding; choose AMD if you believe share gains matter more.",
+          `I expect NVDA to outperform, with moderate conviction: the reverse-DCF implied growth of ${growth.value} [${growth.tag}] is demanding but reachable.`,
+          "**Bear case:** a gross margin below 70% would break the thesis.",
+        ].join("\n\n"),
+      };
+    }]);
+    const { result } = await ask(router, "Should I buy NVDA or AMD?");
+    const text = prose(result.blocks[0]!);
+    for (const phrase of ["Choose NVDA over AMD if you believe", "choose AMD if you believe", "outperform", "moderate conviction", "reverse-DCF implied growth", "Bear case"]) {
+      assert.ok(text.includes(phrase), `"${phrase}" is shown: ${text}`);
+    }
+  });
+
+  await t.test("a loop that spends its five steps on tools says the answer is unfinished, never its last preamble", async () => {
+    const reading = () => ({ text: "Let me check the insider trades.", toolCalls: [call("get_insider_trades", { company: "NVDA" })] });
+    const router = scripted([reading, reading, reading, reading, reading]);
+    const { result } = await ask(router, "How does NVDA look on valuation?");
+    assert.equal(router.sent.length, 5);
+    assert.equal(result.answer_usage?.llm_calls, 5);
+    const text = prose(result.blocks[0]!);
+    assert.match(text, /could not be finished within the turn's steps/u);
+    assert.doesNotMatch(text, /Let me check/u);
+  });
+
+  await t.test("without(dropped) leaves a withdrawn quote out and keeps the rest", async () => {
+    let claimTag = "";
+    const router = scripted([(request) => {
+      claimTag = quoted(system(request), "We compete with AMD");
+      const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      return { text: `Revenue was ${revenue.value} [${revenue.tag}]. Its 10-K says: [${claimTag}]` };
+    }]);
+    const { result } = await ask(router, "What does NVDA's 10-K say about competition?");
+    const quote = segmentsOf(result.blocks[0]!).find((segment) => segment.ref_kind === "claim")!;
+    const after = result.without!({ withdrawn: [quote.ref_id!], unchecked: [] }).blocks[0]!;
+    assert.deepEqual(after.claim_refs, []);
+    assert.ok(!segmentsOf(after).some((segment) => segment.ref_kind === "claim"));
+    assert.match(prose(after), /a quote is left out here: it is no longer citable/u);
+    assert.deepEqual(segmentsOf(after).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact"], "the figure stays");
+  });
+
+  await t.test("a whole first turn through the coordinator seals in strict mode, reads no question, and reports its usage", async () => {
+    const previous = process.env.CHAT_DATABASE_URL;
+    process.env.CHAT_DATABASE_URL = databaseUrl;
+    const runtime = await import("../src/local-runtime.ts");
+    t.after(async () => {
+      await runtime.closeLocalRuntimePoolForTests();
+      if (previous === undefined) delete process.env.CHAT_DATABASE_URL;
+      else process.env.CHAT_DATABASE_URL = previous;
+    });
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Cached analyst')`, [threadId, USER_ID]);
+    let readings = 0;
+    const router = scripted([(request) => {
+      const prompt = system(request);
+      const revenue = tagged(prompt, /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      const evFcf = tagged(prompt, /EV \/ FY\d{4} FCF/u);
+      const ytd = tagged(prompt, /Year-to-date price return/u);
+      const competition = quoted(prompt, "We compete with AMD");
+      return { text: `**Verdict / Trade-off:** revenue was ${revenue.value} [${revenue.tag}] at ${evFcf.value} [${evFcf.tag}] FCF, and the stock is ${ytd.value} [${ytd.tag}] this year. Its 10-K says: [${competition}]` };
+    }]);
+    const coordinator = createChatCoordinator({
+      analystAgent: agentOf(router, { financial: { pool, resolveMention: runtime.resolveMention, researchScope: runtime.financialResearchScope }, logToolCalls: runtime.writeLocalToolCallLogs }),
+      persistAssistantMessage: runtime.persistAssistantMessage,
+      readQuestion: async () => {
+        readings += 1;
+        return null;
+      },
+      runner: () => assert.fail("the agent takes the turn"),
+    });
+    const turnId = randomUUID();
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "How does NVDA look on valuation?" });
+    await handle.completed;
+    const errors = handle.events.filter((event) => event.type === "turn.error");
+    assert.deepEqual(errors, []);
+    assert.equal(readings, 0, "a first turn naming its company by ticker makes no reading call");
+    const sealed = handle.events.find((event) => event.type === "snapshot.sealed");
+    assert.deepEqual((sealed?.verification as { ok?: boolean } | undefined)?.ok, true);
+    const done = handle.events.find((event) => event.type === "turn.completed")!;
+    assert.equal(done.bundle_id, "analyst_agent");
+    assert.deepEqual(done.answer_usage, { input_tokens: 12_000, output_tokens: 600, cache_read_tokens: 0, cache_write_tokens: 11_000, llm_calls: 1 });
+
+    const { rows: [message] } = await client.query<{ blocks: Array<Record<string, unknown>>; research_scope: { companies: Array<{ issuer_id: string; label?: string }> } | null }>(
+      `select blocks, research_scope from chat_messages where thread_id = $1::uuid and role = 'assistant'`,
+      [threadId],
+    );
+    assert.ok(message, "the answer is saved");
+    assert.equal(message.blocks[0]!.kind, "rich_text");
+    assert.deepEqual(segmentsOf(message.blocks[0]!).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "series", "claim"]);
+    assert.ok(message.blocks.some((block) => block.kind === "perf_comparison"), "the cited return's chart is saved beside it");
+    assert.deepEqual(message.research_scope?.companies.map((company) => company.issuer_id.toLowerCase()), [NVDA.toLowerCase()]);
+  });
+});

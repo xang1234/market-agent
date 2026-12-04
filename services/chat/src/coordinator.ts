@@ -137,8 +137,16 @@ export type ChatAnalystToolRuntimeResult = {
   // what is left: its blocks and, while a judge reads it, its judging.
   without?: (dropped: DroppedClaims) => Pick<ChatAnalystToolRuntimeResult, "blocks" | "judging">;
   // The answer call's token usage, reported on turn.completed so evals can
-  // measure it (#181); not saved.
-  answer_usage?: { input_tokens: number; output_tokens: number; reasoning_tokens?: number };
+  // measure it (#181); not saved. A multi-call answer sums its calls, with
+  // the prompt cache's reads and writes when the provider reports them.
+  answer_usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    reasoning_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    llm_calls?: number;
+  };
 };
 
 export type ChatAnalystToolRuntime = (
