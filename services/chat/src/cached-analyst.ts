@@ -73,52 +73,96 @@ const PEERS_SHOWN = 5;
 const DOSSIER_TOOL = "load_company_dossier";
 
 type Block = Record<string, unknown>;
-type Named = Readonly<{ issuer_id: string; label: string }>;
+type Named = Readonly<{ issuer_id: string; label: string; listing_id?: string }>;
 // A tool's answer to the model, and the status its logged call keeps.
 type ToolAnswer = Readonly<{ status: string; content: string }>;
 const ERROR_STATUSES = new Set(["invalid_arguments", "not_found", "read_failed", "limit"]);
 
-export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
-  // A reading started before the agent spent the turn's time from when it started.
-  return (context) => withTurnDeadline({ deadlines: deps.deadlines ?? DEADLINES }, () => analystTurn(deps, context), context.readingStartedAt?.());
+function raceSignal<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  if (signal.aborted) {
+    void work.catch(() => {});
+    return Promise.reject(signal.reason ?? new TurnDeadline());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new TurnDeadline());
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
-async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext): ReturnType<ChatAnalystAgent> {
+function checkSignal(signal: AbortSignal): void {
+  if (signal.aborted) throw signal.reason ?? new TurnDeadline();
+}
+
+export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
+  // A reading started before the agent spent the turn's time from when it started.
+  return (context) => withTurnDeadline({ deadlines: deps.deadlines ?? DEADLINES }, (signal) => analystTurn(deps, context, signal), context.readingStartedAt?.());
+}
+
+async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
+  try {
+    return await runAnalystTurn(deps, context, signal);
+  } catch (reason) {
+    if (reason instanceof TurnDeadline) {
+      console.warn("[chat] the analyst's turn deadline expired; handing off", reason);
+      return "model_failed";
+    }
+    throw reason;
+  }
+}
+
+async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
   if (!context.userId || !isUuid(context.threadId)) return null;
+  checkSignal(signal);
   const question = context.userIntent ?? "";
-  const companies = await turnCompanies(deps, context, question);
+  const companies = await raceSignal(signal, turnCompanies(deps, context, question));
   if (companies === "pick_company") return "pick_company";
   if (companies.named.length === 0) return null;
-  const router = await deps.router();
+  checkSignal(signal);
+  const router = await raceSignal(signal, deps.router());
   if (!router) return null;
   context.emit("turn.started", { bundle_id: ANALYST_AGENT_BUNDLE_ID });
 
   const turnId = context.turnId ?? context.runId;
   const listings = requestedListingsOf(companies.resolved);
+  const listingIds: Record<string, string> = {};
+  for (const [issuerId, entry] of listings) listingIds[issuerId] = entry.listing_id;
   const loading = deps.financial.hydrate
-    ? await deps.financial.hydrate(companies.named.map((company) => ({ ...company, listing_id: listings.get(company.issuer_id)?.listing_id })), { emit: context.emit, turnId })
+    ? await raceSignal(signal, deps.financial.hydrate(companies.named.map((company) => ({ ...company, listing_id: listings.get(company.issuer_id)?.listing_id })), { emit: context.emit, turnId }))
       .catch((reason: unknown) => {
+        if (reason instanceof TurnDeadline || signal.aborted) throw reason;
         console.warn("[chat] fetching a company's filings failed; the analyst answers from what is on file", reason);
         return new Set<string>();
       })
     : new Set<string>();
   const notes = leftOutNotes({ notFound: companies.notFound, loadingFilings: companies.named.filter((company) => loading.has(company.issuer_id)).map((company) => company.label) });
 
+  checkSignal(signal);
   const db = deps.db();
   const snapshotId = randomUUID();
   const asOf = deps.asOf();
   const read = { as_of: asOf, user_id: context.userId, snapshot_id: snapshotId, ...(deps.frozenPrices ? { frozen_prices: true } : {}) };
   const { step, logged } = stepper(context.emit);
   const issuerIds = companies.named.map((company) => company.issuer_id);
-  const [initial, earlier] = await Promise.all([
+  const [initial, earlier] = await raceSignal(signal, Promise.all([
     step(DOSSIER_TOOL, `Reading the company dossier for ${labelList(companies.named.map((company) => company.label))}`, { issuer_ids: issuerIds }, async () => {
-      const dossier = await loadTurnDossier(db, { issuer_ids: issuerIds, ...read });
+      const dossier = await raceSignal(signal, loadTurnDossier(db, { issuer_ids: issuerIds, listing_ids: listingIds, ...read }));
       return { value: dossier, status: "ok", result: { status: "ok", companies: dossier.companies.map((company) => company.company), entry_count: dossier.entries.size } };
     }),
-    deps.conversation?.(context.threadId) ?? [],
-  ]);
+    deps.conversation?.(context.threadId) ?? Promise.resolve([]),
+  ]));
 
-  const turn = turnTools(deps, db, { dossier: initial, read, notes });
+  checkSignal(signal);
+  const turn = turnTools(deps, db, { dossier: initial, read, notes }, signal);
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
@@ -126,7 +170,8 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext)
       policy: localReads(LOCAL_READS),
       maxSteps: MAX_STEPS,
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
-        const answer = await turn.run(call);
+        checkSignal(signal);
+        const answer = await raceSignal(signal, turn.run(call));
         return { value: { content: answer.content, ...(ERROR_STATUSES.has(answer.status) ? { isError: true } : {}) }, status: answer.status, result: { status: answer.status } };
       }),
       request: {
@@ -147,6 +192,7 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext)
     return "model_failed";
   }
 
+  checkSignal(signal);
   const dossier = turn.live();
   const toolCalls = logged();
   // A loop stopped at its step cap last asked for tools, so its text is no answer.
@@ -159,16 +205,21 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext)
     ...charts,
     ...perfDisclosureBlocks(...charts),
   ];
-  await deps.logToolCalls?.(context.threadId, toolCalls);
+  if (deps.logToolCalls) await raceSignal(signal, deps.logToolCalls(context.threadId, toolCalls));
 
+  checkSignal(signal);
   const named = new Map(companies.named.map((company) => [company.issuer_id, company.label]));
   // The turn's own reading, if one ran already; none is started for the scope.
   const reading = context.readingStartedAt?.() !== undefined && context.reading ? context.reading() : Promise.resolve(null);
-  const scope = await deps.financial.researchScope?.({ ...context, subjectPreResolutions: companies.resolved, subjectPreResolution: companies.resolved[0] }, reading)
-    .catch((reason: unknown) => {
-      console.warn("[chat] research scope unavailable; saving the analyst's answer without it", reason);
-      return undefined;
-    });
+  const scope = deps.financial.researchScope
+    ? await raceSignal(signal, deps.financial.researchScope({ ...context, subjectPreResolutions: companies.resolved, subjectPreResolution: companies.resolved[0] }, reading))
+      .catch((reason: unknown) => {
+        if (reason instanceof TurnDeadline || signal.aborted) throw reason;
+        console.warn("[chat] research scope unavailable; saving the analyst's answer without it", reason);
+        return undefined;
+      })
+    : undefined;
+  checkSignal(signal);
   const last = loop.steps.at(-1)?.reply.deployment;
   return {
     snapshot_id: snapshotId,
@@ -308,7 +359,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
         tickers_or_issuers: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_DOSSIER_COMPANIES, description: "Companies in the dossier, by ticker." },
         exit_multiples: numbers("Year-5 exit multiples of FCF, e.g. [15, 20]."),
         required_return: { type: "number", description: "Annual hurdle rate as a fraction: 0.1 is 10%." },
-        share_change: { type: "number", description: "Total change in share count over five years as a fraction: -0.05 is a 5% buyback." },
+        share_change: { type: "number", description: "Annual change in diluted share count as a fraction (compounded over five years): -0.02 is a 2%/yr net buyback, 0.02 is 2%/yr net dilution." },
         growth_rates: numbers("Annual FCF growth rates as fractions for the grid, e.g. [0, 0.1, 0.2]."),
       },
       required: ["tickers_or_issuers"],
@@ -368,7 +419,7 @@ const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entr
 
 // The turn's tools over its live dossier. Each addition is merged in one synchronous step after its
 // reads, onto the dossier as it is then, so calls running side by side never number an id twice.
-function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState) {
+function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState, signal: AbortSignal) {
   let live = state.dossier;
   const charts: Block[] = [];
   const adding = new Map<string, Promise<ToolAnswer>>();
@@ -383,7 +434,13 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState)
     const resolution = await deps.financial.resolveMention(name.trim());
     if (resolution.status !== "resolved") return null;
     const issuer = await issuerOf(db, resolution.subject_ref);
-    return issuer === null ? null : { issuer_id: issuer, label: resolution.handoff?.display_labels?.ticker ?? resolution.display_label };
+    if (issuer === null) return null;
+    const listingId = resolution.subject_ref.kind === "listing"
+      ? resolution.subject_ref.id.toLowerCase()
+      : resolution.handoff?.subject_ref?.kind === "listing"
+        ? resolution.handoff.subject_ref.id.toLowerCase()
+        : undefined;
+    return { issuer_id: issuer, label: resolution.handoff?.display_labels?.ticker ?? resolution.display_label, ...(listingId ? { listing_id: listingId } : {}) };
   };
   const forCompany = (run: (company: Named, args: JsonObject) => Promise<ToolAnswer>) => async (args: JsonObject): Promise<ToolAnswer> => {
     const found = await findIssuer(args.company);
@@ -399,7 +456,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState)
   };
 
   const addCompany = async (found: Named): Promise<ToolAnswer> => {
-    const reads = await loadCompanyReads(db, { issuer_ids: [found.issuer_id], ...state.read });
+    const reads = await loadCompanyReads(db, {
+      issuer_ids: [found.issuer_id],
+      ...(found.listing_id ? { listing_ids: { [found.issuer_id]: found.listing_id } } : {}),
+      ...state.read,
+    });
+    checkSignal(signal);
     const held = companyIn(live, found.issuer_id);
     if (held) return { status: "ok", content: section(live, held) };
     if (live.companies.length >= MAX_DOSSIER_COMPANIES) return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
@@ -454,8 +516,11 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState)
         searchIssuerDocuments(db, { ...issuerRead(found.issuer_id), ...(typeof args.query === "string" ? { query: args.query } : {}), ...(typeof args.limit === "number" ? { limit: args.limit } : {}) }),
         loadLatestFilingClaims(db, { issuer_ids: [found.issuer_id], role: "subject", predicates: CLAIM_PREDICATES, as_of: state.read.as_of, user_id: state.read.user_id, limit: 12 }),
       ]);
+      const docSources = new Map(tenK.reads.map((item) => [item.filing.document_id, item.filing.source_id]));
       const claims = quotable(found, tenK.claims.map((claim) => ({
-        claim_id: claim.claim_id, source_id: claim.source_id, document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
+        claim_id: claim.claim_id, source_id: claim.source_id,
+        ...(docSources.has(claim.document_id) ? { document_source_id: docSources.get(claim.document_id)! } : {}),
+        document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
         published_at: claim.published_at, period: `10-K filed ${claim.published_at?.slice(0, 10) ?? "undated"}`,
       })), (predicate) => predicate);
       return documents.length + claims.length === 0
@@ -469,10 +534,16 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState)
       if (asked.length === 0 || asked.length > MAX_TURN_SUBJECTS || asked.some((entry) => entry === undefined)) {
         return invalid(`companies names one to ${MAX_TURN_SUBJECTS} dossier companies; add another with get_company_dossier first`);
       }
-      const listings = (asked as CompanyDossier[]).flatMap((entry) => (entry.profile.status === "ok" && entry.profile.data.listing_id ? [{ id: entry.profile.data.listing_id, label: labelOf(entry), issuer_id: entry.issuer_id }] : []));
-      if (listings.length < asked.length) return json("not_on_file", { reason: "a company asked for has no listing on file" });
+      const seenListings = new Set<string>();
+      const rawListings = (asked as CompanyDossier[]).flatMap((entry) => (entry.profile.status === "ok" && entry.profile.data.listing_id ? [{ id: entry.profile.data.listing_id, label: labelOf(entry), issuer_id: entry.issuer_id }] : []));
+      if (rawListings.length < asked.length) return json("not_on_file", { reason: "a company asked for has no listing on file" });
+      const listings = rawListings.filter((listing) => {
+        if (seenListings.has(listing.id)) return false;
+        seenListings.add(listing.id);
+        return true;
+      });
       const chart = await loadPricePerformance(db, {
-        listings, snapshotId: state.read.snapshot_id, asOf: state.read.as_of, period,
+        listings, snapshotId: state.read.snapshot_id, asOf: state.read.as_of, userId: state.read.user_id, period,
         scope: `tool:${period}:${listings.map((listing) => listing.issuer_id).join(",")}:`,
         ...(deps.frozenPrices ? { frozenPrices: true } : {}),
       });
@@ -561,7 +632,7 @@ export function shippedCharts(dossier: TurnDossier, drawn: ReadonlyArray<Block>,
     return entry?.kind === "series" ? [entry.series_ref] : [];
   }));
   const asked = ASKS_PRICE.test(question);
-  const own = dossier.chart_blocks.filter((block) => block.kind === "perf_comparison" && (asked || [...chartSeriesRefs([block])].some((ref) => citedSeries.has(ref))));
+  const own = dossier.chart_blocks.filter((block) => block.kind === "perf_comparison" && ((asked && drawn.length === 0) || [...chartSeriesRefs([block])].some((ref) => citedSeries.has(ref))));
   const seen = new Set<string>();
   return [...drawn, ...own].filter((block) => {
     const key = [...chartSeriesRefs([block])].sort().join(",");

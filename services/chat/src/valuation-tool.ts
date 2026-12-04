@@ -110,6 +110,7 @@ export type ValuationRequest = Readonly<{
   exit_multiples?: ReadonlyArray<number | string>;
   // Annual, as a fraction: 0.1 is 10%.
   required_return?: number | string;
+  // Annual share-count change as a fraction, compounded over 5 years: -0.02 is 2%/yr net buyback.
   share_change?: number | string;
   growth_rates?: ReadonlyArray<number | string>;
 }>;
@@ -127,6 +128,7 @@ export type CompanyValuation =
     price_date: string;
     required_return: string;
     share_change: string;
+    share_change_basis: "annual";
     todays_multiple: string;
     at_todays_multiple: Readonly<{ required_growth: string; base_rate: BaseRateResult }> | Declined;
     at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string; required_growth: string; base_rate: BaseRateResult } | (Declined & { exit_multiple: string })>>;
@@ -141,21 +143,31 @@ export type ValuationToolResult =
 const DEFAULT_EXIT_MULTIPLES = ["10", "15", "20", "25"];
 const DEFAULT_GROWTH_RATES = ["0", "0.05", "0.1", "0.15", "0.2"];
 const MAX_POINTS = 8;
+const MAX_COMPANIES = 8;
 
 /** The reverse DCF and sensitivity for each company asked about, from the dossier's inputs. */
 export function computeValuation(dossier: TurnDossier, request: ValuationRequest): ValuationToolResult {
   const invalid = (reason: string): ValuationToolResult => ({ tool: VALUATION_TOOL, status: "invalid_arguments", reason });
-  if (!Array.isArray(request.tickers_or_issuers) || request.tickers_or_issuers.length === 0 || request.tickers_or_issuers.some((name) => typeof name !== "string")) {
-    return invalid("tickers_or_issuers must name at least one company");
+  if (!request || typeof request !== "object") {
+    return invalid("request must be an object");
+  }
+  if (!Array.isArray(request.tickers_or_issuers) || request.tickers_or_issuers.length === 0 || request.tickers_or_issuers.length > MAX_COMPANIES || request.tickers_or_issuers.some((name) => typeof name !== "string" || name.trim() === "")) {
+    return invalid(`tickers_or_issuers must name 1 to ${MAX_COMPANIES} companies`);
+  }
+  if (request.exit_multiples !== undefined && !Array.isArray(request.exit_multiples)) {
+    return invalid(`exit_multiples must be an array of 1 to ${MAX_POINTS} numbers above 0`);
+  }
+  if (request.growth_rates !== undefined && !Array.isArray(request.growth_rates)) {
+    return invalid(`growth_rates must be an array of 1 to ${MAX_POINTS} decimals above -1`);
   }
   const requiredReturn = decimalArgument(request.required_return ?? "0.1");
   const shareChange = decimalArgument(request.share_change ?? "0");
   const exits = (request.exit_multiples ?? DEFAULT_EXIT_MULTIPLES).map(decimalArgument);
   const growths = (request.growth_rates ?? DEFAULT_GROWTH_RATES).map(decimalArgument);
   if (requiredReturn === null || rationalSign(requiredReturn) <= 0) return invalid("required_return must be a decimal above 0, such as 0.1 for 10%");
-  if (shareChange === null || compareRationals(shareChange, exact("-1")!) <= 0) return invalid("share_change must be a decimal above -1");
-  if (exits.length > MAX_POINTS || exits.some((value) => value === null || rationalSign(value) <= 0)) return invalid(`exit_multiples must be at most ${MAX_POINTS} numbers above 0`);
-  if (growths.length > MAX_POINTS || growths.some((value) => value === null || compareRationals(value, exact("-1")!) <= 0)) return invalid(`growth_rates must be at most ${MAX_POINTS} decimals above -1`);
+  if (shareChange === null || compareRationals(shareChange, exact("-1")!) <= 0) return invalid("share_change must be an annual decimal above -1, such as -0.02 for 2%/yr buybacks");
+  if (exits.length === 0 || exits.length > MAX_POINTS || exits.some((value) => value === null || rationalSign(value) <= 0)) return invalid(`exit_multiples must be 1 to ${MAX_POINTS} numbers above 0`);
+  if (growths.length === 0 || growths.length > MAX_POINTS || growths.some((value) => value === null || compareRationals(value, exact("-1")!) <= 0)) return invalid(`growth_rates must be 1 to ${MAX_POINTS} decimals above -1`);
   const settings = { requiredReturn, shareChange, exits: exits as ExactRational[], growths: growths as ExactRational[] };
   return { tool: VALUATION_TOOL, status: "ok", as_of: dossier.as_of, companies: request.tickers_or_issuers.map((query) => companyValuation(dossier, query, settings)) };
 }
@@ -195,20 +207,22 @@ function companyValuation(
       ? { status: "declined" as const, reason_code: growth.outcome, text: growth.text }
       : { required_growth: percent(growth.growth, 1), base_rate: fcfBaseRate(revenue, growth.growth) };
   };
+  const fmtMoney = (amount: string) => (text.currency.toUpperCase() === "USD" ? `$${amount}` : `${amount} ${text.currency.toUpperCase()}`);
   const cells = settings.growths.map((growth) => settings.exits.map((exit): Cell => {
     const value = valuePerShare(inputs, { share_change: settings.shareChange, exit_multiple: exit }, growth);
     if (value.kind === "outcome") return { declined: value.text };
     // Margin of safety: how far the price sits below the value, as a share of the value.
     const margin = rationalSign(value.value) > 0 ? multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, value.value)!, HUNDRED) : null;
-    return { value_per_share: `$${value.text}`, margin_of_safety: margin === null ? null : percent(margin, 1, true) };
+    return { value_per_share: fmtMoney(value.text), margin_of_safety: margin === null ? null : percent(margin, 1, true) };
   }));
   return {
     ...named,
     status: "ok",
-    price: `$${fixed(roundRational(inputs.price, 2), 2)}`,
+    price: fmtMoney(fixed(roundRational(inputs.price, 2), 2)),
     price_date: text.price_date,
     required_return: percent(multiplyRationals(settings.requiredReturn, HUNDRED)!, 2, true),
     share_change: percent(multiplyRationals(settings.shareChange, HUNDRED)!, 2, true),
+    share_change_basis: "annual",
     todays_multiple: today.text,
     at_todays_multiple: solve(today.value),
     at_exit_multiples: settings.exits.map((exit) => ({ exit_multiple: `${fixed(roundRational(exit, 2), 2)}x`, ...solve(exit) })),

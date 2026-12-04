@@ -114,6 +114,8 @@ export async function seedNvdaRows(db: Db) {
     );
   await holding("102909", "Vanguard Group", "2100000000", "378000000000", "2026-06-30", "2026-08-14");
   await holding("1364742", "BlackRock", "1800000000", "324000000000", "2026-06-30", "2026-08-14");
+  // $90B sorts ahead of $378B lexicographically ("9" > "3"), so numeric ordering keeps it third.
+  await holding("999999", "Alpha Small", "500000000", "90000000000", "2026-06-30", "2026-08-14");
   await holding("102909", "Vanguard Group", "2200000000", "400000000000", "2026-09-30", "2026-11-14");
 
   // An 8-K officer change in the window, and one another user uploaded.

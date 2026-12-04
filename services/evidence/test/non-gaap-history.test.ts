@@ -352,6 +352,15 @@ test("a stored release is read once from its bytes, and the history reads it at 
   await runReconciliationDrain({ db: client, objectStore: store });
   assert.equal((await loadNonGaapHistory(client, { issuer_id: hidden.issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters.length, 0);
   assert.equal((await loadNonGaapHistory(client, { issuer_id: hidden.issuerId, as_of: "2025-12-31T00:00:00Z", user_id: other })).quarters.length, 1);
+
+  // Superseded documents, superseded claims, future-published documents, and private claim sources are excluded.
+  await client.query(`update documents set published_at = '2026-01-10T00:00:00Z' where document_id = $1::uuid`, [documentId]);
+  assert.equal((await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters.length, 0);
+  await client.query(`update documents set published_at = '2025-11-19T00:00:00Z', parse_status = 'superseded' where document_id = $1::uuid`, [documentId]);
+  assert.equal((await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters.length, 0);
+  await client.query(`update documents set parse_status = 'parsed' where document_id = $1::uuid`, [documentId]);
+  await client.query(`update claims set superseded_at = '2025-12-01T00:00:00Z' where document_id = $1::uuid`, [documentId]);
+  assert.equal((await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters.length, 0);
 });
 
 test("an 8-K/A stored after its original was read is read by the next drain and supersedes it, with no reread", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {

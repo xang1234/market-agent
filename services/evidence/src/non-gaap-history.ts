@@ -213,13 +213,18 @@ export async function loadNonGaapHistory(
             to_char(c.effective_time at time zone 'UTC', 'YYYY-MM-DD') as filed_on,
             r.quarter_end::text as quarter_end, r.revenue, r.reconciliations
        from non_gaap_reconciliations r
-       join documents d on d.document_id = r.document_id and d.deleted_at is null
+       join documents d on d.document_id = r.document_id and d.deleted_at is null and d.parse_status <> 'superseded'
        join sources s on s.source_id = d.source_id
        join claims c on c.document_id = r.document_id and c.predicate = 'material_event.guidance_update'
+       join sources cs on cs.source_id = c.reported_by_source_id
        join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
       where ca.subject_id = $1::uuid
+        and c.status in ('extracted', 'corroborated')
+        and c.superseded_at is null
         and c.effective_time <= $2::timestamptz
+        and coalesce(d.published_at, c.effective_time) <= $2::timestamptz
         and (s.user_id is null or s.user_id = $3::uuid)
+        and (cs.user_id is null or cs.user_id = $3::uuid)
       order by r.document_id, c.effective_time`,
     [input.issuer_id, input.as_of, input.user_id ?? null],
   );

@@ -40,6 +40,7 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   assert.equal(acme.todays_multiple, "53.79x");
   assert.equal(acme.price, "$178.40");
   assert.equal(acme.required_return, "10.00%");
+  assert.equal(acme.share_change_basis, "annual");
   assert.ok(!("status" in acme.at_todays_multiple));
   const { required_growth, base_rate } = acme.at_todays_multiple as { required_growth: string; base_rate: ReturnType<typeof fcfBaseRate> };
   // At the growth solved for, the model's value per share is the price, to within the solve's bracket.
@@ -88,12 +89,18 @@ test("several companies compare in one call, in the order asked, and each declin
   assert.match((result.companies[2] as { text: string }).text, /FY2026 operating cash flow and capex not on file/u);
 });
 
-test("arguments outside the model's ranges are refused before anything runs", () => {
+test("arguments outside the model's ranges or with malformed shapes are refused before anything runs", () => {
   for (const request of [
+    null as never,
     { tickers_or_issuers: [] },
+    { tickers_or_issuers: ["  "] },
     { tickers_or_issuers: ["ACME"], required_return: 0 },
     { tickers_or_issuers: ["ACME"], share_change: "-1" },
     { tickers_or_issuers: ["ACME"], exit_multiples: [0] },
+    { tickers_or_issuers: ["ACME"], exit_multiples: [] },
+    { tickers_or_issuers: ["ACME"], exit_multiples: 20 as never },
+    { tickers_or_issuers: ["ACME"], growth_rates: [] },
+    { tickers_or_issuers: ["ACME"], growth_rates: "0.1" as never },
     { tickers_or_issuers: ["ACME"], growth_rates: ["-1.5"] },
     { tickers_or_issuers: ["ACME"], growth_rates: ["ten percent"] },
     { tickers_or_issuers: ["ACME"], exit_multiples: Array.from({ length: 9 }, (_, i) => i + 1) },

@@ -48,12 +48,15 @@ const TAG = /\[\s*([FDCP]\d+(?:\s*,\s*[FDCP]\d+)*)\s*\]/gu;
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
 const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
-const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
+const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
+const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
 const NUMBER_ANY = new RegExp(NUMBER_CORE, "gu");
 const MONTH = String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)`;
+const DATE_OR_PERIOD_CORE = String.raw`(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4})|\b${MONTH}\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\b${MONTH}\.?\s+\d{4}|\b\d{1,2}\s+${MONTH}\.?\s+\d{4})`;
+const DATE_OR_PERIOD_ANY = new RegExp(DATE_OR_PERIOD_CORE, "giu");
 const ENDS_WITH_DATE_OR_PERIOD = new RegExp(
-  String.raw`(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4})|\b${MONTH}\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\b${MONTH}\.?\s+\d{4}|\b\d{1,2}\s+${MONTH}\.?\s+\d{4})(?:\*{1,2}|_{1,2}|` + "`" + String.raw`|\))?\s*$`,
+  `${DATE_OR_PERIOD_CORE}(?:\\*{1,2}|_{1,2}|` + "`" + String.raw`|\))?\s*$`,
   "iu",
 );
 const CALENDAR_YEAR = /^(?:19|20)\d{2}$/u;
@@ -102,23 +105,57 @@ export function writtenNumber(before: string): Written | null {
   return match?.groups ? parseWrittenGroups(match.groups) : null;
 }
 
-// When a tag sits at the end of a short clause ("up 57.89% YoY [D1]", "a 64.9% operating margin [D4]"),
-// find the rightmost matching number in that same clause so the chip binds in place instead of duplicating.
-function clauseMatch(before: string, numeric: ReadonlyArray<Numeric>): { start: number; end: number; written: Written; entry: Numeric } | null {
+// When a tag sits at the end of a short clause ("up 57.89% YoY [D1]", "a 64.9% operating margin [D4]",
+// or "$130M in FY2025 [F1]"), scan numbers in that same clause, ignoring dates and calendar years.
+type ClauseHit = Readonly<{ start: number; end: number; written: Written }>;
+
+function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null } {
   const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(". "));
   const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
   const clause = before.slice(clauseStart);
-  let best: { start: number; end: number; written: Written; entry: Numeric } | null = null;
+  const dateSpans = [...clause.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [clauseStart + span.index, clauseStart + span.index + span[0].length] as const);
+  let matched: (ClauseHit & { entry: Numeric }) | null = null;
+  let unmatched: ClauseHit | null = null;
   for (const match of clause.matchAll(NUMBER_ANY)) {
     const start = clauseStart + match.index;
     const end = start + match[0].length;
+    if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
     if (ENDS_WITH_DATE_OR_PERIOD.test(before.slice(0, end))) continue;
     const written = match.groups ? parseWrittenGroups(match.groups) : null;
-    if (!written) continue;
+    if (!written || isUnmatchedCalendarYear(written, numeric)) continue;
     const entry = numeric.find((candidate) => writtenMatches(written, candidate));
-    if (entry) best = { start, end, written, entry };
+    if (entry) matched = { start, end, written, entry };
+    else unmatched = { start, end, written };
   }
-  return best;
+  return { matched, unmatched };
+}
+
+const MONTH_INDEX: Readonly<Record<string, string>> = {
+  jan: "01", feb: "02", mar: "03", apr: "04", may: "05", jun: "06",
+  jul: "07", aug: "08", sep: "09", oct: "10", nov: "11", dec: "12",
+};
+
+// Whether a trailing date/period/year at the end of `before` actually matches a cited entry's period.
+function periodMatchesEntry(before: string, entry: Numeric): boolean {
+  const period = entry.period.toLowerCase();
+  const periodEnd = entry.kind !== "series" ? (entry.period_end ?? "") : "";
+  const iso = /\b(\d{4}-\d{2}-\d{2})\s*\)?\s*$/u.exec(before)?.[1];
+  if (iso) return periodEnd === iso || period.includes(iso);
+  const spelled = new RegExp(`\\b(${MONTH})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?,?\\s*(\\d{4})\\s*\\)?\\s*$`, "iu").exec(before);
+  if (spelled) {
+    const mm = MONTH_INDEX[spelled[1]!.slice(0, 3).toLowerCase()];
+    const dd = spelled[2]!.padStart(2, "0");
+    const date = `${spelled[3]}-${mm}-${dd}`;
+    return periodEnd === date || period.includes(date);
+  }
+  const fiscal = /\b(Q[1-4]\s*(?:FY\s*)?\d{4}|FY\s*\d{4})\s*\)?\s*$/iu.exec(before)?.[1];
+  if (fiscal) {
+    const norm = fiscal.toLowerCase().replace(/\s+/gu, "");
+    return period.replace(/\s+/gu, "").includes(norm);
+  }
+  const year = /\b((?:19|20)\d{2})\s*\)?\s*$/u.exec(before)?.[1];
+  if (year) return periodEnd.startsWith(year) || period.includes(year);
+  return false;
 }
 
 const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> = {
@@ -131,14 +168,20 @@ const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> 
   number: ["plain"],
 };
 
-/** Whether a written number states the dossier's value: same sign and unit, within 1.5% or half its own last place. */
-export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit }>): boolean {
+/** Whether a written number states the dossier's value: same sign and unit, within half its own last written place. */
+export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>): boolean {
   const actual = exact(entry.numeric_value);
   if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind)) return false;
   if (rationalSign(written.value) !== rationalSign(actual)) return false;
-  const gap = abs(subtractRationals(written.value, actual)!);
-  const relative = multiplyRationals(abs(actual), exact("0.015")!)!;
-  return compareRationals(gap, relative) <= 0 || compareRationals(gap, written.halfUnit) <= 0;
+  if (compareRationals(abs(subtractRationals(written.value, actual)!), written.halfUnit) <= 0) return true;
+  if (entry.value_text) {
+    const shown = writtenNumber(entry.value_text);
+    if (shown !== null && rationalSign(shown.value) === rationalSign(actual)
+      && compareRationals(abs(subtractRationals(written.value, shown.value)!), written.halfUnit) <= 0) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function isUnmatchedCalendarYear(written: Written, numeric: ReadonlyArray<Numeric>): boolean {
@@ -185,12 +228,11 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     (entry.kind === "fact" ? [entry.source_id] : entry.source_ids).forEach((id) => sources.add(id));
   };
   // The chip a numeric entry shows, or plain text when it cannot be sealed as one.
+  // Derived values stay plain text with full operand provenance sealed on the block so a chip never opens
+  // a raw numerator/operand fact whose number disagrees with the derived percentage or ratio shown.
   const numericSegment = (entry: Numeric, shown: string): CitationSegment => {
     provenance(entry);
     if (entry.kind === "fact" && UUID_V4.test(entry.fact_id)) return { type: "ref", ref_kind: "fact", ref_id: entry.fact_id, format: shown };
-    if (entry.kind === "derived" && entry.primary_fact_id !== null && UUID_V4.test(entry.primary_fact_id) && entry.bindings.some((binding) => binding.fact_id === entry.primary_fact_id)) {
-      return { type: "ref", ref_kind: "fact", ref_id: entry.primary_fact_id, format: shown };
-    }
     if (entry.kind === "series" && options.includeSeriesRefs?.has(entry.series_ref) && UUID_V4.test(entry.series_ref)) {
       specs.set(entry.series_ref, entry.series_spec);
       // A series chip shows exactly the chart's label for it (snapshot-verifier.ts verifySeriesRefFormats).
@@ -217,7 +259,8 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       const rawWritten = writtenNumber(before);
       const calendarYear = rawWritten !== null && isUnmatchedCalendarYear(rawWritten, numeric);
       const written = calendarYear ? null : rawWritten;
-      const inline = written === null ? clauseMatch(before, numeric) : null;
+      const clause = written === null ? scanClause(before, numeric) : null;
+      const inline = clause?.matched ?? null;
       if (inline !== null) {
         const prefix = before.slice(0, inline.start);
         const tail = before.slice(inline.end);
@@ -232,9 +275,28 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
       } else if (written === null && (calendarYear || ENDS_WITH_DATE_OR_PERIOD.test(before))) {
-        // A tag right after a date, calendar year, or fiscal period label backs that period as provenance without replacing the date.
-        numeric.forEach(provenance);
-        if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+        const wrong = clause?.unmatched ?? null;
+        if (wrong !== null) {
+          // A wrong figure earlier in the same clause ("$130M in FY2025 [F1]") is corrected in place rather than surviving unchecked.
+          const owner = numeric[0]!;
+          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+          const prefix = before.slice(0, wrong.start);
+          const tail = before.slice(wrong.end);
+          const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
+          const segment = numericSegment(owner, owner.value_text);
+          if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
+            warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
+          }
+          before = prefix;
+          out.push(segment);
+          if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
+          if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+          numeric.filter((entry) => entry !== owner).forEach(provenance);
+        } else {
+          // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
+          numeric.filter((entry) => periodMatchesEntry(before, entry)).forEach(provenance);
+          if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+        }
       } else {
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
         const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
@@ -261,6 +323,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       if (index > 0 || out.length > 0) out.push({ type: "text", text: out.length > 0 && index === 0 ? " " : "; " });
       if (withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id)) {
         const why = withdrawn.has(claim.claim_id) ? "withdrawn" : "unchecked";
+        if (index === 0 && out.length === 0) {
+          // If the writer repeated the quote inline right before [C1] ('Management said "Demand grew." [C1]'), remove that copy too.
+          before = before.replace(/(?:["“][^"”\n]+["”])\s*$/u, "");
+        }
         warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
         out.push({ type: "text", text: DROPPED_TEXT[why] });
         return;
@@ -272,6 +338,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       }
       claims.add(claim.claim_id);
       sources.add(claim.source_id);
+      if (claim.document_source_id) sources.add(claim.document_source_id);
       if (UUID_V4.test(claim.document_id)) documents.add(claim.document_id);
       out.push({ type: "ref", ref_kind: "claim", ref_id: claim.claim_id, format: claim.text });
     });

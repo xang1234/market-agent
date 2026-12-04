@@ -186,7 +186,9 @@ test("prices on one basis are charted on it; split-adjusted returns say they exc
   assert.match((disclosure?.items as string[]).join(" "), /dividends are not included/);
   // Polygon ranges stored under the old dividend-adjusted label are never read.
   const ranges = seen.find((query) => query.text.includes("market_bar_ranges"))!;
-  assert.match(ranges.text, /not \(source_id = '00000000-0000-4000-a000-000000000009'::uuid and adjustment_basis = 'split_and_div_adjusted'\)/);
+  assert.match(ranges.text, /not \(r\.source_id = '00000000-0000-4000-a000-000000000009'::uuid and r\.adjustment_basis = 'split_and_div_adjusted'\)/);
+  assert.match(ranges.text, /s\.user_id is null or \(\$6::uuid is not null and s\.user_id = \$6::uuid\)/);
+  assert.equal(ranges.values?.[5], null);
 });
 
 test("companies whose prices share no basis get a named gap instead of a chart (#191)", async () => {

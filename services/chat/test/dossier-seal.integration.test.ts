@@ -81,7 +81,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
   await t.test("the per-section helpers read the same rows on their own", async () => {
     const nvdaRead = { issuer_id: NVDA, ...read };
     assert.deepEqual((await loadIssuerInsiders(client, nvdaRead)).map((row) => row.insider_name), ["Jensen Huang"]);
-    assert.deepEqual((await loadIssuerHolders(client, nvdaRead)).map((row) => [row.filer_name, row.filing_period]), [["Vanguard Group", "2026-06-30"], ["BlackRock", "2026-06-30"]]);
+    assert.deepEqual((await loadIssuerHolders(client, nvdaRead)).map((row) => [row.filer_name, row.filing_period]), [["Vanguard Group", "2026-06-30"], ["BlackRock", "2026-06-30"], ["Alpha Small", "2026-06-30"]]);
     assert.deepEqual((await loadIssuerEvents(client, nvdaRead)).map((row) => row.predicate), ["material_event.officer_change"]);
     assert.deepEqual((await loadIssuerEvents(client, { ...nvdaRead, user_id: OTHER_USER })).map((row) => row.predicate).sort((a, b) => a.localeCompare(b)), ["material_event.material_agreement", "material_event.officer_change"]);
     assert.deepEqual((await searchIssuerDocuments(client, { ...nvdaRead, query: "10-K" })).map((row) => row.title), ["10-K"]);
@@ -112,11 +112,11 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
       [toolCallId, threadId, JSON.stringify({ issuer_ids: [NVDA, AMD] }), hashJsonValue(toolResult)],
     );
     const { block, warnings } = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: GOLDEN_AS_OF, markdown, dossier, includeSeriesRefs: chartSeriesRefs(chart), tool_call_ids: [toolCallId] });
-    // The writer's $99.9B is not the dossier's FCF: the chip shows the dossier's value, and the unknown tag is dropped.
+    // The writer's $99.9B is not the dossier's FCF: the prose shows the corrected derived value while operand facts still seal, and the unknown tag is dropped.
     assert.deepEqual(warnings.map((warning) => [warning.kind, warning.id]), [["corrected", fcf.id], ["unknown_id", "F999"]]);
     const segments = block.segments as Array<Record<string, unknown>>;
-    assert.deepEqual(segments.filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "fact", "fact", "series", "claim", "claim", "claim", "claim"]);
-    assert.ok(segments.some((segment) => segment.type === "ref" && segment.format === "$96.90B"));
+    assert.deepEqual(segments.filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "series", "claim", "claim", "claim", "claim"]);
+    assert.ok(segments.some((segment) => segment.type === "text" && String(segment.text).includes("$96.90B")));
     assert.ok(segments.every((segment) => segment.type !== "text" || !String(segment.text).includes("[")), "no raw tag is left in the prose");
 
     const blocks = [block, ...chart];
@@ -152,6 +152,74 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(inspection.kind, "fact");
     assert.equal(inspection.ref.id, cited);
     assert.ok(inspection.related_refs.some((ref) => ref.kind === "source" && ref.id === (revenue.kind === "fact" ? revenue.source_id : "")), JSON.stringify(inspection.related_refs));
+  });
+
+  await t.test("private market bar ranges owned by another user are excluded, and listing_ids picks a requested share class", async () => {
+    const nvdaListingId = nvda!.profile.status === "ok" ? nvda!.profile.data.listing_id! : assert.fail("nvda listing");
+    const otherMarketSource = (await client.query<{ id: string }>(
+      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
+       values ('custom', 'market_data', 'https://example.test/private-bars', 'primary', 'private', '2026-08-31T00:00:00Z', $1::uuid)
+       returning source_id::text as id`,
+      [OTHER_USER],
+    )).rows[0]!.id;
+    const privateRangeId = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, $2::uuid, 'custom', '1d', 'split_adjusted', '2025-12-01T05:00:00Z', $3::timestamptz, $3::timestamptz, 'eod', 'USD',
+               $3::timestamptz + interval '1 hour', $3::timestamptz + interval '100 years')
+       returning bar_range_id::text as id`,
+      [nvdaListingId, otherMarketSource, GOLDEN_AS_OF],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2025-12-31T05:00:00Z', 100, 100, 100, 100, 1000),
+              ($1::uuid, '2026-08-31T04:00:00Z', 9999, 9999, 9999, 9999, 1000)`,
+      [privateRangeId],
+    );
+    const isolated = await loadTurnDossier(client, { issuer_ids: [NVDA], ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    const isolatedPrice = isolated.companies[0]!.valuation;
+    assert.equal(isolatedPrice.status, "ok");
+    const priceEntry = isolated.entries.get(isolatedPrice.data.values.price!)!;
+    assert.notEqual(priceEntry.kind === "derived" ? priceEntry.value_text : null, "$9999.00");
+    assert.doesNotMatch(renderDossierMarkdown(isolated), /9999|9,899/u);
+
+    // Secondary active share-class listing on NVDA: listing_ids selects it over alphabetically earlier NVDA.
+    const nvdxInstrument = randomUUID();
+    const nvdxListing = randomUUID();
+    await client.query(
+      `insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_b')`,
+      [nvdxInstrument, NVDA],
+    );
+    await client.query(
+      `insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone)
+       values ($1::uuid, $2::uuid, 'XNAS', 'NVDX', 'USD', 'America/New_York')`,
+      [nvdxListing, nvdxInstrument],
+    );
+    await client.query(
+      `insert into listing_split_coverage (listing_id, checked_at, source_id)
+       values ($1::uuid, $2::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`,
+      [nvdxListing, GOLDEN_AS_OF],
+    );
+    const nvdxRange = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'golden_fixture', '1d', 'split_adjusted',
+               '2025-12-01T05:00:00Z', $2::timestamptz, $2::timestamptz, 'eod', 'USD', $2::timestamptz, $2::timestamptz + interval '100 years')
+       returning bar_range_id::text as id`,
+      [nvdxListing, GOLDEN_AS_OF],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2025-12-31T05:00:00Z', 50, 50, 50, 50, 1000),
+              ($1::uuid, '2026-08-31T04:00:00Z', 55, 55, 55, 55, 1000)`,
+      [nvdxRange],
+    );
+    const secondary = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdxListing }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    assert.equal(secondary.companies[0]!.profile.status, "ok");
+    assert.equal(secondary.companies[0]!.profile.data.listing_id, nvdxListing);
+    assert.equal(secondary.companies[0]!.profile.data.ticker, "NVDX");
+    assert.equal(secondary.companies[0]!.valuation.status, "ok");
+    assert.equal(secondary.companies[0]!.valuation.data.inputs?.price, "55");
   });
 });
 

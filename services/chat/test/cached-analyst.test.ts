@@ -290,4 +290,38 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(message.blocks.some((block) => block.kind === "perf_comparison"), "the cited return's chart is saved beside it");
     assert.deepEqual(message.research_scope?.companies.map((company) => company.issuer_id.toLowerCase()), [NVDA.toLowerCase()]);
   });
+
+  await t.test("get_price_performance deduplicates duplicate company requests, and an expired turn deadline hands off cleanly", async () => {
+    const dupRouter = scripted([
+      () => ({ toolCalls: [call("get_price_performance", { companies: ["NVDA", "NVDA"], period: "ytd" })] }),
+      (request) => {
+        const returns = JSON.parse(toolResult(request, "get_price_performance")) as { status: string; figures: Array<{ company: string; metric: string; value: string; tag: string }> };
+        assert.equal(returns.status, "ok");
+        const nvdaReturns = returns.figures.filter((figure) => figure.metric === "Price return");
+        assert.equal(nvdaReturns.length, 1);
+        return { text: `NVDA is ${nvdaReturns[0]!.value} [${nvdaReturns[0]!.tag}] this year.` };
+      },
+    ]);
+    const { result: dupResult } = await ask(dupRouter, "Show NVDA YTD return");
+    const charts = dupResult.blocks.filter((block) => block.kind === "perf_comparison");
+    assert.equal(charts.length, 1);
+    assert.equal((charts[0]!.series as unknown[]).length, 1);
+
+    // A stalled async dependency aborts cleanly to "model_failed" when the turn deadline fires.
+    let releaseStalled: (() => void) | undefined;
+    const stalled = new Promise<ControlledRouter | null>((resolve) => {
+      releaseStalled = () => resolve(null);
+    });
+    const started = Date.now();
+    const outcome = await agentOf(dupRouter, {
+      router: () => stalled,
+      deadlines: { readMs: 40, turnMs: 40 },
+    })({
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "How does NVDA look?", bundleId: "analyst_agent",
+      emit: () => ({ type: "noop" } as never),
+    });
+    releaseStalled?.();
+    assert.equal(outcome, "model_failed");
+    assert.ok(Date.now() - started < 2_000, "aborted promptly on turn deadline");
+  });
 });

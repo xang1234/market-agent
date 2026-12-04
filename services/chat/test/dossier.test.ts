@@ -191,3 +191,28 @@ test("a dossier extended mid-turn numbers on after its entries, and an entry it 
   assert.deepEqual(again.claims, claims);
   assert.equal(again.dossier.entries.size, dossier.entries.size);
 });
+
+test("filings in CAD paired with a USD price never mix currencies in EV, multiples, or reverse DCF", () => {
+  const cadRows = [...QUARTERS, ...YEARS].map((row) => (row.currency === null ? row : { ...row, currency: "CAD" }));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(cadRows, { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.match(entry(dossier, annual.data[0]!.values.free_cash_flow).value_text, /CAD$/u);
+  assert.match(entry(dossier, annual.data[0]!.values.net_cash).value_text, /CAD$/u);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(valuation.data.values.enterprise_value, undefined);
+  assert.equal(valuation.data.values.ev_to_fcf, undefined);
+  assert.equal(valuation.data.values.ev_to_ebit, undefined);
+  assert.equal(valuation.data.values.pe, undefined);
+  assert.ok(valuation.data.notes.some((note) => note.includes("Enterprise value is not shown")));
+  assert.ok(valuation.data.notes.some((note) => note.includes("P/E is not shown")));
+  assert.equal(valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(valuation.data.reverse_dcf.reason_code, "incompatible_currency");
+
+  // Mixed filing currencies (OCF in CAD, capex in USD) also decline FCF and reverse DCF.
+  const mixed = [...QUARTERS, ...YEARS].map((row) => (row.metric_key === "operating_cash_flow" ? { ...row, currency: "CAD" } : row));
+  const mixedDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(mixed, { price: PRICE, splits: SPLITS_NONE })] });
+  assert.equal(mixedDossier.companies[0]!.annual_financials.status === "ok" && mixedDossier.companies[0]!.annual_financials.data[0]!.values.free_cash_flow, undefined);
+  assert.equal(mixedDossier.companies[0]!.valuation.status === "ok" && mixedDossier.companies[0]!.valuation.data.reverse_dcf.kind === "declined" && mixedDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_currency");
+});

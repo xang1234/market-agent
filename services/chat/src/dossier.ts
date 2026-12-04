@@ -97,6 +97,7 @@ export type ClaimEntry = Readonly<{
   id: string;
   claim_id: string;
   source_id: string;
+  document_source_id?: string;
   document_id: string;
   category: string;
   company: string;
@@ -150,6 +151,7 @@ export type SegmentFactRow = FactRow & Readonly<{ segment_name: string }>;
 export type ClaimRow = Readonly<{
   claim_id: string;
   source_id: string;
+  document_source_id?: string;
   document_id: string;
   predicate: string;
   text: string;
@@ -444,11 +446,11 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         ...(row.currency ? { currency: row.currency } : {}),
       });
     },
-    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string> }) =>
+    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string> }) =>
       add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
-        value_text: displayValue(input.value, input.unit), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
+        value_text: displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
         primary_fact_id: input.primary?.fact_id ?? null,
         operand_fact_ids: input.operands.map((row) => row.fact_id),
         source_ids: [...new Set([...input.operands.map((row) => row.source_id), ...(input.sources ?? [])])],
@@ -456,7 +458,7 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
       }),
     claim: (row: ClaimRow, company: Company, category: string) =>
       add({
-        kind: "claim", claim_id: row.claim_id, source_id: row.source_id, document_id: row.document_id, category, company: company.label,
+        kind: "claim", claim_id: row.claim_id, source_id: row.source_id, ...(row.document_source_id ? { document_source_id: row.document_source_id } : {}), document_id: row.document_id, category, company: company.label,
         issuer_id: company.issuer_id, period: row.period, published_at: row.published_at, text: row.text,
       }),
     series: (entry: Unnumbered<SeriesEntry>) => add(entry),
@@ -590,10 +592,19 @@ function periodRow(period: Period, company: Company, book: Book, prior: Period |
   const put = (metric: PeriodMetric, row: FactRow | undefined) => {
     if (row !== undefined) values[metric] = book.fact(row, company);
   };
+  const sameCurrencies = (rows: ReadonlyArray<FactRow>) => {
+    const codes = new Set(rows.map((row) => row.currency?.trim().toUpperCase() ?? ""));
+    return codes.size === 1;
+  };
   const derived = (metric: PeriodMetric, label: string, result: ExactRational | null, unit: DossierUnit, formula: string, operands: ReadonlyArray<FactRow | undefined>) => {
     if (result === null || operands.some((row) => row === undefined)) return;
     const used = operands as FactRow[];
-    values[metric] = book.derived({ company, label, period: period.label, period_end: period.end, value: result, unit, formula, primary: used[0]!, operands: used });
+    if (!sameCurrencies(used)) return;
+    values[metric] = book.derived({
+      company, label, period: period.label, period_end: period.end, value: result, unit,
+      ...(used[0]!.currency ? { currency: used[0]!.currency } : {}),
+      formula, primary: used[0]!, operands: used,
+    });
   };
   const [revenue, gross, operating, net, ocf, capex, eps] = ["revenue", "gross_profit", "operating_income", "net_income", "operating_cash_flow", "capex", "eps_diluted"].map(fact);
   const sbc = fact("stock_based_compensation") ?? fact("stock_based_compensation_expense");
@@ -620,11 +631,19 @@ function periodRow(period: Period, company: Company, book: Book, prior: Period |
     put("diluted_shares", fact("weighted_average_diluted_shares"));
     const cash = balanceSum(balances, "cash");
     const debt = balances.get("total_debt") ? { value: value(balances.get("total_debt"))!, rows: [balances.get("total_debt")!] } : balanceSum(balances, "debt");
-    if (cash) values.cash = cash.rows.length === 1 ? book.fact(cash.rows[0]!, company) : book.derived({ company, label: "Cash and investments", period: period.label, period_end: period.end, value: cash.value, unit: "currency", formula: "sum of cash, equivalents and investment balances", primary: cash.rows[0]!, operands: cash.rows });
-    if (debt) values.total_debt = debt.rows.length === 1 ? book.fact(debt.rows[0]!, company, "Total debt") : book.derived({ company, label: "Total debt", period: period.label, period_end: period.end, value: debt.value, unit: "currency", formula: "sum of debt balances", primary: debt.rows[0]!, operands: debt.rows });
+    if (cash && sameCurrencies(cash.rows)) {
+      values.cash = cash.rows.length === 1
+        ? book.fact(cash.rows[0]!, company)
+        : book.derived({ company, label: "Cash and investments", period: period.label, period_end: period.end, value: cash.value, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "sum of cash, equivalents and investment balances", primary: cash.rows[0]!, operands: cash.rows });
+    }
+    if (debt && sameCurrencies(debt.rows)) {
+      values.total_debt = debt.rows.length === 1
+        ? book.fact(debt.rows[0]!, company, "Total debt")
+        : book.derived({ company, label: "Total debt", period: period.label, period_end: period.end, value: debt.value, unit: "currency", ...(debt.rows[0]!.currency ? { currency: debt.rows[0]!.currency } : {}), formula: "sum of debt balances", primary: debt.rows[0]!, operands: debt.rows });
+    }
     // A debt line not on file is unknown, never zero, so net cash needs one.
-    if (cash && debt) {
-      values.net_cash = book.derived({ company, label: "Net cash", period: period.label, period_end: period.end, value: sub(cash.value, debt.value)!, unit: "currency", formula: "cash and investments − total debt", primary: cash.rows[0]!, operands: [...cash.rows, ...debt.rows] });
+    if (cash && debt && sameCurrencies([...cash.rows, ...debt.rows])) {
+      values.net_cash = book.derived({ company, label: "Net cash", period: period.label, period_end: period.end, value: sub(cash.value, debt.value)!, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "cash and investments − total debt", primary: cash.rows[0]!, operands: [...cash.rows, ...debt.rows] });
     }
     derived("sbc_share_of_fcf", "SBC as % of FCF", fcf && sbc && rationalSign(fcf) > 0 ? percentOf(value(sbc)!, fcf) : null, "percent", "stock-based compensation / free cash flow", [sbc, ocf, capex]);
   }
@@ -662,8 +681,11 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   };
   const priceValue = price.as_filed_on === null ? rational(price.value) : restate(rational(price.value)!, "price", price.as_filed_on);
   const priceSource = [price.source_id];
+  const priceCurrency = price.currency.trim().toUpperCase();
+  const sameCurrency = (operands: ReadonlyArray<FactRow>, currency: string): boolean =>
+    currency !== "" && operands.every((row) => row.currency !== null && row.currency.trim().toUpperCase() === currency);
   const plain = (label: string, value: ExactRational, unit: DossierUnit, formula: string, operands: ReadonlyArray<FactRow>, period: string) =>
-    book.derived({ company, label, period, value, unit, formula, primary: null, operands, sources: priceSource });
+    book.derived({ company, label, period, value, unit, currency: priceCurrency, formula, primary: null, operands, sources: priceSource });
   if (priceValue === null) {
     const text = "The price is not shown: the split history is not verified through the cutoff, so the stored close cannot be put on its share basis.";
     return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), notes: [text] } };
@@ -695,28 +717,45 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const capex = facts?.get("capex");
   const operating = facts?.get("operating_income");
   const eps = facts?.get("eps_diluted");
-  const netCash = cash && debt ? sub(cash.value, debt.value) : null;
-  if (netCash !== null && cash && debt) {
+  const balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
+  const balanceCurrencyOk = cash !== null && debt !== null && sameCurrency(balanceRows, priceCurrency);
+  const netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
+  if (balanceCurrencyOk && netCash !== null) {
     const ev = sub(marketCap, netCash)!;
-    const balanceRows = [...cash.rows, ...debt.rows];
     values.enterprise_value = plain("Enterprise value", ev, "currency", "market cap − net cash", [shareRow!, ...balanceRows], period);
     if (ocf && capex) {
-      const fcf = sub(rational(ocf.value), rational(capex.value))!;
-      if (rationalSign(fcf) > 0) values.ev_to_fcf = plain(`EV / ${latest!.label} FCF`, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow!, ...balanceRows, ocf, capex], period);
+      if (sameCurrency([ocf, capex], priceCurrency)) {
+        const fcf = sub(rational(ocf.value), rational(capex.value))!;
+        if (rationalSign(fcf) > 0) values.ev_to_fcf = plain(`EV / ${latest!.label} FCF`, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow!, ...balanceRows, ocf, capex], period);
+      } else {
+        notes.push(`EV / ${latest!.label} FCF is not shown: cash-flow figures are not in ${priceCurrency}.`);
+      }
     }
     if (operating && rationalSign(rational(operating.value)!) > 0) {
-      values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow!, ...balanceRows, operating], period);
+      if (sameCurrency([operating], priceCurrency)) {
+        values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow!, ...balanceRows, operating], period);
+      } else {
+        notes.push(`EV / ${latest!.label} operating income is not shown: operating income is not in ${priceCurrency}.`);
+      }
     }
+  } else if (cash && debt) {
+    notes.push(`Enterprise value is not shown: price is in ${priceCurrency} while balance-sheet figures are in another currency.`);
   } else {
     notes.push("Enterprise value is not shown: the latest fiscal year's cash or debt balances are not on file.");
   }
   if (eps) {
-    const restatedEps = restate(rational(eps.value)!, "per_share", filedOn(eps));
-    if (restatedEps !== null && rationalSign(restatedEps) > 0) values.pe = plain(`P/E on ${latest!.label} diluted EPS`, div(priceValue, restatedEps)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+    if (sameCurrency([eps], priceCurrency)) {
+      const restatedEps = restate(rational(eps.value)!, "per_share", filedOn(eps));
+      if (restatedEps !== null && rationalSign(restatedEps) > 0) values.pe = plain(`P/E on ${latest!.label} diluted EPS`, div(priceValue, restatedEps)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+    } else {
+      notes.push(`P/E is not shown: price is in ${priceCurrency} while diluted EPS is not in ${priceCurrency}.`);
+    }
   }
 
   const revenue = facts?.get("revenue");
-  const inputs: ValuationInputsText | null = latest && ocf && capex && netCash !== null && revenue
+  const reportingCurrency = ocf?.currency?.trim().toUpperCase() ?? "";
+  const fcfOperandsMatch = ocf && capex && revenue && sameCurrency([ocf, capex, revenue, ...balanceRows], reportingCurrency);
+  const inputs: ValuationInputsText | null = latest && ocf && capex && netCash !== null && revenue && fcfOperandsMatch
     ? {
       call_date: localDateOf(Date.parse(asOf), zone),
       listing_timezone: zone,
@@ -727,11 +766,14 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       net_cash: decimalText(netCash),
       price: decimalText(priceValue),
       price_date: price.trade_date,
-      currency: price.currency,
-      reporting_currency: ocf.currency ?? "USD",
+      currency: priceCurrency,
+      reporting_currency: reportingCurrency,
     }
     : null;
   if (inputs === null) {
+    if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), notes } };
+    }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
   }

@@ -36,7 +36,7 @@ import {
 } from "./dossier.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf-block.ts";
 
-export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null }>;
+export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
 
 const DAY_MS = 86_400_000;
 const INSIDER_MATERIAL_USD = 100_000;
@@ -84,6 +84,8 @@ const iso = (value: Date | string) => (value instanceof Date ? value : new Date(
 
 export type TurnDossierInput = Readonly<{
   issuer_ids: ReadonlyArray<string>;
+  // Preferred listing per issuer when the user named a specific share class (e.g. GOOGL vs GOOG).
+  listing_ids?: Readonly<Record<string, string>>;
   as_of: string;
   user_id: string | null;
   // The answer's snapshot, which the price chart is sealed into.
@@ -115,7 +117,7 @@ export async function loadTurnDossier(db: QueryExecutor, input: TurnDossierInput
 export async function loadCompanyReads(db: QueryExecutor, input: TurnDossierInput): Promise<CompanyRead[]> {
   const parallel = canParallelize(db);
   const reads = await mapWork([...new Set(input.issuer_ids)], parallel, (issuer_id) =>
-    loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id }, input, parallel),
+    loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id, listing_id: input.listing_ids?.[issuer_id] ?? input.listing_ids?.[issuer_id.toLowerCase()] ?? null }, input, parallel),
   );
   return combineYtdCharts(db, reads, input);
 }
@@ -123,9 +125,11 @@ export async function loadCompanyReads(db: QueryExecutor, input: TurnDossierInpu
 // When two or more companies have YTD charts in the same turn, replace their separate single-line
 // charts with one combined multi-company perf_comparison block so comparisons render side by side.
 async function combineYtdCharts(db: QueryExecutor, reads: ReadonlyArray<CompanyRead>, turn: TurnDossierInput): Promise<CompanyRead[]> {
+  const seenListings = new Set<string>();
   const charted = reads.flatMap((read, index) => {
     const profile = read.profile.status === "ok" ? read.profile.data : null;
-    if (!profile?.listing_id || read.perf.status !== "ok" || read.perf.data.chart_blocks.length === 0) return [];
+    if (!profile?.listing_id || seenListings.has(profile.listing_id) || read.perf.status !== "ok" || read.perf.data.chart_blocks.length === 0) return [];
+    seenListings.add(profile.listing_id);
     return [{ index, listing: { id: profile.listing_id, label: read.company } }];
   });
   if (charted.length < 2) return [...reads];
@@ -133,6 +137,7 @@ async function combineYtdCharts(db: QueryExecutor, reads: ReadonlyArray<CompanyR
     listings: charted.map((entry) => entry.listing),
     snapshotId: turn.snapshot_id,
     asOf: turn.as_of,
+    userId: turn.user_id,
     period: "ytd",
     scope: `dossier:multi:${charted.map((entry) => reads[entry.index]!.issuer_id).join(",")}:`,
     ...(turn.frozen_prices ? { frozenPrices: true } : {}),
@@ -164,10 +169,9 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     for (const task of tasks) results.push(await task());
     return results as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
   };
-  const [profile, facts, splits, segments, guidance, non_gaap, insiders, holders, events, consensus] = await runAll([
+  const [profile, facts, segments, guidance, non_gaap, insiders, holders, events, consensus] = await runAll([
     () => section(() => loadIssuerProfile(db, read)),
     () => section(async () => listed(await loadIssuerFacts(db, read))),
-    () => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, { kind: "issuer", id: read.issuer_id }, read.as_of) })),
     () => section(async () => listed(await loadIssuerSegments(db, read))),
     () => section(() => loadIssuerGuidance(db, read)),
     () => section(async (): Promise<SectionStatus<NonGaapHistory>> => {
@@ -182,8 +186,12 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const known = profile.status === "ok" ? profile.data : null;
   const company = known?.ticker ?? known?.legal_name ?? `issuer:${read.issuer_id.slice(0, 8)}`;
   const listing = known?.listing_id && known.listing_timezone ? { id: known.listing_id, label: company, timezone: known.listing_timezone } : null;
+  const splitSubject = read.listing_id && listing?.id === read.listing_id
+    ? { kind: "listing" as const, id: listing.id }
+    : { kind: "issuer" as const, id: read.issuer_id };
   const quarterEnds = facts.status === "ok" ? latestQuarterEnds(facts.data) : [];
-  const [price, perf, filing_claims] = await runAll([
+  const [splits, price, perf, filing_claims] = await runAll([
+    () => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) })),
     () => (listing === null ? Promise.resolve<SectionStatus<PriceRead>>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing))),
     () => (listing === null ? Promise.resolve<SectionStatus<PerfRead>>({ status: "not_on_file" }) : section(() => loadPerformance(db, read, listing, turn))),
     () => section(async () => listed(await loadFilingClaims(db, read, quarterEnds))),
@@ -225,11 +233,11 @@ export async function loadIssuerProfile(db: QueryExecutor, read: IssuerRead): Pr
           where current_issuer_id(n.issuer_id) = i.issuer_id and n.asset_type = 'common_stock'
             and (l.active_from is null or l.active_from <= $2::timestamptz)
             and (l.active_to is null or l.active_to > $2::timestamptz)
-          order by l.ticker, l.listing_id
+          order by case when $3::uuid is not null and l.listing_id = $3::uuid then 0 else 1 end, l.ticker, l.listing_id
           limit 1
        ) l on true
       where i.issuer_id = current_issuer_id($1::uuid)`,
-    [read.issuer_id, read.as_of],
+    [read.issuer_id, read.as_of, read.listing_id ?? null],
   );
   const row = rows[0];
   if (row === undefined) return { status: "not_on_file" };
@@ -308,13 +316,22 @@ type Listing = Readonly<{ id: string; label: string; timezone: string }>;
  */
 export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<PriceRead>> {
   const port = createEvidenceFinancialPort(db);
+  const splitSubject = read.listing_id && listing.id === read.listing_id
+    ? { kind: "listing" as const, id: listing.id }
+    : { kind: "issuer" as const, id: read.issuer_id };
+  const readSplits = async () => {
+    const history = await loadSubjectSplitHistory(db, splitSubject, read.as_of);
+    return history.status === "ok"
+      ? { ...history, splits: history.splits.map(({ execution_date, split_from, split_to }) => ({ execution_date, split_from, split_to })) }
+      : history;
+  };
   const [history, page] = canParallelize(db)
     ? await Promise.all([
-      port.readSplitHistory({ subject: { kind: "issuer", id: read.issuer_id }, as_of: read.as_of }),
+      readSplits(),
       port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
     ])
     : [
-      await port.readSplitHistory({ subject: { kind: "issuer", id: read.issuer_id }, as_of: read.as_of }),
+      await readSplits(),
       await port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
     ];
   if (history.status === "ok" && page.status === "ok") {
@@ -344,10 +361,10 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
         and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
         and r.as_of <= $2::timestamptz
         and b.ts <= $2::timestamptz
-        and s.user_id is null
+        and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
       order by b.ts desc, r.adjustment_basis = 'split_adjusted' desc, r.fetched_at desc, r.bar_range_id
       limit 1`,
-    [listing.id, read.as_of],
+    [listing.id, read.as_of, read.user_id],
   );
   const bar = rows[0];
   if (bar === undefined) return { status: "not_on_file" };
@@ -370,11 +387,12 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
     listings: [{ id: listing.id, label: listing.label }],
     snapshotId: turn.snapshot_id,
     asOf: read.as_of,
+    userId: read.user_id,
     period: "ytd",
     scope: `dossier:${read.issuer_id}:`,
     ...(turn.frozen_prices ? { frozenPrices: true } : {}),
   });
-  const oneYear = await loadOneYearCloses(db, listing.id, read.as_of);
+  const oneYear = await loadOneYearCloses(db, listing.id, read.as_of, read.user_id);
   if (chart.kind !== "perf_comparison") {
     const segments = Array.isArray(chart.segments) ? chart.segments as Array<{ text?: unknown }> : [];
     const gap = segments.map((segment) => (typeof segment.text === "string" ? segment.text : "")).join("") || "No year-to-date chart could be drawn.";
@@ -384,14 +402,14 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
 }
 
 // The latest split-adjusted close by the cutoff and the latest a year before it, from one stored range, so both share a basis.
-async function loadOneYearCloses(db: QueryExecutor, listingId: string, asOf: string): Promise<PerfRead["one_year"]> {
+async function loadOneYearCloses(db: QueryExecutor, listingId: string, asOf: string, userId: string | null): Promise<PerfRead["one_year"]> {
   const { rows } = await db.query<{ start_ts: Date; start_close: string; end_ts: Date; end_close: string; source_id: string }>(
     `with picked as (
        select r.bar_range_id, r.source_id
          from market_bar_ranges r join sources s on s.source_id = r.source_id
         where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
-          and r.as_of <= $2::timestamptz and s.user_id is null
+          and r.as_of <= $2::timestamptz and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
         order by r.range_start <= $2::timestamptz - interval '1 year' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
         limit 1
      ),
@@ -406,7 +424,7 @@ async function loadOneYearCloses(db: QueryExecutor, listingId: string, asOf: str
      )
      select s.ts as start_ts, s.close::text as start_close, e.ts as end_ts, e.close::text as end_close, (select source_id::text from picked) as source_id
        from started s, ended e`,
-    [listingId, asOf],
+    [listingId, asOf, userId],
   );
   const row = rows[0];
   return row === undefined ? null : { start_date: utcDate(iso(row.start_ts)), start_close: row.start_close, end_date: utcDate(iso(row.end_ts)), end_close: row.end_close, source_id: row.source_id };
@@ -473,7 +491,7 @@ type ClaimDbRow = Omit<ClaimRow, "period" | "published_at"> & { published_at: Da
 async function loadCitableClaims(db: QueryExecutor, read: IssuerRead, claimIds: ReadonlyArray<string>, period: (row: ClaimRow) => string): Promise<ClaimRow[]> {
   if (claimIds.length === 0) return [];
   const { rows } = await db.query<ClaimDbRow>(
-    `select c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, c.document_id::text as document_id,
+    `select c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, d.source_id::text as document_source_id, c.document_id::text as document_id,
             c.predicate, c.text_canonical as text, d.published_at
        from claims c
        join documents d on d.document_id = c.document_id
@@ -525,7 +543,7 @@ export async function loadIssuerHolders(db: QueryExecutor, read: IssuerRead): Pr
             filing_date::text as filing_date, source_id::text as source_id
        from visible
       where filing_period = (select max(filing_period) from visible)
-      order by value_usd desc, filer_name, filer_cik
+      order by visible.value_usd desc, visible.filer_name, visible.filer_cik
       limit ${HOLDERS_SHOWN}`,
     [read.issuer_id, read.as_of, utcDate(read.as_of), read.user_id],
   );
@@ -536,7 +554,7 @@ export async function loadIssuerHolders(db: QueryExecutor, read: IssuerRead): Pr
 export async function loadIssuerEvents(db: QueryExecutor, read: IssuerRead): Promise<ClaimRow[]> {
   const { rows } = await db.query<ClaimDbRow & { occurred_at: Date }>(
     `select distinct on (e.occurred_at, c.claim_id)
-            c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, c.document_id::text as document_id,
+            c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, d.source_id::text as document_source_id, c.document_id::text as document_id,
             c.predicate, c.text_canonical as text, d.published_at, e.occurred_at
        from events e
        join event_subjects es on es.event_id = e.event_id
@@ -561,8 +579,11 @@ export async function loadIssuerEvents(db: QueryExecutor, read: IssuerRead): Pro
 // The latest 10-K's business, competition and risk claims, and management's explanations of the latest quarters.
 async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarterEnds: ReadonlyArray<string>): Promise<ClaimRow[]> {
   const tenK = await loadLatestFilingClaims(db, { issuer_ids: [read.issuer_id], role: "subject", predicates: TEN_K_PREDICATES, as_of: read.as_of, user_id: read.user_id, limit: 12 });
+  const tenKDocSources = new Map(tenK.reads.map((item) => [item.filing.document_id, item.filing.source_id]));
   const filed = tenK.claims.map((claim) => ({
-    claim_id: claim.claim_id, source_id: claim.source_id, document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
+    claim_id: claim.claim_id, source_id: claim.source_id,
+    ...(tenKDocSources.has(claim.document_id) ? { document_source_id: tenKDocSources.get(claim.document_id)! } : {}),
+    document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
     published_at: claim.published_at, period: `10-K filed ${claim.published_at?.slice(0, 10) ?? "undated"}`,
   }));
   const explained: ClaimRow[] = [];
@@ -571,8 +592,11 @@ async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarterEnds
       issuer_id: read.issuer_id, period: { kind: "fiscal_q", end }, predicate_prefixes: ["management.explanation."],
       user_id: read.user_id, as_of: read.as_of, limit: EXPLANATIONS_PER_QUARTER,
     });
+    const docSources = new Map(evidence.verifier_documents.map((doc) => [doc.document_id, doc.source_id]));
     explained.push(...evidence.claims.map((claim) => ({
-      claim_id: claim.claim_id, source_id: claim.source_id, document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
+      claim_id: claim.claim_id, source_id: claim.source_id,
+      ...(docSources.has(claim.document_id) ? { document_source_id: docSources.get(claim.document_id)! } : {}),
+      document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
       published_at: claim.published_at, period: `quarter ended ${end}`,
     })));
   }
