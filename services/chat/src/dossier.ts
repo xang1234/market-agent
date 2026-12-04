@@ -636,7 +636,7 @@ function periodRow(
       formula, primary: used[0]!, operands: used,
     });
   };
-  const [revenue, gross, operating, net, ocf, capex, eps] = ["revenue", "gross_profit", "operating_income", "net_income", "operating_cash_flow", "capex", "eps_diluted"].map(fact);
+  const [revenue, gross, operating, net, netConsolidated, ocf, capex, eps] = ["revenue", "gross_profit", "operating_income", "net_income", "net_income_consolidated", "operating_cash_flow", "capex", "eps_diluted"].map(fact);
   const sbc = fact("stock_based_compensation") ?? fact("stock_based_compensation_expense");
   put("revenue", revenue);
   put("gross_profit", gross);
@@ -660,7 +660,7 @@ function periodRow(
   derived("revenue_growth_yoy", `Revenue growth vs ${prior?.label ?? "a year earlier"}`, priorRevenue ? growthPercent(rev, value(priorRevenue)!) : null, "percent",
     "(revenue − revenue a year earlier) / revenue a year earlier, matched by period end", [revenue, priorRevenue]);
   if (fcfScopes.length === 0) {
-    derived("fcf_conversion", "FCF conversion", fcf && net ? percentOf(fcf, value(net)!) : null, "percent", "free cash flow / net income", [ocf, capex, net]);
+    derived("fcf_conversion", "FCF conversion", fcf && netConsolidated ? percentOf(fcf, value(netConsolidated)!) : null, "percent", "free cash flow / consolidated net income", [ocf, capex, netConsolidated]);
   }
   if (balances !== null) {
     put("diluted_shares", fact("weighted_average_diluted_shares"));
@@ -1056,7 +1056,7 @@ const METRIC_LABELS: Readonly<Record<PeriodMetric, string>> = {
   revenue: "revenue", gross_profit: "gross profit", operating_income: "operating income", net_income: "net income",
   operating_cash_flow: "OCF", capex: "capex", free_cash_flow: "FCF", sbc: "SBC", eps_diluted: "diluted EPS",
   gross_margin: "gross margin", operating_margin: "operating margin", net_margin: "net margin", revenue_growth_yoy: "revenue YoY",
-  fcf_conversion: "FCF/net income", cash: "cash", total_debt: "debt", net_cash: "net cash", diluted_shares: "diluted shares", sbc_share_of_fcf: "SBC/FCF",
+  fcf_conversion: "FCF/consolidated net income", cash: "cash", total_debt: "debt", net_cash: "net cash", diluted_shares: "diluted shares", sbc_share_of_fcf: "SBC/FCF",
 };
 
 const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [

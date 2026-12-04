@@ -270,3 +270,19 @@ test("a previously reported or ineligible balance component cannot be treated as
   const explained = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, mktCurr, priorSti], { price: PRICE, splits: SPLITS_NONE })] });
   assert.equal(explained.companies[0]!.annual_financials.status === "ok" && entry(explained, explained.companies[0]!.annual_financials.data[0]!.values.cash).numeric_value, "45000000000");
 });
+
+test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
+  // With noncontrolling interest ($125B consolidated vs $100B parent), $80B FCF converts at 64.00%, not 80.00%.
+  const withNci = [...QUARTERS, ...YEARS].map((row) =>
+    row.metric_key === "net_income_consolidated" && row.period_kind === "fiscal_y" ? { ...row, value: "125000000000" } : row,
+  );
+  const nciDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(withNci)] });
+  assert.equal(nciDossier.companies[0]!.annual_financials.status, "ok");
+  assert.equal(derived(nciDossier, nciDossier.companies[0]!.annual_financials.data[0]!.values.fcf_conversion).value_text, "64.00%");
+
+  // Without net_income_consolidated, FCF conversion declines rather than dividing by parent-attributable net_income.
+  const withoutConsolidated = [...QUARTERS, ...YEARS].filter((row) => row.metric_key !== "net_income_consolidated");
+  const declinedDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(withoutConsolidated)] });
+  assert.equal(declinedDossier.companies[0]!.annual_financials.status, "ok");
+  assert.equal(declinedDossier.companies[0]!.annual_financials.data[0]!.values.fcf_conversion, undefined);
+});

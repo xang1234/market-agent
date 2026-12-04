@@ -51,7 +51,7 @@ const EXPLAINED_QUARTERS = 8;
 const EXPLANATIONS_PER_QUARTER = 3;
 
 export const DOSSIER_METRICS = [
-  "revenue", "gross_profit", "operating_income", "net_income", "operating_cash_flow", "capex",
+  "revenue", "gross_profit", "operating_income", "net_income", "net_income_consolidated", "operating_cash_flow", "capex",
   "stock_based_compensation", "stock_based_compensation_expense", "eps_diluted", "weighted_average_diluted_shares", "shares_outstanding",
   "cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "debt_securities_current", "short_term_investments",
   "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings", "total_debt",

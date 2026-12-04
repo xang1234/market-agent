@@ -63,7 +63,7 @@ export function companyRead(facts: ReadonlyArray<FactRow>, overrides: Partial<Co
 
 // Five quarters on a 52/53-week calendar.
 export const QUARTERS: FactRow[] = [
-  ...quarter("2026-07-26", 2027, "Q2", { revenue: "62100000000", gross_profit: "46200000000", operating_income: "40300000000", net_income: "35400000000", operating_cash_flow: "30000000000", capex: "1500000000", stock_based_compensation: "1200000000", eps_diluted: "1.43" }),
+  ...quarter("2026-07-26", 2027, "Q2", { revenue: "62100000000", gross_profit: "46200000000", operating_income: "40300000000", net_income: "35400000000", net_income_consolidated: "35400000000", operating_cash_flow: "30000000000", capex: "1500000000", stock_based_compensation: "1200000000", eps_diluted: "1.43" }),
   ...quarter("2026-04-26", 2027, "Q1", { revenue: "57006000000", gross_profit: "41849000000", operating_income: "36010000000", net_income: "31910000000" }),
   ...quarter("2026-01-25", 2026, "Q4", { revenue: "46743000000", gross_profit: "33853000000", operating_income: "28440000000", net_income: "26422000000" }),
   // A label trap: Q2 FY2026 by label, though it ends three quarters before the latest.
@@ -73,7 +73,7 @@ export const QUARTERS: FactRow[] = [
 ];
 
 export const YEARS: FactRow[] = [
-  ...year("2026-01-25", 2026, { revenue: "200000000000", gross_profit: "140000000000", operating_income: "120000000000", net_income: "100000000000", operating_cash_flow: "90000000000", capex: "10000000000", stock_based_compensation: "4000000000", eps_diluted: "4.00", weighted_average_diluted_shares: "25000000000" }),
+  ...year("2026-01-25", 2026, { revenue: "200000000000", gross_profit: "140000000000", operating_income: "120000000000", net_income: "100000000000", net_income_consolidated: "100000000000", operating_cash_flow: "90000000000", capex: "10000000000", stock_based_compensation: "4000000000", eps_diluted: "4.00", weighted_average_diluted_shares: "25000000000" }),
   ...year("2025-01-26", 2025, { revenue: "130000000000", gross_profit: "97000000000", operating_income: "81000000000", net_income: "72000000000" }),
   fact("cash_and_equivalents", "point", "2026-01-25", "40000000000", { fiscal_year: 2026, fiscal_period: "FY" }),
   fact("long_term_debt_noncurrent", "point", "2026-01-25", "8000000000", { fiscal_year: 2026, fiscal_period: "FY" }),

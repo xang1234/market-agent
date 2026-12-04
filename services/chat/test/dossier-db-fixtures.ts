@@ -60,11 +60,13 @@ export async function seedNvdaRows(db: Db) {
         metric.includes("shares") ? null : "USD", extra.reported ?? KNOWN, filing],
     );
   const fy = { start: "2025-01-27", fy: 2026, fp: "FY" };
+  await fact("net_income_consolidated", "fiscal_y", "2026-01-25", "112507000000", fy);
   await fact("operating_cash_flow", "fiscal_y", "2026-01-25", "102700000000", fy);
   await fact("capex", "fiscal_y", "2026-01-25", "5800000000", fy);
   await fact("stock_based_compensation", "fiscal_y", "2026-01-25", "6400000000", fy);
   await fact("eps_diluted", "fiscal_y", "2026-01-25", "4.58", fy);
   await fact("weighted_average_diluted_shares", "fiscal_y", "2026-01-25", "24500000000", fy);
+  await fact("net_income_consolidated", "fiscal_q", "2026-01-25", "35400000000", { start: "2025-10-27", fy: 2026, fp: "Q4" });
   await fact("operating_cash_flow", "fiscal_q", "2026-01-25", "36200000000", { start: "2025-10-27", fy: 2026, fp: "Q4" });
   await fact("capex", "fiscal_q", "2026-01-25", "1700000000", { start: "2025-10-27", fy: 2026, fp: "Q4" });
   await fact("cash_and_equivalents", "point", "2026-01-25", "43200000000");
