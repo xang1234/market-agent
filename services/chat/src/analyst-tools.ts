@@ -33,7 +33,7 @@ export type ConsensusValue = {
 type Reads = Omit<FilingClaimRead, "claims">;
 
 // One stored segment revenue fact, in the currency's native units; parent is the parent
-// segment's name.
+// segment's name. Its fact fields are the snapshot verifier's binding for it (factBinding).
 export type SegmentRevenue = Readonly<{
   fact_id: string;
   source_id: string;
@@ -48,6 +48,9 @@ export type SegmentRevenue = Readonly<{
   fiscal_period: string;
   period_end: string;
 }>;
+
+// What the verifier checks a fiscal period's fact against (snapshot-verifier.ts requiredFactBindingFields).
+export const factBinding = ({ fact_id, unit, period_kind, fiscal_year, fiscal_period }: SegmentRevenue) => ({ fact_id, unit, period_kind, fiscal_year, fiscal_period });
 
 // Every peer has a visible industry source known at the cutoff; one without
 // is no peer. Its market cap source is null when no cap fact ranks it.

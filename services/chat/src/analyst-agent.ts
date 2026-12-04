@@ -11,7 +11,7 @@ import { isRecord } from "../../shared/src/http.ts";
 import type { FinancialAnswerBlock } from "../../snapshot/src/financial-verifier.ts";
 import { createTurnToolPolicy, loadToolRegistry, type ToolRegistry } from "../../tools/src/index.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
-import { CLAIM_PREDICATES, isAnalystToolName, isUnavailableRead, type AnalystToolName, type AnalystToolResult } from "./analyst-tools.ts";
+import { CLAIM_PREDICATES, factBinding, isAnalystToolName, isUnavailableRead, type AnalystToolName, type AnalystToolResult } from "./analyst-tools.ts";
 import { answerPath, answerTurn, writeTurnTrace, type AnsweredTurn, type AnswerTraceInput, type TurnTrace } from "./answer-trace.ts";
 import { isUuid, noteBlock } from "./chat-ids.ts";
 import { COMMENTARY_UNAVAILABLE } from "./engine-commentary.ts";
@@ -689,10 +689,16 @@ async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promis
         failed = true;
         written = UNWRITTEN;
       } else {
+        // A segment figure links the fact it was checked against (#783): the card binds and cites only the facts its segments do.
+        const bindings = analyst.flatMap((result) => (result.tool === "get_segments" && result.status === "ok" ? result.segments.map(factBinding) : []));
         const cardOf = (dropped?: DroppedClaims) => {
-          const sealer = createSealer(noted);
+          const sealer = createSealer(noted, bindings);
           const segments = proseSegments(checked, packet, sealer, dropped);
-          return { ...card, segments, source_refs: sealer.sealed().source_refs };
+          const { fact_bindings, source_refs } = sealer.sealed(segments);
+          return {
+            ...card, segments, source_refs,
+            ...(fact_bindings.length > 0 ? { data_ref: { ...card.data_ref, params: { fact_bindings } }, provenance_fact_refs: fact_bindings.map((binding) => binding.fact_id) } : {}),
+          };
         };
         written = { assertions: null, blocks: [cardOf()], without: (dropped) => ({ blocks: [cardOf(dropped)] }) };
         answeredBy = checked.written_by;

@@ -443,6 +443,18 @@ test("a figure the sources do not hold, or that no sealed ref can show, stays pl
   assert.equal(shown(segments), "Revenue reached {$62.1B}, and the backlog was $500B.\n\n_1 figure could not be traced to the sources read._");
 });
 
+test("the sealer seals only the refs the shown segments cite, a fact by the binding it was given (#783)", () => {
+  const [A, B, SOURCE_A, SOURCE_B] = ["fa000000-0000-4000-8000-000000000001", "fb000000-0000-4000-8000-000000000002", "5a000000-0000-4000-8000-000000000001", "5b000000-0000-4000-8000-000000000002"];
+  const segment = (fact_id: string, source: string): PacketFigure => ({ id: "F1", company: "NVDA", segment: "Gaming", metric: "Revenue", value: "$2.5B", fact_id, source_ids: [source] });
+  const sealer = createSealer([], [{ fact_id: A, unit: "currency" }, { fact_id: B, unit: "currency" }]);
+  const shown = [sealer.value(segment(A, SOURCE_A))];
+  sealer.value(segment(B, SOURCE_B));
+  assert.deepEqual(shown, [{ type: "ref", ref_kind: "fact", ref_id: A, format: "$2.5B" }]);
+  assert.deepEqual(sealer.sealed(shown), { fact_bindings: [{ fact_id: A, unit: "currency" }], source_refs: [SOURCE_A] }, "a fact asked for and not shown is not sealed");
+  assert.deepEqual(sealer.sealed().fact_bindings, [{ fact_id: A, unit: "currency" }, { fact_id: B, unit: "currency" }], "without the segments, every ref written");
+  assert.deepEqual(createSealer([]).value(segment(A, SOURCE_A)), { type: "text", text: "$2.5B" }, "an unbound fact stays plain");
+});
+
 test("a figure that holds only by its table's scale stays plain, since the seal reads no scale and would refuse it", async () => {
   const { segments, kinds } = await lane({ draft: "| Revenue ($M) | 62,100 |", labels: { "62,100": { ...reported(REVENUE), scale: "millions" } } });
   assert.deepEqual(kinds(), ["draft", "label", "relation"], "it matched, so nothing goes back");

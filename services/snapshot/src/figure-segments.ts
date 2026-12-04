@@ -4,6 +4,7 @@
 // show a wrong number behind a verified link. A struck figure states a number the sources
 // contradict, so only its sources are checked, as refs.
 
+import { factActiveSql } from "../../evidence/src/fact-activity.ts";
 import { CanonicalJsonError } from "../../financial-core/src/canonical.ts";
 import { linkedVerdict, linksAs, presentedQuantity, statedFigures, statedQuantity, type LinkedFigure, type Quantity } from "../../financial-core/src/figure-check.ts";
 import type { FinancialAnswerContent, PresentedPayload } from "../../financial-core/src/index.ts";
@@ -28,13 +29,16 @@ export function segmentRefs(segment: unknown): ReadonlyArray<Source> {
 
 type ShownResult = Readonly<{ presented: PresentedPayload; period: string | null }>;
 
-// What the ledger holds for the result and claim sources a message's figures cite.
+// What the ledger holds for the result, claim and fact sources a message's figures cite.
 export type LedgerSources = Readonly<{
   // Each cited result an answer of the message shows, when a certificate of this thread's
   // run holds that answer's presentation hash and lists the result.
   results: ReadonlyMap<string, ShownResult>;
   // Each cited claim's stored text.
   claims: ReadonlyMap<string, string>;
+  // Each cited fact active at the snapshot's cutoff: an amount for a currency fact, null
+  // for any other unit, which no figure is checked against.
+  facts: ReadonlyMap<string, Quantity | null>;
   // Whether there was a client to read them with.
   client: boolean;
 }>;
@@ -44,14 +48,14 @@ export type SealedValues = LedgerSources & Readonly<{
   series: ReadonlyMap<string, ReadonlyMap<string, Quantity>>;
 }>;
 
-// Loads what a figure's result and claim sources read, through the seal's transaction, so
-// no value comes from the caller (#812). The caller names the answers its message shows;
+// Loads what a figure's result, claim and fact sources read, through the seal's transaction,
+// so no value comes from the caller (#812). The caller names the answers its message shows;
 // each counts only as its certificate in this thread, which the financial verifier wrote
 // from recomputed results, and the presentation hash binds every value it shows. Reads
-// nothing when no figure cites a result or a claim.
+// nothing when no figure cites a result, a claim or a fact.
 export async function loadLedgerSources(
   blocks: ReadonlyArray<Block>,
-  input: Readonly<{ thread_id: string | null; answers: ReadonlyArray<unknown> }>,
+  input: Readonly<{ thread_id: string | null; answers: ReadonlyArray<unknown>; as_of: string }>,
   db: QueryExecutor | undefined,
 ): Promise<LedgerSources> {
   const cited = (kind: string) => new Set(linkedSegments(blocks).flatMap(({ segment }) =>
@@ -59,10 +63,12 @@ export async function loadLedgerSources(
   ));
   const resultIds = cited("result");
   const claimIds = cited("claim");
-  if (db === undefined) return { results: new Map(), claims: new Map(), client: false };
+  const factIds = cited("fact");
+  if (db === undefined) return { results: new Map(), claims: new Map(), facts: new Map(), client: false };
   return {
     results: resultIds.size === 0 || input.thread_id === null ? new Map() : await certifiedResults(db, input.thread_id, input.answers, resultIds),
     claims: claimIds.size === 0 ? new Map() : await storedClaims(db, [...claimIds]),
+    facts: factIds.size === 0 ? new Map() : await storedFacts(db, [...factIds], input.as_of),
     client: true,
   };
 }
@@ -108,11 +114,19 @@ async function storedClaims(db: QueryExecutor, claimIds: ReadonlyArray<string>):
   return new Map(rows.map((row) => [row.claim_id.toLowerCase(), row.text]));
 }
 
+// Active at the cutoff, as the seal's caller loads a manifest's facts (loadVerifierFactsForRefs).
+async function storedFacts(db: QueryExecutor, factIds: ReadonlyArray<string>, asOf: string): Promise<Map<string, Quantity | null>> {
+  const { rows } = await db.query<{ fact_id: string; unit: string; value: number | null }>(
+    `select fact_id::text as fact_id, unit, (value_num * scale)::float8 as value
+       from facts f
+      where f.fact_id = any($1::uuid[]) and ${factActiveSql("f", "$2::timestamptz")}`,
+    [factIds, asOf],
+  );
+  return new Map(rows.map((row) => [row.fact_id.toLowerCase(), row.unit === "currency" && row.value !== null ? { kind: "amount", value: row.value } : null]));
+}
+
 export type FigureSegmentFailure = Readonly<{ reason_code: "result_ref_format_mismatch" | "figure_text_mismatch" | "figure_source_unverified"; details: JsonObject }>;
 
-// ponytail: a fact source has no value here, since the seal loads no fact's value, so a
-// figure on one fails. No packet figure with a fact id carries a quantity (#810), so chat
-// links none; load facts' values when one does.
 export function figureSegmentFailures(blocks: ReadonlyArray<Block>, sealed: SealedValues): FigureSegmentFailure[] {
   const valueOf = (source: Source | undefined): Quantity | undefined => {
     const id = String(source?.ref_id).toLowerCase();
@@ -127,15 +141,18 @@ export function figureSegmentFailures(blocks: ReadonlyArray<Block>, sealed: Seal
         const numeral = typeof source.numeral === "number" ? statedFigures(sealed.claims.get(id) ?? "")[source.numeral - 1] : undefined;
         return numeral && statedQuantity(numeral);
       }
+      case "fact":
+        return sealed.facts.get(id) ?? undefined;
       default:
         return undefined;
     }
   };
 
-  // A result or claim source the ledger did not give a value for fails closed (#812).
+  // A result, claim or fact source the ledger does not hold fails closed (#812).
   const unverified = (source: Source) =>
     source.ref_kind === "result" ? !sealed.results.has(String(source.ref_id).toLowerCase())
     : source.ref_kind === "claim" ? !sealed.claims.has(String(source.ref_id).toLowerCase())
+    : source.ref_kind === "fact" ? !sealed.facts.has(String(source.ref_id).toLowerCase())
     : false;
 
   const failures: FigureSegmentFailure[] = [];

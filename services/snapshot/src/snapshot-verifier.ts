@@ -269,8 +269,8 @@ export async function verifySnapshotSeal(
     failures.push(Object.freeze({ reason_code, details: Object.freeze(details) }));
   };
 
-  // A figure's result and claim sources read what the ledger holds (#812).
-  const ledger = await loadLedgerSources(flattenBlocks(normalized.blocks), { thread_id: normalized.thread_id, answers: normalized.financial_answers }, db);
+  // A figure's result, claim and fact sources read what the ledger holds (#812).
+  const ledger = await loadLedgerSources(flattenBlocks(normalized.blocks), { thread_id: normalized.thread_id, answers: normalized.financial_answers, as_of: normalized.manifest.as_of }, db);
   try {
     verifyManifestRefs(normalized, addFailure);
     verifyBlockBindings(normalized, addFailure);
