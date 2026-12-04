@@ -12,6 +12,8 @@ import { loadLatestFilingClaims, loadPeriodClaimEvidence } from "../../evidence/
 import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { createEvidenceFinancialPort } from "../../financial-engine/src/evidence-adapter.ts";
 import { selectPrice } from "../../financial-engine/src/select-price.ts";
+import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
+import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { localDateOf } from "../../financial-core/src/public-time.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
@@ -19,6 +21,7 @@ import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
   buildTurnDossier,
+  type BalanceComponentPresence,
   type ClaimRow,
   type CompanyRead,
   type ConsensusRow,
@@ -169,9 +172,10 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     for (const task of tasks) results.push(await task());
     return results as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
   };
-  const [profile, facts, segments, guidance, non_gaap, insiders, holders, events, consensus] = await runAll([
+  const [profile, facts, balance_presence, segments, guidance, non_gaap, insiders, holders, events, consensus] = await runAll([
     () => section(() => loadIssuerProfile(db, read)),
     () => section(async () => listed(await loadIssuerFacts(db, read))),
+    () => section(async (): Promise<SectionStatus<BalanceComponentPresence>> => ({ status: "ok", data: await loadBalanceComponentPresence(db, read) })),
     () => section(async () => listed(await loadIssuerSegments(db, read))),
     () => section(() => loadIssuerGuidance(db, read)),
     () => section(async (): Promise<SectionStatus<NonGaapHistory>> => {
@@ -201,6 +205,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     company,
     profile,
     facts,
+    balance_presence,
     segments,
     price,
     splits: splits.status === "ok" ? splits.data : null,
@@ -245,17 +250,72 @@ export async function loadIssuerProfile(db: QueryExecutor, read: IssuerRead): Pr
   return { status: "ok", data: { ...profile, exchange: mic } };
 }
 
-type FactDbRow = Omit<FactRow, "as_of" | "reported_at"> & { as_of: Date; reported_at: Date | null };
+type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes"> & {
+  as_of: Date;
+  reported_at: Date | null;
+  concept_scope: string | null;
+};
 
 const FACT_COLUMNS = `f.fact_id::text as fact_id, f.source_id::text as source_id, m.metric_key, f.period_kind,
             f.period_start::text as period_start, f.period_end::text as period_end, f.fiscal_year, f.fiscal_period,
-            (f.value_num * f.scale)::text as value, f.unit, f.currency, f.as_of, f.reported_at`;
+            (f.value_num * f.scale)::text as value, f.unit, f.currency, f.as_of, f.reported_at,
+            jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf")')->>'kind' as concept_scope`;
 
 // One fact per metric and period: authoritative first, then the latest known, then by id.
 const FACT_PRIORITY = `case f.verification_status when 'authoritative' then 0 when 'corroborated' then 1 else 2 end, f.as_of desc, f.observed_at desc, f.fact_id`;
 
-function factRow(row: FactDbRow): FactRow {
-  return { ...row, period_kind: row.period_kind as FactPeriodKind, as_of: iso(row.as_of), reported_at: row.reported_at === null ? null : iso(row.reported_at) };
+const OPTIONAL_BALANCE_METRICS = BALANCE_COMPONENTS.filter((component) => !component.required).map((component) => component.metric_key);
+
+function factRow({ concept_scope, ...row }: FactDbRow): FactRow {
+  const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" ? [concept_scope] : [];
+  return {
+    ...row,
+    period_kind: row.period_kind as FactPeriodKind,
+    as_of: iso(row.as_of),
+    reported_at: row.reported_at === null ? null : iso(row.reported_at),
+    ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
+  };
+}
+
+/**
+ * Earliest eligible balance date across all history and dates with ineligible stored balance rows
+ * known by the cutoff, so balance sums never treat an unverified missing component as zero (#792, #602).
+ */
+export async function loadBalanceComponentPresence(db: QueryExecutor, read: IssuerRead): Promise<BalanceComponentPresence> {
+  const { rows } = await db.query<{ metric_key: string; earliest_end: string | null; ineligible_ends: string[] | null }>(
+    `select m.metric_key,
+            min(f.period_end) filter (
+              where f.value_num is not null
+                and f.verification_status <> 'disputed'
+                and ${factKnownAtSql("f", "$4::timestamptz")}
+            )::text as earliest_end,
+            coalesce(
+              array_agg(distinct f.period_end::text) filter (
+                where (f.value_num is null or f.verification_status = 'disputed')
+                  and (f.reported_at is null or f.reported_at <= $4::timestamptz)
+                  and f.observed_at <= $4::timestamptz
+                  and f.as_of <= $4::timestamptz
+                  and f.superseded_by is null
+              ),
+              '{}'::text[]
+            ) as ineligible_ends
+       from facts f
+       join metrics m on m.metric_id = f.metric_id
+       join sources s on s.source_id = f.source_id
+      where f.subject_kind = 'issuer'
+        and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
+        and m.metric_key = any($2::text[])
+        and f.period_kind in ('point', 'fiscal_y')
+        and f.period_end is not null
+        and (s.user_id is null or s.user_id = $3::uuid)
+      group by m.metric_key`,
+    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.user_id, read.as_of],
+  );
+  const out: Record<string, { earliest_end: string | null; ineligible_ends: ReadonlyArray<string> }> = {};
+  for (const row of rows) {
+    out[row.metric_key] = { earliest_end: row.earliest_end, ineligible_ends: row.ineligible_ends ?? [] };
+  }
+  return out;
 }
 
 /** The issuer's filed figures the dossier reads, known by the cutoff, one per metric and period, from the last seven years. */

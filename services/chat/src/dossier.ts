@@ -8,7 +8,8 @@
 
 import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
 import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
-import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
+import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
+import { BALANCE_COMPONENTS, figureLabel, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { localDateOf } from "../../financial-core/src/public-time.ts";
@@ -24,7 +25,6 @@ import {
   type ExactRational,
 } from "../../financial-core/src/rational.ts";
 import { restateToReference, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
-import type { MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
@@ -144,7 +144,16 @@ export type FactRow = Readonly<{
   currency: string | null;
   as_of: string;
   reported_at: string | null;
+  // Concept scope flags stored on facts.quality_flags (e.g. continuing_operations_ocf, productive_assets_capex).
+  concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
 }>;
+
+export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
+  // Earliest eligible balance period_end known by the cutoff across all history (Rule 12, unverifiedAbsences).
+  earliest_end: IsoDate | null;
+  // Balance dates where a stored row was known by the cutoff but ineligible (Rule 11, e.g. disputed or null value).
+  ineligible_ends: ReadonlyArray<IsoDate>;
+}>>>;
 
 export type SegmentFactRow = FactRow & Readonly<{ segment_name: string }>;
 
@@ -216,6 +225,7 @@ export type CompanyRead = Readonly<{
   company: string;
   profile: SectionStatus<Profile>;
   facts: SectionStatus<ReadonlyArray<FactRow>>;
+  balance_presence?: SectionStatus<BalanceComponentPresence>;
   segments: SectionStatus<ReadonlyArray<SegmentFactRow>>;
   price: SectionStatus<PriceRead>;
   splits: SubjectSplitHistory | null;
@@ -439,9 +449,12 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
     fact: (row: FactRow, company: Company, label?: string) => {
       const value = rational(row.value)!;
       const unit = UNIT_OF[row.metric_key] ?? "currency";
+      const scopedLabel = label === undefined && row.concept_scopes && row.concept_scopes.length > 0
+        ? figureLabel(row.metric_key, row.concept_scopes) ?? undefined
+        : undefined;
       return add({
         kind: "fact", fact_id: row.fact_id, source_id: row.source_id, binding: factBinding(row), company: company.label, issuer_id: company.issuer_id,
-        metric_key: row.metric_key, label: label ?? FACT_LABELS[row.metric_key] ?? row.metric_key, period: periodLabel(row), period_end: row.period_end,
+        metric_key: row.metric_key, label: label ?? scopedLabel ?? FACT_LABELS[row.metric_key] ?? row.metric_key, period: periodLabel(row), period_end: row.period_end,
         value_text: displayValue(value, unit, row.currency ?? "USD"), numeric_value: canonicalDecimalString(roundRational(value, 10)), unit,
         ...(row.currency ? { currency: row.currency } : {}),
       });
@@ -507,7 +520,7 @@ export function extendTurnDossier(
 function companyDossier(read: CompanyRead, book: Book, asOf: string): CompanyDossier {
   const company = { issuer_id: read.issuer_id, label: read.company };
   const facts = read.facts;
-  const periods = facts.status === "ok" ? periodTables(facts.data, company, book) : null;
+  const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence) : null;
   return {
     issuer_id: read.issuer_id,
     company: read.company,
@@ -574,18 +587,35 @@ function balancesAt(rows: ReadonlyArray<FactRow>, end: IsoDate): Map<string, Fac
   return found;
 }
 
-function periodTables(rows: ReadonlyArray<FactRow>, company: Company, book: Book): { quarters: PeriodRow[]; years: PeriodRow[] } {
+function conceptScopesOf(rows: ReadonlyArray<FactRow | undefined>): ConceptScopeV1["kind"][] {
+  return [...new Set(rows.flatMap((row) => row?.concept_scopes ?? []))].sort((a, b) => a.localeCompare(b));
+}
+
+function periodTables(
+  rows: ReadonlyArray<FactRow>,
+  company: Company,
+  book: Book,
+  balancePresence?: SectionStatus<BalanceComponentPresence>,
+): { quarters: PeriodRow[]; years: PeriodRow[] } {
   const quarters = periodsOf(rows, "fiscal_q");
   const years = periodsOf(rows, "fiscal_y");
   return {
     quarters: quarters.slice(0, QUARTERS_SHOWN).map((period) =>
-      periodRow(period, company, book, quarters.find((prior) => endsQuartersApart(period.end, prior.end, 4)), null)),
+      periodRow(period, company, book, quarters.find((prior) => endsQuartersApart(period.end, prior.end, 4)), null, rows, balancePresence)),
     years: years.slice(0, YEARS_SHOWN).map((period) =>
-      periodRow(period, company, book, years.find((prior) => endsStepsApart(period.end, prior.end, 12)), balancesAt(rows, period.end))),
+      periodRow(period, company, book, years.find((prior) => endsStepsApart(period.end, prior.end, 12)), balancesAt(rows, period.end), rows, balancePresence)),
   };
 }
 
-function periodRow(period: Period, company: Company, book: Book, prior: Period | undefined, balances: Map<string, FactRow> | null): PeriodRow {
+function periodRow(
+  period: Period,
+  company: Company,
+  book: Book,
+  prior: Period | undefined,
+  balances: Map<string, FactRow> | null,
+  allRows: ReadonlyArray<FactRow>,
+  balancePresence?: SectionStatus<BalanceComponentPresence>,
+): PeriodRow {
   const values: Partial<Record<PeriodMetric, string>> = {};
   const fact = (key: string) => period.facts.get(key);
   const value = (row: FactRow | undefined) => (row === undefined ? null : rational(row.value));
@@ -615,8 +645,11 @@ function periodRow(period: Period, company: Company, book: Book, prior: Period |
   put("operating_cash_flow", ocf);
   put("capex", capex);
   // Capex is a nonnegative outflow (definitions.ts), so free cash flow is OCF less it.
+  // Scoped OCF/capex keep their scope-specific FCF label and decline non-comparable FCF ratios (operations.ts ratio).
+  const fcfScopes = conceptScopesOf([ocf, capex]);
+  const fcfLabel = fcfScopes.length > 0 ? figureLabel("free_cash_flow", fcfScopes)! : "Free cash flow";
   const fcf = ocf && capex ? sub(value(ocf), value(capex)) : null;
-  derived("free_cash_flow", "Free cash flow", fcf, "currency", "operating cash flow − capex", [ocf, capex]);
+  derived("free_cash_flow", fcfLabel, fcf, "currency", "operating cash flow − capex", [ocf, capex]);
   put("sbc", sbc);
   put("eps_diluted", eps);
   const rev = value(revenue)!;
@@ -626,11 +659,18 @@ function periodRow(period: Period, company: Company, book: Book, prior: Period |
   const priorRevenue = prior?.facts.get("revenue");
   derived("revenue_growth_yoy", `Revenue growth vs ${prior?.label ?? "a year earlier"}`, priorRevenue ? growthPercent(rev, value(priorRevenue)!) : null, "percent",
     "(revenue − revenue a year earlier) / revenue a year earlier, matched by period end", [revenue, priorRevenue]);
-  derived("fcf_conversion", "FCF conversion", fcf && net ? percentOf(fcf, value(net)!) : null, "percent", "free cash flow / net income", [ocf, capex, net]);
+  if (fcfScopes.length === 0) {
+    derived("fcf_conversion", "FCF conversion", fcf && net ? percentOf(fcf, value(net)!) : null, "percent", "free cash flow / net income", [ocf, capex, net]);
+  }
   if (balances !== null) {
     put("diluted_shares", fact("weighted_average_diluted_shares"));
-    const cash = balanceSum(balances, "cash");
-    const debt = balances.get("total_debt") ? { value: value(balances.get("total_debt"))!, rows: [balances.get("total_debt")!] } : balanceSum(balances, "debt");
+    const cashSum = balanceSum(balances, "cash", allRows, period.end, balancePresence);
+    const debtRow = balances.get("total_debt");
+    const debtSum: BalanceSumResult = debtRow
+      ? { status: "ok", value: value(debtRow)!, rows: [debtRow] }
+      : balanceSum(balances, "debt", allRows, period.end, balancePresence);
+    const cash = cashSum.status === "ok" ? cashSum : null;
+    const debt = debtSum.status === "ok" ? debtSum : null;
     if (cash && sameCurrencies(cash.rows)) {
       values.cash = cash.rows.length === 1
         ? book.fact(cash.rows[0]!, company)
@@ -645,19 +685,62 @@ function periodRow(period: Period, company: Company, book: Book, prior: Period |
     if (cash && debt && sameCurrencies([...cash.rows, ...debt.rows])) {
       values.net_cash = book.derived({ company, label: "Net cash", period: period.label, period_end: period.end, value: sub(cash.value, debt.value)!, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "cash and investments − total debt", primary: cash.rows[0]!, operands: [...cash.rows, ...debt.rows] });
     }
-    derived("sbc_share_of_fcf", "SBC as % of FCF", fcf && sbc && rationalSign(fcf) > 0 ? percentOf(value(sbc)!, fcf) : null, "percent", "stock-based compensation / free cash flow", [sbc, ocf, capex]);
+    if (fcfScopes.length === 0) {
+      derived("sbc_share_of_fcf", "SBC as % of FCF", fcf && sbc && rationalSign(fcf) > 0 ? percentOf(value(sbc)!, fcf) : null, "percent", "stock-based compensation / free cash flow", [sbc, ocf, capex]);
+    }
   }
   return { period: period.label, period_end: period.end, values };
 }
 
-function balanceSum(balances: ReadonlyMap<string, FactRow>, side: "cash" | "debt"): { value: ExactRational; rows: FactRow[] } | null {
-  const rows = BALANCE_COMPONENTS.filter((component) => {
-    const own = component.side === side && balances.has(component.metric_key);
-    return own && !("excludes" in component && component.excludes.some((key) => balances.has(key)));
-  }).map((component) => balances.get(component.metric_key)!);
-  if (rows.length === 0 || (side === "cash" && !balances.has("cash_and_equivalents"))) return null;
+type BalanceSumResult =
+  | Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[] }>
+  | Readonly<{ status: "unverified" | "missing" }>;
+
+function balanceSum(
+  balances: ReadonlyMap<string, FactRow>,
+  side: "cash" | "debt",
+  allRows: ReadonlyArray<FactRow>,
+  end: IsoDate,
+  balancePresence?: SectionStatus<BalanceComponentPresence>,
+): BalanceSumResult {
+  if (balancePresence?.status === "read_failed") return { status: "unverified" };
+  const sideComponents = BALANCE_COMPONENTS.filter((component) => component.side === side);
+  const present = new Map<string, FactRow>();
+  for (const component of sideComponents) {
+    if (!balances.has(component.metric_key)) continue;
+    if ("excludes" in component && component.excludes.some((key) => balances.has(key))) continue;
+    present.set(component.metric_key, balances.get(component.metric_key)!);
+  }
+  if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
+  // Mirror bound-evaluation.ts unverifiedAbsences (Rule 12) and select-inputs.ts Rule 11:
+  // never treat a missing optional component as zero if the issuer reported it on or before this balance-sheet date
+  // or if an ineligible row exists for it on this date, unless an equivalent bound component excludes it.
+  const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
+  for (const component of sideComponents) {
+    if (component.required || present.has(component.metric_key)) continue;
+    const explainedByOther = sideComponents.some((other) => {
+      if (!present.has(other.metric_key)) return false;
+      const otherExcludes = "excludes" in other && (other.excludes as ReadonlyArray<string>).includes(component.metric_key);
+      const selfExcludes = "excludes" in component && (component.excludes as ReadonlyArray<string>).includes(other.metric_key);
+      return otherExcludes || selfExcludes;
+    });
+    if (explainedByOther) continue;
+    const record = presence?.[component.metric_key];
+    if (record?.ineligible_ends.includes(end)) return { status: "unverified" };
+    if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
+      return { status: "unverified" };
+    }
+    const reportedEarlier = allRows.some(
+      (row) => row.metric_key === component.metric_key
+        && (row.period_kind === "point" || row.period_kind === "fiscal_y")
+        && row.period_end !== null
+        && row.period_end <= end,
+    );
+    if (reportedEarlier) return { status: "unverified" };
+  }
+  const rows = [...present.values()];
   const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
-  return total === null ? null : { value: total, rows };
+  return total === null ? { status: "missing" } : { status: "ok", value: total, rows };
 }
 
 // ---------------------------------------------------------------------------
@@ -710,11 +793,18 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
 
   const facts = latest?.facts;
   const balances = latest ? balancesAt(rows, latest.end) : new Map<string, FactRow>();
-  const cash = balanceSum(balances, "cash");
+  const cashSum: BalanceSumResult = latest ? balanceSum(balances, "cash", rows, latest.end, read.balance_presence) : { status: "missing" };
   const debtRow = balances.get("total_debt");
-  const debt = debtRow ? { value: rational(debtRow.value)!, rows: [debtRow] } : balanceSum(balances, "debt");
+  const debtSum: BalanceSumResult = debtRow
+    ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow] }
+    : latest
+      ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence)
+      : { status: "missing" };
+  const cash = cashSum.status === "ok" ? cashSum : null;
+  const debt = debtSum.status === "ok" ? debtSum : null;
   const ocf = facts?.get("operating_cash_flow");
   const capex = facts?.get("capex");
+  const fcfScopes = conceptScopesOf([ocf, capex]);
   const operating = facts?.get("operating_income");
   const eps = facts?.get("eps_diluted");
   const balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
@@ -726,7 +816,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     if (ocf && capex) {
       if (sameCurrency([ocf, capex], priceCurrency)) {
         const fcf = sub(rational(ocf.value), rational(capex.value))!;
-        if (rationalSign(fcf) > 0) values.ev_to_fcf = plain(`EV / ${latest!.label} FCF`, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow!, ...balanceRows, ocf, capex], period);
+        if (rationalSign(fcf) > 0) {
+          const evFcfLabel = fcfScopes.length > 0
+            ? `EV / ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}`
+            : `EV / ${latest!.label} FCF`;
+          values.ev_to_fcf = plain(evFcfLabel, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow!, ...balanceRows, ocf, capex], period);
+        }
+        if (fcfScopes.length > 0) notes.push(`Note: ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}.`);
       } else {
         notes.push(`EV / ${latest!.label} FCF is not shown: cash-flow figures are not in ${priceCurrency}.`);
       }
@@ -740,6 +836,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   } else if (cash && debt) {
     notes.push(`Enterprise value is not shown: price is in ${priceCurrency} while balance-sheet figures are in another currency.`);
+  } else if (cashSum.status === "unverified" || debtSum.status === "unverified") {
+    notes.push("Enterprise value is not shown: a previously reported cash or debt balance component is missing or ineligible for the latest fiscal year, so it cannot be treated as zero.");
   } else {
     notes.push("Enterprise value is not shown: the latest fiscal year's cash or debt balances are not on file.");
   }
@@ -990,7 +1088,16 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       if (section.status !== "ok") return;
       out.push("", `### ${title}`);
       for (const row of section.data) {
-        const cells = PERIOD_METRICS.flatMap((metric) => (row.values[metric] ? [`${METRIC_LABELS[metric]} ${tagged(row.values[metric])}`] : []));
+        const cells = PERIOD_METRICS.flatMap((metric) => {
+          const id = row.values[metric];
+          if (!id) return [];
+          const entry = dossier.entries.get(id)!;
+          const label = (metric === "operating_cash_flow" || metric === "capex" || metric === "free_cash_flow")
+            && entry.kind !== "claim" && entry.kind !== "series" && entry.label.includes("(")
+            ? entry.label
+            : METRIC_LABELS[metric];
+          return [`${label} ${tagged(id)}`];
+        });
         out.push(`- ${row.period} (ended ${row.period_end}): ${cells.join("; ")}`);
       }
     };

@@ -221,6 +221,40 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(secondary.companies[0]!.valuation.status, "ok");
     assert.equal(secondary.companies[0]!.valuation.data.inputs?.price, "55");
   });
+
+  await t.test("Postgres reads preserve quality_flags concept scopes and block balance sums on ineligible balance rows", async () => {
+    await client.query(
+      `update facts f set quality_flags = '[{"kind":"continuing_operations_ocf"}]'::jsonb
+         from metrics m
+        where m.metric_id = f.metric_id
+          and f.subject_kind = 'issuer' and f.subject_id = $1::uuid
+          and m.metric_key = 'operating_cash_flow' and f.period_kind = 'fiscal_y' and f.period_end = '2026-01-25'`,
+      [NVDA],
+    );
+    await client.query(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'issuer', $1::uuid, m.metric_id, 'point', '2026-01-25'::date, 2026, 'FY', 1500000000, 'currency', 'USD',
+              '2026-03-01T00:00:00Z'::timestamptz, '2026-03-01T00:00:00Z'::timestamptz, '2026-03-01T00:00:00Z'::timestamptz,
+              (select source_id from facts where subject_id = $1::uuid and period_kind = 'point' limit 1),
+              'reported', 'disputed', 'filing_time', 'full', 1
+         from metrics m where m.metric_key = 'long_term_debt_current'`,
+      [NVDA],
+    );
+    const checked = await loadTurnDossier(client, { issuer_ids: [NVDA], ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    const fy = checked.companies[0]!.annual_financials;
+    assert.equal(fy.status, "ok");
+    assert.equal(fy.data[0]!.values.sbc_share_of_fcf, undefined, "continuing_operations_ocf declines SBC/FCF");
+    assert.equal(fy.data[0]!.values.fcf_conversion, undefined, "continuing_operations_ocf declines FCF conversion");
+    const fcfEntry = checked.entries.get(fy.data[0]!.values.free_cash_flow!)!;
+    assert.equal(fcfEntry.kind, "derived");
+    assert.match(fcfEntry.label, /continuing-operations OCF/u);
+    assert.equal(fy.data[0]!.values.total_debt, undefined, "disputed long_term_debt_current blocks total debt sum");
+    assert.equal(fy.data[0]!.values.net_cash, undefined, "disputed long_term_debt_current blocks net cash");
+    assert.equal(checked.companies[0]!.valuation.status, "ok");
+    assert.equal(checked.companies[0]!.valuation.data.values.enterprise_value, undefined);
+    assert.equal(checked.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  });
 });
 
 // The manifest the chat seal builds from its blocks (local-runtime.ts manifestFromBlockRefs), with each series spec once.

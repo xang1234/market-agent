@@ -216,3 +216,57 @@ test("filings in CAD paired with a USD price never mix currencies in EV, multipl
   assert.equal(mixedDossier.companies[0]!.annual_financials.status === "ok" && mixedDossier.companies[0]!.annual_financials.data[0]!.values.free_cash_flow, undefined);
   assert.equal(mixedDossier.companies[0]!.valuation.status === "ok" && mixedDossier.companies[0]!.valuation.data.reverse_dcf.kind === "declined" && mixedDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_currency");
 });
+
+test("concept-scoped OCF or capex preserves scoped labels and declines SBC/FCF and FCF conversion ratios", () => {
+  const scopedRows = [...QUARTERS, ...YEARS].map((row) => {
+    if (row.metric_key === "operating_cash_flow") return { ...row, concept_scopes: ["continuing_operations_ocf" as const] };
+    if (row.metric_key === "capex") return { ...row, concept_scopes: ["productive_assets_capex" as const] };
+    return row;
+  });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(scopedRows, { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  const fy = annual.data[0]!;
+  assert.equal(entry(dossier, fy.values.free_cash_flow).label, "Free cash flow (continuing-operations OCF less productive-asset capex)");
+  assert.equal(entry(dossier, fy.values.operating_cash_flow).label, "Operating cash flow (continuing operations, excludes discontinued operations)");
+  assert.equal(entry(dossier, fy.values.capex).label, "Capital expenditures (productive-asset cash payments, may include intangibles)");
+  assert.equal(fy.values.sbc_share_of_fcf, undefined, "SBC/FCF declines on scoped FCF");
+  assert.equal(fy.values.fcf_conversion, undefined, "FCF conversion declines on scoped FCF");
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.match(entry(dossier, valuation.data.values.ev_to_fcf).label, /continuing-operations OCF less productive-asset capex/u);
+  assert.match(renderDossierMarkdown(dossier), /Free cash flow \(continuing-operations OCF less productive-asset capex\)/u);
+});
+
+test("a previously reported or ineligible balance component cannot be treated as zero in total debt, net cash, or EV", () => {
+  // Issuer reported long_term_debt_current in FY2025, then omitted it in FY2026: absence is unverified.
+  const priorCurrentDebt = fact("long_term_debt_current", "point", "2025-01-26", "2000000000", { fiscal_year: 2025, fiscal_period: "FY" });
+  const unverified = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, priorCurrentDebt], { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = unverified.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.equal(annual.data[0]!.values.total_debt, undefined);
+  assert.equal(annual.data[0]!.values.net_cash, undefined);
+  const valuation = unverified.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(valuation.data.values.enterprise_value, undefined);
+  assert.equal(valuation.data.reverse_dcf.kind, "declined");
+  assert.ok(valuation.data.notes.some((note) => note.includes("cannot be treated as zero")));
+
+  // An ineligible balance component at the FY2026 balance date (e.g. disputed row) also blocks total debt and EV.
+  const ineligible = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS], {
+      price: PRICE,
+      splits: SPLITS_NONE,
+      balance_presence: ok({ long_term_debt_current: { earliest_end: null, ineligible_ends: ["2026-01-25"] } }),
+    })],
+  });
+  assert.equal(ineligible.companies[0]!.annual_financials.status === "ok" && ineligible.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
+  assert.equal(ineligible.companies[0]!.valuation.status === "ok" && ineligible.companies[0]!.valuation.data.values.enterprise_value, undefined);
+
+  // When an excluding component is present (marketable_securities_current explains missing short_term_investments), cash still sums cleanly.
+  const mktCurr = fact("marketable_securities_current", "point", "2026-01-25", "5000000000", { fiscal_year: 2026, fiscal_period: "FY" });
+  const priorSti = fact("short_term_investments", "point", "2025-01-26", "4000000000", { fiscal_year: 2025, fiscal_period: "FY" });
+  const explained = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, mktCurr, priorSti], { price: PRICE, splits: SPLITS_NONE })] });
+  assert.equal(explained.companies[0]!.annual_financials.status === "ok" && entry(explained, explained.companies[0]!.annual_financials.data[0]!.values.cash).numeric_value, "45000000000");
+});
