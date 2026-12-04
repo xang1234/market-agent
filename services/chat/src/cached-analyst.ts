@@ -402,6 +402,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState)
     const reads = await loadCompanyReads(db, { issuer_ids: [found.issuer_id], ...state.read });
     const held = companyIn(live, found.issuer_id);
     if (held) return { status: "ok", content: section(live, held) };
+    if (live.companies.length >= MAX_DOSSIER_COMPANIES) return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
     live = extendTurnDossier(live, { companies: reads }).dossier;
     return { status: "ok", content: section(live, live.companies.at(-1)!) };
   };
@@ -415,8 +416,13 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState)
       const held = companyIn(live, found.issuer_id);
       if (held) return { status: "ok", content: section(live, held) };
       if (live.companies.length >= MAX_DOSSIER_COMPANIES) return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
-      const pending = adding.get(found.issuer_id) ?? addCompany(found);
-      adding.set(found.issuer_id, pending);
+      let pending = adding.get(found.issuer_id);
+      if (!pending) {
+        pending = addCompany(found).finally(() => {
+          adding.delete(found.issuer_id);
+        });
+        adding.set(found.issuer_id, pending);
+      }
       return pending;
     }),
     get_peer_set: forCompany(async (found, args) => {
