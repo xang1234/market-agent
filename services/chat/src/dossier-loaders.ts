@@ -16,12 +16,14 @@ import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
 import { BALANCE_COMPONENTS, resolveMetricDefinition } from "../../financial-core/src/definitions.ts";
 import { derivationIssue } from "../../financial-core/src/derivation.ts";
 import { localDateOf } from "../../financial-core/src/public-time.ts";
+import { compareRationals } from "../../financial-core/src/rational.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
   buildTurnDossier,
+  rational,
   type BalanceComponentPresence,
   type ClaimRow,
   type CompanyRead,
@@ -258,6 +260,8 @@ type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes" | "cov
   coverage_level: string;
   adjustment_basis: string | null;
   as_filed_on: string | null;
+  supersedes: string | null;
+  disclosure_relation: string | null;
   raw_value_text: string;
   precision_class: string;
   token_proof_hash: string | null;
@@ -268,6 +272,7 @@ const FACT_COLUMNS = `f.fact_id::text as fact_id, f.source_id::text as source_id
             f.period_start::text as period_start, f.period_end::text as period_end, f.fiscal_year, f.fiscal_period,
             (f.value_num * f.scale)::text as value, f.unit, f.currency, f.as_of, f.reported_at,
             f.coverage_level::text as coverage_level, ctx.adjustment_basis as adjustment_basis, ctx.as_filed_on::text as as_filed_on,
+            f.supersedes::text as supersedes, ctx.disclosure_relation as disclosure_relation,
             f.value_num::text as raw_value_text, prec.precision_class, prec.token_proof_hash, prec.derivation,
             jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf")')->>'kind' as concept_scope`;
 
@@ -301,7 +306,70 @@ function precisionDerivationValid(row: FactDbRow): boolean {
   }) === null;
 }
 
-function factRow({ concept_scope, coverage_level, adjustment_basis, as_filed_on, raw_value_text: _raw, precision_class: _pc, token_proof_hash: _hash, derivation: _deriv, ...row }: FactDbRow): FactRow {
+function disclosureLevel(row: FactDbRow, all: ReadonlyArray<FactDbRow>, seen = new Set<string>()): "original" | "restated" | "unverified" {
+  const relation = row.disclosure_relation ?? "original";
+  if (relation === "economic_restatement") return "restated";
+  if (relation === "unverified_restatement") return "unverified";
+  if (relation === "original" || row.supersedes === null || seen.has(row.fact_id)) return "original";
+  const target = all.find((other) => other.fact_id === row.supersedes);
+  return target ? disclosureLevel(target, all, new Set([...seen, row.fact_id])) : "original";
+}
+
+function effectiveFiledAt(row: FactDbRow, all: ReadonlyArray<FactDbRow>, seen = new Set<string>()): number {
+  if (row.disclosure_relation === "extraction_correction" && row.supersedes !== null && !seen.has(row.fact_id)) {
+    const target = all.find((other) => other.fact_id === row.supersedes);
+    if (target) return effectiveFiledAt(target, all, new Set([...seen, row.fact_id]));
+  }
+  return Date.parse(iso(row.reported_at ?? row.as_of));
+}
+
+// Mirror select-inputs.ts Rules 4-6 (as_restated): apply extraction corrections,
+// decline groups with an unverified restatement, prefer the latest economic restatement,
+// and decline conflicting values across surviving eligible disclosures.
+function resolveFactGroup<T extends FactDbRow>(group: ReadonlyArray<T>): T | null {
+  if (group.length === 0) return null;
+  const corrected = new Set(
+    group
+      .filter((row) => row.disclosure_relation === "extraction_correction" && row.supersedes !== null)
+      .map((row) => row.supersedes!),
+  );
+  const current = group.filter((row) => !corrected.has(row.fact_id));
+  if (current.length === 0) return null;
+  if (current.some((row) => disclosureLevel(row, group) === "unverified")) return null;
+  const restated = current.filter((row) => disclosureLevel(row, group) === "restated");
+  let disclosures: T[];
+  if (restated.length > 0) {
+    const latestFiled = Math.max(...restated.map((row) => effectiveFiledAt(row, group)));
+    disclosures = restated.filter((row) => effectiveFiledAt(row, group) === latestFiled);
+  } else {
+    disclosures = current.filter((row) => disclosureLevel(row, group) === "original");
+  }
+  if (disclosures.length === 0) return null;
+  const firstValue = rational(disclosures[0]!.value);
+  if (firstValue === null) return null;
+  const firstCurrency = (disclosures[0]!.currency ?? "").trim().toUpperCase();
+  for (let i = 1; i < disclosures.length; i += 1) {
+    const candidate = disclosures[i]!;
+    const candidateValue = rational(candidate.value);
+    if (candidateValue === null || compareRationals(candidateValue, firstValue) !== 0) return null;
+    if ((candidate.currency ?? "").trim().toUpperCase() !== firstCurrency) return null;
+  }
+  return disclosures[0]!;
+}
+
+function factRow({
+  concept_scope,
+  coverage_level,
+  adjustment_basis,
+  as_filed_on,
+  supersedes: _sup,
+  disclosure_relation: _rel,
+  raw_value_text: _raw,
+  precision_class: _pc,
+  token_proof_hash: _hash,
+  derivation: _deriv,
+  ...row
+}: FactDbRow): FactRow {
   const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" ? [concept_scope] : [];
   return {
     ...row,
@@ -327,6 +395,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
                 and f.verification_status <> 'disputed'
                 and coalesce((${PRECISION_ELIGIBLE_SQL}), false)
                 and prec.precision_class <> 'derived_from_source_tokens'
+                and coalesce(ctx.disclosure_relation, 'original') <> 'unverified_restatement'
                 and ${factKnownAtSql("f", "$4::timestamptz")}
             )::text as earliest_end,
             coalesce(
@@ -334,7 +403,8 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
                 where (f.value_num is null
                        or f.verification_status = 'disputed'
                        or not coalesce((${PRECISION_ELIGIBLE_SQL}), false)
-                       or prec.precision_class = 'derived_from_source_tokens')
+                       or prec.precision_class = 'derived_from_source_tokens'
+                       or ctx.disclosure_relation = 'unverified_restatement')
                   and (f.reported_at is null or f.reported_at <= $4::timestamptz)
                   and f.observed_at <= $4::timestamptz
                   and f.as_of <= $4::timestamptz
@@ -346,6 +416,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
        left join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
+       left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
       where f.subject_kind = 'issuer'
         and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
         and m.metric_key = any($2::text[])
@@ -387,24 +458,54 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
                ${FACT_PRIORITY}`,
     [read.issuer_id, DOSSIER_METRICS, read.user_id, daysBefore(read.as_of, 7 * 366), read.as_of],
   );
-  const seen = new Set<string>();
-  const out: FactRow[] = [];
+  const groups = new Map<string, FactDbRow[]>();
+  const shareRows: FactDbRow[] = [];
   for (const row of rows) {
     if (!precisionDerivationValid(row)) continue;
-    const key = row.metric_key === "shares_outstanding"
-      ? `${row.metric_key}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}|${row.reported_at === null ? "" : iso(row.reported_at)}|${row.coverage_level}`
-      : `${row.metric_key}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(factRow(row));
+    if (row.metric_key === "shares_outstanding") {
+      shareRows.push(row);
+      continue;
+    }
+    const key = `${row.metric_key}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`;
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  }
+  const out: FactRow[] = [];
+  for (const group of groups.values()) {
+    const resolved = resolveFactGroup(group);
+    if (resolved !== null) out.push(factRow(resolved));
+  }
+  if (shareRows.length > 0) {
+    const shareFiledAt = (row: FactDbRow) => Date.parse(row.reported_at === null ? `${row.period_end}T00:00:00.000Z` : iso(row.reported_at));
+    const latestFiled = Math.max(...shareRows.map(shareFiledAt));
+    const newestFiling = shareRows.filter((row) => shareFiledAt(row) === latestFiled);
+    const shareGroups = new Map<string, FactDbRow[]>();
+    for (const row of newestFiling) {
+      const key = `${row.period_end}|${row.period_start ?? ""}|${row.coverage_level}`;
+      const list = shareGroups.get(key) ?? [];
+      list.push(row);
+      shareGroups.set(key, list);
+    }
+    const resolvedShares: FactRow[] = [];
+    let shareInvalid = false;
+    for (const group of shareGroups.values()) {
+      const resolved = resolveFactGroup(group);
+      if (resolved === null) {
+        shareInvalid = true;
+        break;
+      }
+      resolvedShares.push(factRow(resolved));
+    }
+    if (!shareInvalid) out.push(...resolvedShares);
   }
   return out;
 }
 
 /** Business-segment revenue (top-level segments) known by the cutoff, precision-attested, one fact per segment and period. */
 export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentFactRow[]> {
-  const { rows } = await db.query<FactDbRow & { segment_name: string }>(
-    `select ${FACT_COLUMNS}, sg.name as segment_name
+  const { rows } = await db.query<FactDbRow & { segment_name: string; definition_as_of: Date }>(
+    `select ${FACT_COLUMNS}, sg.name as segment_name, sg.definition_as_of
        from segments sg
        join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
        join metrics m on m.metric_id = f.metric_id and m.metric_key = 'revenue'
@@ -424,14 +525,20 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
       order by sg.name, f.period_kind, f.period_end, f.period_start, sg.definition_as_of desc, ${FACT_PRIORITY}`,
     [read.issuer_id, read.user_id, read.as_of],
   );
-  const seen = new Set<string>();
-  const out: SegmentFactRow[] = [];
+  const groups = new Map<string, Array<FactDbRow & { segment_name: string; definition_as_of: Date }>>();
   for (const row of rows) {
     if (!precisionDerivationValid(row)) continue;
     const key = `${row.segment_name}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push({ ...factRow(row), segment_name: row.segment_name });
+    const list = groups.get(key) ?? [];
+    list.push(row);
+    groups.set(key, list);
+  }
+  const out: SegmentFactRow[] = [];
+  for (const group of groups.values()) {
+    const newestDef = Math.max(...group.map((row) => Date.parse(iso(row.definition_as_of))));
+    const activeDefRows = group.filter((row) => Date.parse(iso(row.definition_as_of)) === newestDef);
+    const resolved = resolveFactGroup(activeDefRows);
+    if (resolved !== null) out.push({ ...factRow(resolved), segment_name: resolved.segment_name });
   }
   return out;
 }

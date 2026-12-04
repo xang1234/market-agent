@@ -364,11 +364,12 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const partial = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdaListingId }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
     assert.equal(partial.companies[0]!.valuation.status, "ok");
     assert.equal(partial.companies[0]!.valuation.data.values.market_cap, undefined);
+    assert.ok(partial.companies[0]!.valuation.data.values.pe, "P/E still computes when share count is partial");
     assert.equal(partial.companies[0]!.valuation.data.inputs, null);
     assert.equal(partial.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
     assert.equal(partial.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_scope");
 
-    // A stale newest cover count (> 130 days old at the cutoff) declines with stale_input.
+    // A stale newest cover count (> 130 days old at the cutoff) declines with stale_input while preserving P/E.
     const staleSource = (await client.query<{ id: string }>(
       `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
        values ('sec_edgar', 'filing', 'https://www.sec.gov/nvda-stale-shares', 'primary', 'public', '2026-08-01T00:00:00Z'::timestamptz)
@@ -388,9 +389,130 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const stale = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdaListingId }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
     assert.equal(stale.companies[0]!.valuation.status, "ok");
     assert.equal(stale.companies[0]!.valuation.data.values.market_cap, undefined);
+    assert.ok(stale.companies[0]!.valuation.data.values.pe, "P/E still computes when share count is stale");
     assert.equal(stale.companies[0]!.valuation.data.inputs, null);
     assert.equal(stale.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
     assert.equal(stale.companies[0]!.valuation.data.reverse_dcf.reason_code, "stale_input");
+  });
+
+  await t.test("Postgres reads decline unverified restatements, apply economic restatements, and decline conflicting active facts", async () => {
+    const prove = async (factId: string, token: string, locator: string) =>
+      recordFactPrecisionAttestation(client, {
+        fact_id: factId,
+        precision_class: "source_token_preserved",
+        raw_token: token,
+        token_proof_hash: createHash("sha256").update(`${locator}=${token}`).digest("hex"),
+        source_locator: locator,
+        validation_method: "dossier_test_declared_token.v1",
+      });
+    const newSource = async (url: string) => (await client.query<{ id: string }>(
+      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+       values ('sec_edgar', 'filing', $1, 'primary', 'public', '2026-06-01T00:00:00Z'::timestamptz)
+       returning source_id::text as id`,
+      [url],
+    )).rows[0]!.id;
+
+    // 1. unverified_restatement on Q1 FY2026 gross_profit declines that metric/period instead of publishing an unresolved value.
+    const q1Gp = (await client.query<{ fact_id: string; period_start: string; period_end: string; value_num: string }>(
+      `select f.fact_id::text, f.period_start::text, f.period_end::text, f.value_num::text
+         from facts f join metrics m on m.metric_id = f.metric_id
+        where f.subject_kind = 'issuer' and f.subject_id = $1::uuid and m.metric_key = 'gross_profit'
+          and f.period_kind = 'fiscal_q' and f.fiscal_year = 2026 and f.fiscal_period = 'Q1'`,
+      [NVDA],
+    )).rows[0]!;
+    const unverifiedRestateSource = await newSource("https://www.sec.gov/nvda-unverified-restatement");
+    const unverifiedRestateId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence, supersedes)
+       select 'issuer', $1::uuid, m.metric_id, 'fiscal_q', $2::date, $3::date, 2026, 'Q1', $4::numeric, 'currency', 'USD',
+              '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz,
+              $5::uuid, 'restated', 'authoritative', 'filing_time', 'full', 1, $6::uuid
+         from metrics m where m.metric_key = 'gross_profit'
+       returning fact_id::text as id`,
+      [NVDA, q1Gp.period_start, q1Gp.period_end, q1Gp.value_num, unverifiedRestateSource, q1Gp.fact_id],
+    )).rows[0]!.id;
+    await prove(unverifiedRestateId, q1Gp.value_num, "dossier-test:unverified-restatement");
+    await client.query(
+      `insert into fact_financial_contexts
+         (fact_id, context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis, share_basis, fiscal_calendar_version, disclosure_relation)
+       values ($1::uuid, 'sec_companyfacts.v1', 'duration', 'consolidated', '[]'::jsonb, 'as_restated', 'unadjusted', 'not_applicable', 'sec_edgar.v1', 'unverified_restatement')`,
+      [unverifiedRestateId],
+    );
+
+    // 2. economic_restatement on Q2 FY2026 net_income supersedes the original value cleanly.
+    const q2Ni = (await client.query<{ fact_id: string; period_start: string; period_end: string }>(
+      `select f.fact_id::text, f.period_start::text, f.period_end::text
+         from facts f join metrics m on m.metric_id = f.metric_id
+        where f.subject_kind = 'issuer' and f.subject_id = $1::uuid and m.metric_key = 'net_income'
+          and f.period_kind = 'fiscal_q' and f.fiscal_year = 2026 and f.fiscal_period = 'Q2'`,
+      [NVDA],
+    )).rows[0]!;
+    const econRestateSource = await newSource("https://www.sec.gov/nvda-economic-restatement");
+    const econRestateId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence, supersedes)
+       select 'issuer', $1::uuid, m.metric_id, 'fiscal_q', $2::date, $3::date, 2026, 'Q2', 27123000000, 'currency', 'USD',
+              '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz,
+              $4::uuid, 'restated', 'authoritative', 'filing_time', 'full', 1, $5::uuid
+         from metrics m where m.metric_key = 'net_income'
+       returning fact_id::text as id`,
+      [NVDA, q2Ni.period_start, q2Ni.period_end, econRestateSource, q2Ni.fact_id],
+    )).rows[0]!.id;
+    await prove(econRestateId, "27123000000", "dossier-test:economic-restatement");
+    await client.query(
+      `insert into fact_financial_contexts
+         (fact_id, context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis, share_basis, fiscal_calendar_version, disclosure_relation)
+       values ($1::uuid, 'sec_companyfacts.v1', 'duration', 'consolidated', '[]'::jsonb, 'as_restated', 'unadjusted', 'not_applicable', 'sec_edgar.v1', 'economic_restatement')`,
+      [econRestateId],
+    );
+
+    // 3. Two conflicting eligible originals for Q3 FY2026 operating_income decline that metric/period.
+    const q3Op = (await client.query<{ period_start: string; period_end: string }>(
+      `select f.period_start::text, f.period_end::text
+         from facts f join metrics m on m.metric_id = f.metric_id
+        where f.subject_kind = 'issuer' and f.subject_id = $1::uuid and m.metric_key = 'operating_income'
+          and f.period_kind = 'fiscal_q' and f.fiscal_year = 2026 and f.fiscal_period = 'Q3'`,
+      [NVDA],
+    )).rows[0]!;
+    const conflictSource = await newSource("https://www.sec.gov/nvda-conflicting-original");
+    const conflictId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'issuer', $1::uuid, m.metric_id, 'fiscal_q', $2::date, $3::date, 2026, 'Q3', 12345000000, 'currency', 'USD',
+              '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz,
+              $4::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+         from metrics m where m.metric_key = 'operating_income'
+       returning fact_id::text as id`,
+      [NVDA, q3Op.period_start, q3Op.period_end, conflictSource],
+    )).rows[0]!.id;
+    await prove(conflictId, "12345000000", "dossier-test:conflicting-original");
+
+    // 4. Conflicting eligible originals for Data Center segment revenue decline Data Center for that period.
+    const dcSeg = (await client.query<{ segment_id: string; period_start: string; period_end: string }>(
+      `select sg.segment_id::text, f.period_start::text, f.period_end::text
+         from segments sg join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
+        where sg.issuer_id = $1::uuid and sg.name = 'Data Center' limit 1`,
+      [NVDA],
+    )).rows[0]!;
+    const conflictSegId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'segment', $1::uuid, m.metric_id, 'fiscal_q', $2::date, $3::date, 2026, 'Q4', 11111000000, 'currency', 'USD',
+              '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz, '2026-06-01T00:00:00Z'::timestamptz,
+              $4::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+         from metrics m where m.metric_key = 'revenue'
+       returning fact_id::text as id`,
+      [dcSeg.segment_id, dcSeg.period_start, dcSeg.period_end, conflictSource],
+    )).rows[0]!.id;
+    await prove(conflictSegId, "11111000000", "dossier-test:conflicting-segment");
+
+    const facts = await loadIssuerFacts(client, { issuer_id: NVDA, ...read });
+    assert.equal(facts.some((row) => row.metric_key === "gross_profit" && row.period_end === q1Gp.period_end), false, "unverified_restatement declines Q1 gross_profit");
+    const q2NiRow = facts.find((row) => row.metric_key === "net_income" && row.period_end === q2Ni.period_end);
+    assert.equal(q2NiRow?.fact_id, econRestateId, "economic_restatement replaces original Q2 net_income");
+    assert.equal(facts.some((row) => row.metric_key === "operating_income" && row.period_end === q3Op.period_end), false, "conflicting originals decline Q3 operating_income");
+    const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    assert.equal(segments.some((row) => row.segment_name === "Data Center" && row.period_end === dcSeg.period_end), false, "conflicting segment originals decline Data Center");
   });
 });
 

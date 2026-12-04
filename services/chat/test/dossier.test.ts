@@ -308,6 +308,7 @@ test("partial share counts decline issuer-wide valuation rather than understatin
   assert.equal(partialVal.data.values.market_cap, undefined);
   assert.equal(partialVal.data.values.enterprise_value, undefined);
   assert.equal(partialVal.data.values.ev_to_fcf, undefined);
+  assert.equal(entry(partialDossier, partialVal.data.values.pe).value_text, "44.60x", "P/E still computes when share count is partial");
   assert.equal(partialVal.data.inputs, null);
   assert.equal(partialVal.data.reverse_dcf.kind, "declined");
   assert.equal(partialVal.data.reverse_dcf.reason_code, "incompatible_scope");
@@ -365,6 +366,7 @@ test("stale outstanding-share counts (> 130 days before cutoff) decline issuer-w
   assert.equal(staleDossier.companies[0]!.valuation.status, "ok");
   assert.equal(staleDossier.companies[0]!.valuation.data.values.shares, undefined);
   assert.equal(staleDossier.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(entry(staleDossier, staleDossier.companies[0]!.valuation.data.values.pe).value_text, "44.60x", "P/E still computes when share count is stale");
   assert.equal(staleDossier.companies[0]!.valuation.data.inputs, null);
   assert.equal(staleDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
   assert.equal(staleDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "stale_input");
@@ -403,6 +405,7 @@ test("share counts and EPS use recorded split-basis dates and decline ambiguous 
   });
   assert.equal(betweenDossier.companies[0]!.valuation.status, "ok");
   assert.equal(betweenDossier.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(entry(betweenDossier, betweenDossier.companies[0]!.valuation.data.values.pe).value_text, "89.20x", "P/E still computes with split-restated EPS");
   assert.equal(betweenDossier.companies[0]!.valuation.data.inputs, null);
   assert.equal(betweenDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
   assert.equal(betweenDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
@@ -462,4 +465,29 @@ test("share counts and EPS use recorded split-basis dates and decline ambiguous 
   assert.equal(unverifiedBasis.companies[0]!.valuation.status, "ok");
   assert.equal(unverifiedBasis.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
   assert.equal(unverifiedBasis.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+});
+
+test("P/E still computes with no share count on file, and conflicting period facts are declined", () => {
+  const noShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding" && row.metric_key !== "weighted_average_diluted_shares")];
+  const peOnly = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(noShares, { price: PRICE, splits: SPLITS_NONE })] });
+  const valuation = peOnly.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(valuation.data.values.market_cap, undefined);
+  assert.equal(valuation.data.values.enterprise_value, undefined);
+  assert.equal(entry(peOnly, valuation.data.values.pe).value_text, "44.60x");
+  assert.equal(valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(valuation.data.reverse_dcf.reason_code, "missing_input");
+
+  // Two conflicting gross_profit rows for the same quarter omit gross_profit and gross_margin instead of picking one.
+  const conflictingGp = fact("gross_profit", "fiscal_q", "2026-07-26", "40000000000", {
+    fact_id: stableUuid("dossier-test:conflicting-gp"),
+    period_start: "2026-04-27",
+    fiscal_year: 2027,
+    fiscal_period: "Q2",
+  });
+  const conflicted = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, conflictingGp])] });
+  const quarters = conflicted.companies[0]!.quarterly_financials;
+  assert.equal(quarters.status, "ok");
+  assert.equal(quarters.data[0]!.values.gross_profit, undefined);
+  assert.equal(quarters.data[0]!.values.gross_margin, undefined);
 });
