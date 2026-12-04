@@ -167,7 +167,7 @@ test("a database seeded before the golden source moves its facts there and prove
             (select count(*)::int from source_publication_attestations where proof_method = 'fixture_declaration') as fixture_proofs`,
     [GOLDEN_SOURCE_ID, SEC_EDGAR_FILING_SOURCE_ID, issuerIds],
   )).rows[0];
-  const proven = { golden_facts: 125, sec_facts: 0, precision_proofs: 120, contexts: 120, fixture_proofs: 1 };
+  const proven = { golden_facts: 125, sec_facts: 0, precision_proofs: 125, contexts: 120, fixture_proofs: 1 };
 
   assert.equal(await seedGoldenDevDatabase(databaseUrl), "seeded");
   assert.deepEqual(await counts(), proven, "a fresh seed proves the golden facts");

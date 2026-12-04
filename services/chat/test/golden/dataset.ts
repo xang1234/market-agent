@@ -396,7 +396,7 @@ export async function seedGoldenProofs(client: Client): Promise<void> {
     const { fiscal_year, fiscal_period, revenue } = company.segments;
     const quarter = company.quarters.find((q) => q.fiscal_year === fiscal_year && q.fiscal_period === fiscal_period)!;
     for (const [name, value] of revenue) {
-      const { rows } = await client.query(
+      const { rows } = await client.query<{ fact_id: string }>(
         `update facts f set source_id = $1::uuid
            from segments s, metrics m
           where s.segment_id = f.subject_id and m.metric_id = f.metric_id and m.metric_key = 'revenue'
@@ -407,7 +407,7 @@ export async function seedGoldenProofs(client: Client): Promise<void> {
             and f.scale = 1 and f.unit = 'currency' and f.currency = 'USD' and f.method = 'reported'
             and f.as_of = $4::timestamptz and f.observed_at = $4::timestamptz
             and f.source_id in ($1::uuid, $10::uuid)
-          returning f.fact_id`,
+          returning f.fact_id::text as fact_id`,
         [
           GOLDEN_SOURCE_ID, company.issuer_id, name, GOLDEN_AS_OF, fiscal_year, fiscal_period,
           quarter.period_start, quarter.period_end, value * 1e6, SEC_EDGAR_FILING_SOURCE_ID,
@@ -415,6 +415,16 @@ export async function seedGoldenProofs(client: Client): Promise<void> {
       );
       const key = `${company.ticker}.${fiscal_year}.${fiscal_period}.revenue.${name}`;
       if (rows.length !== 1) throw new GoldenFactMismatchError(`golden dataset: expected one stored fact for ${key}, found ${rows.length}`);
+      const locator = `golden_fixture:dataset.ts#${key}`;
+      const rawToken = String(value * 1e6);
+      await recordFactPrecisionAttestation(client, {
+        fact_id: rows[0]!.fact_id,
+        precision_class: "source_token_preserved",
+        raw_token: rawToken,
+        token_proof_hash: createHash("sha256").update(`${locator}=${rawToken}`).digest("hex"),
+        source_locator: locator,
+        validation_method: "golden_fixture_declared_token.v1",
+      });
     }
   }
 

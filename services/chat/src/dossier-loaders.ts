@@ -13,7 +13,8 @@ import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-
 import { createEvidenceFinancialPort } from "../../financial-engine/src/evidence-adapter.ts";
 import { selectPrice } from "../../financial-engine/src/select-price.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, resolveMetricDefinition } from "../../financial-core/src/definitions.ts";
+import { derivationIssue } from "../../financial-core/src/derivation.ts";
 import { localDateOf } from "../../financial-core/src/public-time.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
@@ -257,20 +258,50 @@ type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes" | "cov
   coverage_level: string;
   adjustment_basis: string | null;
   as_filed_on: string | null;
+  raw_value_text: string;
+  precision_class: string;
+  token_proof_hash: string | null;
+  derivation: unknown;
 };
 
 const FACT_COLUMNS = `f.fact_id::text as fact_id, f.source_id::text as source_id, m.metric_key, f.period_kind,
             f.period_start::text as period_start, f.period_end::text as period_end, f.fiscal_year, f.fiscal_period,
             (f.value_num * f.scale)::text as value, f.unit, f.currency, f.as_of, f.reported_at,
             f.coverage_level::text as coverage_level, ctx.adjustment_basis as adjustment_basis, ctx.as_filed_on::text as as_filed_on,
+            f.value_num::text as raw_value_text, prec.precision_class, prec.token_proof_hash, prec.derivation,
             jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf")')->>'kind' as concept_scope`;
+
+// Mirror select-inputs.ts::eligibility precision checks: require a current non-legacy_unverified
+// precision attestation whose raw token, proof hash, and attested value/scale match the stored fact.
+const PRECISION_ELIGIBLE_SQL = `prec.precision_attestation_id is not null
+        and prec.precision_class <> 'legacy_unverified'
+        and prec.raw_token is not null
+        and prec.token_proof_hash is not null
+        and prec.value_text is not null
+        and prec.scale_text is not null
+        and f.value_num = prec.value_text::numeric
+        and f.scale = prec.scale_text::numeric
+        and ((prec.precision_class = 'derived_from_source_tokens') = (prec.derivation is not null))`;
 
 // One fact per metric and period: authoritative first, then the latest known, then by id.
 const FACT_PRIORITY = `case f.verification_status when 'authoritative' then 0 when 'corroborated' then 1 else 2 end, f.as_of desc, f.observed_at desc, f.fact_id`;
 
 const OPTIONAL_BALANCE_METRICS = BALANCE_COMPONENTS.filter((component) => !component.required).map((component) => component.metric_key);
 
-function factRow({ concept_scope, coverage_level, adjustment_basis, as_filed_on, ...row }: FactDbRow): FactRow {
+function precisionDerivationValid(row: FactDbRow): boolean {
+  if (row.precision_class !== "derived_from_source_tokens") return row.derivation === null;
+  if (row.derivation === null || row.period_end === null || row.fiscal_year === null) return false;
+  const valueKind = resolveMetricDefinition(row.metric_key)?.value_kind ?? null;
+  return derivationIssue(row.derivation, {
+    value_kind: valueKind,
+    source_id: row.source_id,
+    token_proof_hash: row.token_proof_hash,
+    value_text: row.raw_value_text,
+    period: { start: row.period_start, end: row.period_end, fiscal_year: row.fiscal_year },
+  }) === null;
+}
+
+function factRow({ concept_scope, coverage_level, adjustment_basis, as_filed_on, raw_value_text: _raw, precision_class: _pc, token_proof_hash: _hash, derivation: _deriv, ...row }: FactDbRow): FactRow {
   const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" ? [concept_scope] : [];
   return {
     ...row,
@@ -294,11 +325,16 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
             min(f.period_end) filter (
               where f.value_num is not null
                 and f.verification_status <> 'disputed'
+                and coalesce((${PRECISION_ELIGIBLE_SQL}), false)
+                and prec.precision_class <> 'derived_from_source_tokens'
                 and ${factKnownAtSql("f", "$4::timestamptz")}
             )::text as earliest_end,
             coalesce(
               array_agg(distinct f.period_end::text) filter (
-                where (f.value_num is null or f.verification_status = 'disputed')
+                where (f.value_num is null
+                       or f.verification_status = 'disputed'
+                       or not coalesce((${PRECISION_ELIGIBLE_SQL}), false)
+                       or prec.precision_class = 'derived_from_source_tokens')
                   and (f.reported_at is null or f.reported_at <= $4::timestamptz)
                   and f.observed_at <= $4::timestamptz
                   and f.as_of <= $4::timestamptz
@@ -309,6 +345,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
        from facts f
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
+       left join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
       where f.subject_kind = 'issuer'
         and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
         and m.metric_key = any($2::text[])
@@ -325,17 +362,14 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
   return out;
 }
 
-/** The issuer's filed figures the dossier reads, known by the cutoff, one per metric and period, from the last seven years. */
+/** The issuer's filed figures the dossier reads, known by the cutoff, precision-attested, one per metric and period, from the last seven years. */
 export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Promise<FactRow[]> {
   const { rows } = await db.query<FactDbRow>(
-    `select distinct on (
-              m.metric_key, f.period_kind, f.period_end, f.period_start,
-              case when m.metric_key = 'shares_outstanding' then f.reported_at end,
-              case when m.metric_key = 'shares_outstanding' then f.coverage_level end
-            ) ${FACT_COLUMNS}
+    `select ${FACT_COLUMNS}
        from facts f
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
+       join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
       where f.subject_kind = 'issuer'
         and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
@@ -344,6 +378,7 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
         and f.period_end is not null
         and f.period_end > $4::date
         and f.verification_status <> 'disputed'
+        and ${PRECISION_ELIGIBLE_SQL}
         and (s.user_id is null or s.user_id = $3::uuid)
         and ${factKnownAtSql("f", "$5::timestamptz")}
       order by m.metric_key, f.period_kind, f.period_end, f.period_start,
@@ -352,17 +387,29 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
                ${FACT_PRIORITY}`,
     [read.issuer_id, DOSSIER_METRICS, read.user_id, daysBefore(read.as_of, 7 * 366), read.as_of],
   );
-  return rows.map(factRow);
+  const seen = new Set<string>();
+  const out: FactRow[] = [];
+  for (const row of rows) {
+    if (!precisionDerivationValid(row)) continue;
+    const key = row.metric_key === "shares_outstanding"
+      ? `${row.metric_key}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}|${row.reported_at === null ? "" : iso(row.reported_at)}|${row.coverage_level}`
+      : `${row.metric_key}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(factRow(row));
+  }
+  return out;
 }
 
-/** Business-segment revenue (top-level segments) known by the cutoff, one fact per segment and period. */
+/** Business-segment revenue (top-level segments) known by the cutoff, precision-attested, one fact per segment and period. */
 export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentFactRow[]> {
   const { rows } = await db.query<FactDbRow & { segment_name: string }>(
-    `select distinct on (sg.name, f.period_kind, f.period_end, f.period_start) ${FACT_COLUMNS}, sg.name as segment_name
+    `select ${FACT_COLUMNS}, sg.name as segment_name
        from segments sg
        join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
        join metrics m on m.metric_id = f.metric_id and m.metric_key = 'revenue'
        join sources s on s.source_id = f.source_id
+       join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
       where current_issuer_id(sg.issuer_id) = current_issuer_id($1::uuid)
         and sg.axis = 'business'
@@ -371,12 +418,22 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
         and f.value_num is not null
         and f.period_end is not null
         and f.verification_status <> 'disputed'
+        and ${PRECISION_ELIGIBLE_SQL}
         and (s.user_id is null or s.user_id = $2::uuid)
         and ${factKnownAtSql("f", "$3::timestamptz")}
       order by sg.name, f.period_kind, f.period_end, f.period_start, sg.definition_as_of desc, ${FACT_PRIORITY}`,
     [read.issuer_id, read.user_id, read.as_of],
   );
-  return rows.map((row) => ({ ...factRow(row), segment_name: row.segment_name }));
+  const seen = new Set<string>();
+  const out: SegmentFactRow[] = [];
+  for (const row of rows) {
+    if (!precisionDerivationValid(row)) continue;
+    const key = `${row.segment_name}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...factRow(row), segment_name: row.segment_name });
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------

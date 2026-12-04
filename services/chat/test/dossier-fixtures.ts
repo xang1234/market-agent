@@ -77,7 +77,7 @@ export const YEARS: FactRow[] = [
   ...year("2025-01-26", 2025, { revenue: "130000000000", gross_profit: "97000000000", operating_income: "81000000000", net_income: "72000000000" }),
   fact("cash_and_equivalents", "point", "2026-01-25", "40000000000", { fiscal_year: 2026, fiscal_period: "FY" }),
   fact("long_term_debt_noncurrent", "point", "2026-01-25", "8000000000", { fiscal_year: 2026, fiscal_period: "FY" }),
-  fact("shares_outstanding", "point", "2026-02-20", "24300000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+  fact("shares_outstanding", "point", "2026-05-20", "24300000000", { fiscal_year: 2027, fiscal_period: "Q1", reported_at: "2026-05-25T00:00:00.000Z" }),
 ];
 
 export function ok<T>(data: T): SectionStatus<T> {

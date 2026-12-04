@@ -288,16 +288,16 @@ test("FCF conversion divides by consolidated net income, and declines when only 
 });
 
 test("partial share counts decline issuer-wide valuation rather than understating market cap or falling back to older counts", () => {
-  const olderFull = fact("shares_outstanding", "point", "2025-11-20", "24500000000", {
-    fiscal_year: 2026,
-    fiscal_period: "Q3",
-    reported_at: "2025-11-25T00:00:00.000Z",
-    coverage_level: "full",
-  });
-  const latestPartial = fact("shares_outstanding", "point", "2026-02-20", "12000000000", {
+  const olderFull = fact("shares_outstanding", "point", "2026-02-20", "24500000000", {
     fiscal_year: 2026,
     fiscal_period: "FY",
     reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const latestPartial = fact("shares_outstanding", "point", "2026-05-20", "12000000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
     coverage_level: "partial",
   });
   const partialRows = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), olderFull, latestPartial];
@@ -313,11 +313,11 @@ test("partial share counts decline issuer-wide valuation rather than understatin
   assert.equal(partialVal.data.reverse_dcf.reason_code, "incompatible_scope");
 
   // Same filing with both a full and partial row also declines.
-  const sameFilingFull = fact("shares_outstanding", "point", "2026-02-19", "24300000000", {
+  const sameFilingFull = fact("shares_outstanding", "point", "2026-05-19", "24300000000", {
     fact_id: stableUuid("dossier-test:shares-same-filing-full"),
-    fiscal_year: 2026,
-    fiscal_period: "FY",
-    reported_at: "2026-02-25T00:00:00.000Z",
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
     coverage_level: "full",
   });
   const mixedFiling = buildTurnDossier({
@@ -329,16 +329,16 @@ test("partial share counts decline issuer-wide valuation rather than understatin
   assert.equal(mixedFiling.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_scope");
 
   // A newer full count supersedes an older partial count.
-  const olderPartial = fact("shares_outstanding", "point", "2025-11-20", "12000000000", {
-    fiscal_year: 2026,
-    fiscal_period: "Q3",
-    reported_at: "2025-11-25T00:00:00.000Z",
-    coverage_level: "partial",
-  });
-  const newerFull = fact("shares_outstanding", "point", "2026-02-20", "24300000000", {
+  const olderPartial = fact("shares_outstanding", "point", "2026-02-20", "12000000000", {
     fiscal_year: 2026,
     fiscal_period: "FY",
     reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "partial",
+  });
+  const newerFull = fact("shares_outstanding", "point", "2026-05-20", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
     coverage_level: "full",
   });
   const superseded = buildTurnDossier({
@@ -349,13 +349,48 @@ test("partial share counts decline issuer-wide valuation rather than understatin
   assert.equal(entry(superseded, superseded.companies[0]!.valuation.data.values.shares).numeric_value, "24300000000");
 });
 
+test("stale outstanding-share counts (> 130 days before cutoff) decline issuer-wide valuation", () => {
+  const withoutShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding")];
+  // 2026-04-23 is 131 days before 2026-09-01 -> stale; must decline rather than falling back to annual diluted shares.
+  const staleShares = fact("shares_outstanding", "point", "2026-04-23", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-04-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const staleDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, staleShares], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(staleDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(staleDossier.companies[0]!.valuation.data.values.shares, undefined);
+  assert.equal(staleDossier.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(staleDossier.companies[0]!.valuation.data.inputs, null);
+  assert.equal(staleDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(staleDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "stale_input");
+
+  // 2026-04-24 is exactly 130 days before 2026-09-01 -> fresh.
+  const boundaryFresh = fact("shares_outstanding", "point", "2026-04-24", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-04-26T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const freshDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, boundaryFresh], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(freshDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(freshDossier, freshDossier.companies[0]!.valuation.data.values.shares).numeric_value, "24300000000");
+});
+
 test("share counts and EPS use recorded split-basis dates and decline ambiguous share-count splits", () => {
   const twoForOne = { ...SPLITS_NONE, splits: [{ execution_date: "2026-06-10", split_from: "1", split_to: "2", provider_ref: null }] };
   const withoutShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding")];
 
   // Split between cover-page count date (2026-06-01) and filing date (2026-06-20): basis is ambiguous, decline instead of halving market cap.
   const splitBetweenCountAndFiling = fact("shares_outstanding", "point", "2026-06-01", "24300000000", {
-    fiscal_year: 2026,
+    fiscal_year: 2027,
     fiscal_period: "Q1",
     reported_at: "2026-06-20T00:00:00.000Z",
     coverage_level: "full",
@@ -374,7 +409,7 @@ test("share counts and EPS use recorded split-basis dates and decline ambiguous 
 
   // Split within 7 days before the count date (2026-06-15 vs 2026-06-10 split): also ambiguous.
   const splitWithinWindow = fact("shares_outstanding", "point", "2026-06-15", "24300000000", {
-    fiscal_year: 2026,
+    fiscal_year: 2027,
     fiscal_period: "Q1",
     reported_at: "2026-06-20T00:00:00.000Z",
     coverage_level: "full",
@@ -390,13 +425,13 @@ test("share counts and EPS use recorded split-basis dates and decline ambiguous 
   assert.equal(windowDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
 
   // Pre-split count with recorded as_filed_on well before split restates cleanly, and EPS uses its recorded as_filed_on rather than reported_at.
-  const cleanPreSplit = fact("shares_outstanding", "point", "2026-02-20", "24300000000", {
-    fiscal_year: 2026,
-    fiscal_period: "FY",
-    reported_at: "2026-02-25T00:00:00.000Z",
+  const cleanPreSplit = fact("shares_outstanding", "point", "2026-05-20", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
     coverage_level: "full",
     adjustment_basis: "as_filed",
-    as_filed_on: "2026-02-20",
+    as_filed_on: "2026-05-20",
   });
   const epsRecordedBasis = withoutShares.map((row) =>
     row.metric_key === "eps_diluted" && row.period_kind === "fiscal_y"
@@ -413,10 +448,10 @@ test("share counts and EPS use recorded split-basis dates and decline ambiguous 
   assert.equal(entry(cleanDossier, cleanDossier.companies[0]!.valuation.data.values.pe).value_text, "89.20x");
 
   // A non-as_filed adjustment_basis (e.g. split_adjusted with no reference date) declines.
-  const splitAdjustedShares = fact("shares_outstanding", "point", "2026-02-20", "24300000000", {
-    fiscal_year: 2026,
-    fiscal_period: "FY",
-    reported_at: "2026-02-25T00:00:00.000Z",
+  const splitAdjustedShares = fact("shares_outstanding", "point", "2026-05-20", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
     coverage_level: "full",
     adjustment_basis: "split_adjusted",
   });

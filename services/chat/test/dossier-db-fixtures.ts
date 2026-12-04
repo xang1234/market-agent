@@ -1,8 +1,9 @@
 // The Company Dossier's synthetic rows beside the golden dataset: NVIDIA's cash flow,
 // balance sheet, guidance, Form 4, 13F, 8-K, 10-K and consensus rows (some past the
 // golden cutoff or another user's), for the suites that read a dossier on Postgres.
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 
+import { recordFactPrecisionAttestation } from "../../evidence/src/financial-attestations.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { GOLDEN_AS_OF, GOLDEN_COMPANIES, MARKET_SOURCE_ID } from "./golden/dataset.ts";
 
@@ -49,16 +50,27 @@ async function claim(db: Db, input: { documentId: string; sourceId: string; pred
 
 export async function seedNvdaRows(db: Db) {
   const filing = await source(db, "filing", "https://www.sec.gov/nvda-10k-fy2026");
-  const fact = async (metric: string, kind: string, end: string, value: string, extra: { start?: string; fy?: number; fp?: string; reported?: string } = {}) =>
-    db.query(
+  const fact = async (metric: string, kind: string, end: string, value: string, extra: { start?: string; fy?: number; fp?: string; reported?: string } = {}) => {
+    const { rows } = await db.query(
       `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
                           as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
        select 'issuer', $1::uuid, m.metric_id, $3, $4::date, $5::date, $6, $7, $8::numeric, $9, $10, $11::timestamptz, $11::timestamptz, $11::timestamptz,
               $12::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
-         from metrics m where m.metric_key = $2`,
+         from metrics m where m.metric_key = $2
+       returning fact_id::text as id`,
       [NVDA, metric, kind, extra.start ?? null, end, extra.fy ?? 2026, extra.fp ?? "FY", value, metric.includes("shares") ? "shares" : metric === "eps_diluted" ? "currency_per_share" : "currency",
         metric.includes("shares") ? null : "USD", extra.reported ?? KNOWN, filing],
     );
+    const locator = `dossier-db-fixtures:${metric}:${kind}:${end}`;
+    await recordFactPrecisionAttestation(db as never, {
+      fact_id: rows[0]!.id as string,
+      precision_class: "source_token_preserved",
+      raw_token: value,
+      token_proof_hash: createHash("sha256").update(`${locator}=${value}`).digest("hex"),
+      source_locator: locator,
+      validation_method: "dossier_fixture_declared_token.v1",
+    });
+  };
   const fy = { start: "2025-01-27", fy: 2026, fp: "FY" };
   await fact("net_income_consolidated", "fiscal_y", "2026-01-25", "112507000000", fy);
   await fact("operating_cash_flow", "fiscal_y", "2026-01-25", "102700000000", fy);
@@ -71,7 +83,7 @@ export async function seedNvdaRows(db: Db) {
   await fact("capex", "fiscal_q", "2026-01-25", "1700000000", { start: "2025-10-27", fy: 2026, fp: "Q4" });
   await fact("cash_and_equivalents", "point", "2026-01-25", "43200000000");
   await fact("long_term_debt_noncurrent", "point", "2026-01-25", "8500000000");
-  await fact("shares_outstanding", "point", "2026-02-20", "24300000000");
+  await fact("shares_outstanding", "point", "2026-05-20", "24300000000", { fy: 2027, fp: "Q1", reported: "2026-05-25T00:00:00.000Z" });
   // Filed after the cutoff: not known at it.
   await fact("shares_outstanding", "point", "2026-08-20", "1", { reported: LATER, fy: 2027, fp: "Q2" });
   await db.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, $2::timestamptz, $3::uuid)`, [NVDA_LISTING, GOLDEN_AS_OF, MARKET_SOURCE_ID]);

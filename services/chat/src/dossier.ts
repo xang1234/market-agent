@@ -12,7 +12,7 @@ import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
 import { BALANCE_COMPONENTS, figureLabel, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
-import { localDateOf } from "../../financial-core/src/public-time.ts";
+import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
 import {
   addRationals,
   compareRationals,
@@ -26,7 +26,7 @@ import {
 } from "../../financial-core/src/rational.ts";
 import { restateToReference, splitHistoryCovers, splitReferenceDate, type RecordedSplit } from "../../financial-core/src/split-adjustment.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
-import { SHARE_COUNT_SPLIT_WINDOW_DAYS } from "../../financial-engine/src/select-inputs.ts";
+import { SHARE_COUNT_MAX_AGE_DAYS, SHARE_COUNT_SPLIT_WINDOW_DAYS } from "../../financial-engine/src/select-inputs.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -815,12 +815,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
 
   const years = periodsOf(rows, "fiscal_y");
   const latest = years[0];
-  const shareSelection = latestShares(rows, latest);
+  const shareSelection = latestShares(rows, latest, asOf);
   if (shareSelection.status !== "ok") {
-    const reason = shareSelection.status === "partial" ? "incompatible_scope" : "missing_input";
-    const text = shareSelection.status === "partial"
-      ? "Share-based multiples are not shown: the stored share count is partial and does not cover all share classes."
-      : "Share-based multiples are not shown: no share count is on file.";
+    const [reason, text] = shareSelection.status === "partial"
+      ? ["incompatible_scope", "Share-based multiples are not shown: the stored share count is partial and does not cover all share classes."]
+      : shareSelection.status === "stale"
+        ? ["stale_input", "Share-based multiples are not shown: the latest share count on file is stale."]
+        : ["missing_input", "Share-based multiples are not shown: no share count is on file."];
     notes.push(text);
     return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(reason, text), notes } };
   }
@@ -959,7 +960,7 @@ type RestatedFact =
 
 type ShareSelection =
   | Readonly<{ status: "ok"; row: FactRow }>
-  | Readonly<{ status: "partial" | "missing" }>;
+  | Readonly<{ status: "partial" | "stale" | "missing" }>;
 
 // Rule 10 (select-inputs.ts): a split within SHARE_COUNT_SPLIT_WINDOW_DAYS of the count date,
 // or after it and on or before the filing date, leaves a cover-page share count's split basis unknown.
@@ -974,8 +975,8 @@ function splitNearCount(countDate: IsoDate, reportedAt: string | null, splits: R
 }
 
 // Shares outstanding from the newest filing known by the cutoff; else the latest fiscal year's diluted weighted average.
-// Partial coverage on the newest filing's count declines issuer-wide valuation rather than falling back to an older count.
-function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined): ShareSelection {
+// Partial or stale (> SHARE_COUNT_MAX_AGE_DAYS) cover counts decline issuer-wide valuation rather than falling back.
+function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined, asOf: string): ShareSelection {
   const outstanding = rows.filter((row) => row.metric_key === "shares_outstanding" && row.period_end !== null);
   if (outstanding.length > 0) {
     const filedAt = (row: FactRow) => Date.parse(row.reported_at ?? `${row.period_end}T00:00:00.000Z`);
@@ -985,6 +986,9 @@ function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined):
       return { status: "partial" };
     }
     const chosen = [...newest].sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.fact_id.localeCompare(b.fact_id))[0]!;
+    if (freshnessAt(chosen.period_end!, asOf, SHARE_COUNT_MAX_AGE_DAYS) === "stale") {
+      return { status: "stale" };
+    }
     return { status: "ok", row: chosen };
   }
   const diluted = latest?.facts.get("weighted_average_diluted_shares");
