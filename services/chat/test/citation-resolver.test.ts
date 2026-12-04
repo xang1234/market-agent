@@ -148,3 +148,21 @@ test("bolded figures, leading plus signs, and parenthetical comparisons preserve
   assert.equal(plain(parens.segments), "Margins led peers ({74.4%} on {$62.1B}).");
   assert.deepEqual(parens.warnings, []);
 });
+
+test("bare numbers keep table/colon spaces, ISO dates never get overwritten, and clause-end tags bind in place", () => {
+  const table = resolveDossierCitations("| Q4 FY2026 | 74.4% [D1] | $62.1B [F1] |", DOSSIER);
+  assert.equal(plain(table.segments), "| Q4 FY2026 | {74.4%} | {$62.1B} |");
+  assert.deepEqual(table.warnings, []);
+
+  const colon = resolveDossierCitations("Margin: 74.4% [D1].", DOSSIER);
+  assert.equal(plain(colon.segments), "Margin: {74.4%}.");
+
+  const dateTag = resolveDossierCitations("NVDA Q4 ended 2026-01-25 [F1].", DOSSIER);
+  assert.equal(plain(dateTag.segments), "NVDA Q4 ended 2026-01-25.");
+  assert.deepEqual(dateTag.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(dateTag.warnings, []);
+
+  const clauseEnd = resolveDossierCitations("With a 74.4% gross margin [D1], revenue hit $62.1B [F1].", DOSSIER);
+  assert.equal(plain(clauseEnd.segments), "With a {74.4%} gross margin, revenue hit {$62.1B}.");
+  assert.deepEqual(clauseEnd.warnings, []);
+});

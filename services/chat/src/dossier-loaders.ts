@@ -114,9 +114,47 @@ export async function loadTurnDossier(db: QueryExecutor, input: TurnDossierInput
 /** Each named company's reads at the cutoff, in the order named, for a dossier to build or extend (extendTurnDossier). */
 export async function loadCompanyReads(db: QueryExecutor, input: TurnDossierInput): Promise<CompanyRead[]> {
   const parallel = canParallelize(db);
-  return mapWork([...new Set(input.issuer_ids)], parallel, (issuer_id) =>
+  const reads = await mapWork([...new Set(input.issuer_ids)], parallel, (issuer_id) =>
     loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id }, input, parallel),
   );
+  return combineYtdCharts(db, reads, input);
+}
+
+// When two or more companies have YTD charts in the same turn, replace their separate single-line
+// charts with one combined multi-company perf_comparison block so comparisons render side by side.
+async function combineYtdCharts(db: QueryExecutor, reads: ReadonlyArray<CompanyRead>, turn: TurnDossierInput): Promise<CompanyRead[]> {
+  const charted = reads.flatMap((read, index) => {
+    const profile = read.profile.status === "ok" ? read.profile.data : null;
+    if (!profile?.listing_id || read.perf.status !== "ok" || read.perf.data.chart_blocks.length === 0) return [];
+    return [{ index, listing: { id: profile.listing_id, label: read.company } }];
+  });
+  if (charted.length < 2) return [...reads];
+  const combined = await loadPricePerformance(db, {
+    listings: charted.map((entry) => entry.listing),
+    snapshotId: turn.snapshot_id,
+    asOf: turn.as_of,
+    period: "ytd",
+    scope: `dossier:multi:${charted.map((entry) => reads[entry.index]!.issuer_id).join(",")}:`,
+    ...(turn.frozen_prices ? { frozenPrices: true } : {}),
+  });
+  if (combined.kind !== "perf_comparison") return [...reads];
+  const allFigures = priceFigures(combined, "ytd");
+  const byIndex = new Map(charted.map((entry, pos) => [entry.index, { label: entry.listing.label, first: pos === 0 }]));
+  return reads.map((read, index) => {
+    const entry = byIndex.get(index);
+    if (!entry || read.perf.status !== "ok") return read;
+    return {
+      ...read,
+      perf: {
+        status: "ok",
+        data: {
+          ...read.perf.data,
+          chart_blocks: entry.first ? [combined] : [],
+          figures: allFigures.filter((figure) => figure.company === entry.label),
+        },
+      },
+    };
+  });
 }
 
 async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDossierInput, parallel: boolean): Promise<CompanyRead> {

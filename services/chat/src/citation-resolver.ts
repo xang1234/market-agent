@@ -45,12 +45,13 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const TAG = /\[\s*([FDCP]\d+(?:\s*,\s*[FDCP]\d+)*)\s*\]/gu;
 // A number as a writer states one, right before its tag: -$1,234.5M, +5.81%, ($134.5M), **$62.1B**, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
+// Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
 const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
-const NUMBER = new RegExp(
-  String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:US)?(?<p_dollar>\$)?\s?(?<p_digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:US)?(?<dollar>\$)?\s?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?\s*$`,
-  "u",
-);
+const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
+const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
+const NUMBER_ANY = new RegExp(NUMBER_CORE, "gu");
+const ENDS_WITH_DATE_OR_PERIOD = /(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4}))(?:\*{1,2}|_{1,2}|`|\))?\s*$/iu;
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
 
@@ -71,11 +72,7 @@ function exact(text: string): ExactRational | null {
 
 type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain" }>;
 
-/** The number a writer put right before a tag, exactly, with half its last written place, or null. */
-export function writtenNumber(before: string): Written | null {
-  const match = NUMBER.exec(before);
-  const groups = match?.groups;
-  if (!groups) return null;
+function parseWrittenGroups(groups: Record<string, string | undefined>): Written | null {
   const rawDigits = groups.p_digits ?? groups.digits;
   if (!rawDigits) return null;
   const digits = rawDigits.replaceAll(",", "");
@@ -91,6 +88,32 @@ export function writtenNumber(before: string): Written | null {
   const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
   const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
   return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind };
+}
+
+/** The number a writer put right before a tag, exactly, with half its last written place, or null. */
+export function writtenNumber(before: string): Written | null {
+  if (ENDS_WITH_DATE_OR_PERIOD.test(before)) return null;
+  const match = NUMBER.exec(before);
+  return match?.groups ? parseWrittenGroups(match.groups) : null;
+}
+
+// When a tag sits at the end of a short clause ("up 57.89% YoY [D1]", "a 64.9% operating margin [D4]"),
+// find the rightmost matching number in that same clause so the chip binds in place instead of duplicating.
+function clauseMatch(before: string, numeric: ReadonlyArray<Numeric>): { start: number; end: number; written: Written; entry: Numeric } | null {
+  const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(". "));
+  const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
+  const clause = before.slice(clauseStart);
+  let best: { start: number; end: number; written: Written; entry: Numeric } | null = null;
+  for (const match of clause.matchAll(NUMBER_ANY)) {
+    const start = clauseStart + match.index;
+    const end = start + match[0].length;
+    if (ENDS_WITH_DATE_OR_PERIOD.test(before.slice(0, end))) continue;
+    const written = match.groups ? parseWrittenGroups(match.groups) : null;
+    if (!written) continue;
+    const entry = numeric.find((candidate) => writtenMatches(written, candidate));
+    if (entry) best = { start, end, written, entry };
+  }
+  return best;
 }
 
 const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> = {
@@ -181,21 +204,41 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
 
     if (numeric.length > 0) {
       const written = writtenNumber(before);
-      // The number belongs to the first entry it states; else to the first entry, which corrects it.
-      const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
-      if (written) before = before.slice(0, before.length - written.token.length - written.trail.length - (before.length - before.trimEnd().length));
-      const holds = written !== null && writtenMatches(written, owner);
-      if (written && !holds) {
-        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+      const inline = written === null ? clauseMatch(before, numeric) : null;
+      if (inline !== null) {
+        const prefix = before.slice(0, inline.start);
+        const tail = before.slice(inline.end);
+        const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
+        const segment = numericSegment(inline.entry, inline.written.token.trim());
+        if (segment.type === "text" && inline.entry.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(inline.entry.series_ref)) {
+          warnings.push({ kind: "unsealable", id: inline.entry.id, detail: "its chart is not in this message, so it is shown as plain text" });
+        }
+        before = prefix;
+        out.push(segment);
+        if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
+        if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+        numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
+      } else if (written === null && ENDS_WITH_DATE_OR_PERIOD.test(before)) {
+        // A tag right after a date or fiscal period label backs that period as provenance without replacing the date.
+        numeric.forEach(provenance);
+        if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+      } else {
+        // The number belongs to the first entry it states; else to the first entry, which corrects it.
+        const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
+        if (written) before = before.slice(0, before.length - written.token.length - written.trail.length - (before.length - before.trimEnd().length));
+        const holds = written !== null && writtenMatches(written, owner);
+        if (written && !holds) {
+          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+        }
+        const segment = numericSegment(owner, holds ? written!.token.trim() : owner.value_text);
+        if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
+          warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
+        }
+        out.push(segment);
+        if (written && written.trail !== "") out.push({ type: "text", text: written.trail });
+        // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
+        numeric.filter((entry) => entry !== owner).forEach(provenance);
       }
-      const segment = numericSegment(owner, holds ? written!.token.trim() : owner.value_text);
-      if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
-        warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
-      }
-      out.push(segment);
-      if (written && written.trail !== "") out.push({ type: "text", text: written.trail });
-      // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
-      numeric.filter((entry) => entry !== owner).forEach(provenance);
     } else if (known.length === 0 && quoted.length === 0) {
       // A tag that named nothing: drop it and the space before it when punctuation follows.
       if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length) before = before.trimEnd();
