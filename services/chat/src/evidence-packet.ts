@@ -236,9 +236,12 @@ function segmentFigures(results: ReadonlyArray<AnalystToolResult>): Array<Omit<P
     if (result.tool !== "get_segments" || result.status !== "ok") continue;
     for (const row of result.segments) if (!rows.has(row.fact_id)) rows.set(row.fact_id, [result.company, row]);
   }
-  return [...rows.values()].map(([company, row]) => {
-    const { text, full_text } = formatValue(parseExactDecimal(String(row.value))!, { kind: "currency", currency: row.currency });
-    return {
+  return [...rows.values()].flatMap(([company, row]) => {
+    // A value no decimal literal states (exponent notation) is no figure the engine would print.
+    const exact = parseExactDecimal(String(row.value));
+    if (exact === null) return [];
+    const { text, full_text } = formatValue(exact, { kind: "currency", currency: row.currency });
+    return [{
       company,
       segment: row.segment,
       metric: "Revenue",
@@ -249,7 +252,7 @@ function segmentFigures(results: ReadonlyArray<AnalystToolResult>): Array<Omit<P
       quantity: { kind: "amount", value: row.value },
       fact_id: row.fact_id,
       source_ids: [row.source_id],
-    };
+    }];
   });
 }
 

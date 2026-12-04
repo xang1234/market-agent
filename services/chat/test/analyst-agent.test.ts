@@ -1153,6 +1153,32 @@ test("the analyst agent", { timeout: 300_000 }, async (t) => {
     assert.deepEqual(result.unread_items, [{ filer: "Alpha Industries", item: "1", state: "unread" }]);
   });
 
+  await t.test("a turn that read only segment revenue is asked for an analysis of its figures, never a list of filing quotes (#783)", async () => {
+    const segments: AnalystAgentDeps["read"] = async () => ({
+      tool: "get_segments", status: "ok", company: "AAA",
+      segments: [{ fact_id: randomUUID(), source_id: IDS.sourceV1, segment: "Cloud", unit: "currency", currency: "USD", value: 1e9, period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25" }],
+    });
+    const sent: string[] = [];
+    const router = scripted([{ toolCalls: [call("get_segments", PROFILE)] }, { text: "DONE" }]);
+    const agent = analystAgentRunner({
+      financial: { pool, evidence: createEvidenceFinancialPort, resolveMention },
+      router: async () => router,
+      read: segments,
+      compose: (input, turn, onAnswered) => answerTurn(input, turn, {
+        env: LLM_ENV,
+        createClient: () => async (_deployment, request) => {
+          sent.push(String(request.messages[0]!.content));
+          return { text: OBSERVE_F1 };
+        },
+        onAnswered,
+      }),
+      asOf: () => new Date().toISOString(),
+      logToolCalls: persist.logToolCalls,
+    });
+    completed(await run(agent, { ...base, turnId: randomUUID(), userIntent: "Break down AAA's revenue by segment." }));
+    assert.ok(sent[0]!.includes("Write at most two analyst_inference entries") && !sent[0]!.includes("list management_attribution entries alone"), sent[0]);
+  });
+
   await t.test("a certified plan's cutoff is the turn's, as its reads' are", async () => {
     const turnId = randomUUID();
     const cutoff = "2026-10-01T00:00:00.000Z";

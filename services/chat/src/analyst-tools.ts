@@ -1,6 +1,7 @@
 import { factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { issuerLabels, issuerLabelSql, loadLatestFilingClaims, type FilingClaim, type FilingClaimRead } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
+import { DISPLAYABLE_VERIFICATION_STATUSES } from "../../evidence/src/promotion-rules.ts";
 import type { RowQueryExecutor } from "../../evidence/src/types.ts";
 import { DEFAULT_PEER_LIMIT } from "../../fundamentals/src/peer-set-resolver.ts";
 import type { JsonValue } from "../../observability/src/types.ts";
@@ -32,14 +33,12 @@ export type ConsensusValue = {
 
 type Reads = Omit<FilingClaimRead, "claims">;
 
-// One stored segment revenue fact, in the currency's native units; parent is the parent
-// segment's name. Its fact fields are the snapshot verifier's binding for it (factBinding).
+// One stored top-level business segment's revenue fact, in the currency's native units. Its
+// fact fields are the snapshot verifier's binding for it (factBinding).
 export type SegmentRevenue = Readonly<{
   fact_id: string;
   source_id: string;
   segment: string;
-  axis: "business" | "geography";
-  parent: string | null;
   unit: "currency";
   currency: string;
   value: number;
@@ -316,31 +315,36 @@ async function sameIndustry(db: RowQueryExecutor, issuerId: string, input: Analy
 // the packet; take a period argument when a question needs older segments.
 const SEGMENT_YEARS = 2;
 
-// The issuer's segment revenue facts known at the cutoff, from sources the user may see: one
-// per axis, segment name and period, of the newest definition, then the newest fact.
+// The issuer's top-level business segments' revenue facts known at the cutoff, as a usable
+// fact is read (usable-facts.ts): reported, displayable in the app, from sources the user may
+// see. One per segment name and period, of the newest definition made by the cutoff, then the
+// newest fact. ponytail: geographic segments and sub-segments are left out, so every row is a
+// slice of one breakdown; read them once comparisons and labels keep each axis and parent apart.
 async function segmentRevenue(db: RowQueryExecutor, issuerId: string, input: AnalystToolInput): Promise<SegmentRevenue[]> {
   const { rows } = await db.query<SegmentRevenue>(
     `with visible as (
-       select distinct on (s.axis, s.name, f.period_kind, f.fiscal_year, f.fiscal_period)
-              f.fact_id, f.source_id, s.name, s.axis, s.parent_segment_id, f.currency, (f.value_num * f.scale)::float8 as value,
+       select distinct on (s.name, f.period_kind, f.fiscal_year, f.fiscal_period)
+              f.fact_id, f.source_id, s.name, f.currency, (f.value_num * f.scale)::float8 as value,
               f.period_kind, f.fiscal_year, f.fiscal_period, f.period_end
          from facts f
          join segments s on s.segment_id = f.subject_id
          join metrics m on m.metric_id = f.metric_id
          join sources src on src.source_id = f.source_id
-        where f.subject_kind = 'segment' and s.issuer_id = $1::uuid and m.metric_key = 'revenue'
-          and f.unit = 'currency' and f.currency is not null and f.value_num is not null
+        where f.subject_kind = 'segment' and s.issuer_id = $1::uuid and s.axis = 'business' and s.parent_segment_id is null
+          and s.definition_as_of <= $2::timestamptz and m.metric_key = 'revenue'
+          and f.method = 'reported' and f.entitlement_channels ? 'app' and f.verification_status = any($5::verification_status[])
+          and f.unit = 'currency' and f.currency is not null
+          and f.value_num not in ('NaN', 'Infinity', '-Infinity') and f.scale not in ('NaN', 'Infinity', '-Infinity')
           and f.period_kind in ('fiscal_q', 'fiscal_y') and f.fiscal_year is not null and f.fiscal_period is not null and f.period_end is not null
           and ${factKnownAtSql("f", "$2::timestamptz")} and (src.user_id is null or src.user_id = $3::uuid)
-        order by s.axis, s.name, f.period_kind, f.fiscal_year, f.fiscal_period, s.definition_as_of desc, f.as_of desc, f.created_at desc, f.fact_id
+        order by s.name, f.period_kind, f.fiscal_year, f.fiscal_period, s.definition_as_of desc, f.as_of desc, f.created_at desc, f.fact_id
      )
-     select v.fact_id::text as fact_id, v.source_id::text as source_id, v.name as segment, v.axis, parent.name as parent,
-            'currency' as unit, v.currency, v.value, v.period_kind, v.fiscal_year, v.fiscal_period, v.period_end::text as period_end
-       from visible v
-       left join segments parent on parent.segment_id = v.parent_segment_id
-      where v.period_end >= (select max(period_end) from visible) - make_interval(years => $4::int)
-      order by v.axis, v.period_end desc, v.value desc, v.name, v.fact_id`,
-    [issuerId, input.as_of, input.user_id ?? null, SEGMENT_YEARS],
+     select fact_id::text as fact_id, source_id::text as source_id, name as segment,
+            'currency' as unit, currency, value, period_kind, fiscal_year, fiscal_period, period_end::text as period_end
+       from visible
+      where period_end >= (select max(period_end) from visible) - make_interval(years => $4::int)
+      order by period_end desc, value desc, name, fact_id`,
+    [issuerId, input.as_of, input.user_id ?? null, SEGMENT_YEARS, [...DISPLAYABLE_VERIFICATION_STATUSES]],
   );
   return rows;
 }

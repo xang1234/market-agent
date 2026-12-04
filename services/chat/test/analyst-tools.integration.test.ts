@@ -163,7 +163,7 @@ test("segment revenue is each segment's newest fact known at the cutoff, from so
   // The golden quarter's five business segments, largest first, in USD.
   const golden = [...nvda!.segments!.revenue].sort((a, b) => b[1] - a[1]).map(([segment, millions]) => ({
     fact_id: storedFact.get(segment)!.fact_id, source_id: storedFact.get(segment)!.source_id,
-    segment, axis: "business", parent: null, unit: "currency", currency: "USD", value: millions * 1e6,
+    segment, unit: "currency", currency: "USD", value: millions * 1e6,
     period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25",
   }));
   const shown = await read(GOLDEN_AS_OF);
@@ -202,4 +202,41 @@ test("segment revenue is each segment's newest fact known at the cutoff, from so
   assert.deepEqual((await read(GOLDEN_AS_OF)).segments.map((row) => `${row.segment} ${row.fiscal_period} FY${row.fiscal_year}`).slice(4), [
     "Automotive Q4 FY2026", "Data Center Q4 FY2025",
   ]);
+});
+
+test("segment revenue is read as a usable fact is: reported, displayable in the app, of a top-level business segment defined by the cutoff (#783)", async (t) => {
+  if (!dockerAvailable()) return t.skip("docker unavailable");
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-analyst-segment-rules");
+  const db = await connectedClient(t, databaseUrl);
+  await seedGoldenDataset(db);
+  const nvda = GOLDEN_COMPANIES.find((company) => company.ticker === "NVDA")!;
+  const read = () => runAnalystTool(db, "get_segments", { issuer_ids: [nvda.issuer_id], as_of: GOLDEN_AS_OF });
+  const golden = await read();
+  assert.equal(golden.status, "ok");
+  const { rows: [dataCenter] } = await db.query<{ segment_id: string }>(`select segment_id::text as segment_id from segments where name = 'Data Center'`);
+  const segment = async (name: string, axis: string, parent: string | null, defined: string) => (await db.query<{ segment_id: string }>(
+    `insert into segments (issuer_id, axis, name, parent_segment_id, definition_as_of) values ($1::uuid, $2, $3, $4::uuid, $5::timestamptz) returning segment_id::text as segment_id`,
+    [nvda.issuer_id, axis, name, parent, defined],
+  )).rows[0]!.segment_id;
+  // Each a Q4 FY2026 revenue fact known at the cutoff, from a public source of its own, newer
+  // than the golden fact it would displace.
+  const fact = (segmentId: string, { method = "reported", status = "authoritative", channels = '["app"]' } = {}) => db.query(
+    `with source as (
+       insert into sources (provider, kind, trust_tier, license_class, retrieved_at) values ('upload', 'filing', 'secondary', 'free_dev', now()) returning source_id
+     )
+     insert into facts (subject_kind, subject_id, metric_id, period_kind, fiscal_year, fiscal_period, period_start, period_end, value_num, unit, currency, scale,
+                        as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence, entitlement_channels)
+     select 'segment', $1::uuid, m.metric_id, 'fiscal_q', 2026, 'Q4', '2025-10-27', '2026-01-25', 9e10, 'currency', 'USD', 1,
+            $2::timestamptz, $2::timestamptz, $2::timestamptz, source.source_id, $3::fact_method, $4::verification_status, 'filing_time', 'full', 1, $5::jsonb
+       from metrics m, source where m.metric_key = 'revenue'`,
+    [segmentId, GOLDEN_AS_OF, method, status, channels],
+  );
+  await fact(dataCenter!.segment_id, { status: "candidate" });
+  await fact(dataCenter!.segment_id, { status: "disputed" });
+  await fact(dataCenter!.segment_id, { method: "estimated" });
+  await fact(dataCenter!.segment_id, { channels: '["export"]' });
+  await fact(await segment("Americas", "geography", null, GOLDEN_AS_OF));
+  await fact(await segment("Compute", "business", dataCenter!.segment_id, GOLDEN_AS_OF));
+  await fact(await segment("Robotics", "business", null, "2026-10-01T00:00:00Z"));
+  assert.deepEqual(await read(), golden, "none of them is read");
 });

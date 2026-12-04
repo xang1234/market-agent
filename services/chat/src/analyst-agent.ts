@@ -653,7 +653,8 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
 
 async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promise<Answered> {
   const { conversation, toolCalls, readCalls, explanations, certified, priced, analyst, packet, covered } = gathered;
-  const figured = certified.length > 0 || priced.length > 0;
+  // Segment revenue the turn read counts as figures (#783).
+  const figured = certified.length > 0 || priced.length > 0 || packet.figures.some((figure) => figure.segment !== undefined);
   const { snapshotId, asOf, question } = job;
   const subjectRefs = covered.map((id) => ({ kind: "issuer" as const, id }));
   const cardId = randomUUID();
@@ -769,7 +770,7 @@ const GATHER_RULES = [
   "get_analyst_consensus reads attributed analyst consensus, which is what analysts expect: no certified figure stands in for it.",
   "get_non_gaap_history reads the GAAP to non-GAAP reconciliations of a company's stored earnings releases over its last 8 quarters:",
   "the diluted EPS and operating margin spreads, each add-back's count of quarters, and stock-based compensation's share of non-GAAP net income.",
-  "get_segments reads a company's revenue by business and geographic segment for the fiscal periods on file.",
+  "get_segments reads a company's revenue by business segment for the fiscal periods on file.",
   "A question about competitors reads the business.competition claims and the company's industry peers.",
   "get_findings checks one company's own history for standout findings: its operating margin at the highest or lowest of its last 10 fiscal years,",
   "its cash conversion at the lowest of its last 10, and its stock-based compensation as a multiple of free cash flow at the highest of its last 5;",
@@ -1150,7 +1151,7 @@ function readSummary(result: AnalystToolResult): JsonObject {
     return {
       ...base,
       company: result.company,
-      segments: result.segments.map(({ segment, axis, parent, fiscal_year, fiscal_period, value, currency }) => ({ segment, axis, parent, fiscal_year, fiscal_period, value, currency })),
+      segments: result.segments.map(({ segment, fiscal_year, fiscal_period, value, currency }) => ({ segment, fiscal_year, fiscal_period, value, currency })),
     };
   }
   return base;

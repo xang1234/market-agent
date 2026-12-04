@@ -4,8 +4,10 @@
 // show a wrong number behind a verified link. A struck figure states a number the sources
 // contradict, so only its sources are checked, as refs.
 
-import { factActiveSql } from "../../evidence/src/fact-activity.ts";
+import { factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { CanonicalJsonError } from "../../financial-core/src/canonical.ts";
+import { parseExactDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { formatValue } from "../../financial-core/src/value-text.ts";
 import { linkedVerdict, linksAs, presentedQuantity, statedFigures, statedQuantity, type LinkedFigure, type Quantity } from "../../financial-core/src/figure-check.ts";
 import type { FinancialAnswerContent, PresentedPayload } from "../../financial-core/src/index.ts";
 import { isRecord, type QueryExecutor } from "../../shared/src/http.ts";
@@ -28,6 +30,7 @@ export function segmentRefs(segment: unknown): ReadonlyArray<Source> {
 }
 
 type ShownResult = Readonly<{ presented: PresentedPayload; period: string | null }>;
+type StoredFact = Readonly<{ quantity: Quantity; text: string }>;
 
 // What the ledger holds for the result, claim and fact sources a message's figures cite.
 export type LedgerSources = Readonly<{
@@ -36,9 +39,9 @@ export type LedgerSources = Readonly<{
   results: ReadonlyMap<string, ShownResult>;
   // Each cited claim's stored text.
   claims: ReadonlyMap<string, string>;
-  // Each cited fact active at the snapshot's cutoff: an amount for a currency fact, null
-  // for any other unit, which no figure is checked against.
-  facts: ReadonlyMap<string, Quantity | null>;
+  // Each cited fact known at the snapshot's cutoff: a currency fact's amount and its text as
+  // the engine prints it ("$55.2B"), null for any other fact, which no figure is checked against.
+  facts: ReadonlyMap<string, StoredFact | null>;
   // Whether there was a client to read them with.
   client: boolean;
 }>;
@@ -114,18 +117,23 @@ async function storedClaims(db: QueryExecutor, claimIds: ReadonlyArray<string>):
   return new Map(rows.map((row) => [row.claim_id.toLowerCase(), row.text]));
 }
 
-// Active at the cutoff, as the seal's caller loads a manifest's facts (loadVerifierFactsForRefs).
-async function storedFacts(db: QueryExecutor, factIds: ReadonlyArray<string>, asOf: string): Promise<Map<string, Quantity | null>> {
-  const { rows } = await db.query<{ fact_id: string; unit: string; value: number | null }>(
-    `select fact_id::text as fact_id, unit, (value_num * scale)::float8 as value
+// Known at the cutoff, as the reader that chose them read them (analyst-tools.ts segmentRevenue).
+// The value is read as numeric text, so it prints as the packet printed it (evidence-packet.ts).
+async function storedFacts(db: QueryExecutor, factIds: ReadonlyArray<string>, asOf: string): Promise<Map<string, StoredFact | null>> {
+  const { rows } = await db.query<{ fact_id: string; unit: string; currency: string | null; value: string | null }>(
+    `select fact_id::text as fact_id, unit, currency, (value_num * scale)::text as value
        from facts f
-      where f.fact_id = any($1::uuid[]) and ${factActiveSql("f", "$2::timestamptz")}`,
+      where f.fact_id = any($1::uuid[]) and ${factKnownAtSql("f", "$2::timestamptz")}`,
     [factIds, asOf],
   );
-  return new Map(rows.map((row) => [row.fact_id.toLowerCase(), row.unit === "currency" && row.value !== null ? { kind: "amount", value: row.value } : null]));
+  return new Map(rows.map((row) => {
+    const exact = row.unit === "currency" ? parseExactDecimal(row.value) : null;
+    const stored = exact === null || row.currency === null ? null : { quantity: { kind: "amount" as const, value: Number(row.value) }, text: formatValue(exact, { kind: "currency", currency: row.currency }).text };
+    return [row.fact_id.toLowerCase(), stored];
+  }));
 }
 
-export type FigureSegmentFailure = Readonly<{ reason_code: "result_ref_format_mismatch" | "figure_text_mismatch" | "figure_source_unverified"; details: JsonObject }>;
+export type FigureSegmentFailure = Readonly<{ reason_code: "result_ref_format_mismatch" | "fact_ref_format_mismatch" | "figure_text_mismatch" | "figure_source_unverified"; details: JsonObject }>;
 
 export function figureSegmentFailures(blocks: ReadonlyArray<Block>, sealed: SealedValues): FigureSegmentFailure[] {
   const valueOf = (source: Source | undefined): Quantity | undefined => {
@@ -142,7 +150,7 @@ export function figureSegmentFailures(blocks: ReadonlyArray<Block>, sealed: Seal
         return numeral && statedQuantity(numeral);
       }
       case "fact":
-        return sealed.facts.get(id) ?? undefined;
+        return sealed.facts.get(id)?.quantity;
       default:
         return undefined;
     }
@@ -185,6 +193,15 @@ export function figureSegmentFailures(blocks: ReadonlyArray<Block>, sealed: Seal
           shown: shown.presented.text,
           shown_period: shown.period,
         },
+      });
+    }
+    // A fact source shows the fact as the engine prints it, as a result source shows its result.
+    for (const source of sources.filter((entry) => entry.ref_kind === "fact")) {
+      const stored = sealed.facts.get(String(source.ref_id).toLowerCase());
+      if (stored === undefined || source.format === stored?.text) continue;
+      failures.push({
+        reason_code: "fact_ref_format_mismatch",
+        details: { block_id: block.id, fact_id: String(source.ref_id), format: typeof source.format === "string" ? source.format : null, shown: stored?.text ?? null },
       });
     }
     if (segment.type === "struck") continue;

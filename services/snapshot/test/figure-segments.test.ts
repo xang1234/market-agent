@@ -45,11 +45,11 @@ const DATA_CENTER: VerifierFact = { fact_id: factId, source_id: sourceId, unit: 
 const FACT_SOURCE = { ref_kind: "fact", ref_id: factId, format: "$55.2B" };
 
 // The seal's transaction as the ledger holds it: the answer's certificate in this thread,
-// each claim's stored text, and each active fact's unit and value.
+// each claim's stored text, and each fact known at the cutoff, its value as numeric text.
 type Certificate = { run_id: string; unit_id: string; presentation_hash: string; result_ids: string[] };
-type StoredFact = { fact_id: string; unit: string; value: number | null };
+type StoredFact = { fact_id: string; unit: string; currency: string | null; value: string | null };
 const CERTIFICATE: Certificate = { run_id: ANSWER.run_id, unit_id: ANSWER.unit_id, presentation_hash: presentationHash(ANSWER), result_ids: ANSWER.results.map((entry) => entry.result_id) };
-function ledger({ certificates = [CERTIFICATE], claims = [{ claim_id: claimId, text: CLAIM_TEXT }], facts = [{ fact_id: factId, unit: "currency", value: 55_200_000_000 }] }: { certificates?: Certificate[]; claims?: Array<{ claim_id: string; text: string }>; facts?: StoredFact[] } = {}): QueryExecutor & { sql: string[] } {
+function ledger({ certificates = [CERTIFICATE], claims = [{ claim_id: claimId, text: CLAIM_TEXT }], facts = [{ fact_id: factId, unit: "currency", currency: "USD", value: "55200000000.000000" }] }: { certificates?: Certificate[]; claims?: Array<{ claim_id: string; text: string }>; facts?: StoredFact[] } = {}): QueryExecutor & { sql: string[] } {
   const sql: string[] = [];
   return {
     sql,
@@ -214,12 +214,23 @@ test("a figure on a fact source reads the fact's stored value, never the caller'
     details: { block_id: "answer", text: "$65.2B", verdict: "wrong", expected: { kind: "amount", value: 55_200_000_000 } },
   }]);
   const stored = (facts: StoredFact[]) => ledger({ facts });
-  assert.deepEqual(await codes(seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, stored([{ fact_id: factId, unit: "currency", value: 45_200_000_000 }]), [DATA_CENTER])), ["figure_text_mismatch"], "the stored value, not the format the caller wrote");
+  assert.deepEqual(await codes(seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, stored([{ fact_id: factId, unit: "currency", currency: "USD", value: "45200000000" }]), [DATA_CENTER])), ["fact_ref_format_mismatch", "figure_text_mismatch"], "the stored value, not the format the caller wrote");
   assert.deepEqual((await seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, stored([]), [DATA_CENTER])).failures, [
     { reason_code: "figure_source_unverified", details: { block_id: "answer", ref_kind: "fact", ref_id: factId, reason: "not_stored" } },
-  ], "no active fact");
+  ], "no fact known at the cutoff");
   assert.deepEqual(await codes(seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, null, [DATA_CENTER])), ["figure_source_unverified"], "no client to read it with");
-  assert.deepEqual(await codes(seal([{ type: "figure", text: "55.2B", sources: [FACT_SOURCE] }], {}, stored([{ fact_id: factId, unit: "shares", value: 55_200_000_000 }]), [DATA_CENTER])), ["figure_text_mismatch"], "only a currency fact has a value");
+  assert.deepEqual(await codes(seal([{ type: "figure", text: "55.2B", sources: [FACT_SOURCE] }], {}, stored([{ fact_id: factId, unit: "shares", currency: null, value: "55200000000" }]), [DATA_CENTER])), ["fact_ref_format_mismatch", "figure_text_mismatch"], "only a currency fact has a value");
+});
+
+test("a fact source shows its fact as the engine prints it, in the fact's own currency (#783)", async () => {
+  const labelled = (format: string) => ({ type: "figure", text: "$55.2B", sources: [{ ...FACT_SOURCE, format }] });
+  assert.deepEqual((await seal([labelled("$99.9B")], {}, ledger(), [DATA_CENTER])).failures, [
+    { reason_code: "fact_ref_format_mismatch", details: { block_id: "answer", fact_id: factId, format: "$99.9B", shown: "$55.2B" } },
+  ], "a label the stored value does not print as");
+  const yen = ledger({ facts: [{ fact_id: factId, unit: "currency", currency: "JPY", value: "55200000000" }] });
+  assert.deepEqual((await seal([labelled("$55.2B")], {}, yen, [DATA_CENTER])).failures, [
+    { reason_code: "fact_ref_format_mismatch", details: { block_id: "answer", fact_id: factId, format: "$55.2B", shown: "JPY 55.2B" } },
+  ], "a yen fact is never labelled in dollars");
 });
 
 test("a share of total over a fact and a result source seals on what both hold (#783)", async () => {

@@ -214,7 +214,7 @@ test("non-GAAP history is each quarter's reconciled figures and each add-back's 
 
 const [DATA_CENTER, GAMING, DATA_CENTER_YEAR] = ["f0000000-0000-4000-8000-000000000001", "f0000000-0000-4000-8000-000000000002", "f0000000-0000-4000-8000-000000000003"];
 const segmentRow = (fact_id: string, segment: string, value: number, period: Partial<SegmentRevenue> = {}): SegmentRevenue => ({
-  fact_id, source_id: SEC, segment, axis: "business", parent: null, unit: "currency", currency: "USD", value,
+  fact_id, source_id: SEC, segment, unit: "currency", currency: "USD", value,
   period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25", ...period,
 });
 const SEGMENTS: AnalystToolResult = {

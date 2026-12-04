@@ -2421,7 +2421,7 @@
       "bundles": [
         "analyst_agent"
       ],
-      "description": "A company's stored revenue by business and geographic segment, for the fiscal quarters and years on file within two years of the newest: each segment's reported revenue fact, in the currency's native units, with its fiscal period, its parent segment when it is a sub-segment, and the fact and source it is read from. no_segments: no segment revenue is on file for the company, which says nothing of whether it reports segments. Every result has a status. no_subject: a subject_ref names no stored company. invalid_arguments: an argument is not one this tool reads. unavailable: the database could not be read, which says nothing about what is on file.",
+      "description": "A company's stored revenue by top-level business segment, for the fiscal quarters and years on file within two years of the newest: each segment's reported revenue fact, in the currency's native units, with its fiscal period and the fact and source it is read from. no_segments: no segment revenue is on file for the company, which says nothing of whether it reports segments. Every result has a status. no_subject: a subject_ref names no stored company. invalid_arguments: an argument is not one this tool reads. unavailable: the database could not be read, which says nothing about what is on file.",
       "read_only": true,
       "approval_required": false,
       "cost_class": "low",
@@ -2494,19 +2494,6 @@
                 "segment": {
                   "type": "string"
                 },
-                "axis": {
-                  "enum": [
-                    "business",
-                    "geography"
-                  ]
-                },
-                "parent": {
-                  "type": [
-                    "string",
-                    "null"
-                  ],
-                  "description": "The parent segment's name; null for a top-level segment, the ones a breakdown sums."
-                },
                 "unit": {
                   "const": "currency"
                 },
@@ -2538,8 +2525,6 @@
                 "fact_id",
                 "source_id",
                 "segment",
-                "axis",
-                "parent",
                 "unit",
                 "currency",
                 "value",
