@@ -134,3 +134,17 @@ test("the block carries only RefSegment keys the block schema allows, and the se
   assert.deepEqual((block.data_ref as { params: { fact_bindings: unknown[] } }).params.fact_bindings.length, 2);
   assert.deepEqual(chartSeriesRefs([{ kind: "perf_comparison", data_ref: { kind: "perf_comparison", id: "x", params: { series_refs: [SERIES_REF] } } }]), new Set([SERIES_REF]));
 });
+
+test("bolded figures, leading plus signs, and parenthetical comparisons preserve surrounding Markdown cleanly", () => {
+  const bold = resolveDossierCitations("Revenue reached **$62.1B** [F1] in the quarter.", DOSSIER);
+  assert.equal(plain(bold.segments), "Revenue reached **{$62.1B}** in the quarter.");
+  assert.deepEqual(bold.warnings, []);
+
+  const plus = resolveDossierCitations("Shares are up +12.5% [P1] YTD.", DOSSIER, { includeSeriesRefs: new Set([SERIES_REF]) });
+  assert.equal(plain(plus.segments), "Shares are up {12.5%} YTD.");
+  assert.deepEqual(plus.warnings, []);
+
+  const parens = resolveDossierCitations("Margins led peers (74.4% [D1] on $62.1B [F1]).", DOSSIER);
+  assert.equal(plain(parens.segments), "Margins led peers ({74.4%} on {$62.1B}).");
+  assert.deepEqual(parens.warnings, []);
+});

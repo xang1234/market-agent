@@ -43,9 +43,14 @@ export type ResolveOptions = Readonly<{
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const TAG = /\[\s*([FDCP]\d+(?:\s*,\s*[FDCP]\d+)*)\s*\]/gu;
-// A number as a writer states one, right before its tag: -$1,234.5M, (134)M, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
+// A number as a writer states one, right before its tag: -$1,234.5M, +5.81%, ($134.5M), **$62.1B**, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
+// Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
-const NUMBER = /(?<![\w.%)])(?<token>(?<sign>[-−])?(?<open>\()?(?:US)?(?<dollar>\$)?\s?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b))?(?<close>\))?)\s*$/u;
+const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
+const NUMBER = new RegExp(
+  String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:US)?(?<p_dollar>\$)?\s?(?<p_digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:US)?(?<dollar>\$)?\s?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?\s*$`,
+  "u",
+);
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
 
@@ -64,25 +69,28 @@ function exact(text: string): ExactRational | null {
   return parsed.ok ? rationalFromDecimal(parsed.value) : null;
 }
 
-type Written = Readonly<{ token: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain" }>;
+type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain" }>;
 
 /** The number a writer put right before a tag, exactly, with half its last written place, or null. */
 export function writtenNumber(before: string): Written | null {
   const match = NUMBER.exec(before);
   const groups = match?.groups;
   if (!groups) return null;
-  const digits = groups.digits!.replaceAll(",", "");
+  const rawDigits = groups.p_digits ?? groups.digits;
+  if (!rawDigits) return null;
+  const digits = rawDigits.replaceAll(",", "");
   const base = exact(digits);
   if (base === null) return null;
-  const suffix = groups.suffix ?? "";
+  const suffix = groups.p_suffix ?? groups.suffix ?? "";
+  const dollar = Boolean(groups.p_dollar ?? groups.dollar);
   const multiplier = MULTIPLIERS[suffix] ?? 1n;
   const scale = exact(multiplier.toString())!;
-  const negative = Boolean(groups.sign) || (Boolean(groups.open) && Boolean(groups.close));
+  const negative = Boolean(groups.paren) || groups.sign === "-" || groups.sign === "−";
   const magnitude = multiplyRationals(base, scale)!;
   const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
   const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
-  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : groups.dollar || multiplier !== 1n ? "money" : "plain";
-  return { token: groups.token!, value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind };
+  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
+  return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind };
 }
 
 const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> = {
@@ -175,7 +183,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       const written = writtenNumber(before);
       // The number belongs to the first entry it states; else to the first entry, which corrects it.
       const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
-      if (written) before = before.slice(0, before.length - written.token.length - (before.length - before.trimEnd().length));
+      if (written) before = before.slice(0, before.length - written.token.length - written.trail.length - (before.length - before.trimEnd().length));
       const holds = written !== null && writtenMatches(written, owner);
       if (written && !holds) {
         warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
@@ -185,6 +193,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
       }
       out.push(segment);
+      if (written && written.trail !== "") out.push({ type: "text", text: written.trail });
       // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
       numeric.filter((entry) => entry !== owner).forEach(provenance);
     } else if (known.length === 0 && quoted.length === 0) {

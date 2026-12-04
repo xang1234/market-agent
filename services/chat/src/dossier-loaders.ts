@@ -44,7 +44,7 @@ const LOOKBACK_DAYS = 365;
 const CONSENSUS_DAYS = 7;
 const LIST_LIMIT = 20;
 const HOLDERS_SHOWN = 10;
-const EXPLAINED_QUARTERS = 4;
+const EXPLAINED_QUARTERS = 8;
 const EXPLANATIONS_PER_QUARTER = 3;
 
 export const DOSSIER_METRICS = [
@@ -92,45 +92,78 @@ export type TurnDossierInput = Readonly<{
   frozen_prices?: boolean;
 }>;
 
+// A pg Pool runs queries concurrently across pooled clients; a single PoolClient
+// (such as inside a transaction or test helper) warns in pg@8 and errors in pg@9
+// if queried concurrently, so run sequentially when db has no Pool.connect().
+const canParallelize = (db: QueryExecutor): boolean => typeof (db as { connect?: unknown }).connect === "function";
+
+async function mapWork<T, R>(items: ReadonlyArray<T>, parallel: boolean, fn: (item: T) => Promise<R>): Promise<R[]> {
+  if (parallel) return Promise.all(items.map(fn));
+  const out: R[] = [];
+  for (const item of items) out.push(await fn(item));
+  return out;
+}
+
 /** Every named company's dossier, read at the cutoff, companies in the order named. */
 export async function loadTurnDossier(db: QueryExecutor, input: TurnDossierInput): Promise<TurnDossier> {
-  const companies: CompanyRead[] = [];
-  for (const issuer_id of [...new Set(input.issuer_ids)]) {
-    companies.push(await loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id }, input));
-  }
+  const uniqueIds = [...new Set(input.issuer_ids)];
+  const parallel = canParallelize(db);
+  const companies = await mapWork(uniqueIds, parallel, (issuer_id) =>
+    loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id }, input, parallel),
+  );
   const dossier = buildTurnDossier({ as_of: input.as_of, companies });
   // One disclosure covers every chart of a snapshot (perf-block.ts), so it is built once, for all of them.
   const charts = dossier.chart_blocks.filter((block) => block.kind === "perf_comparison");
   return charts.length === 0 ? dossier : { ...dossier, chart_blocks: [...charts, ...perfDisclosureBlocks(...charts)] };
 }
 
-async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDossierInput): Promise<CompanyRead> {
-  const profile = await section(() => loadIssuerProfile(db, read));
+async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDossierInput, parallel: boolean): Promise<CompanyRead> {
+  const runAll = async <T extends ReadonlyArray<() => Promise<unknown>>>(tasks: T): Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }> => {
+    if (parallel) return Promise.all(tasks.map((task) => task())) as Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }>;
+    const results: unknown[] = [];
+    for (const task of tasks) results.push(await task());
+    return results as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
+  };
+  const [profile, facts, splits, segments, guidance, non_gaap, insiders, holders, events, consensus] = await runAll([
+    () => section(() => loadIssuerProfile(db, read)),
+    () => section(async () => listed(await loadIssuerFacts(db, read))),
+    () => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, { kind: "issuer", id: read.issuer_id }, read.as_of) })),
+    () => section(async () => listed(await loadIssuerSegments(db, read))),
+    () => section(() => loadIssuerGuidance(db, read)),
+    () => section(async (): Promise<SectionStatus<NonGaapHistory>> => {
+      const history = await loadNonGaapHistory(db, read);
+      return history.quarters.length === 0 ? { status: "not_on_file" } : { status: "ok", data: history };
+    }),
+    () => section(async () => listed(await loadIssuerInsiders(db, read))),
+    () => section(async () => listed(await loadIssuerHolders(db, read))),
+    () => section(async () => listed(await loadIssuerEvents(db, read))),
+    () => section(async () => listed(await loadIssuerConsensus(db, read))),
+  ] as const);
   const known = profile.status === "ok" ? profile.data : null;
   const company = known?.ticker ?? known?.legal_name ?? `issuer:${read.issuer_id.slice(0, 8)}`;
-  const facts = await section(async () => listed(await loadIssuerFacts(db, read)));
-  const splits = await section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, { kind: "issuer", id: read.issuer_id }, read.as_of) }));
   const listing = known?.listing_id && known.listing_timezone ? { id: known.listing_id, label: company, timezone: known.listing_timezone } : null;
   const quarterEnds = facts.status === "ok" ? latestQuarterEnds(facts.data) : [];
+  const [price, perf, filing_claims] = await runAll([
+    () => (listing === null ? Promise.resolve<SectionStatus<PriceRead>>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing))),
+    () => (listing === null ? Promise.resolve<SectionStatus<PerfRead>>({ status: "not_on_file" }) : section(() => loadPerformance(db, read, listing, turn))),
+    () => section(async () => listed(await loadFilingClaims(db, read, quarterEnds))),
+  ] as const);
   return {
     issuer_id: read.issuer_id,
     company,
     profile,
     facts,
-    segments: await section(async () => listed(await loadIssuerSegments(db, read))),
-    price: listing === null ? { status: "not_on_file" } : await section(() => loadLatestPrice(db, read, listing)),
+    segments,
+    price,
     splits: splits.status === "ok" ? splits.data : null,
-    perf: listing === null ? { status: "not_on_file" } : await section(() => loadPerformance(db, read, listing, turn)),
-    guidance: await section(() => loadIssuerGuidance(db, read)),
-    non_gaap: await section(async (): Promise<SectionStatus<NonGaapHistory>> => {
-      const history = await loadNonGaapHistory(db, read);
-      return history.quarters.length === 0 ? { status: "not_on_file" } : { status: "ok", data: history };
-    }),
-    insiders: await section(async () => listed(await loadIssuerInsiders(db, read))),
-    holders: await section(async () => listed(await loadIssuerHolders(db, read))),
-    events: await section(async () => listed(await loadIssuerEvents(db, read))),
-    filing_claims: await section(async () => listed(await loadFilingClaims(db, read, quarterEnds))),
-    consensus: await section(async () => listed(await loadIssuerConsensus(db, read))),
+    perf,
+    guidance,
+    non_gaap,
+    insiders,
+    holders,
+    events,
+    filing_claims,
+    consensus,
   };
 }
 
@@ -312,6 +345,7 @@ async function loadOneYearCloses(db: QueryExecutor, listingId: string, asOf: str
        select r.bar_range_id, r.source_id
          from market_bar_ranges r join sources s on s.source_id = r.source_id
         where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
           and r.as_of <= $2::timestamptz and s.user_id is null
         order by r.range_start <= $2::timestamptz - interval '1 year' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
         limit 1
