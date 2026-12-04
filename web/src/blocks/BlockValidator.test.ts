@@ -38,6 +38,7 @@ test('validateBlock accepts a linked figure and a struck one, and a derivation o
   const unexplained = { type: 'figure', text: growth.text, sources: growth.sources, derivation: growth.derivation }
   assert.equal(validateBlock({ ...block, segments: [unexplained] }).valid, false)
   assert.equal(validateBlock({ ...block, segments: [{ ...growth, derivation: 'average' }] }).valid, false)
+  for (const derivation of ['lowest', 'highest', 'floor', 'ceiling']) assert.equal(validateBlock({ ...block, segments: [{ ...growth, derivation }] }).valid, true, derivation)
   assert.equal(validateBlock({ ...block, segments: [{ type: 'figure', text: '$62.1B', sources: [] }] }).valid, false)
 })
 

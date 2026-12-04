@@ -635,7 +635,7 @@ test("the analyst agent", { timeout: 300_000 }, async (t) => {
   await t.test("checked prose: a labeller failure leaves the figures plain under a note, and the turn still seals (#800)", async () => {
     const done = completed(await run(proseAgent(proseOf("AAA's revenue reached $383.0B in fiscal 2023.", new LlmProviderError("provider_failed", "labeller down"))), { ...base, turnId: randomUUID(), userIntent: "AAA revenue" }));
     const segments = proseCard(done).segments as Array<Record<string, unknown>>;
-    assert.deepEqual(segments, [{ type: "text", text: "AAA's revenue reached $383.0B in fiscal 2023.\n\n_The figures in this text could not be checked against the sources just now._" }]);
+    assert.deepEqual(segments, [{ type: "text", text: "AAA's revenue reached $383.0B in fiscal 2023.\n\n_Figures in this text that are not linked could not be checked against the sources just now._" }]);
   });
 
   await t.test("the answer's trace lists the tools the agent called", async () => {

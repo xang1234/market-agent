@@ -312,10 +312,114 @@ test("a change between two percents is in points, so a percent there is wrong an
   assert.deepEqual(check("9.5%", derived("difference", costs)), { kind: "derived_ok" }, "two shares of one total differ by a share of it");
 });
 
+// The #800 eval's "46.88%-47.18%" read its second numeral as -47.18%.
+test("a hyphen right after a percent is a range dash, not a sign", () => {
+  assert.deepEqual(enumerateNumerals("a 46.88%-47.18% band").map((n) => [n.text, n.value, n.signed]), [["46.88%", 46.88, false], ["47.18%", 47.18, false]]);
+  assert.deepEqual(enumerateNumerals("from 5% -2%").map((n) => n.value), [5, -2], "a minus after a space still signs");
+});
+
+// Operating margins by quarter, as fractions.
+const MARGINS: Readonly<Record<string, number>> = { Q1: 0.4649, Q2: 0.4688, Q3: 0.4718, Q4: 0.47, Q5: 0.5296, Q6: 0.52996, Q7: 0.55, Q8: 0.5401 };
+const marginOf: ValueOf<string> = (ref) => (ref in MARGINS ? { kind: "fraction", value: MARGINS[ref]! } : valueOf(ref));
+const over = (text: string, derivation: Derivation, refs: string[]) => verdictFor(enumerateNumerals(text)[0]!, derived(derivation, refs.map((ref) => of(ref))), marginOf);
+const fraction = (value: number) => ({ kind: "fraction", value }) as const;
+
+test("the lowest and highest of their operands are judged as any derived figure is", () => {
+  const band = ["Q1", "Q2", "Q3", "Q4"];
+  assert.deepEqual(over("46.88%", "lowest", band), { kind: "wrong", expected: fraction(0.4649) }, "ranged from 46.88%: the four quarters hold 46.49%");
+  assert.deepEqual(over("47.18%", "highest", band), { kind: "derived_ok" });
+  assert.deepEqual(over("46.5%", "lowest", band), { kind: "derived_ok" });
+  assert.deepEqual(over("47.3%", "highest", band), { kind: "near", expected: fraction(0.4718) });
+  assert.equal(derive(derived("lowest", [of("Q1")]), marginOf), "lowest needs two operands or more, got 1");
+  assert.equal(derive(derived("highest", [of("Q1"), of("NVDA revenue Q4 FY2026")]), marginOf), "a highest of ratios and amounts");
+});
+
+test("a floor holds when no operand falls below it by more than a hundredth of its last place", () => {
+  assert.deepEqual(over("53%", "floor", ["Q6", "Q7", "Q8"]), { kind: "derived_ok" }, "above 53% holds on 52.996%");
+  assert.deepEqual(over("53%", "floor", ["Q5", "Q7", "Q8"]), { kind: "wrong", expected: fraction(0.5296) }, "and fails on 52.96%");
+  assert.deepEqual(over("50%", "floor", ["Q5", "Q6", "Q7", "Q8"]), { kind: "derived_ok" });
+  assert.deepEqual(over("55%", "floor", ["Q5", "Q6", "Q7", "Q8"]), { kind: "wrong", expected: fraction(0.5296) }, "the least operand breaks it");
+  assert.deepEqual(over("5x", "floor", ["Q5"]), { kind: "not_checkable", reason: "a floor over fractions shown as multiple" });
+});
+
+test("a ceiling holds when no operand rises above it, over a gap too", () => {
+  assert.deepEqual(over("15%", "ceiling", ["Q1", "Q8"]), { kind: "wrong", expected: fraction(0.5401) }, "the greatest operand breaks it");
+  assert.deepEqual(over("55%", "ceiling", ["Q5", "Q6", "Q7"]), { kind: "derived_ok" });
+  // Within 0.2 points of the peak: 47.18% less 47.00% is 0.18 points.
+  const gap = (text: string, other: string) => verdictFor(numeral(text), derived("ceiling", [total(["Q3"], [other])]), marginOf);
+  assert.deepEqual(gap("0.2 points", "Q4"), { kind: "derived_ok" });
+  assert.deepEqual(gap("0.2 points", "Q2"), { kind: "wrong", expected: { kind: "points", value: 0.4718 - 0.4688 } });
+});
+
+test("a bound compares signed whatever sign the labeller gives it, and judges no unsigned bound over losses", () => {
+  const mixed: ValueOf<string> = (ref) => fraction(({ q1: -0.2, q2: 0.1, q3: 0.05 } as Record<string, number>)[ref]!);
+  assert.deepEqual(verdictFor(numeral("5%"), derived("floor", [of("q1"), of("q2")]), mixed), { kind: "wrong", expected: fraction(-0.2) }, "above 5% breaks on -20%");
+  assert.deepEqual(verdictFor(numeral("10%"), derived("ceiling", [of("q1"), of("q3")]), mixed), { kind: "derived_ok" }, "under 10% holds on -20%");
+  // "Losses stayed under $200M" bounds their size; "operating income stayed above $100M" their
+  // value. The words decide, and the check reads none, so it judges neither.
+  const losses: ValueOf<string> = (ref) => amount(({ a: -134e6, b: -180e6 } as Record<string, number>)[ref]!);
+  const unsigned = { kind: "not_checkable", reason: "a ceiling over losses, unsigned" };
+  assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("b")], { sign: "-" }), losses), unsigned, "losses stayed under $200M");
+  assert.deepEqual(verdictFor(numeral("$100M"), derived("floor", [of("a"), of("b")]), losses), { ...unsigned, reason: "a floor over losses, unsigned" }, "operating income stayed above $100M");
+  assert.deepEqual(verdictFor(numeral("-$100M"), derived("floor", [of("a"), of("b")]), losses), { kind: "wrong", expected: amount(-180e6) }, "a signed bound compares signed");
+  const breakEven: ValueOf<string> = (ref) => amount(({ a: -134e6, z: 0 } as Record<string, number>)[ref]!);
+  assert.deepEqual(verdictFor(numeral("$100M"), derived("ceiling", [of("a"), of("z")]), breakEven), unsigned, "a quarter at break-even is no gain");
+  // Only an amount reads as a loss stated by its size: negative margins compare signed.
+  const negativeMargins: ValueOf<string> = (ref) => fraction(({ q1: -0.06, q2: -0.08 } as Record<string, number>)[ref]!);
+  assert.deepEqual(verdictFor(numeral("5%"), derived("floor", [of("q1"), of("q2")]), negativeMargins), { kind: "wrong", expected: fraction(-0.08) }, "above 5% breaks on -6% and -8%");
+});
+
+test("a bound reads every operand in its numeral's one written form", () => {
+  const spreads: ValueOf<string> = (ref) => ({ kind: "points", value: ({ s1: 0.152, s2: 0.164 } as Record<string, number>)[ref]! });
+  assert.deepEqual(verdictFor(numeral("15%"), derived("floor", [of("s1"), of("s2")]), spreads), { kind: "wrong", expected: { kind: "points", value: 0.152 } }, "points shown as a percent");
+  assert.deepEqual(verdictFor(numeral("15 points"), derived("floor", [of("s1"), of("s2")]), spreads), { kind: "derived_ok" });
+  // Within 0.2 of the peak: 47.18% less 47.00% is a change between two margins, in points.
+  const gap = (text: string) => verdictFor(numeral(text), derived("ceiling", [total(["Q3"], ["Q4"])]), marginOf);
+  assert.deepEqual(gap("0.2%"), { kind: "wrong", expected: { kind: "points", value: 0.4718 - 0.47 } });
+  assert.deepEqual(gap("0.2 points"), { kind: "derived_ok" });
+  // A bare number could be 10% or 0.10, so it bounds only amounts.
+  assert.deepEqual(over("10", "ceiling", ["Q1", "Q2"]), { kind: "not_checkable", reason: "a ceiling over fractions shown as amount" });
+  assert.deepEqual(over("50", "floor", ["Q1", "Q2"]), { kind: "not_checkable", reason: "a floor over fractions shown as amount" });
+});
+
+test("a sign right after a citation's bracket is a range dash", () => {
+  const found = enumerateNumerals("46.88% [F2]-47.18% [F3]").find((numeral) => numeral.text.endsWith("47.18%"))!;
+  assert.deepEqual([found.text, found.value, found.signed], ["47.18%", 47.18, false]);
+});
+
+test("a broken bound's value is written finer than the bound, at a hundredth of its last place", () => {
+  assert.equal(atPrecisionOf(numeral("53%"), fraction(0.528), null, 2), "52.80%");
+  assert.equal(atPrecisionOf(numeral("$5B"), amount(5_234e6), null, 2), "$5.23B");
+  assert.equal(atPrecisionOf(numeral("53%"), fraction(0.528)), "53%", "a figure's own precision is unchanged");
+});
+
+test("a linked figure reads each new derivation over its sources", () => {
+  const sources = [fraction(0.4649), fraction(0.4688), fraction(0.4718)];
+  const linked = (text: string, derivation: Derivation) =>
+    linkedVerdict({ text, sources, derivation, operands: sources.map((_, index) => ({ add: [index], subtract: [], over: null })) }, (index) => sources[index]).kind;
+  assert.deepEqual([linked("46.49%", "lowest"), linked("47.18%", "highest"), linked("46%", "floor"), linked("48%", "ceiling")], ["derived_ok", "derived_ok", "derived_ok", "derived_ok"]);
+  assert.deepEqual([linked("46.88%", "lowest"), linked("47%", "floor"), linked("47%", "ceiling")], ["wrong", "wrong", "wrong"]);
+});
+
 test("an engine result in percentage points and a claim's points are points too", () => {
   const points = presentedQuantity({ kind: "value", text: "+3.3 pts", unit: { kind: "percentage_points" }, exact: true, value: "3.3", full_text: "3.3 percentage points" } as Parameters<typeof presentedQuantity>[0]);
   assert.deepEqual(points, { kind: "points", value: 0.033 });
   assert.deepEqual(verdictFor(numeral("3.3%"), { basis: "reported", source: "r", sign: null, scale: null }, () => points), { kind: "wrong", expected: points });
   assert.deepEqual(verdictFor(numeral("3.3 points"), { basis: "reported", source: "r", sign: null, scale: null }, () => points), { kind: "matched" });
   assert.deepEqual(statedQuantity(numeral("3.1 points")), { kind: "points", value: 0.031 });
+});
+
+test("the lowest or highest of margin changes is in points, so a percent for one is wrong", () => {
+  const margins: ValueOf<string> = (ref) => fraction(({ m1: 0.5, m2: 0.4, m3: 0.35 } as Record<string, number>)[ref]!);
+  const steps = derived("highest", [total(["m1"], ["m2"]), total(["m2"], ["m3"])]);
+  assert.deepEqual(verdictFor(numeral("10%"), steps, margins), { kind: "wrong", expected: { kind: "points", value: 0.5 - 0.4 } }, "ten points shown as a percent");
+  assert.deepEqual(verdictFor(numeral("10 points"), steps, margins), { kind: "derived_ok" });
+});
+
+test("an underscore ends a numeral's suffix and lets a sign start one, as in Markdown italics", () => {
+  const [revenue] = enumerateNumerals("_$62.1B_");
+  assert.deepEqual([revenue!.text, revenue!.value], ["$62.1B", 62.1e9]);
+  const [margin] = enumerateNumerals("above _-10%_");
+  assert.deepEqual([margin!.text, margin!.value, margin!.signed], ["-10%", -10, true]);
+  assert.deepEqual(enumerateNumerals("FY2026 at 5Bay").map((numeral) => numeral.text), ["2026", "5"], "a letter still ends no suffix");
 });

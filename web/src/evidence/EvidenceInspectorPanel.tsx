@@ -47,19 +47,27 @@ const DERIVATION_NAMES: Readonly<Record<FigureDerivation, string>> = {
   ratio: 'Ratio',
   share_of_total: 'Share of total',
   sum: 'Sum',
+  lowest: 'Lowest',
+  highest: 'Highest',
+  floor: 'Lower bound',
+  ceiling: 'Upper bound',
 }
 
 // Each operand's part in its derivation, in the order chat's labeller gives them
 // (services/chat/src/checked-prose.ts): margin [profit, revenue], growth [earlier, later]...
-const OPERAND_ROLES: Readonly<Record<Exclude<FigureDerivation, 'sum'>, readonly [string, string]>> = {
+// A sum adds each; an extreme or a bound reads each as one value of several.
+const OPERAND_ROLES: Readonly<Record<Exclude<FigureDerivation, 'sum' | 'lowest' | 'highest' | 'floor' | 'ceiling'>, readonly [string, string]>> = {
   margin: ['Profit', 'Revenue'],
   share_of_total: ['Part', 'Total'],
   growth: ['From', 'To'],
   difference: ['From', 'Less'],
   ratio: ['Numerator', 'Denominator'],
 }
-const operandRole = (derivation: FigureDerivation, count: number, index: number) =>
-  derivation === 'sum' ? 'Add' : count === 2 ? OPERAND_ROLES[derivation][index]! : `Operand ${index + 1}`
+const operandRole = (derivation: FigureDerivation, count: number, index: number) => {
+  if (derivation === 'sum') return 'Add'
+  if (derivation === 'lowest' || derivation === 'highest' || derivation === 'floor' || derivation === 'ceiling') return `Value ${index + 1}`
+  return count === 2 ? OPERAND_ROLES[derivation][index]! : `Operand ${index + 1}`
+}
 // The sources a figure's operands read, or null when it has none to read them by.
 const operandSources = (figure: FigureSegment) =>
   figure.derivation && figure.operands ? new Set(figure.operands.flatMap((operand) => [...operand.add, ...operand.subtract, ...(operand.over ?? [])])) : null

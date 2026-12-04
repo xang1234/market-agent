@@ -457,7 +457,11 @@
             "difference",
             "ratio",
             "share_of_total",
-            "sum"
+            "sum",
+            "lowest",
+            "highest",
+            "floor",
+            "ceiling"
           ]
         },
         "operands": {
