@@ -619,6 +619,10 @@ test("a bracket cites only the figure right before it, and leaves no double spac
   assert.equal(shown(year.segments), "Revenue reached {$62.1B} in 2026.");
   const leading = await lane({ draft: "Revenue reached $62.1B. [F8] Gross margin was 74.40%[F12] for the quarter.", labels: { "$62.1B": reported(REVENUE), "74.40%": reported(GROSS_MARGIN) } });
   assert.equal(shown(leading.segments), "Revenue reached {$62.1B}. Gross margin was {74.40%} for the quarter.");
+  // A bold figure ends before its closing marks, and its bracket still cites it.
+  const bold = await lane({ draft: "Operating margin was **10.62%** [F41].", labels: { "10.62%": reported("F42") }, edits: new Error("rewrite down") }, { packet: SPREAD });
+  assert.deepEqual(bold.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.deepEqual(figures(bold.segments).map((figure) => figure.sources.map((source) => source.ref_id)), [["r-F41"]]);
 });
 
 test("a citation reads ranges with any dash or a bare end, and lists with commas or semicolons", async () => {

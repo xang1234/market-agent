@@ -362,6 +362,9 @@ test("a bound compares signed, but a loss stated as a size by its size, whatever
   const losses: ValueOf<string> = (ref) => amount(({ a: -134e6, b: -180e6 } as Record<string, number>)[ref]!);
   assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("b")], { sign: "-" }), losses), { kind: "derived_ok" }, "losses stayed under $200M");
   assert.deepEqual(verdictFor(numeral("$200M"), derived("floor", [of("a"), of("b")], { sign: "-" }), losses), { kind: "wrong", expected: amount(-134e6) }, "losses stayed above $200M");
+  // Only an amount reads as a loss stated by its size: negative margins compare signed.
+  const negativeMargins: ValueOf<string> = (ref) => fraction(({ q1: -0.06, q2: -0.08 } as Record<string, number>)[ref]!);
+  assert.deepEqual(verdictFor(numeral("5%"), derived("floor", [of("q1"), of("q2")]), negativeMargins), { kind: "wrong", expected: fraction(-0.08) }, "above 5% breaks on -6% and -8%");
 });
 
 test("a bound reads every operand in its numeral's one written form", () => {

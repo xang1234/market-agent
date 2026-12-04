@@ -268,14 +268,15 @@ const isBound = <R>(label: FigureLabel<R>): label is Bound<R> => label.basis ===
 
 // A floor or a ceiling's operands as it compares them, once derive has read each. A
 // difference of two fractions is a change in points ("within 0.2 points of the peak"). They
-// compare signed, but by size for a loss stated as a size: an unsigned numeral over operands
-// that are all negative ("losses stayed under $200M").
+// compare signed, but by size for a loss stated as a size: an unsigned numeral over amounts
+// that are all negative ("losses stayed under $200M"). A margin bound stays signed, so
+// "operating margin stayed above 5%" fails over quarters at -6% and -8%.
 function boundOperands<R>(numeral: Numeral, label: Bound<R>, valueOf: ValueOf<R>): Readonly<{ values: Quantity[]; bySize: boolean }> {
   const values = label.operands.map((operand): Quantity => {
     const value = operandValue(operand, valueOf) as Quantity;
     return value.kind === "fraction" && operand.subtract.length > 0 && operand.over === null ? { kind: "points", value: value.value } : value;
   });
-  return { values, bySize: !numeral.signed && values.every((value) => value.value < 0) };
+  return { values, bySize: !numeral.signed && values.every((value) => value.kind === "amount" && value.value < 0) };
 }
 
 const SCALE_WORDS = { thousands: 1e3, millions: 1e6, billions: 1e9 } as const;

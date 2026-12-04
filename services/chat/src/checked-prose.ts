@@ -221,7 +221,9 @@ function citations(text: string, packet: EvidencePacket): Citation[] {
       return ref && packetValue(packet, ref) !== undefined ? [ref] : [];
     });
     const spaced = match.index - /[ \t]*$/u.exec(text.slice(0, match.index))![0].length;
-    const figure = spaced === closed ? cited.at(-1)!.figure : (stated.find((numeral) => numeral.end === spaced)?.start ?? null);
+    // A figure in bold or italics ("**$62.1B** [F8]") ends before its closing marks.
+    const anchor = spaced - /[*_]*$/u.exec(text.slice(0, spaced))![0].length;
+    const figure = spaced === closed ? cited.at(-1)!.figure : (stated.find((numeral) => numeral.end === anchor)?.start ?? null);
     closed = match.index + match[0].length;
     const start = Math.max(spaced, cited.at(-1)?.end ?? 0);
     const end = start === 0 || /\s/u.test(text[start - 1]!) ? closed + /^[ \t]*/u.exec(text.slice(closed))![0].length : closed;
