@@ -165,4 +165,18 @@ test("bare numbers keep table/colon spaces, ISO dates never get overwritten, and
   const clauseEnd = resolveDossierCitations("With a 74.4% gross margin [D1], revenue hit $62.1B [F1].", DOSSIER);
   assert.equal(plain(clauseEnd.segments), "With a {74.4%} gross margin, revenue hit {$62.1B}.");
   assert.deepEqual(clauseEnd.warnings, []);
+
+  const spelledDate = resolveDossierCitations("NVDA's fiscal year ended Jan 25, 2026 [F1].", DOSSIER);
+  assert.equal(plain(spelledDate.segments), "NVDA's fiscal year ended Jan 25, 2026.");
+  assert.deepEqual(spelledDate.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(spelledDate.warnings, []);
+
+  const bareYear = resolveDossierCitations("Fiscal year ended in 2026 [F1].", DOSSIER);
+  assert.equal(plain(bareYear.segments), "Fiscal year ended in 2026.");
+  assert.deepEqual(bareYear.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(bareYear.warnings, []);
+
+  const figureThenDate = resolveDossierCitations("Revenue reached $62.1B for the period ended Jan 25, 2026 [F1].", DOSSIER);
+  assert.equal(plain(figureThenDate.segments), "Revenue reached {$62.1B} for the period ended Jan 25, 2026.");
+  assert.deepEqual(figureThenDate.warnings, []);
 });

@@ -40,7 +40,6 @@ flowchart LR
   db --> chat & analyze & grids & agents & discovery
   fe --- chat & analyze & grids & agents
   chat & analyze & grids & agents & discovery --> llm
-  agents --> notifications
   web --> chat & analyze & grids & agents & discovery & screener & home
   screener & home --> db
 ```
@@ -82,7 +81,6 @@ When a surface runs on the financial engine, its calculations (margins, growth, 
 | `analyze` | Analyze memo playbooks |
 | `analyst-grids` | Company-by-column research grids, including model-read document columns |
 | `agents` | Agent CRUD, scheduling, thesis assessment, and alert rules |
-| `notifications` | Delivery of fired alerts |
 | `discovery` | Discovery campaigns, behind `DISCOVERY_ENABLED` |
 | `home` | The findings feed, market pulse, and agent summaries |
 | `watchlists`, `portfolio`, `themes` | User lists, research holdings, and theme membership |

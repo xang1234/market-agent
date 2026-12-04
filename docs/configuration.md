@@ -40,10 +40,10 @@ JUDGE_LITELLM_MODEL=anthropic/claude-haiku-5-5
 | `JUDGE_LITELLM_MODEL` | The judge that checks each analyst inference in a chat answer. It has no fallback. `.env.dev.example` sets `anthropic/claude-haiku-5-5`. When it is unset, or names a channel `LLM_CHANNELS` does not declare, chat shows figures but no inferences. With only an OpenAI or DeepSeek channel set up, set it to a model on that channel: Settings shows "JUDGE_LITELLM_MODEL: channel 'anthropic' is not configured" while it names the default. |
 | `CHECK_LITELLM_MODEL` | The `check` purpose's model (`services/llm/src/channel-config.ts`); no chat path uses it since checked prose was removed. When it names a model on a configured, enabled channel, it has no fallback. When it is unset, or names a channel that is not configured or is disabled, the purpose uses `LITELLM_MODEL` and its fallbacks, and Settings shows the problem (for example "CHECK_LITELLM_MODEL: channel 'anthropic' is not configured"). |
 
-With `LLM_USAGE_LOG=true`, which `DEV_MODE=analyst` sets, each model call writes one log line with its channel, model, latency, and token counts. The numbers here are an example:
+With `LLM_USAGE_LOG=true`, which `DEV_MODE=analyst` sets, each model call writes one log line with its channel, model, latency, and token counts (plus `cache_read` and `cache_write` when the provider reports prompt-cache activity). The numbers here are an example:
 
 ```
-[llm] anthropic/claude-sonnet-5-5 2140ms tokens in=8123 out=912 (reasoning=388) total=9035
+[llm] anthropic/claude-sonnet-5-5 2140ms tokens in=8123 out=912 (reasoning=388) total=9035 cache_read=6400 cache_write=1723
 ```
 
 ### Chat tuning

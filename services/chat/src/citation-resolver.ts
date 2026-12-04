@@ -51,7 +51,12 @@ const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b
 const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>${SUFFIX}))?))(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
 const NUMBER_ANY = new RegExp(NUMBER_CORE, "gu");
-const ENDS_WITH_DATE_OR_PERIOD = /(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4}))(?:\*{1,2}|_{1,2}|`|\))?\s*$/iu;
+const MONTH = String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)`;
+const ENDS_WITH_DATE_OR_PERIOD = new RegExp(
+  String.raw`(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4})|\b${MONTH}\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\b${MONTH}\.?\s+\d{4}|\b\d{1,2}\s+${MONTH}\.?\s+\d{4})(?:\*{1,2}|_{1,2}|` + "`" + String.raw`|\))?\s*$`,
+  "iu",
+);
+const CALENDAR_YEAR = /^(?:19|20)\d{2}$/u;
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
 
@@ -136,6 +141,12 @@ export function writtenMatches(written: Written, entry: Readonly<{ numeric_value
   return compareRationals(gap, relative) <= 0 || compareRationals(gap, written.halfUnit) <= 0;
 }
 
+function isUnmatchedCalendarYear(written: Written, numeric: ReadonlyArray<Numeric>): boolean {
+  return written.kind === "plain"
+    && CALENDAR_YEAR.test(written.token)
+    && numeric.every((entry) => entry.unit !== "number" && !writtenMatches(written, entry));
+}
+
 function abs(value: ExactRational): ExactRational {
   return rationalSign(value) < 0 ? subtractRationals(exact("0")!, value)! : value;
 }
@@ -203,7 +214,9 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const out: CitationSegment[] = [];
 
     if (numeric.length > 0) {
-      const written = writtenNumber(before);
+      const rawWritten = writtenNumber(before);
+      const calendarYear = rawWritten !== null && isUnmatchedCalendarYear(rawWritten, numeric);
+      const written = calendarYear ? null : rawWritten;
       const inline = written === null ? clauseMatch(before, numeric) : null;
       if (inline !== null) {
         const prefix = before.slice(0, inline.start);
@@ -218,8 +231,8 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
-      } else if (written === null && ENDS_WITH_DATE_OR_PERIOD.test(before)) {
-        // A tag right after a date or fiscal period label backs that period as provenance without replacing the date.
+      } else if (written === null && (calendarYear || ENDS_WITH_DATE_OR_PERIOD.test(before))) {
+        // A tag right after a date, calendar year, or fiscal period label backs that period as provenance without replacing the date.
         numeric.forEach(provenance);
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
       } else {
