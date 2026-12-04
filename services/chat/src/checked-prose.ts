@@ -3,7 +3,9 @@
 // entry its sentence names, never seeing the entry's value, and the figure check compares
 // the two (financial-core/src/figure-check.ts); the relation check reads its comparisons
 // and trends. One rewrite corrects the sentences with real errors, never a last digit or
-// a hedge. A figure that holds links to its sealed source; one still wrong is struck.
+// a hedge. A figure that holds links to its sealed source; one still wrong is struck. The
+// writer cites the entries each figure states ("74.40% [F40]"), and where the labeller
+// points elsewhere the citation keeps a figure from being struck (settle).
 
 import { sentenceStarts } from "../../evidence/src/canonical-text.ts";
 import {
@@ -39,7 +41,8 @@ const REWRITE_BUDGET_MS = 35_000;
 
 // What the lane says under the prose when a check could not run (§7 question 1: the prose
 // stays, its figures plain, under a note).
-const FIGURES_UNCHECKED = "The figures in this text could not be checked against the sources just now.";
+// A figure the writer cited still links when it holds, so the note names only the rest.
+const FIGURES_UNCHECKED = "Figures in this text that are not linked could not be checked against the sources just now.";
 const RELATIONS_UNCHECKED = "Comparisons in this text were not checked.";
 const CUT_OFF = "The answer was cut off at its length limit, so it may end early.";
 
@@ -104,7 +107,7 @@ export async function checkedProse(input: CheckedProseInput, models: CheckedPros
   if (written.outcome !== "replied") return null;
   const { lead, parts } = cut(written.exchange.text);
   const texts = Object.fromEntries(parts.map((part) => [part.id, part.text]));
-  const figures = parts.reduce((count, part) => count + answerNumerals(part.text).length, 0);
+  const figures = parts.reduce((count, part) => count + answerNumerals(part.text, packet).length, 0);
   const draft = await step("check_answer", `Checking ${figures} figure${figures === 1 ? "" : "s"} and the comparisons`, () =>
     checkRound(models, packet, input.question, lead, parts, texts, new Set(parts.map((part) => part.id))));
   const request = rewriteRequest(parts, draft, packet);
@@ -168,10 +171,82 @@ const joined = (lead: string, parts: ReadonlyArray<{ after: string }>, texts: Re
 // A claim marker the writer puts where a claim's words go: [C3].
 const MARKER = /\[(C\d+)\]/gu;
 
-// The numbers a sentence states, but the digits of a claim marker.
-function answerNumerals(text: string): Numeral[] {
-  const markers = [...text.matchAll(MARKER)].map((match) => [match.index, match.index + match[0].length] as const);
-  return enumerateNumerals(text).filter((numeral) => !markers.some(([start, end]) => numeral.start >= start && numeral.end <= end));
+// The numbers a sentence states, but the digits of a claim marker or a citation.
+function answerNumerals(text: string, packet: EvidencePacket): Numeral[] {
+  const markers = [
+    ...[...text.matchAll(MARKER)].map((match) => ({ start: match.index, end: match.index + match[0].length })),
+    ...citations(text, packet),
+  ];
+  return enumerateNumerals(text).filter((numeral) => !markers.some(({ start, end }) => numeral.start >= start && numeral.end <= end));
+}
+
+// --- citations -----------------------------------------------------------------------
+
+// The packet ids the writer puts right after a figure, in one bracket: "74.40% [F40]",
+// "+58% [F4, F8]", or a run, "[F125–F132]" or "[F125-F132]".
+const CITATION = /\[F\d+(?:\s*[–-]\s*F\d+)?(?:\s*,\s*F\d+(?:\s*[–-]\s*F\d+)?)*\]/gu;
+
+// One bracket of a sentence. start takes in the spaces before it, which go with it when it
+// is dropped. figure is the start of the stated figure it cites, the nearest before it in
+// its sentence, or null; adjacent brackets ("[F4][F8]") cite one figure, so they merge.
+// refs are its ids that name a value: one the packet holds, with a quantity (no ranking or gap).
+type Citation = Readonly<{ start: number; end: number; figure: number | null; refs: ReadonlyArray<PacketRef> }>;
+
+function citations(text: string, packet: EvidencePacket): Citation[] {
+  const brackets = [...text.matchAll(CITATION)];
+  const stated = statedFigures(text).filter((numeral) => !brackets.some((match) => numeral.start >= match.index && numeral.end <= match.index + match[0].length));
+  const number = (id: string) => Number(id.slice(1));
+  return brackets.map((match) => {
+    const ids = match[0].slice(1, -1).split(",").flatMap((run) => {
+      const [from, to = from] = run.match(/\d+/gu)!.map(Number);
+      return packet.figures.filter((figure) => number(figure.id) >= Math.min(from!, to!) && number(figure.id) <= Math.max(from!, to!)).map((figure) => figure.id);
+    });
+    const refs = ids.flatMap((id) => {
+      const ref = parsePacketRef(id, packet);
+      return ref && packetValue(packet, ref) !== undefined ? [ref] : [];
+    });
+    const spaces = /[ \t]*$/u.exec(text.slice(0, match.index))![0].length;
+    return { start: match.index - spaces, end: match.index + match[0].length, figure: stated.filter((numeral) => numeral.end <= match.index).at(-1)?.start ?? null, refs: uniqueRefs(refs) };
+  });
+}
+
+// The entries a sentence's brackets cite for one of its figures.
+const citedFor = (cited: ReadonlyArray<Citation>, numeral: Numeral) => uniqueRefs(cited.flatMap((citation) => (citation.figure === numeral.start ? citation.refs : [])));
+
+// The text with its citations dropped, as a reader sees it.
+const unmarked = (text: string, packet: EvidencePacket) => citations(text, packet).reduceRight((rest, { start, end }) => rest.slice(0, start) + rest.slice(end), text);
+
+// How the labeller's label and the writer's citation settle a figure. With no citation, or
+// when they agree (a reported source among the cited ids, or a derivation whose every
+// operand is), the label stands, so a wrong figure is struck and sent back. A name stays a
+// name. When they disagree, or the writer cited a figure the labeller left out or found
+// off file, the figure links if it holds against either reading (the cited entry first,
+// read as reported with the label's sign and scale, when it is one); otherwise it is
+// unsettled: plain, never struck nor sent back. So a figure is struck or sent back only when
+// the writer cited nothing or the two agree.
+type Settled = Pick<CheckedNumeral, "label" | "verdict">;
+type Readings = Readonly<{ labelled: Settled; cited: Settled | null }>;
+const UNSETTLED: Settled = { label: null, verdict: null };
+const SETTLE: Readonly<Record<"uncited" | "name" | "agree" | "disagree", (readings: Readings) => Settled>> = {
+  uncited: ({ labelled }) => labelled,
+  name: ({ labelled }) => labelled,
+  agree: ({ labelled }) => labelled,
+  disagree: ({ labelled, cited }) => [cited, labelled].find((reading) => reading !== null && holds(reading)) ?? UNSETTLED,
+};
+const holds = ({ verdict }: Settled) => verdict?.kind === "matched" || verdict?.kind === "derived_ok" || verdict?.kind === "near";
+
+export function settle(numeral: Numeral, label: NumeralLabel | null, cited: ReadonlyArray<PacketRef>, packet: EvidencePacket): Settled {
+  const read = (figure: FigureLabel<PacketRef>): Settled =>
+    ({ label: { kind: "figure", label: figure }, verdict: verdictFor(numeral, claimSized(figure, packet), (ref) => packetValue(packet, ref)) });
+  const figure = label?.kind === "figure" ? label.label : null;
+  const among = (refs: ReadonlyArray<PacketRef>) => refs.every((ref) => cited.some((entry) => sameRef(entry, ref)));
+  const agrees = figure?.basis === "reported" ? among([figure.source]) : figure?.basis === "derived" && among(figure.operands.flatMap(operandRefs));
+  const relation = cited.length === 0 ? "uncited" : label?.kind === "name" ? "name" : agrees ? "agree" : "disagree";
+  const { sign, scale } = figure !== null && figure.basis !== "off_file" ? figure : { sign: null, scale: null };
+  return SETTLE[relation]({
+    labelled: figure === null ? { label, verdict: null } : read(figure),
+    cited: cited.length === 1 ? read({ basis: "reported", source: cited[0]!, sign, scale }) : null,
+  });
 }
 
 // --- the checks ----------------------------------------------------------------------
@@ -188,7 +263,7 @@ async function checkRound(
   label = true,
 ): Promise<CheckRound> {
   // Ids n1, n2... across the sentences checked, in order.
-  const numbered = parts.flatMap((part) => (checked.has(part.id) ? answerNumerals(texts[part.id]!).map((numeral) => ({ part: part.id, numeral })) : []));
+  const numbered = parts.flatMap((part) => (checked.has(part.id) ? answerNumerals(texts[part.id]!, packet).map((numeral) => ({ part: part.id, numeral })) : []));
   const ids = numbered.map((_, i) => `n${i + 1}`);
   let next = 0;
   const shownText = joined(lead, parts, parts.map((part) => {
@@ -196,7 +271,7 @@ async function checkRound(
     if (!checked.has(part.id)) return text;
     let marked = "";
     let at = 0;
-    for (const numeral of answerNumerals(text)) {
+    for (const numeral of answerNumerals(text, packet)) {
       marked += `${text.slice(at, numeral.start)}⟦${ids[next++]}:${numeral.text}⟧`;
       at = numeral.end;
     }
@@ -212,14 +287,11 @@ async function checkRound(
   const versions: Record<string, Version> = {};
   for (const part of parts.filter((entry) => checked.has(entry.id))) {
     const text = texts[part.id]!;
+    const cited = citations(text, packet);
     versions[part.id] = {
       text,
-      numerals: numbered.flatMap((entry, i) => {
-        if (entry.part !== part.id) return [];
-        const label = labels?.get(ids[i]!) ?? null;
-        const verdict = label?.kind === "figure" ? verdictFor(entry.numeral, claimSized(label.label, packet), (ref) => packetValue(packet, ref)) : null;
-        return [{ numeral: entry.numeral, label, verdict }];
-      }),
+      numerals: numbered.flatMap((entry, i) =>
+        entry.part === part.id ? [{ numeral: entry.numeral, ...settle(entry.numeral, labels?.get(ids[i]!) ?? null, citedFor(cited, entry.numeral), packet) }] : []),
       findings: (findings ?? []).filter((finding) => text.includes(finding.quote)),
       stance: statesStance(text),
     };
@@ -304,6 +376,8 @@ function draftRequest(input: CheckedProseInput): LlmChatRequest {
           "and company shown, and what is strong or weak against the others; last, one specific counterpoint grounded in the data.",
           "State each figure as evidence_packet gives it, or computed from its figures (a growth rate, a margin, a difference), never one it does not hold.",
           "Code checks every number you write against the packet, so write no figure from your own knowledge.",
+          // Only F ids: a claim id in brackets is a quote marker, so "[C3]" there would quote the claim.
+          "Right after each figure you take or compute from evidence_packet.figures, write their ids in one bracket: \"74.40% [F40]\", \"+58% [F4, F8]\". The reader never sees them.",
           "To quote a claim, write its id in brackets where its words go, as [C3]: the claim's own words are shown there, with its source.",
           // §7 question 3: a cause stays out by this rule alone; the relation check does not read causes against cited claims.
           "Never state a cause the evidence does not give: a cause management stated is quoted from its claim.",
@@ -398,6 +472,7 @@ function rewriteMessages(input: CheckedProseInput, draft: string, request: Rewri
           "You correct the listed sentences of an equity research answer, each for the problems listed with it, from evidence_packet alone.",
           "Rewrite only those sentences, keeping their Markdown and what is right in them; a sentence that cannot be put right is left out with text \"\".",
           "Never write a figure evidence_packet does not hold or compute, a cause it does not give, or a rating or recommendation.",
+          "Keep the bracketed entry ids right after each figure (\"74.40% [F40]\"), and change them when you change the figure.",
           "Reply with only a fenced block that opens with ```edits on its own line: a JSON array of {\"sentence\", \"text\"}, one per sentence listed.",
         ].join("\n"),
       },
@@ -510,7 +585,10 @@ export function proseSegments(checked: CheckedProse, packet: EvidencePacket, sea
     for (const finding of version.findings) {
       const start = text.indexOf(finding.quote);
       const end = start + finding.quote.length;
-      if (!overlaps(start, end)) spans.push({ start, end, segment: { type: "struck", text: finding.quote, reason: finding.correction } });
+      if (!overlaps(start, end)) spans.push({ start, end, segment: { type: "struck", text: unmarked(finding.quote, packet), reason: unmarked(finding.correction, packet) } });
+    }
+    for (const citation of citations(text, packet)) {
+      if (!overlaps(citation.start, citation.end)) spans.push({ start: citation.start, end: citation.end, segment: { type: "text", text: "" } });
     }
     for (const match of text.matchAll(MARKER)) {
       const claim = claims.get(match[1]!);
@@ -523,7 +601,8 @@ export function proseSegments(checked: CheckedProse, packet: EvidencePacket, sea
         if (entry.label === null && figuresChecked) untraced += 1;
         continue;
       }
-      const shown = figuresChecked ? figureSegment(entry, entry.label.label, packet, sealer, isGone) : null;
+      // After a labeller failure a figure has a label only from a citation that holds (settle).
+      const shown = figureSegment(entry, entry.label.label, packet, sealer, isGone);
       if (shown) spans.push({ start: entry.numeral.start, end: entry.numeral.end, segment: shown });
       else if (figuresChecked) untraced += 1;
     }
@@ -561,7 +640,7 @@ const joinedText = (segments: ReadonlyArray<ProseSegment>) => segments.reduce<Pr
 // figure links only when linkedVerdict, which the seal runs, agrees.
 function figureSegment(entry: CheckedNumeral, label: FigureLabel<PacketRef>, packet: EvidencePacket, sealer: Sealer, isGone: (claim: PacketClaim | undefined) => boolean): ProseSegment | null {
   if (label.basis === "off_file" || entry.verdict === null) return null;
-  const refs = label.basis === "reported" ? [label.source] : uniqueRefs(label.operands.flatMap((operand) => [...operand.add, ...operand.subtract, ...(operand.over ?? [])]));
+  const refs = label.basis === "reported" ? [label.source] : uniqueRefs(label.operands.flatMap(operandRefs));
   const sources = refs.map((ref) => sourceOf(ref, packet, sealer, isGone));
   const sealed = sources.every((source) => source !== null) ? (sources as SourceRef[]) : null;
   const text = entry.numeral.text;
@@ -584,6 +663,7 @@ function figureSegment(entry: CheckedNumeral, label: FigureLabel<PacketRef>, pac
   return linksAs(figure, entry.verdict) && linksAs(figure, linkedVerdict(figure, (i) => values[i])) ? figure : null;
 }
 
+const operandRefs = (operand: Operand<PacketRef>) => [...operand.add, ...operand.subtract, ...(operand.over ?? [])];
 const sameRef = (a: PacketRef, b: PacketRef) => ("figure" in a && "figure" in b ? a.figure === b.figure : "claim" in a && "claim" in b && a.claim === b.claim && a.numeral === b.numeral);
 const uniqueRefs = (refs: ReadonlyArray<PacketRef>) => refs.filter((ref, i) => refs.findIndex((other) => sameRef(other, ref)) === i);
 

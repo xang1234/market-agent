@@ -7,10 +7,10 @@ import test from "node:test";
 
 import type { FinancialAnswerContent } from "../../financial-core/src/index.ts";
 import type { LlmChatRequest, LlmChatResult } from "../../llm/src/index.ts";
-import { checkedProse, checkedProseModels, proseSegments, type CheckedProse, type ProseSegment } from "../src/checked-prose.ts";
+import { checkedProse, checkedProseModels, proseSegments, settle, type CheckedProse, type ProseSegment } from "../src/checked-prose.ts";
 import type { AnalystToolResult } from "../src/analyst-tools.ts";
-import { enginePacket, mergePackets, type EvidencePacket, type PacketClaim, type PacketFigure } from "../src/evidence-packet.ts";
-import { statedFigures } from "../../financial-core/src/figure-check.ts";
+import { enginePacket, mergePackets, parsePacketRef, type EvidencePacket, type PacketClaim, type PacketFigure } from "../src/evidence-packet.ts";
+import { enumerateNumerals, statedFigures } from "../../financial-core/src/figure-check.ts";
 import { createSealer } from "../src/prose-refs.ts";
 
 // NVIDIA's latest-quarter answer on the golden data, recorded from a real stack with
@@ -144,6 +144,7 @@ const shown = (segments: ReadonlyArray<ProseSegment>) => segments.map((segment) 
 }).join("");
 const figures = (segments: ReadonlyArray<ProseSegment>) => segments.filter((segment) => segment.type === "figure");
 const sentenceTexts = (checked: CheckedProse) => checked.final.map((version) => version.text);
+const UNCHECKED = "\n\n_Figures in this text that are not linked could not be checked against the sources just now._";
 
 test("a figure labelled at its result links to that result, and the labeller never sees an entry's value", async () => {
   const { segments, kinds, calls, steps } = await lane({ draft: "Revenue reached $62.1B in the quarter.", labels: { "$62.1B": reported(REVENUE) } });
@@ -312,7 +313,7 @@ test("a labeller failure leaves every figure plain under a note, and relation fi
     edits: () => [{ sentence: "s1", text: "Revenue reached $62.1B and rose from a year ago." }],
   });
   assert.deepEqual(kinds(), ["draft", "label", "relation", "rewrite", "relation"]);
-  assert.equal(shown(segments), "Revenue reached $62.1B and rose from a year ago.\n\n_The figures in this text could not be checked against the sources just now._");
+  assert.equal(shown(segments), `Revenue reached $62.1B and rose from a year ago.${UNCHECKED}`);
 });
 
 test("a relation failure leaves figures linked under a note", async () => {
@@ -500,6 +501,93 @@ test("the labeller is told the four range derivations and sees no ranking entry,
   assert.doesNotMatch(entries, /F5/u, "a ranking holds no number to point at");
   for (const derivation of ["lowest", "highest", "floor", "ceiling"]) assert.match(label.messages[0]!.content, new RegExp(`\\b${derivation}\\b`, "u"));
   assert.match(calls[0]!.request.messages[1]!.content, /Q3 FY2026 has the highest operating margin of the 4 quarters ranked/u);
+});
+
+// The #800 eval's one false correction: "rose from 10.62% [F41]" was struck as 11.37%,
+// since the labeller pointed at F42.
+const SPREAD: EvidencePacket = { ...PACKET, figures: [...PACKET.figures, quarter("F41", "Q1 FY2026", 0.1062), quarter("F42", "Q2 FY2026", 0.1137)] };
+
+test("a citation and a label settle a figure by one table: struck or sent back only when uncited or agreed", () => {
+  const ref = (id: string) => parsePacketRef(id, SPREAD)!;
+  const at = (text: string) => enumerateNumerals(text)[0]!;
+  const asReported = (id: string, extra: object = {}) => ({ kind: "figure", label: { basis: "reported", source: ref(id), sign: null, scale: null, ...extra } }) as const;
+  const gap = { kind: "figure", label: { basis: "derived", derivation: "difference", operands: [["F42"], ["F41"]].map(([id]) => ({ add: [ref(id!)], subtract: [], over: null })), sign: null, scale: null } } as const;
+  const offFile = { kind: "figure", label: { basis: "off_file", what: "a later quarter" } } as const;
+  const name = { kind: "name" } as const;
+  const settled = (text: string, label: Parameters<typeof settle>[1], cited: string[]) => {
+    const { label: kept, verdict } = settle(at(text), label, cited.map(ref), SPREAD);
+    return kept === null ? "unsettled" : kept.kind === "name" ? "name" : `${kept.label.basis === "reported" ? JSON.stringify(kept.label.source) : kept.label.basis} ${verdict?.kind}`;
+  };
+  const F41 = JSON.stringify(ref("F41"));
+  const F42 = JSON.stringify(ref("F42"));
+  // No citation: the label, as before.
+  assert.equal(settled("10.62%", asReported("F42"), []), `${F42} wrong`);
+  assert.equal(settled("10.62%", offFile, []), "off_file not_checkable");
+  // A name stays a name.
+  assert.equal(settled("10.62%", name, ["F41"]), "name");
+  // Agreement: the label, so a wrong figure is still wrong.
+  assert.equal(settled("12.00%", asReported("F41"), ["F41"]), `${F41} wrong`);
+  assert.equal(settled("0.75 points", gap, ["F41", "F42"]), "derived derived_ok");
+  // Disagreement: whichever reading holds, the cited entry first; else unsettled.
+  assert.equal(settled("10.62%", asReported("F42"), ["F41"]), `${F41} matched`);
+  assert.equal(settled("11.37%", asReported("F42"), ["F41"]), `${F42} matched`);
+  assert.equal(settled("12.00%", asReported("F42"), ["F41"]), "unsettled");
+  assert.equal(settled("0.75 points", gap, ["F41"]), "derived derived_ok", "the label holds though the citation names one operand");
+  // No label, or off file, while cited: the cited entry, read as reported.
+  assert.equal(settled("10.62%", null, ["F41"]), `${F41} matched`);
+  assert.equal(settled("10.6%", offFile, ["F41"]), `${F41} matched`);
+  assert.equal(settled("13%", offFile, ["F41"]), "unsettled");
+  assert.equal(settled("10.62%", null, ["F41", "F42"]), "unsettled", "two cited entries are no one reported value");
+  // The cited reading takes the labeller's scale: 62,100 in a table in millions.
+  assert.equal(settled("62,100", asReported(idOf("Revenue", "Q3 FY2026"), { scale: "millions" }), [REVENUE]), `${JSON.stringify(ref(REVENUE))} matched`);
+  // The invariant, over every label and citation: struck or sent back only uncited or agreed.
+  for (const label of [asReported("F41"), asReported("F42"), gap, offFile, name, null]) {
+    for (const cited of [[], ["F41"], ["F42"], ["F41", "F42"]]) {
+      for (const text of ["10.62%", "11.37%", "12.00%", "0.75 points"]) {
+        const { label: kept, verdict } = settle(at(text), label, cited.map(ref), SPREAD);
+        if (verdict?.kind !== "wrong" && !(kept?.kind === "figure" && kept.label.basis === "off_file")) continue;
+        const named = label?.kind !== "figure" ? null : label.label.basis === "reported" ? [label.label.source] : label.label.basis === "derived" ? label.label.operands.flatMap((operand) => operand.add) : null;
+        assert.ok(cited.length === 0 || named?.every((entry) => cited.some((id) => JSON.stringify(ref(id)) === JSON.stringify(entry))), `${text} ${JSON.stringify(label)} cited ${cited}`);
+      }
+    }
+  }
+});
+
+test("a figure the writer cited links to that entry, though the labeller pointed at its neighbour", async () => {
+  const { segments, kinds } = await lane({ draft: "Operating margin rose from 10.62% [F41] to 11.37% [F42].", labels: { "10.62%": reported("F42"), "11.37%": reported("F42") } }, { packet: SPREAD });
+  assert.deepEqual(kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(segments), "Operating margin rose from {10.62%} to {11.37%}.");
+  assert.deepEqual(figures(segments).map((figure) => figure.sources.map((source) => source.ref_id)), [["r-F41"], ["r-F42"]]);
+});
+
+test("a cited figure neither reading holds stays plain, counted in the note, and never goes back", async () => {
+  const { segments, calls } = await lane({
+    draft: "Operating margin reached 12.00% [F41]. Revenue reached $72.1B.",
+    labels: { "12.00%": reported("F42"), "$72.1B": reported(REVENUE) },
+    edits: new Error("rewrite down"),
+  }, { packet: SPREAD });
+  const sent = JSON.parse(calls[3]!.request.messages[1]!.content) as { sentences: RewriteSentence[] };
+  assert.deepEqual(sent.sentences.map((sentence) => [sentence.id, sentence.problems]), [["s2", ["$72.1B is not what the sources give: they give $62.1B."]]]);
+  assert.equal(shown(segments), "Operating margin reached 12.00%. Revenue reached ~~$72.1B~~ (the sources give $62.1B).\n\n_1 figure could not be traced to the sources read._");
+});
+
+test("citation markers never show, bind to the figure before them, and are never labelled", async () => {
+  const draft = "Revenue reached $62.1B [F8], up 58% [F4, F8] from $39.3B [F4][F999] a year ago.\n\n"
+    + "- Quarterly revenue ran from $26.0B [F1] to $62.1B [F1–F8].\n- Gross margin was 74.40% [F9-F12].";
+  const { segments, calls } = await lane({
+    draft,
+    labels: { "$62.1B": reported(REVENUE), "58%": derived("growth", [YEAR_AGO], [REVENUE]), "$39.3B": reported(YEAR_AGO), "$26.0B": reported("F1"), "74.40%": reported(GROSS_MARGIN) },
+  });
+  assert.equal(shown(segments), "Revenue reached {$62.1B}, up {58%} from {$39.3B} a year ago.\n\n- Quarterly revenue ran from {$26.0B} to {$62.1B}.\n- Gross margin was {74.40%}.");
+  assert.deepEqual(marked(calls[1]!.request).map(([, text]) => text), ["$62.1B", "58%", "$39.3B", "$26.0B", "$62.1B", "74.40%"]);
+  for (const call of calls.filter((entry) => entry.kind === "label" || entry.kind === "relation")) assert.match(call.request.messages[1]!.content, /\[F4, F8\]/u, `${call.kind} sees the markers`);
+  assert.match(calls[0]!.request.messages[0]!.content, /"74\.40% \[F40\]", "\+58% \[F4, F8\]"/u, "the writer is asked for them");
+});
+
+test("a labeller failure still links the cited figures that hold, and strikes none", async () => {
+  const { segments, kinds } = await lane({ draft: "Revenue reached $62.1B [F8], up from $39.3B, and gross margin was 75.0% [F12].", labels: new Error("labeller down") });
+  assert.deepEqual(kinds(), ["draft", "label", "relation"]);
+  assert.equal(shown(segments), `Revenue reached {$62.1B}, up from $39.3B, and gross margin was 75.0%.${UNCHECKED}`);
 });
 
 test("a draft the model could not write is no answer", async () => {
