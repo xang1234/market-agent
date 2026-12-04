@@ -42,7 +42,7 @@ const NUMBER = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+`;
 const SUFFIX = String.raw`\s?(?:%|percent\b|percentage points?\b|pp\b|ppts?\b|points?\b|bps\b|bp\b|basis points\b|trillion\b|billion\b|million\b|thousand\b|tn\b|bn\b|mn\b|mm\b|[tbmk]\b)|(?:x\b|×)`;
 const NUMERAL = new RegExp(
   String.raw`(?<date>\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?)`
-  + String.raw`|(?<sign>(?<![\w.%])[-−+](?=(?:US)?\$?\d|\.\d))?(?:US)?\$?(?<number>${NUMBER})(?<suffix>${SUFFIX})?`,
+  + String.raw`|(?<sign>(?<![\w.%\]])[-−+](?=(?:US)?\$?\d|\.\d))?(?:US)?\$?(?<number>${NUMBER})(?<suffix>${SUFFIX})?`,
   "giu",
 );
 const SCALES: Record<string, number> = { t: 1e12, tn: 1e12, trillion: 1e12, b: 1e9, bn: 1e9, billion: 1e9, m: 1e6, mn: 1e6, mm: 1e6, million: 1e6, k: 1e3, thousand: 1e3 };
@@ -263,16 +263,32 @@ export function derive<R>(label: Extract<FigureLabel<R>, { basis: "derived" }>, 
 const EXTREMES = { lowest: Math.min, floor: Math.min, highest: Math.max, ceiling: Math.max } as const;
 const isExtreme = (derivation: Derivation): derivation is keyof typeof EXTREMES => derivation in EXTREMES;
 
+type Bound<R> = Extract<FigureLabel<R>, { basis: "derived" }> & Readonly<{ derivation: "floor" | "ceiling" }>;
+const isBound = <R>(label: FigureLabel<R>): label is Bound<R> => label.basis === "derived" && (label.derivation === "floor" || label.derivation === "ceiling");
+
+// A floor or a ceiling's operands as it compares them, once derive has read each. A
+// difference of two fractions is a change in points ("within 0.2 points of the peak"). They
+// compare signed, but by size for a loss stated as a size: an unsigned numeral over operands
+// that are all negative ("losses stayed under $200M").
+function boundOperands<R>(numeral: Numeral, label: Bound<R>, valueOf: ValueOf<R>): Readonly<{ values: Quantity[]; bySize: boolean }> {
+  const values = label.operands.map((operand): Quantity => {
+    const value = operandValue(operand, valueOf) as Quantity;
+    return value.kind === "fraction" && operand.subtract.length > 0 && operand.over === null ? { kind: "points", value: value.value } : value;
+  });
+  return { values, bySize: !numeral.signed && values.every((value) => value.value < 0) };
+}
+
 const SCALE_WORDS = { thousands: 1e3, millions: 1e6, billions: 1e9 } as const;
 const tableScale = (numeral: Numeral, scale: Scale) => (numeral.unit === "amount" && !numeral.scaled && scale ? SCALE_WORDS[scale] : 1);
 
 // The sign a figure's words give it, as verdictFor compares it. A margin, share or ratio is
 // a level: "fell to 60.5%" says how it moved, not that it is negative. A difference leaves
 // its words to the relation check, since "AMD's margin is 12.5 points lower" names the
-// operands in either order. ponytail: an unsigned negative margin ("an operating loss of
-// 1.7% of revenue") is then compared by size.
-const wordSign = (label: FigureLabel<unknown>): Sign =>
-  label.basis === "off_file" || (label.basis === "derived" && ["margin", "share_of_total", "ratio", "difference"].includes(label.derivation)) ? null : label.sign;
+// operands in either order. A floor or a ceiling compares as boundOperands reads it.
+// ponytail: an unsigned negative margin ("an operating loss of 1.7% of revenue") is then
+// compared by size.
+export const wordSign = (label: FigureLabel<unknown>): Sign =>
+  label.basis === "off_file" || (label.basis === "derived" && ["margin", "share_of_total", "ratio", "difference", "floor", "ceiling"].includes(label.derivation)) ? null : label.sign;
 
 // One numeral's verdict. It matches within half its step: a round figure ("$200B") rounds at
 // its last nonzero digit, but never further than a tenth of the data ("$100B" is not 62.1B)
@@ -282,8 +298,8 @@ const wordSign = (label: FigureLabel<unknown>): Sign =>
 // that the sign its words give (wordSign); with neither, only the size is compared ("a loss
 // of $134M" against -134M). A difference's operands are [first, the value subtracted from
 // it]. A change in points shown as a percent is wrong at any value, so its correction names
-// points. A floor or ceiling compares each operand as fits does, signed or by size, and is
-// wrong with the operand that breaks it most as expected.
+// points. A floor or ceiling compares each operand as boundOperands reads it, in the
+// numeral's one written form, and is wrong with the operand that breaks it most as expected.
 export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: ValueOf<R>): Verdict {
   if (numeral.unit === "date") return { kind: "not_checkable", reason: "a date labelled as a figure" };
   if (label.basis === "off_file") return { kind: "not_checkable", reason: `${label.what} isn't in the data` };
@@ -308,19 +324,33 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
   }
   const result = derive(label, valueOf);
   if (typeof result === "string") return { kind: "not_checkable", reason: result };
-  if (label.derivation !== "floor" && label.derivation !== "ceiling") return judged(result, label.derivation, "derived_ok");
-  // derive read every operand, so each has a value.
-  const values = label.operands.map((operand) => operandValue(operand, valueOf) as Quantity);
-  const written = values.map((value) => writtenLike(numeral, value));
-  if (written.some((value) => value === undefined)) return { kind: "not_checkable", reason: `a ${label.derivation} over ${result.kind}s shown as ${numeral.unit}` };
-  const size = (value: number) => (bySign ? value : Math.abs(value));
+  if (!isBound(label)) return judged(result, label.derivation, "derived_ok");
+  const { values, bySize } = boundOperands(numeral, label, valueOf);
+  const [{ kind }] = values as [Quantity];
+  if (!oneKind(values)) return { kind: "not_checkable", reason: `a ${label.derivation} over changes and levels` };
+  // One written form for every operand: a bare number bounds only amounts, since "10" may be
+  // 10% or 0.10.
+  const written = values.map((value) => writtenAs(value, numeral.unit));
+  if (written.some((options) => options.length !== 1)) return { kind: "not_checkable", reason: `a ${label.derivation} over ${kind === "points" ? kind : `${kind}s`} shown as ${numeral.unit}` };
+  const at = (value: number) => (bySize ? Math.abs(value) : value);
+  const bound = at(numeral.value * scale);
   // How far each operand passes the bound: below a floor, above a ceiling.
-  const past = written.map((value) => (label.derivation === "floor" ? size(shown) - size(value!) : size(value!) - size(shown)));
+  const past = written.map(([value]) => (label.derivation === "floor" ? bound - at(value!) : at(value!) - bound));
   const worst = past.indexOf(Math.max(...past));
+  if (kind === "points" && numeral.unit === "percent") return { kind: "wrong", expected: values[worst]! };
   // ponytail: a bound holds within a hundredth of its last place as written, so "above 53%"
   // holds on 52.996% and fails on 52.96%. It reads no word, so "above" and "at least" are
   // one bound; read the word when a strict bound matters.
-  return past[worst]! <= place / 100 + 1e-9 * Math.max(Math.abs(shown), place) ? { kind: "derived_ok" } : { kind: "wrong", expected: values[worst]! };
+  return past[worst]! <= place / 100 + 1e-9 * Math.max(Math.abs(bound), place) ? { kind: "derived_ok" } : { kind: "wrong", expected: values[worst]! };
+}
+
+// The operand that breaks a floor or a ceiling, written as the bound compared it: its size
+// for a loss stated as a size, else with its sign, at a hundredth of the bound's last place,
+// where it shows the break ("52.80%" under "above 53%"). null for any other figure, and for
+// points shown as a percent, whose correction names points (atPrecisionOf).
+export function boundBreaker<R>(numeral: Numeral, label: FigureLabel<R>, expected: Quantity, valueOf: ValueOf<R>): string | null {
+  if (!isBound(label) || (expected.kind === "points" && numeral.unit === "percent")) return null;
+  return atPrecisionOf(numeral, expected, label, 2, !boundOperands(numeral, label, valueOf).bySize);
 }
 
 // The data's value as the figure would have written it, for a request to correct it: at
@@ -332,7 +362,8 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
 // Points shown as a percent are written in points ("3.3 percentage points" for "3.3%").
 // finer adds decimals past the figure's own: a broken bound's operand is written at a
 // hundredth of its last place ("52.80%" under "above 53%"), where it breaks the bound.
-export function atPrecisionOf(numeral: Numeral, expected: Quantity, label: FigureLabel<unknown> | null = null, finer = 0): string {
+// signed writes the data's own minus, as a signed figure or a bound compared signed has it.
+export function atPrecisionOf(numeral: Numeral, expected: Quantity, label: FigureLabel<unknown> | null = null, finer = 0, signed = numeral.signed): string {
   const value = writtenLike(numeral, expected);
   const digits = new RegExp(NUMBER, "u").exec(numeral.text);
   if (value === undefined || numeral.unit === "date" || digits === null) return String(expected.value);
@@ -344,9 +375,9 @@ export function atPrecisionOf(numeral: Numeral, expected: Quantity, label: Figur
   const rounded = finer === 0 && Math.abs(at(step) - size) <= size / 10 ? at(step) : at(10 ** -decimals);
   const written = rounded.toLocaleString("en-US", { minimumFractionDigits: decimals, maximumFractionDigits: decimals, useGrouping: digits[0].includes(",") });
   const minus = /^[-−]/u.test(numeral.text) ? numeral.text[0]! : "-";
-  const words = numeral.signed || label === null ? null : wordSign(label);
+  const words = signed || label === null ? null : wordSign(label);
   const turned = words !== null && (words === "-") !== (value < 0);
-  const sign = rounded === 0 ? "" : value < 0 ? (numeral.signed || turned ? minus : "") : numeral.text.startsWith("+") || turned ? "+" : "";
+  const sign = rounded === 0 ? "" : value < 0 ? (signed || turned ? minus : "") : numeral.text.startsWith("+") || turned ? "+" : "";
   const unit = expected.kind === "points" && numeral.unit === "percent" ? " percentage points" : numeral.text.slice(digits.index + digits[0].length);
   return `${sign}${numeral.text.slice(numeral.signed ? 1 : 0, digits.index)}${written}${unit}`;
 }
