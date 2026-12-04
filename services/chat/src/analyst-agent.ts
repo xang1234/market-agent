@@ -11,7 +11,7 @@ import { isRecord } from "../../shared/src/http.ts";
 import type { FinancialAnswerBlock } from "../../snapshot/src/financial-verifier.ts";
 import { createTurnToolPolicy, loadToolRegistry, type ToolRegistry } from "../../tools/src/index.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
-import { CLAIM_PREDICATES, isAnalystToolName, isUnavailableRead, type AnalystToolName, type AnalystToolResult } from "./analyst-tools.ts";
+import { CLAIM_PREDICATES, factBinding, isAnalystToolName, isUnavailableRead, type AnalystToolName, type AnalystToolResult } from "./analyst-tools.ts";
 import { answerPath, answerTurn, writeTurnTrace, type AnsweredTurn, type AnswerTraceInput, type TurnTrace } from "./answer-trace.ts";
 import { isUuid, noteBlock } from "./chat-ids.ts";
 import { COMMENTARY_UNAVAILABLE } from "./engine-commentary.ts";
@@ -653,7 +653,8 @@ async function gather(deps: AgentCore, job: AgentAsk, signal: AbortSignal): Prom
 
 async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promise<Answered> {
   const { conversation, toolCalls, readCalls, explanations, certified, priced, analyst, packet, covered } = gathered;
-  const figured = certified.length > 0 || priced.length > 0;
+  // Segment revenue the turn read counts as figures (#783).
+  const figured = certified.length > 0 || priced.length > 0 || packet.figures.some((figure) => figure.segment !== undefined);
   const { snapshotId, asOf, question } = job;
   const subjectRefs = covered.map((id) => ({ kind: "issuer" as const, id }));
   const cardId = randomUUID();
@@ -689,10 +690,16 @@ async function write(deps: AgentCore, job: AgentAsk, gathered: Gathered): Promis
         failed = true;
         written = UNWRITTEN;
       } else {
+        // A segment figure links the fact it was checked against (#783): the card binds and cites only the facts its segments do.
+        const bindings = analyst.flatMap((result) => (result.tool === "get_segments" && result.status === "ok" ? result.segments.map(factBinding) : []));
         const cardOf = (dropped?: DroppedClaims) => {
-          const sealer = createSealer(noted);
+          const sealer = createSealer(noted, bindings);
           const segments = proseSegments(checked, packet, sealer, dropped);
-          return { ...card, segments, source_refs: sealer.sealed().source_refs };
+          const { fact_bindings, source_refs } = sealer.sealed(segments);
+          return {
+            ...card, segments, source_refs,
+            ...(fact_bindings.length > 0 ? { data_ref: { ...card.data_ref, params: { fact_bindings } }, provenance_fact_refs: fact_bindings.map((binding) => binding.fact_id) } : {}),
+          };
         };
         written = { assertions: null, blocks: [cardOf()], without: (dropped) => ({ blocks: [cardOf(dropped)] }) };
         answeredBy = checked.written_by;
@@ -763,6 +770,7 @@ const GATHER_RULES = [
   "get_analyst_consensus reads attributed analyst consensus, which is what analysts expect: no certified figure stands in for it.",
   "get_non_gaap_history reads the GAAP to non-GAAP reconciliations of a company's stored earnings releases over its last 8 quarters:",
   "the diluted EPS and operating margin spreads, each add-back's count of quarters, and stock-based compensation's share of non-GAAP net income.",
+  "get_segments reads a company's revenue by business segment for the fiscal periods on file.",
   "A question about competitors reads the business.competition claims and the company's industry peers.",
   "get_findings checks one company's own history for standout findings: its operating margin at the highest or lowest of its last 10 fiscal years,",
   "its cash conversion at the lowest of its last 10, and its stock-based compensation as a multiple of free cash flow at the highest of its last 5;",
@@ -890,6 +898,7 @@ const TOPIC: Readonly<Record<string, string>> = {
   get_peer_set: "Industry peers",
   get_analyst_consensus: "Analyst consensus",
   get_non_gaap_history: "Non-GAAP reconciliations",
+  get_segments: "Segment revenue",
   get_price_performance: "Price returns",
   get_findings: "Standout findings",
 };
@@ -930,6 +939,7 @@ const STEP_LABELS: Readonly<Record<AgentTool, (args: JsonObject, who: string) =>
   get_peer_set: (_args, who) => `Finding ${who}'s industry peers`,
   get_analyst_consensus: (_args, who) => `Reading analyst consensus for ${who}`,
   get_non_gaap_history: (_args, who) => `Reading ${who}'s non-GAAP reconciliations`,
+  get_segments: (_args, who) => `Reading ${who}'s segment revenue`,
   get_findings: (_args, who) => `Checking ${who}'s history for standout findings`,
   get_price_performance: (args, who) =>
     `Reading ${who}'s price ${argIssuers(args).length > 1 ? "returns" : "return"}${isPricePeriod(args.period) ? ` ${PERIOD_WORDS[args.period].step}` : ""}`,
@@ -1137,6 +1147,13 @@ function readSummary(result: AnalystToolResult): JsonObject {
       add_backs: result.categories.map((category) => ({ label: category.label, quarters: category.quarters, of: category.of, recurring: category.recurring })),
     };
   }
+  if (result.tool === "get_segments" && result.status === "ok") {
+    return {
+      ...base,
+      company: result.company,
+      segments: result.segments.map(({ segment, fiscal_year, fiscal_period, value, currency }) => ({ segment, fiscal_year, fiscal_period, value, currency })),
+    };
+  }
   return base;
 }
 
@@ -1154,6 +1171,8 @@ export function statusNote(result: AnalystToolResult, who: string, competitor = 
       return `${who}: no analyst consensus captured in the 7 days to the cutoff is on file.`;
     case "no_releases":
       return `${who}: no earnings release read for its GAAP to non-GAAP reconciliation is on file.`;
+    case "no_segments":
+      return `${who}: no segment revenue is on file.`;
     case "unavailable":
       return `${who}: the stored sources could not be read just now, so this says nothing about what is on file.`;
     case "incomplete_read":

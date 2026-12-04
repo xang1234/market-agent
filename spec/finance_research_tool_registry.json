@@ -2416,6 +2416,145 @@
       ]
     },
     {
+      "name": "get_segments",
+      "audience": "analyst",
+      "bundles": [
+        "analyst_agent"
+      ],
+      "description": "A company's stored revenue by top-level business segment, for the fiscal quarters and years on file within two years of the newest: each segment's reported revenue fact, in the currency's native units, with its fiscal period and the fact and source it is read from. no_segments: no segment revenue is on file for the company, which says nothing of whether it reports segments. Every result has a status. no_subject: a subject_ref names no stored company. invalid_arguments: an argument is not one this tool reads. unavailable: the database could not be read, which says nothing about what is on file.",
+      "read_only": true,
+      "approval_required": false,
+      "cost_class": "low",
+      "freshness_expectation": "quarterly",
+      "input_json_schema": {
+        "type": "object",
+        "properties": {
+          "subject_ref": {
+            "type": "object",
+            "description": "A company the turn names, as its prompt lists it.",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "issuer"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              }
+            },
+            "required": [
+              "kind",
+              "id"
+            ],
+            "additionalProperties": false
+          },
+          "query": {
+            "type": "string",
+            "description": "The question this read serves."
+          }
+        },
+        "required": [
+          "subject_ref"
+        ],
+        "additionalProperties": false
+      },
+      "output_json_schema": {
+        "type": "object",
+        "properties": {
+          "tool": {
+            "const": "get_segments"
+          },
+          "status": {
+            "enum": [
+              "ok",
+              "no_segments",
+              "no_subject",
+              "invalid_arguments",
+              "unavailable"
+            ]
+          },
+          "company": {
+            "type": "string"
+          },
+          "segments": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "fact_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "source_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "segment": {
+                  "type": "string"
+                },
+                "unit": {
+                  "const": "currency"
+                },
+                "currency": {
+                  "type": "string"
+                },
+                "value": {
+                  "type": "number",
+                  "description": "In native units of the currency."
+                },
+                "period_kind": {
+                  "enum": [
+                    "fiscal_q",
+                    "fiscal_y"
+                  ]
+                },
+                "fiscal_year": {
+                  "type": "integer"
+                },
+                "fiscal_period": {
+                  "type": "string"
+                },
+                "period_end": {
+                  "type": "string",
+                  "format": "date"
+                }
+              },
+              "required": [
+                "fact_id",
+                "source_id",
+                "segment",
+                "unit",
+                "currency",
+                "value",
+                "period_kind",
+                "fiscal_year",
+                "fiscal_period",
+                "period_end"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "tool",
+          "status"
+        ],
+        "additionalProperties": false
+      },
+      "error_codes": [
+        "INVALID_ARGUMENT",
+        "NOT_FOUND",
+        "UPSTREAM_UNAVAILABLE",
+        "RATE_LIMITED",
+        "POLICY_BLOCKED"
+      ]
+    },
+    {
       "name": "get_price_performance",
       "audience": "analyst",
       "bundles": [

@@ -8,7 +8,7 @@ import type { PlanningModel } from "../../financial-engine/src/planner.ts";
 import { databaseUrl, IDS } from "../../financial-engine/test/db-fixtures.ts";
 import { LlmClientError, LlmProviderError, LlmRouterError, type ControlledRouter, type LlmChatRequest, type LlmToolCall } from "../../llm/src/router.ts";
 import { analystAgentRouter, analystAgentRunner, analystSectionRunner, certifiedAsk, priceAsk, statusNote, stepLabel, stopNotes, withTurnDeadline, type AnalystAgentDeps } from "../src/analyst-agent.ts";
-import type { AnalystToolResult } from "../src/analyst-tools.ts";
+import { runRegisteredAnalystTool, type AnalystToolResult } from "../src/analyst-tools.ts";
 import { answerTurn } from "../src/answer-trace.ts";
 import { checkedProseModels } from "../src/checked-prose.ts";
 import type { AssertionReport } from "../src/assertions.ts";
@@ -80,6 +80,7 @@ test("the agent's tools name companies as the agent takes them, by issuer", () =
     ["get_non_gaap_history", [["issuer"]]],
     ["get_peer_set", [["issuer"]]],
     ["get_price_performance", [["issuer"]]],
+    ["get_segments", [["issuer"]]],
   ]);
 });
 
@@ -1152,6 +1153,32 @@ test("the analyst agent", { timeout: 300_000 }, async (t) => {
     assert.deepEqual(result.unread_items, [{ filer: "Alpha Industries", item: "1", state: "unread" }]);
   });
 
+  await t.test("a turn that read only segment revenue is asked for an analysis of its figures, never a list of filing quotes (#783)", async () => {
+    const segments: AnalystAgentDeps["read"] = async () => ({
+      tool: "get_segments", status: "ok", company: "AAA",
+      segments: [{ fact_id: randomUUID(), source_id: IDS.sourceV1, segment: "Cloud", unit: "currency", currency: "USD", value: 1e9, period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25" }],
+    });
+    const sent: string[] = [];
+    const router = scripted([{ toolCalls: [call("get_segments", PROFILE)] }, { text: "DONE" }]);
+    const agent = analystAgentRunner({
+      financial: { pool, evidence: createEvidenceFinancialPort, resolveMention },
+      router: async () => router,
+      read: segments,
+      compose: (input, turn, onAnswered) => answerTurn(input, turn, {
+        env: LLM_ENV,
+        createClient: () => async (_deployment, request) => {
+          sent.push(String(request.messages[0]!.content));
+          return { text: OBSERVE_F1 };
+        },
+        onAnswered,
+      }),
+      asOf: () => new Date().toISOString(),
+      logToolCalls: persist.logToolCalls,
+    });
+    completed(await run(agent, { ...base, turnId: randomUUID(), userIntent: "Break down AAA's revenue by segment." }));
+    assert.ok(sent[0]!.includes("Write at most two analyst_inference entries") && !sent[0]!.includes("list management_attribution entries alone"), sent[0]);
+  });
+
   await t.test("a certified plan's cutoff is the turn's, as its reads' are", async () => {
     const turnId = randomUUID();
     const cutoff = "2026-10-01T00:00:00.000Z";
@@ -2035,6 +2062,75 @@ test("a checked prose turn reads each named company's last eight quarters and ma
     const [company] = (JSON.parse(router.sent[0]!.messages[1]!.content) as { companies: Array<{ already_read?: string }> }).companies;
     assert.doesNotMatch(company?.already_read ?? "", /explanations/u);
   });
+});
+
+test("checked prose: a segment breakdown seals, its figure linked to the stored fact it was checked against (#783)", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("docker is not available");
+    return;
+  }
+  const OWNER = "10000000-0000-4000-8000-000000000002";
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-agent-segments");
+  const client = await connectedClient(t, databaseUrl);
+  await client.query(`insert into users (user_id, email) values ($1::uuid, 'segments@chat.example.test')`, [OWNER]);
+  await seedGoldenDataset(client);
+  const pool = await connectedPool(t, databaseUrl);
+  const persist = await savingMessages(t, databaseUrl);
+  const nvda = GOLDEN_COMPANIES.find((company) => company.ticker === "NVDA")!;
+  const { rows: [dataCenter] } = await client.query<{ fact_id: string; source_id: string }>(
+    `select f.fact_id::text as fact_id, f.source_id::text as source_id from facts f join segments s on s.segment_id = f.subject_id where s.name = 'Data Center'`,
+  );
+  const resolveNvda = async (mention: string) => ({
+    status: "resolved", input_text: mention, subject_ref: { kind: "issuer", id: nvda.issuer_id }, display_label: nvda.legal_name, handoff: { display_labels: { ticker: "NVDA" } },
+  }) as unknown as ChatSubjectPreResolution;
+  const router = scripted([{ toolCalls: [call("get_segments", { subject_ref: { kind: "issuer", id: nvda.issuer_id } })] }, { text: "DONE" }]);
+  // The writer states Data Center's revenue, which the labeller points at its packet figure; every other number is a name.
+  let dataCenterFigure: string | undefined;
+  const agent = analystAgentRunner({
+    financial: { pool, evidence: createEvidenceFinancialPort, resolveMention: resolveNvda },
+    router: async (beforeModelCall) => metered(router, beforeModelCall),
+    planner: (beforeModelCall) => meteredPlanner(async () => assert.fail("no planner in this turn"), beforeModelCall),
+    read: (name, args, turn) => runRegisteredAnalystTool(pool, name, args, turn),
+    compose: () => assert.fail("checked prose writes the answer"),
+    prose: (beforeModelCall) => checkedProseModels(LLM_ENV, () => async (_deployment, request) => {
+      beforeModelCall();
+      const opening = request.messages[0]!.content;
+      if (opening.startsWith("Write a concise investment research answer for the chat user in Markdown")) {
+        const { figures } = (JSON.parse(request.messages[1]!.content) as { evidence_packet: { figures: Array<{ id: string; segment?: string; period?: string }> } }).evidence_packet;
+        dataCenterFigure = figures.find((figure) => figure.segment === "Data Center" && figure.period === "Q4 FY2026")?.id;
+        return { text: "Data Center brought in $55.2B of NVDA's revenue in Q4 FY2026." };
+      }
+      if (opening.startsWith("You check the comparisons")) return { text: "```findings\n[]\n```" };
+      const numbers = [...request.messages[1]!.content.matchAll(/⟦(n\d+):([^⟧]*)⟧/gu)];
+      const cited = (match: RegExpMatchArray) => match[2] === "$55.2B";
+      return { text: `\`\`\`labels\n${JSON.stringify({
+        labels: numbers.filter((match) => !cited(match)).map((match) => match[1]),
+        figures: numbers.filter(cited).map((match) => ({ id: match[1], basis: "reported", source: dataCenterFigure, sign: null, scale: null })),
+      })}\n\`\`\`` };
+    }),
+    asOf: () => GOLDEN_AS_OF,
+    logToolCalls: persist.logToolCalls,
+  });
+  const threadId = randomUUID();
+  await client.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, OWNER]);
+  const coordinator = createChatCoordinator({ analystAgent: agent, persistAssistantMessage: persist, runner: () => assert.fail("the agent takes the turn") });
+  const turnId = randomUUID();
+  const handle = coordinator.getOrCreateTurn({ threadId, userId: OWNER, turnId, runId: turnId, userIntent: "Break down NVDA's revenue by segment." });
+  await handle.completed;
+  const done = completed(handle.events);
+  assert.ok(handle.events.some((event) => event.type === "tool.completed" && event.tool_name === "get_segments" && event.label === "Reading NVDA's segment revenue" && event.status === "ok"));
+  const message = done.message as { snapshot_id: string; blocks: Array<Record<string, unknown>> };
+  const card = message.blocks.find((block) => block.analyst_commentary === true)!;
+  assert.deepEqual((card.segments as Array<Record<string, unknown>>).filter((segment) => segment.type === "figure"), [
+    { type: "figure", text: "$55.2B", sources: [{ ref_kind: "fact", ref_id: dataCenter!.fact_id, format: "$55.2B" }] },
+  ]);
+  assert.deepEqual([card.provenance_fact_refs, (card.data_ref as { params?: { fact_bindings?: unknown } }).params?.fact_bindings], [
+    [dataCenter!.fact_id],
+    [{ fact_id: dataCenter!.fact_id, unit: "currency", period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4" }],
+  ], "only the cited fact is bound");
+  assert.ok((card.source_refs as string[]).includes(dataCenter!.source_id));
+  const { rows: [sealed] } = await client.query<{ fact_refs: string[] }>(`select fact_refs from snapshots where snapshot_id = $1::uuid`, [message.snapshot_id]);
+  assert.deepEqual(sealed?.fact_refs, [dataCenter!.fact_id], "the snapshot seals the fact the figure links");
 });
 
 async function savingMessages(t: TestContext, url: string): Promise<ChatAssistantMessagePersistence & { logToolCalls: AnalystAgentDeps["logToolCalls"] }> {

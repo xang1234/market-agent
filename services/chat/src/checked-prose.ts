@@ -739,16 +739,16 @@ const operandRefs = (operand: Operand<PacketRef>) => [...operand.add, ...operand
 const sameRef = (a: PacketRef, b: PacketRef) => ("figure" in a && "figure" in b ? a.figure === b.figure : "claim" in a && "claim" in b && a.claim === b.claim && a.numeral === b.numeral);
 const uniqueRefs = (refs: ReadonlyArray<PacketRef>) => refs.filter((ref, i) => refs.findIndex((other) => sameRef(other, ref)) === i);
 
-// A packet entry's sealed ref: an engine result, a price series, or a stored claim's k-th
-// figure; null for anything the seal could not read (a non-UUID claim, a fact).
+// A packet entry's sealed ref: an engine result, a price series, a stored fact the sealer
+// holds a binding for, or a stored claim's k-th figure; null for anything the seal could not
+// read (a non-UUID claim, an unbound fact).
 function sourceOf(ref: PacketRef, packet: EvidencePacket, sealer: Sealer, isGone: (claim: PacketClaim | undefined) => boolean): SourceRef | null {
   if ("claim" in ref) {
     const claim = packet.claims.find((entry) => entry.id === ref.claim);
     return claim && isUuid(claim.claim_id) && !isGone(claim) ? { ref_kind: "claim", ref_id: claim.claim_id, format: claim.text, numeral: ref.numeral } : null;
   }
   const figure = packet.figures.find((entry) => entry.id === ref.figure);
-  if (!figure || (!figure.result_id && !figure.series_ref)) return null;
-  const segment = sealer.value(figure);
-  if (segment.type !== "ref" || (segment.ref_kind !== "result" && segment.ref_kind !== "series")) return null;
-  return segment.ref_kind === "result" ? { ref_kind: "result", ref_id: segment.ref_id, format: segment.format, period: segment.period } : { ref_kind: "series", ref_id: segment.ref_id, format: segment.format };
+  const segment = figure && sealer.value(figure);
+  if (segment?.type !== "ref" || segment.ref_kind === "claim") return null;
+  return segment.ref_kind === "result" ? { ref_kind: "result", ref_id: segment.ref_id, format: segment.format, period: segment.period } : { ref_kind: segment.ref_kind, ref_id: segment.ref_id, format: segment.format };
 }
