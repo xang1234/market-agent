@@ -9,7 +9,7 @@ import type { FinancialAnswerContent } from "../../financial-core/src/index.ts";
 import type { LlmChatRequest, LlmChatResult } from "../../llm/src/index.ts";
 import { checkedProse, checkedProseModels, proseSegments, type CheckedProse, type ProseSegment } from "../src/checked-prose.ts";
 import type { AnalystToolResult } from "../src/analyst-tools.ts";
-import { enginePacket, mergePackets, type EvidencePacket, type PacketClaim } from "../src/evidence-packet.ts";
+import { enginePacket, mergePackets, type EvidencePacket, type PacketClaim, type PacketFigure } from "../src/evidence-packet.ts";
 import { statedFigures } from "../../financial-core/src/figure-check.ts";
 import { createSealer } from "../src/prose-refs.ts";
 
@@ -447,6 +447,59 @@ test("a sentence quoting a claim the seal left out is left out, and a figure on 
   const { checked } = await lane({ draft: "Management said: [C1]\nRevenue reached $62.1B.", labels: { "$62.1B": reported(REVENUE) } });
   const dropped = proseSegments(checked, PACKET, createSealer([]), { withdrawn: [CLAIM.claim_id], unchecked: [] });
   assert.equal(shown(dropped), "Revenue reached {$62.1B}.\n\n_A claim this answer quoted is no longer citable, so it is left out._");
+});
+
+// Four quarters' operating margins and the engine's ranking of them, which holds no number.
+const quarter = (id: string, period: string, value: number): PacketFigure =>
+  ({ id, metric: "Operating margin", period, value: `${(value * 100).toFixed(2)}%`, quantity: { kind: "fraction", value }, result_id: `r-${id}`, source_ids: [] });
+const QUARTERLY: EvidencePacket = {
+  ...PACKET,
+  figures: [
+    quarter("F1", "Q1 FY2026", 0.4649), quarter("F2", "Q2 FY2026", 0.4688), quarter("F3", "Q3 FY2026", 0.4718), quarter("F4", "Q4 FY2026", 0.47),
+    { id: "F5", metric: "Operating margin", period: "Q3 FY2026", value: "Q3 FY2026 has the highest operating margin of the 4 quarters ranked", ranking: true, result_id: "r-F5", source_ids: [] },
+  ],
+};
+const EACH_QUARTER = [["F1"], ["F2"], ["F3"], ["F4"]];
+
+test("a band over quarters that hold a lower margin goes back naming it, and its high end links", async () => {
+  const { segments, calls } = await lane({
+    draft: "Operating margin ranged from 46.88% to 47.18%.",
+    labels: { "46.88%": derived("lowest", ...EACH_QUARTER), "47.18%": derived("highest", ...EACH_QUARTER) },
+    edits: new Error("rewrite down"),
+  }, { packet: QUARTERLY });
+  const sent = JSON.parse(calls[3]!.request.messages[1]!.content) as { sentences: RewriteSentence[] };
+  assert.deepEqual(sent.sentences[0]!.problems, ["46.88% is not what the sources give: they give 46.49%."]);
+  assert.equal(shown(segments), "Operating margin ranged from ~~46.88%~~ (the sources give 46.49%) to {47.18%}.");
+  assert.deepEqual(figures(segments)[0], {
+    type: "figure",
+    text: "47.18%",
+    sources: ["F1", "F2", "F3", "F4"].map((id) => ({ ref_kind: "result", ref_id: `r-${id}`, format: QUARTERLY.figures.find((figure) => figure.id === id)!.value, period: QUARTERLY.figures.find((figure) => figure.id === id)!.period })),
+    derivation: "highest",
+    operands: [0, 1, 2, 3].map((index) => ({ add: [index], subtract: [], over: null })),
+  });
+});
+
+test("a broken bound goes back and is struck saying what breaks it, and one that holds links", async () => {
+  const { segments, calls } = await lane({
+    draft: "Operating margin stayed above 47% in every quarter, and never above 48%.",
+    labels: { "47%": derived("floor", ...EACH_QUARTER), "48%": derived("ceiling", ...EACH_QUARTER) },
+    edits: new Error("rewrite down"),
+  }, { packet: QUARTERLY });
+  const sent = JSON.parse(calls[3]!.request.messages[1]!.content) as { sentences: RewriteSentence[] };
+  assert.deepEqual(sent.sentences[0]!.problems, ["47% is not below every value it bounds: the lowest is 46.49%."]);
+  assert.equal(shown(segments), "Operating margin stayed above ~~47%~~ (not below every value it bounds: the lowest is 46.49%) in every quarter, and never above {48%}.");
+  const ceiling = await lane({ draft: "It stayed under 47.1%.", labels: { "47.1%": derived("ceiling", ...EACH_QUARTER) }, edits: new Error("rewrite down") }, { packet: QUARTERLY });
+  assert.equal(shown(ceiling.segments), "It stayed under ~~47.1%~~ (not above every value it bounds: the highest is 47.180%).");
+});
+
+test("the labeller is told the four range derivations and sees no ranking entry, which the writer still sees", async () => {
+  const { calls } = await lane({ draft: "Q3 had the highest margin, 47.18%.", labels: { "47.18%": derived("highest", ...EACH_QUARTER) } }, { packet: QUARTERLY });
+  const label = calls.find((call) => call.kind === "label")!.request;
+  const entries = label.messages[1]!.content.split("Evidence entries")[1]!;
+  assert.match(entries, /F4: NVIDIA Corporation, Operating margin, Q4 FY2026/u);
+  assert.doesNotMatch(entries, /F5/u, "a ranking holds no number to point at");
+  for (const derivation of ["lowest", "highest", "floor", "ceiling"]) assert.match(label.messages[0]!.content, new RegExp(`\\b${derivation}\\b`, "u"));
+  assert.match(calls[0]!.request.messages[1]!.content, /Q3 FY2026 has the highest operating margin of the 4 quarters ranked/u);
 });
 
 test("a draft the model could not write is no answer", async () => {

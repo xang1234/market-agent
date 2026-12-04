@@ -18,6 +18,7 @@ import {
   type FigureLabel,
   type Numeral,
   type Operand,
+  type Quantity,
   type Scale,
   type Verdict,
 } from "../../financial-core/src/figure-check.ts";
@@ -76,6 +77,8 @@ export type CheckRound = Readonly<{ labelled: Outcome; related: Outcome; version
 // What can go back. A near figure has no kind here, so it cannot be sent.
 type Problem =
   | Readonly<{ kind: "wrong_figure"; text: string; data: string }>
+  // A floor or ceiling an operand passes, with what breaks it.
+  | Readonly<{ kind: "broken_bound"; text: string; breaks: string }>
   | Readonly<{ kind: "untraced_figure"; text: string; what: string }>
   | Readonly<{ kind: "relation"; finding: RelationFinding }>
   | Readonly<{ kind: "stance" }>;
@@ -251,6 +254,8 @@ function rewriteRequest(parts: ReadonlyArray<Part>, round: CheckRound, packet: E
     const problems: Problem[] = [
       ...version.numerals.flatMap((entry): Problem[] => {
         if (entry.verdict?.kind === "wrong" && entry.label?.kind === "figure") {
+          const breaks = boundBreak(entry.numeral, entry.label.label, entry.verdict.expected);
+          if (breaks !== null) return [{ kind: "broken_bound", text: entry.numeral.text, breaks }];
           return [{ kind: "wrong_figure", text: entry.numeral.text, data: atPrecisionOf(entry.numeral, entry.verdict.expected, claimSized(entry.label.label, packet)) }];
         }
         return entry.label?.kind === "figure" && entry.label.label.basis === "off_file" ? [{ kind: "untraced_figure", text: entry.numeral.text, what: entry.label.label.what }] : [];
@@ -262,10 +267,20 @@ function rewriteRequest(parts: ReadonlyArray<Part>, round: CheckRound, packet: E
   });
 }
 
+// What breaks a floor or a ceiling: the operand past it, at a hundredth of the bound's last
+// place, where it shows the break; null for any other figure.
+function boundBreak(numeral: Numeral, label: FigureLabel<PacketRef>, expected: Quantity): string | null {
+  if (label.basis !== "derived" || (label.derivation !== "floor" && label.derivation !== "ceiling")) return null;
+  const data = atPrecisionOf(numeral, expected, label, 2);
+  return label.derivation === "floor" ? `not below every value it bounds: the lowest is ${data}` : `not above every value it bounds: the highest is ${data}`;
+}
+
 function problemText(problem: Problem): string {
   switch (problem.kind) {
     case "wrong_figure":
       return `${problem.text} is not what the sources give: they give ${problem.data}.`;
+    case "broken_bound":
+      return `${problem.text} is ${problem.breaks}.`;
     case "untraced_figure":
       return `${problem.text} is not in the sources read (${problem.what}): state only what they give, or leave it out.`;
     case "relation":
@@ -306,10 +321,10 @@ function draftRequest(input: CheckedProseInput): LlmChatRequest {
 // The packet's entries by id, with no figure's value: a labeller that saw them could point
 // a number at the entry it matches instead of at what its sentence says. A claim's text is
 // its value, so it is shown, with each figure it states by id (C2.1), counted here rather
-// than by the labeller (#811).
+// than by the labeller (#811). A ranking holds no number to point at, so it is left out.
 function entryLines(packet: EvidencePacket): string[] {
   return [
-    ...packet.figures.map((figure) => {
+    ...packet.figures.filter((figure) => !figure.ranking).map((figure) => {
       const companies = [...new Set(figureCompanies(figure, packet).filter((company) => company !== undefined))];
       return `${figure.id}: ${[companies.join(" vs "), figure.segment ? `${figure.metric} (${figure.segment})` : figure.metric, figure.period].filter(Boolean).join(", ")}`;
     }),
@@ -333,7 +348,11 @@ function labellerRequest(question: string, marked: string, packet: EvidencePacke
           "- basis \"reported\" when it states one evidence entry, with source that entry's id (F3, or C2.1 for a figure a claim states);",
           "- basis \"derived\" when it is computed (a margin, growth rate, share or multiple always is) from entries, with derivation and its two operands in this order:",
           "margin [profit, revenue]; share_of_total [part, total]; growth [earlier, later]; difference [first, the value subtracted from it], so a change from A to B is [B, A];",
-          "ratio [numerator, denominator]; sum, one operand adding them all. An operand is the ids in add, less those in subtract, over the sum of those in over",
+          "ratio [numerator, denominator]; sum, one operand adding them all; lowest and highest, one operand per value, for the least or greatest of them;",
+          "floor, one operand per value, for a number every value stays above, and ceiling for one every value stays below.",
+          "So \"ranged from 46.88% to 47.18%\" is lowest and highest over the same quarters; \"above 53% for five straight quarters\" is floor over those five;",
+          "\"within 0.2 points of the peak\" is ceiling over one operand, add [the peak] subtract [the other]; \"14.38%, the highest of the eight quarters\" is highest over the eight.",
+          "An operand is the ids in add, less those in subtract, over the sum of those in over",
           "when it compares two margins or ratios (else over null). One entry is add [its id], subtract [], over null;",
           "a difference of two percents is a change in points, so a cost or remainder stated as a share of revenue (\"operating costs were 9.5% of revenue\")",
           "is a margin whose first operand adds and subtracts the amounts (gross profit, subtract operating income), never a difference of two margins;",
@@ -547,7 +566,8 @@ function figureSegment(entry: CheckedNumeral, label: FigureLabel<PacketRef>, pac
   const sealed = sources.every((source) => source !== null) ? (sources as SourceRef[]) : null;
   const text = entry.numeral.text;
   if (entry.verdict.kind === "wrong") {
-    return { type: "struck", text, reason: `the sources give ${atPrecisionOf(entry.numeral, entry.verdict.expected, claimSized(label, packet))}`, ...(sealed ? { sources: sealed } : {}) };
+    const reason = boundBreak(entry.numeral, label, entry.verdict.expected) ?? `the sources give ${atPrecisionOf(entry.numeral, entry.verdict.expected, claimSized(label, packet))}`;
+    return { type: "struck", text, reason, ...(sealed ? { sources: sealed } : {}) };
   }
   if (sealed === null) return null;
   const index = (ref: PacketRef) => refs.findIndex((entry) => sameRef(entry, ref));
