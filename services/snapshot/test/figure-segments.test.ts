@@ -9,7 +9,7 @@ import test from "node:test";
 import { DERIVATIONS } from "../../financial-core/src/figure-check.ts";
 import { presentationHash, type FinancialAnswerContent } from "../../financial-core/src/index.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
-import { extractBlockRefs, verifySnapshotSeal, type SnapshotVerificationInput, type VerifierBlock } from "../src/snapshot-verifier.ts";
+import { extractBlockRefs, verifySnapshotSeal, type SnapshotVerificationInput, type VerifierBlock, type VerifierFact } from "../src/snapshot-verifier.ts";
 
 // NVIDIA's latest-quarter answer on the golden data, recorded from a real stack with
 // DEV_CAPTURE_FILE (services/app/src/dev.ts).
@@ -40,11 +40,16 @@ const REVENUE_YEAR_AGO = result("Revenue", "Q4 FY2025");
 const GROSS_PROFIT = result("Gross profit", "Q4 FY2026");
 const CLAIM_SOURCE = (numeral: number) => ({ ref_kind: "claim", ref_id: claimId, format: CLAIM_TEXT, numeral });
 
+// NVIDIA's Data Center revenue that quarter, a segment fact as the analyst agent binds it (#783).
+const DATA_CENTER: VerifierFact = { fact_id: factId, source_id: sourceId, unit: "currency", period_kind: "fiscal_q", fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-01-25" };
+const FACT_SOURCE = { ref_kind: "fact", ref_id: factId, format: "$55.2B" };
+
 // The seal's transaction as the ledger holds it: the answer's certificate in this thread,
-// and each claim's stored text.
+// each claim's stored text, and each fact known at the cutoff, its value as numeric text.
 type Certificate = { run_id: string; unit_id: string; presentation_hash: string; result_ids: string[] };
+type StoredFact = { fact_id: string; unit: string; currency: string | null; value: string | null };
 const CERTIFICATE: Certificate = { run_id: ANSWER.run_id, unit_id: ANSWER.unit_id, presentation_hash: presentationHash(ANSWER), result_ids: ANSWER.results.map((entry) => entry.result_id) };
-function ledger({ certificates = [CERTIFICATE], claims = [{ claim_id: claimId, text: CLAIM_TEXT }] }: { certificates?: Certificate[]; claims?: Array<{ claim_id: string; text: string }> } = {}): QueryExecutor & { sql: string[] } {
+function ledger({ certificates = [CERTIFICATE], claims = [{ claim_id: claimId, text: CLAIM_TEXT }], facts = [{ fact_id: factId, unit: "currency", currency: "USD", value: "55200000000.000000" }] }: { certificates?: Certificate[]; claims?: Array<{ claim_id: string; text: string }>; facts?: StoredFact[] } = {}): QueryExecutor & { sql: string[] } {
   const sql: string[] = [];
   return {
     sql,
@@ -55,17 +60,20 @@ function ledger({ certificates = [CERTIFICATE], claims = [{ claim_id: claimId, t
         return { rows: certificates };
       }
       if (text.includes("from claims")) return { rows: claims.filter((claim) => (params?.[0] as string[]).includes(claim.claim_id)) };
+      if (text.includes("from facts")) return { rows: facts.filter((fact) => (params?.[0] as string[]).includes(fact.fact_id)) };
       return { rows: [] };
     }) as QueryExecutor["query"],
   };
 }
 
-function seal(segments: ReadonlyArray<object>, input: Partial<SnapshotVerificationInput> = {}, db: QueryExecutor | null = ledger()) {
+// facts: the facts the block's figures cite, each bound as chat binds it.
+function seal(segments: ReadonlyArray<object>, input: Partial<SnapshotVerificationInput> = {}, db: QueryExecutor | null = ledger(), facts: ReadonlyArray<VerifierFact> = []) {
+  const bindings = facts.map(({ fact_id, unit, period_kind, fiscal_year, fiscal_period }) => ({ fact_id, unit, period_kind, fiscal_year, fiscal_period }));
   const block = {
     id: "answer",
     kind: "rich_text",
     snapshot_id: snapshotId,
-    data_ref: { kind: "rich_text", id: "answer" },
+    data_ref: { kind: "rich_text", id: "answer", ...(facts.length > 0 ? { params: { fact_bindings: bindings } } : {}) },
     source_refs: [sourceId],
     as_of: AS_OF,
     segments: [{ type: "text", text: "Revenue was " }, ...segments],
@@ -83,8 +91,9 @@ function seal(segments: ReadonlyArray<object>, input: Partial<SnapshotVerificati
   return verifySnapshotSeal({
     snapshot_id: snapshotId,
     thread_id: threadId,
-    manifest: { subject_refs: [{ kind: "listing", id: subjectId }], fact_refs: [], claim_refs: [claimId], event_refs: [], document_refs: [], source_ids: [sourceId], as_of: AS_OF, basis: "reported", normalization: "raw" },
+    manifest: { subject_refs: [{ kind: "listing", id: subjectId }], fact_refs: facts.map((fact) => fact.fact_id), claim_refs: [claimId], event_refs: [], document_refs: [], source_ids: [sourceId], as_of: AS_OF, basis: "reported", normalization: "raw" },
     blocks: [block, disclosure],
+    facts,
     claims: [{ claim_id: claimId, source_id: sourceId }],
     sources: [{ source_id: sourceId }],
     financial_answers: [ANSWER],
@@ -195,6 +204,40 @@ test("a claim source reads the claim's stored text, never the caller's", async (
   const stored = ledger({ claims: [{ claim_id: claimId, text: "Data center revenue was a record $41.2 billion, up 66% from a year ago." }] });
   const callerText = { claims: [{ claim_id: claimId, source_id: sourceId, text: CLAIM_TEXT } as never] };
   assert.deepEqual(await codes(seal([{ type: "figure", text: "$51.2B", sources: [CLAIM_SOURCE(1)] }], callerText, stored)), ["figure_text_mismatch"]);
+});
+
+test("a figure on a fact source reads the fact's stored value, never the caller's (#783)", async () => {
+  assert.deepEqual(await seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, ledger(), [DATA_CENTER]), SEALED);
+  const wrong = await seal([{ type: "figure", text: "$65.2B", sources: [FACT_SOURCE] }], {}, ledger(), [DATA_CENTER]);
+  assert.deepEqual(wrong.failures, [{
+    reason_code: "figure_text_mismatch",
+    details: { block_id: "answer", text: "$65.2B", verdict: "wrong", expected: { kind: "amount", value: 55_200_000_000 } },
+  }]);
+  const stored = (facts: StoredFact[]) => ledger({ facts });
+  assert.deepEqual(await codes(seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, stored([{ fact_id: factId, unit: "currency", currency: "USD", value: "45200000000" }]), [DATA_CENTER])), ["fact_ref_format_mismatch", "figure_text_mismatch"], "the stored value, not the format the caller wrote");
+  assert.deepEqual((await seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, stored([]), [DATA_CENTER])).failures, [
+    { reason_code: "figure_source_unverified", details: { block_id: "answer", ref_kind: "fact", ref_id: factId, reason: "not_stored" } },
+  ], "no fact known at the cutoff");
+  assert.deepEqual(await codes(seal([{ type: "figure", text: "$55.2B", sources: [FACT_SOURCE] }], {}, null, [DATA_CENTER])), ["figure_source_unverified"], "no client to read it with");
+  assert.deepEqual(await codes(seal([{ type: "figure", text: "55.2B", sources: [FACT_SOURCE] }], {}, stored([{ fact_id: factId, unit: "shares", currency: null, value: "55200000000" }]), [DATA_CENTER])), ["fact_ref_format_mismatch", "figure_text_mismatch"], "only a currency fact has a value");
+});
+
+test("a fact source shows its fact as the engine prints it, in the fact's own currency (#783)", async () => {
+  const labelled = (format: string) => ({ type: "figure", text: "$55.2B", sources: [{ ...FACT_SOURCE, format }] });
+  assert.deepEqual((await seal([labelled("$99.9B")], {}, ledger(), [DATA_CENTER])).failures, [
+    { reason_code: "fact_ref_format_mismatch", details: { block_id: "answer", fact_id: factId, format: "$99.9B", shown: "$55.2B" } },
+  ], "a label the stored value does not print as");
+  const yen = ledger({ facts: [{ fact_id: factId, unit: "currency", currency: "JPY", value: "55200000000" }] });
+  assert.deepEqual((await seal([labelled("$55.2B")], {}, yen, [DATA_CENTER])).failures, [
+    { reason_code: "fact_ref_format_mismatch", details: { block_id: "answer", fact_id: factId, format: "$55.2B", shown: "JPY 55.2B" } },
+  ], "a yen fact is never labelled in dollars");
+});
+
+test("a share of total over a fact and a result source seals on what both hold (#783)", async () => {
+  // Data Center's $55.2B of the quarter's $62.1B is 88.9%.
+  const share = (text: string) => ({ type: "figure", text, sources: [FACT_SOURCE, REVENUE], derivation: "share_of_total", operands: [{ add: [0], subtract: [], over: null }, { add: [1], subtract: [], over: null }] });
+  assert.deepEqual(await seal([share("88.9%")], {}, ledger(), [DATA_CENTER]), SEALED);
+  assert.deepEqual(await codes(seal([share("78.9%")], {}, ledger(), [DATA_CENTER])), ["figure_text_mismatch"]);
 });
 
 test("a figure's sources bind like refs: a claim the snapshot did not seal fails", async () => {
