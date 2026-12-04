@@ -201,6 +201,10 @@ export type PriceRead = Readonly<{
   frozen?: boolean;
 }>;
 
+export type PriceSectionStatus =
+  | SectionStatus<PriceRead>
+  | Readonly<{ status: "declined"; reason_code: string; text: string }>;
+
 export type PerfFigure = Readonly<{ metric: string; period?: string; value: string; quantity?: { kind: string; value: number }; series_ref?: string; source_ids: ReadonlyArray<string> }>;
 
 export type PerfRead = Readonly<{
@@ -237,7 +241,7 @@ export type CompanyRead = Readonly<{
   facts: SectionStatus<ReadonlyArray<FactRow>>;
   balance_presence?: SectionStatus<BalanceComponentPresence>;
   segments: SectionStatus<ReadonlyArray<SegmentFactRow>>;
-  price: SectionStatus<PriceRead>;
+  price: PriceSectionStatus;
   splits: SubjectSplitHistory | null;
   perf: SectionStatus<PerfRead>;
   guidance: SectionStatus<GuidanceRead>;
@@ -781,6 +785,9 @@ function balanceSum(
 // Valuation
 
 function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
+  if (read.price.status === "declined") {
+    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), notes: [read.price.text] } };
+  }
   if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
   const profile = read.profile.status === "ok" ? read.profile.data : null;
   const zone = profile?.listing_timezone ?? "America/New_York";

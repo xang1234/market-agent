@@ -36,7 +36,7 @@ import {
   type HolderRow,
   type InsiderRow,
   type PerfRead,
-  type PriceRead,
+  type PriceSectionStatus,
   type Profile,
   type SectionStatus,
   type SegmentFactRow,
@@ -72,7 +72,7 @@ function isConnectionLoss(error: unknown): boolean {
 }
 
 /** A section's read: its failure as read_failed with its cause; a lost connection and a bug still throw. */
-async function section<T>(read: () => Promise<SectionStatus<T>>): Promise<SectionStatus<T>> {
+async function section<S extends SectionStatus<unknown> | PriceSectionStatus>(read: () => Promise<S>): Promise<S | Readonly<{ status: "read_failed"; reason: string }>> {
   try {
     return await read();
   } catch (error) {
@@ -201,7 +201,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const quarterEnds = facts.status === "ok" ? latestQuarterEnds(facts.data) : [];
   const [splits, price, perf, filing_claims] = await runAll([
     () => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) })),
-    () => (listing === null ? Promise.resolve<SectionStatus<PriceRead>>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false))),
+    () => (listing === null ? Promise.resolve<PriceSectionStatus>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false))),
     () => (listing === null ? Promise.resolve<SectionStatus<PerfRead>>({ status: "not_on_file" }) : section(() => loadPerformance(db, read, listing, turn))),
     () => section(async () => listed(await loadFilingClaims(db, read, quarterEnds))),
   ] as const);
@@ -660,13 +660,27 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
 
 type Listing = Readonly<{ id: string; label: string; timezone: string }>;
 
+const PRICE_DECLINE_TEXT: Readonly<Record<string, string>> = {
+  conflicting_evidence: "The price is not shown: conflicting market price observations are on file at the latest trade time.",
+  precision_unverified: "The price is not shown: the latest market price observation does not have verified numeric precision.",
+  publication_time_unknown: "The price is not shown: the latest market price observation has no provable publication time.",
+  source_class_not_allowed: "The price is not shown: stored price observations are not from an allowed market-data source.",
+  split_history_stale: "The price is not shown: the split history is not verified through the cutoff.",
+  incompatible_basis: "The price is not shown: the latest market price observation cannot be restated to the cutoff's split basis.",
+  numeric_limit_exceeded: "The price is not shown: the latest market price observation cannot be restated to the cutoff's split basis.",
+  stale_input: "The price is not shown: the latest stored price is older than the last completed trading session.",
+};
+
 /**
  * The latest price known by the cutoff: the price observation selectPrice
- * binds, else the close of the latest stored daily bar on or before it (a
- * development database often has only bars). Either is restated to the
- * cutoff's split basis by the dossier, from its split history.
+ * binds, else (when no eligible price observation is on file, or an older
+ * non-conflicting observation is stale) the close of the latest stored daily
+ * bar on or before it (a development database often has only bars). Evidence-
+ * quality refusals from selectPrice (e.g. conflicting observations, unverified
+ * precision, unknown publication time, stale split history) are preserved
+ * rather than overridden by cached bars.
  */
-export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing, frozenPrices = false): Promise<SectionStatus<PriceRead>> {
+export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing, frozenPrices = false): Promise<PriceSectionStatus> {
   const port = createEvidenceFinancialPort(db);
   const splitSubject = read.listing_id && listing.id === read.listing_id
     ? { kind: "listing" as const, id: listing.id }
@@ -686,22 +700,41 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
       await readSplits(),
       await port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
     ];
-  if (history.status === "ok" && page.status === "ok") {
-    const selected = selectPrice(page, history, { knowledge_cutoff: read.as_of, allowed_source_classes: ["market_data"] });
-    if (selected.status === "selected") {
-      return {
-        status: "ok",
-        data: {
-          value: selected.value,
-          trade_date: localDateOf(Date.parse(selected.observation.observed_at), listing.timezone),
-          source_id: selected.observation.source_id,
-          kind: "price_observation",
-          as_filed_on: localDateOf(Date.parse(selected.observation.observed_at), listing.timezone),
-          currency: selected.observation.currency,
-        },
-      };
-    }
+  if (page.status === "error") {
+    return { status: "read_failed", reason: "the price-observation read failed" };
   }
+  const effectiveHistory = history.status === "ok"
+    ? history
+    : { status: "ok" as const, listing_id: listing.id, timezone: listing.timezone, checked_at: "0001-01-01T00:00:00.000Z", splits: [] };
+  const selected = selectPrice(page, effectiveHistory, { knowledge_cutoff: read.as_of, allowed_source_classes: ["market_data"] });
+  if (selected.status === "selected") {
+    if (history.status !== "ok") {
+      return { status: "declined", reason_code: "split_history_stale", text: PRICE_DECLINE_TEXT.split_history_stale! };
+    }
+    return {
+      status: "ok",
+      data: {
+        value: selected.value,
+        trade_date: localDateOf(Date.parse(selected.observation.observed_at), listing.timezone),
+        source_id: selected.observation.source_id,
+        kind: "price_observation",
+        as_filed_on: localDateOf(Date.parse(selected.observation.observed_at), listing.timezone),
+        currency: selected.observation.currency,
+      },
+    };
+  }
+  if (selected.reason_code !== "missing_input" && selected.reason_code !== "stale_input") {
+    return {
+      status: "declined",
+      reason_code: selected.reason_code,
+      text: PRICE_DECLINE_TEXT[selected.reason_code] ?? `The price is not shown (${selected.reason_code}).`,
+    };
+  }
+  const noUsableBar = (): PriceSectionStatus => (
+    selected.reason_code === "stale_input"
+      ? { status: "declined", reason_code: "stale_input", text: PRICE_DECLINE_TEXT.stale_input! }
+      : { status: "not_on_file" }
+  );
   const completedEnd = completedSessionsEnd(read.as_of, listing.timezone);
   const { rows } = await db.query<{ close: string; ts: Date | string; range_as_of: Date | string; fetched_at: Date | string; source_id: string; currency: string }>(
     `with latest_per_range as (
@@ -736,10 +769,10 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
       basisDate: localDateOf(Math.max(Date.parse(iso(row.ts)), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
     }))
     .find((entry) => entry.basisDate <= referenceDate);
-  if (picked === undefined) return { status: "not_on_file" };
+  if (picked === undefined) return noUsableBar();
   const tradeDate = localDateOf(Date.parse(iso(picked.row.ts)), listing.timezone);
   if (!frozenPrices && tradeDate < lastRegularSessionDate(read.as_of, listing.timezone)) {
-    return { status: "not_on_file" };
+    return noUsableBar();
   }
   return {
     status: "ok",

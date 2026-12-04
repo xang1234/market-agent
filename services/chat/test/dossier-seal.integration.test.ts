@@ -842,6 +842,107 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const restatedPrice = restatedDossier.entries.get(restatedVal.data.values.price!)!;
     assert.equal(restatedPrice.kind === "derived" ? restatedPrice.value_text : null, "$100.00", "pre-split-fetched close is restated once across Monday's 2:1 split");
   });
+
+  await t.test("loadLatestPrice preserves price-observation refusals instead of falling back to cached bars", async () => {
+    // 1. Conflicting fresh price observations from the allowed market_data source + fresh cached bar:
+    // must decline with conflicting_evidence in both live and frozen modes.
+    const conflictInstrument = randomUUID();
+    const conflictListing = randomUUID();
+    await client.query(`insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_d')`, [conflictInstrument, NVDA]);
+    await client.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1::uuid, $2::uuid, 'XNAS', 'NVDC', 'USD', 'America/New_York')`, [conflictListing, conflictInstrument]);
+    await client.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, $2::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`, [conflictListing, GOLDEN_AS_OF]);
+    const conflictRange = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'polygon', '1d', 'split_adjusted',
+               '2026-08-01T04:00:00Z', '2026-08-31T04:00:00Z', '2026-08-31T04:00:00Z', 'eod', 'USD',
+               $2::timestamptz, '2126-08-31T21:00:00Z')
+       returning bar_range_id::text as id`,
+      [conflictListing, GOLDEN_AS_OF],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2026-08-31T04:00:00Z', 100, 100, 100, 100, 1000)`,
+      [conflictRange],
+    );
+    await client.query(
+      `insert into price_observations (listing_id, source_id, kind, price_text, currency, observed_at, known_at, fetched_at, body_sha256)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'session_close', '100.00', 'USD', '2026-08-31T20:00:00Z', '2026-08-31T20:05:00Z', $2::timestamptz, repeat('a', 64)),
+              ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'session_close', '105.00', 'USD', '2026-08-31T20:00:00Z', '2026-08-31T20:05:00Z', $2::timestamptz, repeat('b', 64))`,
+      [conflictListing, GOLDEN_AS_OF],
+    );
+    const conflictListingMeta = { id: conflictListing, label: "NVDC", timezone: "America/New_York" };
+    for (const frozenPrices of [false, true]) {
+      const priceRead = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: conflictListing }, conflictListingMeta, frozenPrices);
+      assert.equal(priceRead.status, "declined");
+      assert.equal(priceRead.reason_code, "conflicting_evidence");
+    }
+    const conflictDossier = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: conflictListing }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    const conflictVal = conflictDossier.companies[0]!.valuation;
+    assert.equal(conflictVal.status, "ok");
+    assert.deepEqual(conflictVal.data.values, {}, "no price or multiples are computed when price observations conflict");
+    assert.equal(conflictVal.data.inputs, null);
+    assert.equal(conflictVal.data.reverse_dcf.kind, "declined");
+    assert.equal(conflictVal.data.reverse_dcf.reason_code, "conflicting_evidence");
+
+    // 2. Unknown publication time on a price observation + fresh cached bar: must decline with publication_time_unknown.
+    const unknownInstrument = randomUUID();
+    const unknownListing = randomUUID();
+    await client.query(`insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_e')`, [unknownInstrument, NVDA]);
+    await client.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1::uuid, $2::uuid, 'XNAS', 'NVDU', 'USD', 'America/New_York')`, [unknownListing, unknownInstrument]);
+    await client.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, $2::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`, [unknownListing, GOLDEN_AS_OF]);
+    const unknownRange = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'polygon', '1d', 'split_adjusted',
+               '2026-08-01T04:00:00Z', '2026-08-31T04:00:00Z', '2026-08-31T04:00:00Z', 'eod', 'USD',
+               $2::timestamptz, '2126-08-31T21:00:00Z')
+       returning bar_range_id::text as id`,
+      [unknownListing, GOLDEN_AS_OF],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2026-08-31T04:00:00Z', 100, 100, 100, 100, 1000)`,
+      [unknownRange],
+    );
+    await client.query(
+      `insert into price_observations (listing_id, source_id, kind, price_text, currency, observed_at, known_at, fetched_at, body_sha256)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'session_close', '100.00', 'USD', '2026-08-31T20:00:00Z', null, $2::timestamptz, repeat('c', 64))`,
+      [unknownListing, GOLDEN_AS_OF],
+    );
+    const unknownRead = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: unknownListing }, { id: unknownListing, label: "NVDU", timezone: "America/New_York" }, false);
+    assert.equal(unknownRead.status, "declined");
+    assert.equal(unknownRead.reason_code, "publication_time_unknown");
+
+    // 3. Stale split history on a fresh price observation + same-day cached bar: must decline with split_history_stale.
+    const staleSplitInstrument = randomUUID();
+    const staleSplitListing = randomUUID();
+    await client.query(`insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_f')`, [staleSplitInstrument, NVDA]);
+    await client.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1::uuid, $2::uuid, 'XNAS', 'NVDS', 'USD', 'America/New_York')`, [staleSplitListing, staleSplitInstrument]);
+    await client.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, '2026-08-28T21:00:00Z'::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`, [staleSplitListing]);
+    const staleSplitRange = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'polygon', '1d', 'split_adjusted',
+               '2026-08-01T04:00:00Z', '2026-08-31T04:00:00Z', '2026-08-31T04:00:00Z', 'eod', 'USD',
+               $2::timestamptz, '2126-08-31T21:00:00Z')
+       returning bar_range_id::text as id`,
+      [staleSplitListing, GOLDEN_AS_OF],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2026-08-31T04:00:00Z', 100, 100, 100, 100, 1000)`,
+      [staleSplitRange],
+    );
+    await client.query(
+      `insert into price_observations (listing_id, source_id, kind, price_text, currency, observed_at, known_at, fetched_at, body_sha256)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'session_close', '100.00', 'USD', '2026-08-31T20:00:00Z', '2026-08-31T20:05:00Z', $2::timestamptz, repeat('d', 64))`,
+      [staleSplitListing, GOLDEN_AS_OF],
+    );
+    const staleSplitRead = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: staleSplitListing }, { id: staleSplitListing, label: "NVDS", timezone: "America/New_York" }, false);
+    assert.equal(staleSplitRead.status, "declined");
+    assert.equal(staleSplitRead.reason_code, "split_history_stale");
+  });
 });
 
 // The manifest the chat seal builds from its blocks (local-runtime.ts manifestFromBlockRefs), with each series spec once.

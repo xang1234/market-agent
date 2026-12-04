@@ -507,4 +507,19 @@ test("a stale cached bar declines valuation in live mode, while frozen-data mode
   assert.equal(frozen.companies[0]!.valuation.status, "ok");
   assert.equal(entry(frozen, frozen.companies[0]!.valuation.data.values.price).value_text, "$178.40");
   assert.equal(entry(frozen, frozen.companies[0]!.valuation.data.values.pe).value_text, "44.60x");
+
+  // A declined price read (e.g. conflicting price observations) declines all valuation outputs with its reason.
+  const conflicted = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS], {
+      price: { status: "declined", reason_code: "conflicting_evidence", text: "The price is not shown: conflicting market price observations are on file at the latest trade time." },
+      splits: SPLITS_NONE,
+    })],
+  });
+  const conflictedVal = conflicted.companies[0]!.valuation;
+  assert.equal(conflictedVal.status, "ok");
+  assert.deepEqual(conflictedVal.data.values, {});
+  assert.equal(conflictedVal.data.inputs, null);
+  assert.equal(conflictedVal.data.reverse_dcf.kind, "declined");
+  assert.equal(conflictedVal.data.reverse_dcf.reason_code, "conflicting_evidence");
 });
