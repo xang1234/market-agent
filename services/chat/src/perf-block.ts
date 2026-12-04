@@ -51,6 +51,8 @@ type PerfInput = {
   listings: ReadonlyArray<{ id: string; label: string }>;
   snapshotId: string;
   asOf: string;
+  // Visible sources: public rows plus this user's own (public-only when omitted).
+  userId?: string | null;
   // The frozen data modes' prices (frozenDataMode): their YTD window is charted
   // whatever its age, since nothing can refresh it.
   frozenPrices?: boolean;
@@ -186,13 +188,15 @@ export async function loadPricePerformance(
     bars: Array<{ ts: string; close: number }>;
   }>(
     `with picked as (
-       select distinct on (listing_id, adjustment_basis)
-              bar_range_id, listing_id, adjustment_basis, source_id, delay_class, range_start, range_end, as_of, currency
-         from market_bar_ranges
-        where listing_id = any($1::uuid[])
-          and interval = $2
-          and adjustment_basis = any($3::text[])
-          and not ${MISLABELED_POLYGON_RANGE_SQL}
+       select distinct on (r.listing_id, r.adjustment_basis)
+              r.bar_range_id, r.listing_id, r.adjustment_basis, r.source_id, r.delay_class, r.range_start, r.range_end, r.as_of, r.currency
+         from market_bar_ranges r
+         join sources s on s.source_id = r.source_id
+        where r.listing_id = any($1::uuid[])
+          and r.interval = $2
+          and r.adjustment_basis = any($3::text[])
+          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+          and (s.user_id is null or ($6::uuid is not null and s.user_id = $6::uuid))
           -- Nothing stored after the turn's cutoff: a refresh landing mid-turn
           -- must not seal prices later than the snapshot's as_of. The cutoff is
           -- the prices' market time, not when the cache wrote them: a late write
@@ -201,10 +205,10 @@ export async function loadPricePerformance(
           -- bars drawn (bar_range_id + bars_sha256). Filtering on write time would
           -- compare the database's clock with the app's and let a concurrent
           -- refresh of the same range hide one this turn just fetched.
-          and as_of <= $4::timestamptz
+          and r.as_of <= $4::timestamptz
         -- A range that reaches back over the close before the window first;
         -- one that does not only says the listing has prices on file.
-        order by listing_id, adjustment_basis, range_start <= $5::timestamptz desc, range_end desc, fetched_at desc
+        order by r.listing_id, r.adjustment_basis, r.range_start <= $5::timestamptz desc, r.range_end desc, r.fetched_at desc
      )
      select picked.bar_range_id::text as bar_range_id,
             picked.listing_id::text as listing_id,
@@ -226,6 +230,7 @@ export async function loadPricePerformance(
       COMPARABLE_BASES,
       input.asOf,
       lookback,
+      input.userId ?? null,
     ],
   );
   const ranges = stored.filter((range) => Date.parse(iso(range.range_start)) <= Date.parse(lookback));

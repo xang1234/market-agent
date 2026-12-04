@@ -53,8 +53,8 @@ const DERIVATION_NAMES: Readonly<Record<FigureDerivation, string>> = {
   ceiling: 'Upper bound',
 }
 
-// Each operand's part in its derivation, in the order chat's labeller gives them
-// (services/chat/src/checked-prose.ts): margin [profit, revenue], growth [earlier, later]...
+// Each operand's part in its derivation, in the order a figure's derivation lists them
+// (services/financial-core/src/figure-check.ts): margin [profit, revenue], growth [earlier, later]...
 // A sum adds each; an extreme or a bound reads each as one value of several.
 const OPERAND_ROLES: Readonly<Record<Exclude<FigureDerivation, 'sum' | 'lowest' | 'highest' | 'floor' | 'ceiling'>, readonly [string, string]>> = {
   margin: ['Profit', 'Revenue'],

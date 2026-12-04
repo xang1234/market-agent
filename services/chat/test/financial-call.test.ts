@@ -334,8 +334,8 @@ test("the Call in chat", { timeout: 600_000 }, async (t) => {
     assert.deepEqual(await verifyCalls([block], threadId, pool), [], "the seal regenerates the scoped basis");
   });
 
-  // #715: the analyst agent on, a Call ask runs the Call, whether the agent's model answers or fails; the Call needs none.
-  // Each turn an agent is handed is kept, so a test sees it was never called rather than called and its answer dropped.
+  // Option B: with the analyst agent on, a Call ask is the agent's, which values it with its own tools; the financial lane makes no Call.
+  // A turn the agent gives back, its model failing, goes on to the analyst path, never to the lane.
   const agentWith = (router: ControlledRouter): { agent: ChatAnalystAgent; turns: unknown[] } => {
     const turns: unknown[] = [];
     const agent = analystAgentRunner({
@@ -364,25 +364,28 @@ test("the Call in chat", { timeout: 600_000 }, async (t) => {
   const failing: ControlledRouter = { complete: async () => { throw new LlmRouterError("client_failed", "the model is down", []); } };
   const calls = async () => Number((await db.query(`select count(*)::int as n from calls`)).rows[0]!.n);
 
-  await t.test("the analyst agent on with a working model, a Call ask still makes the Call (#715)", async () => {
-    const before = await calls();
-    const { agent, turns } = agentWith(answering());
-    const { done, block } = await ask("Make a Call on NVDA", { agent });
-    assert.equal(done.bundle_id, "financial_answer", "the Call path answers, not the agent");
-    assert.equal(block.kind, "call");
-    assert.equal(await calls(), before + 1);
-    assert.equal(turns.length, 0, "the analyst agent receives no call");
-  });
-
-  await t.test("the analyst agent on with its model failing, a Call ask still makes the Call (#715)", async () => {
-    const before = await calls();
-    const { agent, turns } = agentWith(failing);
-    const { done, block } = await ask("Make a Call on NVDA", { agent });
-    assert.equal(done.bundle_id, "financial_answer", "the Call path answers, not the agent");
-    assert.equal(block.kind, "call");
-    assert.equal(await calls(), before + 1);
-    assert.equal(turns.length, 0, "the analyst agent receives no call");
-  });
+  for (const [name, router, answered] of [["a working model", answering, true], ["its model failing", () => failing, false]] as const) {
+    await t.test(`the analyst agent on with ${name}, a Call ask is the agent's and the lane makes no Call`, async () => {
+      const before = await calls();
+      const { agent, turns } = agentWith(router());
+      const threadId = randomUUID();
+      await db.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, IDS.owner]);
+      let narrated = 0;
+      const harness = chatHarness(pool, {
+        model: null, resolveMention: resolve, clock: () => new Date(CUTOFF), analystAgent: agent,
+        analyst: () => {
+          narrated += 1;
+          return { snapshot_id: randomUUID(), blocks: [], verification: { ok: true } };
+        },
+      });
+      const done = completed((await harness.run({ threadId, userId: IDS.owner, userIntent: "Make a Call on NVDA" })).events);
+      assert.equal(turns.length, 1, "the analyst agent receives the turn");
+      assert.notEqual(done.bundle_id, "financial_answer");
+      if (answered) assert.equal(done.bundle_id, "analyst_agent");
+      assert.equal(narrated, answered ? 0 : 1, "a turn the agent gives back goes to the analyst path");
+      assert.equal(await calls(), before, "the financial lane makes no Call");
+    });
+  }
 
   await t.test("continuing-operations OCF certifies: the Call is AAPL's, and free cash flow's basis names the continuing-operations concept (#743)", async () => {
     const { threadId, block } = await ask("Make a Call on CONT");

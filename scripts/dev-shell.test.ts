@@ -170,7 +170,7 @@ test("up rolls back already-started services when a later readiness check fails"
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/notifications" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "assert_port_available(){ :; }",
@@ -211,7 +211,7 @@ test("up rolls back when postgres never accepts TCP, even if its socket is ready
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/notifications" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "assert_port_available(){ :; }",
@@ -343,7 +343,7 @@ test("under DEV_PROFILE=chat a VITE_* change restarts the app process, which ser
 
 test("DEV_NO_KEYS=true pins recorded LLM replies and ignores .env.dev's LLM settings", async () => {
   const printLlmEnv =
-    'printf "%s|%s|%s|%s|%s|<%s>|<%s>|%s" "${LLM_CHANNELS:-}" "${LLM_FIXTURE_MODELS:-}" "${LITELLM_MODEL:-}" "${LLM_REPLAY_FILE:-}" "${VITE_MA_FLAG_LLM_SETTINGS:-}" "${LITELLM_FALLBACK_MODELS-unset}" "${LLM_SETTINGS_ENV_FILE-unset}" "${MA_FLAG_LLM_SETTINGS:-}" && printf "|<%s>|<%s>" "${EXTRACTION_LITELLM_MODEL-unset}" "${JUDGE_LITELLM_MODEL-unset}" && printf "|<%s>|<%s>" "${ANALYZE_LITELLM_MODEL-unset}" "${CHAT_ANALYST_AGENT-unset}" && printf "|<%s>|<%s>" "${CHAT_CHECKED_PROSE-unset}" "${CHECK_LITELLM_MODEL-unset}"';
+    'printf "%s|%s|%s|%s|%s|<%s>|<%s>|%s" "${LLM_CHANNELS:-}" "${LLM_FIXTURE_MODELS:-}" "${LITELLM_MODEL:-}" "${LLM_REPLAY_FILE:-}" "${VITE_MA_FLAG_LLM_SETTINGS:-}" "${LITELLM_FALLBACK_MODELS-unset}" "${LLM_SETTINGS_ENV_FILE-unset}" "${MA_FLAG_LLM_SETTINGS:-}" && printf "|<%s>|<%s>" "${EXTRACTION_LITELLM_MODEL-unset}" "${JUDGE_LITELLM_MODEL-unset}" && printf "|<%s>|<%s>" "${ANALYZE_LITELLM_MODEL-unset}" "${CHAT_ANALYST_AGENT-unset}" && printf "|<%s>" "${CHECK_LITELLM_MODEL-unset}"';
 
   // A developer's real LLM settings in the env file must not leak into no-keys mode.
   const on = await createShellFixture({
@@ -355,7 +355,6 @@ test("DEV_NO_KEYS=true pins recorded LLM replies and ignores .env.dev's LLM sett
     JUDGE_LITELLM_MODEL: "openai/o3",
     ANALYZE_LITELLM_MODEL: "openai/o3",
     CHAT_ANALYST_AGENT: "1",
-    CHAT_CHECKED_PROSE: "1",
     CHECK_LITELLM_MODEL: "openai/o3",
   });
   const onResult = await runBash(["MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh", printLlmEnv].join("\n"), on.root);
@@ -364,7 +363,7 @@ test("DEV_NO_KEYS=true pins recorded LLM replies and ignores .env.dev's LLM sett
   assert.equal(onResult.code, 0, onResult.stderr);
   assert.equal(
     onResult.stdout.trim(),
-    `fixture|recorded|fixture/recorded|${root}/services/chat/test/golden/llm-replies.json|false|<>|<>|false|<>|<>|<>|<>|<>|<>`,
+    `fixture|recorded|fixture/recorded|${root}/services/chat/test/golden/llm-replies.json|false|<>|<>|false|<>|<>|<>|<>|<>`,
   );
 
   const off = await createShellFixture();
@@ -428,7 +427,7 @@ test("under DEV_PROFILE=chat, turning on DEV_NO_KEYS restarts the app process", 
 });
 
 // Chat reads these only at start, so a change to one alone restarts the process that runs chat, and only that one.
-for (const [flag, on, off] of [["CHAT_ANALYST_AGENT", "1", "0"], ["CHAT_CHECKED_PROSE", "1", "0"], ["CHECK_LITELLM_MODEL", "openai/o3", "openai/gpt-4.1"]] as const)
+for (const [flag, on, off] of [["CHAT_ANALYST_AGENT", "1", "0"], ["CHECK_LITELLM_MODEL", "openai/o3", "openai/gpt-4.1"]] as const)
 for (const [profile, restarted] of [["full", ["chat"]], ["chat", ["app"]]] as const) {
   test(`under DEV_PROFILE=${profile}, changing only ${flag} restarts ${restarted.join(", ")}`, async () => {
     const { result, trace } = await traceUp({ DEV_PROFILE: profile, [flag]: on }, [
@@ -688,7 +687,7 @@ test("discovery is feature-off by default and its worker joins dev-shell cleanup
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/analyst-grids" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/notifications" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm" "$ROOT/services/discovery"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/analyst-grids" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm" "$ROOT/services/discovery"',
       "ensure_command(){ :; }",
       'ensure_install(){ printf "install:%s\\n" "$1" >> "$TRACE_FILE"; }',
       "assert_port_available(){ :; }",
@@ -719,7 +718,7 @@ test("up starts the unofficial dev provider sidecar only when explicitly enabled
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/dev-providers" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/notifications" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/dev-providers" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "ensure_python_service_install(){ printf \"python-install:%s\\n\" \"$1\" >> \"$TRACE_FILE\"; }",

@@ -110,7 +110,6 @@ install_node_packages() {
   ensure_install "$ROOT/services/agents"
   ensure_install "$ROOT/services/analyze"
   ensure_install "$ROOT/services/artifact"
-  ensure_install "$ROOT/services/notifications"
   ensure_install "$ROOT/services/observability"
   ensure_install "$ROOT/services/snapshot"
   ensure_install "$ROOT/services/summary"
@@ -403,8 +402,8 @@ configure_runtime_env() {
     # (services/chat/test/answer-lab/traces), written to .dev by up.
     export LLM_CHANNELS=fixture LLM_FIXTURE_PROTOCOL=openai LLM_FIXTURE_MODELS=recorded
     export LITELLM_MODEL=fixture/recorded LITELLM_FALLBACK_MODELS="" AGENT_LITELLM_MODEL="" ANALYZE_LITELLM_MODEL="" EXTRACTION_LITELLM_MODEL="" JUDGE_LITELLM_MODEL="" CHECK_LITELLM_MODEL=""
-    # The replies were recorded without the analyst agent, and checked prose needs it.
-    export CHAT_ANALYST_AGENT="" CHAT_CHECKED_PROSE=""
+    # The replies were recorded without the analyst agent.
+    export CHAT_ANALYST_AGENT=""
     if [[ "$DEV_NO_KEYS" == "traces" ]]; then
       export LLM_REPLAY_FILE="$ROOT/.dev/trace-replies.json"
     else
@@ -578,7 +577,7 @@ stop_parked_processes() {
 # `up` leaves running processes alone, but some settings are read only at start:
 # Vite bakes VITE_* into the client (web, or app under chat), and chat/dev-api build
 # their LLM router from LLM_*/LITELLM_* (DEV_NO_KEYS rewrites those), and chat reads
-# CHAT_TRACE_DIR, CHAT_ANALYST_AGENT, CHAT_CHECKED_PROSE and CHECK_LITELLM_MODEL. Each such process
+# CHAT_TRACE_DIR, CHAT_ANALYST_AGENT and CHECK_LITELLM_MODEL. Each such process
 # gets a stamp of that env when it starts; a running one whose stamp differs is
 # restarted. The stamp is a checksum so LLM API keys are not copied into .dev.
 launch_env_pattern() {
@@ -586,8 +585,8 @@ launch_env_pattern() {
   case "$1" in
     web) printf '^VITE_' ;;
     # DEV_MODE switches app between live services and the UI-mode replay.
-    app) printf '^(VITE_|DEV_MODE=|DEV_REPLAY_FILE=|DEV_CAPTURE_FILE=|CHAT_TRACE_DIR=|CHAT_ANALYST_AGENT=|CHAT_CHECKED_PROSE=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
-    chat) printf '^(CHAT_TRACE_DIR=|CHAT_ANALYST_AGENT=|CHAT_CHECKED_PROSE=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
+    app) printf '^(VITE_|DEV_MODE=|DEV_REPLAY_FILE=|DEV_CAPTURE_FILE=|CHAT_TRACE_DIR=|CHAT_ANALYST_AGENT=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
+    chat) printf '^(CHAT_TRACE_DIR=|CHAT_ANALYST_AGENT=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
     dev-api) printf '^(%s)' "$llm" ;;
     *) return 1 ;;
   esac
@@ -851,7 +850,6 @@ status() {
   printf "analyze   %-8s %s\n" "bff" "/v1/analyze via dev-api"
   printf "agents    %-8s %s\n" "bff" "/v1/agents via dev-api"
   printf "artifact  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
-  printf "notifications %-4s %s\n" "library" "delivery processor package; no standalone dev HTTP server"
   printf "snapshot  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "tools     %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "observability %-3s %s\n" "library" "run-activity primitives exposed via chat/home"

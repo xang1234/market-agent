@@ -48,8 +48,8 @@ import { createLlmThreadTitleModel, type DroppedClaims } from "./llm-runtime.ts"
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import { createChatFinancialRuntime, type ChatFinancialRuntime, type ChatFinancialTurnContext } from "./financial-runtime.ts";
 import { saveCommentary } from "./engine-commentary.ts";
-import { analystAgentRouter, analystAgentRunner, type AnalystAgentDeps } from "./analyst-agent.ts";
-import { checkedProseModels } from "./checked-prose.ts";
+import { analystAgentRouter, type AnalystAgentDeps } from "./analyst-agent.ts";
+import { cachedAnalystRunner } from "./cached-analyst.ts";
 import { ChatSnapshotSealError, createChatMessagePersistence, saveChatMessageWorkSummary, type ChatSealResult } from "./messages.ts";
 import type { ChatWorkSummarySave } from "./work-summary.ts";
 import {
@@ -548,29 +548,20 @@ export const meteredAgentDeps = (env: NodeJS.ProcessEnv, base: () => Promise<Llm
   planner: (beforeModelCall: () => void) => planningModelWith({ createClient: guardedClient(beforeModelCall, base) }, env),
   compose: ((input, turn, onAnswered, beforeModelCall) =>
     answerTurn(input, turn, { env, traceDir: env.CHAT_TRACE_DIR?.trim(), onAnswered, createClient: guardedClient(beforeModelCall, base) })) satisfies AnalystAgentDeps["compose"],
-  // Checked prose (#800) in the answer's place, on unless CHAT_CHECKED_PROSE=0; runtime.ts
-  // refuses CHAT_CHECKED_PROSE=1 without the agent.
-  ...(env.CHAT_CHECKED_PROSE?.trim() !== "0"
-    ? { prose: ((beforeModelCall) => ({ ...checkedProseModels(env, guardedClient(beforeModelCall, base)), traceDir: env.CHAT_TRACE_DIR?.trim() })) satisfies NonNullable<AnalystAgentDeps["prose"]> }
-    : {}),
 });
 
 const { planningModel: _unmetered, ...agentFinancialDeps } = financialDeps;
-const { readQuestion: reading, ...agentModels } = meteredAgentDeps(process.env);
 
-export const readQuestion = reading;
+export const readQuestion = meteredAgentDeps(process.env).readQuestion;
 
-export const analystAgent = analystAgentRunner({
+// One prompt-cached conversation per turn over the Company Dossier (cached-analyst.ts); its router gives each step its own deadline.
+export const analystAgent = cachedAnalystRunner({
+  db: pool,
   financial: { ...agentFinancialDeps, hydrate: hydrateTurn },
-  ...agentModels,
-  read: (name, args, turn) => runRegisteredAnalystTool(pool(), name, args, turn).catch((reason: unknown) => {
-    if (!isUnavailableRead(reason)) throw reason;
-    console.warn(`[chat] ${name} failed; the analyst agent answers without it`, reason);
-    return { tool: name, status: "unavailable" as const, reason: "the read failed" };
-  }),
+  router: () => analystAgentRouter(process.env),
   asOf: () => turnNow(process.env),
   frozenPrices: frozenDataMode(process.env),
-  conversation: (threadId) => loadRecentConversation(pool(), { threadId, limit: CONVERSATION_MESSAGES }),
+  conversation: (threadId) => loadRecentConversation(pool(), { threadId, limit: CONVERSATION_MESSAGES, includeRefs: true }),
   logToolCalls: writeLocalToolCallLogs,
 });
 

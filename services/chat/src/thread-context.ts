@@ -171,7 +171,7 @@ export type ConversationMessage = { role: string; text: string };
 
 export async function loadRecentConversation(
   db: QueryExecutor,
-  input: { threadId: string; limit: number },
+  input: { threadId: string; limit: number; includeRefs?: boolean },
 ): Promise<ReadonlyArray<ConversationMessage>> {
   const { rows } = await db.query<{ role: string; blocks: unknown }>(
     `select role::text as role, blocks
@@ -181,8 +181,9 @@ export async function loadRecentConversation(
       limit $2`,
     [input.threadId, input.limit],
   );
+  const render = input.includeRefs ? conversationText : narrativeText;
   return rows
-    .map((row) => ({ role: row.role, text: narrativeText(row.blocks) }))
+    .map((row) => ({ role: row.role, text: render(row.blocks) }))
     .filter((message) => message.text.length > 0)
     .reverse();
 }
@@ -198,6 +199,24 @@ export function narrativeText(blocks: unknown): string {
       ...(Array.isArray(block.clarification_choices) ? [block.clarification_choices.join("; ")] : []),
     ])
     .join(" ")
+    .trim();
+}
+
+// Rendered assistant/user text including cited ref formats, so multi-turn cached-analyst follow-ups see earlier figures and quotes.
+export function conversationText(blocks: unknown): string {
+  if (!Array.isArray(blocks)) return "";
+  return blocks
+    .filter((block) => block?.kind === "rich_text" && Array.isArray(block.segments) && block.analyst_commentary !== true)
+    .map((block) => {
+      const body = block.segments
+        .map((segment: { text?: unknown; format?: unknown }) => (typeof segment?.text === "string" ? segment.text : typeof segment?.format === "string" ? segment.format : ""))
+        .join("")
+        .trim();
+      const choices = Array.isArray(block.clarification_choices) && block.clarification_choices.length > 0 ? block.clarification_choices.join("; ") : "";
+      return choices ? (body ? `${body} ${choices}` : choices) : body;
+    })
+    .filter((part) => part.length > 0)
+    .join("\n\n")
     .trim();
 }
 

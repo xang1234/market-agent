@@ -136,7 +136,7 @@ test("pi adapter passes the provider's token usage through", async () => {
   const client = createPiLlmChatClient({
     complete: async () => ({
       content: [{ type: "text", text: "ok" }],
-      usage: { input: 120, output: 40, cacheRead: 0, cacheWrite: 0, totalTokens: 160 },
+      usage: { input: 120, output: 40, totalTokens: 160 },
     }),
   });
 
@@ -145,7 +145,7 @@ test("pi adapter passes the provider's token usage through", async () => {
   assert.deepEqual(result.usage, { inputTokens: 120, outputTokens: 40, totalTokens: 160 });
 });
 
-test("pi adapter counts cached prompt tokens as input", async () => {
+test("pi adapter counts cached prompt tokens as input, and reports the cache reads and writes", async () => {
   const client = createPiLlmChatClient({
     complete: async () => ({
       content: [{ type: "text", text: "ok" }],
@@ -155,7 +155,31 @@ test("pi adapter counts cached prompt tokens as input", async () => {
 
   const result = await client(deployment(), { messages: [{ role: "user", content: "hello" }] });
 
-  assert.deepEqual(result.usage, { inputTokens: 120, outputTokens: 40, totalTokens: 160 });
+  assert.deepEqual(result.usage, { inputTokens: 120, outputTokens: 40, totalTokens: 160, cacheReadTokens: 90, cacheWriteTokens: 20 });
+});
+
+test("an anthropic call in a conversation carries its session id, and a requested cache retention reaches pi-ai", async () => {
+  const sent: Array<{ sessionId?: string; cacheRetention?: string }> = [];
+  const client = createPiLlmChatClient({
+    complete: async (_model, _context, { sessionId, cacheRetention }) => {
+      sent.push({ sessionId, cacheRetention });
+      return { content: [{ type: "text", text: "ok" }] };
+    },
+  });
+  const claude: LlmDeployment = { channel: "claude", model: "claude-opus-5-5", protocol: "anthropic", baseUrl: "https://api.anthropic.com", apiKeys: ["sk-ant"] };
+  const hello = { messages: [{ role: "user" as const, content: "hello" }] };
+
+  await withLlmConversation("thread-1", async () => {
+    await client(claude, { ...hello, cacheRetention: "long" });
+    await client(deployment(), { ...hello, cacheRetention: "none" });
+  });
+  await client(claude, hello);
+
+  assert.deepEqual(sent, [
+    { sessionId: "thread-1", cacheRetention: "long" },
+    { sessionId: undefined, cacheRetention: "none" },
+    { sessionId: undefined, cacheRetention: undefined },
+  ]);
 });
 
 test("pi adapter leaves usage out when the provider reports none", async () => {
@@ -448,7 +472,7 @@ test("an anthropic channel calls the Messages API with adaptive thinking at the 
   await client(claude("claude-haiku-5-5"), askLow);
 
   assert.equal(opus.text, "OK");
-  assert.deepEqual(haiku.usage, { inputTokens: 12, outputTokens: 7, totalTokens: 19 });
+  assert.deepEqual(haiku.usage, { inputTokens: 12, outputTokens: 7, totalTokens: 19, cacheReadTokens: 0, cacheWriteTokens: 0 });
   const [opusLow, , haikuLow] = stub.requests;
   assert.equal(haikuLow!.url, "/v1/messages?beta=true");
   assert.equal(haikuLow!.headers["x-api-key"], "sk-ant-api-test");
@@ -473,6 +497,31 @@ test("an anthropic channel calls the Messages API with adaptive thinking at the 
   ]);
   assert.deepEqual(haikuLow!.body.system, [{ type: "text", text: "Be brief.", cache_control: { type: "ephemeral" } }]);
   assert.deepEqual(haikuLow!.body.messages, [{ role: "user", content: [{ type: "text", text: "hi", cache_control: { type: "ephemeral" } }] }]);
+});
+
+test("an anthropic channel's cache retention sets the prompt cache TTL, and the reply's cache reads and writes come back in usage", async (t) => {
+  const cachedReply = (model: string) => claudeReply(model, "OK").map((event) =>
+    (event as { type: string }).type === "message_start"
+      ? { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model, content: [], stop_reason: null, usage: { input_tokens: 12, cache_read_input_tokens: 900, cache_creation_input_tokens: 50, output_tokens: 1 } } }
+      : event);
+  const stub = await messagesApiStub(t, (body) => ({ status: 200, events: cachedReply(body.model as string) }));
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (input, init) => realFetch(String(input instanceof Request ? input.url : input).replace("https://api.anthropic.com", stub.baseUrl), init);
+  t.after(() => { globalThis.fetch = realFetch; });
+  const client = await createDefaultPiLlmChatClient();
+  const sonnet: LlmDeployment = { channel: "claude", model: "claude-sonnet-5-5", protocol: "anthropic", baseUrl: "https://api.anthropic.com", apiKeys: ["sk-ant-api-test"] };
+  const ask = { messages: [{ role: "system" as const, content: "Be brief." }, { role: "user" as const, content: "hi" }], maxTokens: 256 };
+
+  const long = await client(sonnet, { ...ask, cacheRetention: "long" });
+  await client(sonnet, { ...ask, cacheRetention: "none" });
+  await client(sonnet, ask);
+
+  assert.deepEqual(long.usage, { inputTokens: 962, outputTokens: 7, totalTokens: 969, cacheReadTokens: 900, cacheWriteTokens: 50 });
+  assert.deepEqual(stub.requests.map(({ body }) => body.system), [
+    [{ type: "text", text: "Be brief.", cache_control: { type: "ephemeral", ttl: "1h" } }],
+    [{ type: "text", text: "Be brief." }],
+    [{ type: "text", text: "Be brief.", cache_control: { type: "ephemeral" } }],
+  ]);
 });
 
 test("a Claude refusal and an exhausted credit balance are provider failures the router falls back from", async (t) => {

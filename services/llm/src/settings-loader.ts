@@ -96,7 +96,9 @@ function formatCompletion(completion: LlmCompletion): string {
   const tokens = usage
     ? `tokens in=${usage.inputTokens} out=${usage.outputTokens}` +
       (usage.reasoningTokens === undefined ? "" : ` (reasoning=${usage.reasoningTokens})`) +
-      ` total=${usage.totalTokens}`
+      ` total=${usage.totalTokens}` +
+      (usage.cacheReadTokens === undefined ? "" : ` cache_read=${usage.cacheReadTokens}`) +
+      (usage.cacheWriteTokens === undefined ? "" : ` cache_write=${usage.cacheWriteTokens}`)
     : "tokens n/a";
   return `[llm] ${channel}/${model} ${completion.latencyMs}ms ${tokens}`;
 }

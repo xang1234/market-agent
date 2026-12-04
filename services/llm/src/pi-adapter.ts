@@ -112,6 +112,9 @@ type PiCompleteOptions = {
   signal?: AbortSignal;
   // pi-ai's streamSimple clamps the level and reads "off" as thinking disabled.
   reasoning?: LlmReasoningLevel;
+  cacheRetention?: LlmChatRequest["cacheRetention"];
+  /** Anthropic: session affinity for the prompt cache (sent as a header by OpenRouter-style endpoints). */
+  sessionId?: string;
 };
 
 // Providers see this app by name, not the SDK's generic user agent; OpenCode Go
@@ -195,6 +198,8 @@ type PiApiProfile = {
   uncatalogued: (reasoning: boolean) => Pick<PiCatalogModel, "compat" | "thinkingLevelMap">;
   /** OpenCode Go routes and caches a conversation by its x-opencode-session id. */
   sendsSessionHeader: boolean;
+  /** pi-ai keys prompt-cache affinity on the conversation id it gets as sessionId. */
+  sendsSessionId: boolean;
 };
 
 const API_PROFILES: Record<LlmApi, PiApiProfile> = {
@@ -203,6 +208,7 @@ const API_PROFILES: Record<LlmApi, PiApiProfile> = {
     // pi-ai's default for an unknown reasoning model: OpenAI-style reasoning_effort.
     uncatalogued: (reasoning) => (reasoning ? { compat: { supportsReasoningEffort: true } } : {}),
     sendsSessionHeader: true,
+    sendsSessionId: false,
   },
   "anthropic-messages": {
     compat: {},
@@ -214,6 +220,7 @@ const API_PROFILES: Record<LlmApi, PiApiProfile> = {
       ...(reasoning ? { thinkingLevelMap: { off: null, minimal: null } } : {}),
     }),
     sendsSessionHeader: false,
+    sendsSessionId: true,
   },
 };
 
@@ -349,6 +356,8 @@ function optionsFromDeployment(
   execution: LlmClientExecutionOptions,
   reasoning: PiCompleteOptions["reasoning"],
 ): PiCompleteOptions {
+  const profile = API_PROFILES[LLM_PROTOCOLS[deployment.protocol].api];
+  const sessionId = profile.sendsSessionId ? conversation.getStore() : undefined;
   return Object.freeze({
     ...(reasoning === undefined ? {} : { reasoning }),
     ...(deployment.apiKeys[0] ? { apiKey: deployment.apiKeys[0] } : {}),
@@ -356,10 +365,10 @@ function optionsFromDeployment(
     // opaque thread id). A call outside any conversation (a title, a channel test) is its own.
     headers: {
       "User-Agent": LLM_USER_AGENT,
-      ...(API_PROFILES[LLM_PROTOCOLS[deployment.protocol].api].sendsSessionHeader
-        ? { "x-opencode-session": conversation.getStore() ?? randomUUID() }
-        : {}),
+      ...(profile.sendsSessionHeader ? { "x-opencode-session": conversation.getStore() ?? randomUUID() } : {}),
     },
+    ...(sessionId === undefined ? {} : { sessionId }),
+    ...(request.cacheRetention === undefined ? {} : { cacheRetention: request.cacheRetention }),
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.maxTokens === undefined ? {} : { maxTokens: request.maxTokens }),
     ...(execution.signal === undefined ? {} : { signal: execution.signal }),
@@ -392,6 +401,8 @@ function resultFromMessage(message: PiAssistantMessage): LlmChatResult {
       outputTokens: usage.output,
       totalTokens: usage.totalTokens ?? inputTokens + usage.output,
       ...(typeof usage.reasoning === "number" ? { reasoningTokens: usage.reasoning } : {}),
+      ...(typeof usage.cacheRead === "number" ? { cacheReadTokens: usage.cacheRead } : {}),
+      ...(typeof usage.cacheWrite === "number" ? { cacheWriteTokens: usage.cacheWrite } : {}),
     }),
   });
 }

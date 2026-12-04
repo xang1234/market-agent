@@ -1,0 +1,238 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import { buildDossierRichTextBlock, chartSeriesRefs, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
+import type { DossierEntry, TurnDossier } from "../src/dossier.ts";
+
+const FACT_ID = "a1111111-1111-4111-8111-111111111111";
+const OTHER_FACT = "a2222222-2222-4222-8222-222222222222";
+const CLAIM_ID = "c1111111-1111-4111-8111-111111111111";
+const DOC_ID = "d1111111-1111-4111-8111-111111111111";
+const SERIES_REF = "e1111111-1111-4111-8111-111111111111";
+const SRC = "f1111111-1111-4111-8111-111111111111";
+const CLAIM_SRC = "f2222222-2222-4222-8222-222222222222";
+const PRICE_SRC = "f3333333-3333-4333-8333-333333333333";
+
+const binding = (fact_id: string) => ({ fact_id, unit: "currency", period_kind: "fiscal_q" as const, period_start: "2025-10-27", period_end: "2026-01-25", as_of: "2026-09-01T00:00:00.000Z", fiscal_year: 2026, fiscal_period: "Q4" });
+const base = { company: "NVDA", issuer_id: "b1111111-1111-4111-8111-111111111111" };
+
+const ENTRIES: ReadonlyArray<DossierEntry> = [
+  { kind: "fact", id: "F1", fact_id: FACT_ID, source_id: SRC, binding: binding(FACT_ID), ...base, metric_key: "revenue", label: "Revenue", period: "Q4 FY2026", period_end: "2026-01-25", value_text: "$62.10B", numeric_value: "62100000000", unit: "currency", currency: "USD" },
+  { kind: "fact", id: "F2", fact_id: OTHER_FACT, source_id: SRC, binding: binding(OTHER_FACT), ...base, metric_key: "gross_profit", label: "Gross profit", period: "Q4 FY2026", period_end: "2026-01-25", value_text: "$46.20B", numeric_value: "46200000000", unit: "currency", currency: "USD" },
+  { kind: "derived", id: "D1", ...base, label: "Gross margin", period: "Q4 FY2026", value_text: "74.40%", numeric_value: "74.3961352657", unit: "percent", formula: "gross profit / revenue", primary_fact_id: OTHER_FACT, operand_fact_ids: [OTHER_FACT, FACT_ID], source_ids: [SRC], bindings: [binding(OTHER_FACT), binding(FACT_ID)] },
+  { kind: "derived", id: "D2", ...base, label: "Market cap", period: "at the 2026-08-31 price", value_text: "$4.34T", numeric_value: "4335120000000", unit: "currency", formula: "price × shares", primary_fact_id: null, operand_fact_ids: [], source_ids: [PRICE_SRC], bindings: [] },
+  { kind: "derived", id: "D3", ...base, label: "Operating loss", period: "Q2 2025", value_text: "-$134.00M", numeric_value: "-134000000", unit: "currency", formula: "reported", primary_fact_id: null, operand_fact_ids: [], source_ids: [SRC], bindings: [] },
+  { kind: "claim", id: "C1", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID, category: "management.explanation.gross_margin", ...base, period: "quarter ended 2025-06-28", published_at: "2025-08-05T00:00:00.000Z", text: "Export controls led to approximately $800 million in inventory charges." },
+  { kind: "claim", id: "C2", claim_id: "c2222222-2222-4222-8222-222222222222", source_id: CLAIM_SRC, document_id: DOC_ID, category: "risk.factor", ...base, period: "10-K", published_at: null, text: "We depend on third-party foundries" },
+  { kind: "series", id: "P1", series_ref: SERIES_REF, source_ids: [PRICE_SRC], series_spec: { series_ref: SERIES_REF, source_id: PRICE_SRC, end_close: 178.4, currency: "USD" }, ...base, label: "Year-to-date price return", period: "the year to date", value_text: "12.5%", numeric_value: "12.5", unit: "percent" },
+];
+
+const DOSSIER: TurnDossier = { as_of: "2026-09-01T00:00:00.000Z", companies: [], entries: new Map(ENTRIES.map((entry) => [entry.id, entry])), chart_blocks: [] };
+const refs = (segments: ReadonlyArray<{ type: string }>) => segments.filter((segment) => segment.type === "ref");
+const plain = (segments: ReadonlyArray<{ type: string; text?: string; format?: string }>) => segments.map((segment) => segment.text ?? `{${segment.format}}`).join("");
+
+test("a fact tag binds the number before it as a fact chip, keeping the writer's rounding", () => {
+  const resolved = resolveDossierCitations("Revenue reached $62.1B [F1] in the quarter.", DOSSIER);
+  assert.deepEqual(resolved.segments, [
+    { type: "text", text: "Revenue reached " },
+    { type: "ref", ref_kind: "fact", ref_id: FACT_ID, format: "$62.1B" },
+    { type: "text", text: " in the quarter." },
+  ]);
+  assert.deepEqual(resolved.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(resolved.fact_bindings, [binding(FACT_ID)]);
+  assert.deepEqual(resolved.source_refs, [SRC]);
+  assert.deepEqual(resolved.warnings, []);
+});
+
+test("a derived tag renders verified plain text and seals every operand; a price-based one keeps its source", () => {
+  const resolved = resolveDossierCitations("Gross margin was 74.4% [D1], on a market cap of $4.3 trillion [D2].", DOSSIER);
+  assert.deepEqual(refs(resolved.segments), []);
+  assert.equal(plain(resolved.segments), "Gross margin was 74.4%, on a market cap of $4.3 trillion.");
+  assert.deepEqual(resolved.provenance_fact_refs, [OTHER_FACT, FACT_ID]);
+  assert.deepEqual(resolved.fact_bindings.map((entry) => entry.fact_id), [OTHER_FACT, FACT_ID]);
+  assert.deepEqual(resolved.source_refs, [SRC, PRICE_SRC]);
+});
+
+test("a number that contradicts its entry never keeps a verified chip: the chip shows the dossier's value and a warning names it", () => {
+  const resolved = resolveDossierCitations("Revenue reached $71.4B [F1]; margin 64% [D1]; loss $134M [D3].", DOSSIER);
+  assert.deepEqual(refs(resolved.segments), [
+    { type: "ref", ref_kind: "fact", ref_id: FACT_ID, format: "$62.10B" },
+  ]);
+  // A sign is part of the figure: a loss written as a gain is wrong.
+  assert.equal(plain(resolved.segments), "Revenue reached {$62.10B}; margin 74.40%; loss -$134.00M.");
+  assert.deepEqual(resolved.warnings.map((warning) => [warning.kind, warning.id]), [["corrected", "F1"], ["corrected", "D1"], ["corrected", "D3"]]);
+});
+
+test("written numbers parse exactly, and match within display rounding but not past it", () => {
+  assert.deepEqual(writtenNumber("loss of ($134.5M) ")?.token, "($134.5M)");
+  assert.equal(writtenNumber("FY2026 "), null, "a fiscal label is not a figure");
+  assert.equal(writtenNumber("from 46.88%-47.18%")?.token, "47.18%", "a range's dash is no minus sign");
+  const revenue = ENTRIES[0] as Extract<DossierEntry, { kind: "fact" }>;
+  for (const [text, holds] of [["$62B ", true], ["$62.1 billion ", true], ["62,100 million ", true], ["$63B ", false], ["$62.14B ", false], ["-$62.1B ", false], ["62.1% ", false]] as const) {
+    assert.equal(writtenMatches(writtenNumber(text)!, revenue), holds, text);
+  }
+});
+
+test("a bracket of several ids binds the number for the one it states and seals the rest", () => {
+  const resolved = resolveDossierCitations("Margin hit 74.40% [F1, D1].", DOSSIER);
+  assert.deepEqual(refs(resolved.segments), []);
+  assert.equal(plain(resolved.segments), "Margin hit 74.40%.");
+  assert.deepEqual(resolved.warnings, []);
+  assert.deepEqual(new Set(resolved.provenance_fact_refs), new Set([OTHER_FACT, FACT_ID]));
+  const mixed = resolveDossierCitations("Margin fell to 74.4% [D1, C1]", DOSSIER);
+  assert.equal(plain(mixed.segments), "Margin fell to 74.4% {Export controls led to approximately $800 million in inventory charges.}");
+});
+
+test("a claim tag quotes the claim, without doubled quotation marks or a doubled period", () => {
+  const resolved = resolveDossierCitations('Management said "[C1]". It also warned [C2].', DOSSIER);
+  assert.equal(plain(resolved.segments), "Management said {Export controls led to approximately $800 million in inventory charges.} It also warned {We depend on third-party foundries}.");
+  assert.deepEqual(resolved.claim_refs, [CLAIM_ID, "c2222222-2222-4222-8222-222222222222"]);
+  assert.deepEqual(resolved.document_refs, [DOC_ID]);
+  assert.deepEqual(resolved.source_refs, [CLAIM_SRC]);
+});
+
+test("a claim the seal dropped becomes plain wording, and seals nothing", () => {
+  const dropped = { withdrawn: [CLAIM_ID], unchecked: ["c2222222-2222-4222-8222-222222222222"] };
+  const resolved = resolveDossierCitations("Management said [C1]. It also warned [C2]", DOSSIER, { dropped });
+  assert.equal(plain(resolved.segments), "Management said (a quote is left out here: it is no longer citable). It also warned (a quote is left out here: it was being updated, so it could not be checked)");
+  assert.deepEqual(resolved.claim_refs, []);
+  assert.deepEqual(resolved.source_refs, []);
+  assert.deepEqual(resolved.warnings.map((warning) => warning.kind), ["dropped_claim", "dropped_claim"]);
+});
+
+test("an id the dossier does not hold is stripped, never shown", () => {
+  const resolved = resolveDossierCitations("Revenue grew fast [F999]. Margin 74.4% [D1, F404].", DOSSIER);
+  assert.equal(plain(resolved.segments), "Revenue grew fast. Margin 74.4%.");
+  assert.deepEqual(resolved.warnings.map((warning) => [warning.kind, warning.id]), [["unknown_id", "F999"], ["unknown_id", "F404"]]);
+  assert.doesNotMatch(plain(resolved.segments), /\[/u);
+});
+
+test("a series tag is a series chip in the chart's own label only when its chart ships in the message", () => {
+  const withChart = resolveDossierCitations("The stock is up 12.50% [P1] this year.", DOSSIER, { includeSeriesRefs: new Set([SERIES_REF]) });
+  assert.deepEqual(refs(withChart.segments), [{ type: "ref", ref_kind: "series", ref_id: SERIES_REF, format: "12.5%" }]);
+  assert.deepEqual(withChart.provenance_series_specs, [ENTRIES[7]!.kind === "series" && ENTRIES[7]!.series_spec]);
+  assert.deepEqual(withChart.source_refs, [PRICE_SRC]);
+  const without = resolveDossierCitations("The stock is up 12.50% [P1] this year.", DOSSIER, { includeSeriesRefs: new Set() });
+  assert.deepEqual(refs(without.segments), []);
+  assert.equal(plain(without.segments), "The stock is up 12.50% this year.");
+  assert.deepEqual(without.provenance_series_specs, []);
+  assert.deepEqual(without.source_refs, [PRICE_SRC]);
+});
+
+test("the block carries only RefSegment keys the block schema allows, and the seal's provenance fields", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../../web/src/blocks/blockSchema.json", import.meta.url), "utf8"));
+  const allowed = new Set(Object.keys(schema.$defs.RefSegment.properties));
+  const { block } = buildDossierRichTextBlock({
+    snapshot_id: "5a111111-1111-4111-8111-111111111111", as_of: DOSSIER.as_of, dossier: DOSSIER,
+    markdown: "Revenue $62.1B [F1], margin 74.4% [D1]; management said [C1] Up 12.5% [P1].", includeSeriesRefs: new Set([SERIES_REF]),
+  });
+  for (const segment of block.segments as Array<Record<string, unknown>>) {
+    if (segment.type === "ref") for (const key of Object.keys(segment)) assert.ok(allowed.has(key), key);
+  }
+  assert.deepEqual(Object.keys(block).sort((a, b) => a.localeCompare(b)), ["as_of", "claim_refs", "data_ref", "document_refs", "id", "kind", "provenance_fact_refs", "provenance_series_specs", "segments", "snapshot_id", "source_refs", "subject_refs", "tool_call_ids"]);
+  assert.deepEqual((block.data_ref as { params: { fact_bindings: unknown[] } }).params.fact_bindings.length, 2);
+  assert.deepEqual(chartSeriesRefs([{ kind: "perf_comparison", data_ref: { kind: "perf_comparison", id: "x", params: { series_refs: [SERIES_REF] } } }]), new Set([SERIES_REF]));
+});
+
+test("bolded figures, leading plus signs, and parenthetical comparisons preserve surrounding Markdown cleanly", () => {
+  const bold = resolveDossierCitations("Revenue reached **$62.1B** [F1] in the quarter.", DOSSIER);
+  assert.equal(plain(bold.segments), "Revenue reached **{$62.1B}** in the quarter.");
+  assert.deepEqual(bold.warnings, []);
+
+  const plus = resolveDossierCitations("Shares are up +12.5% [P1] YTD.", DOSSIER, { includeSeriesRefs: new Set([SERIES_REF]) });
+  assert.equal(plain(plus.segments), "Shares are up {12.5%} YTD.");
+  assert.deepEqual(plus.warnings, []);
+
+  const parens = resolveDossierCitations("Margins led peers (74.4% [D1] on $62.1B [F1]).", DOSSIER);
+  assert.equal(plain(parens.segments), "Margins led peers (74.4% on {$62.1B}).");
+  assert.deepEqual(parens.warnings, []);
+});
+
+test("bare numbers keep table/colon spaces, ISO dates never get overwritten, and clause-end tags bind in place", () => {
+  const table = resolveDossierCitations("| Q4 FY2026 | 74.4% [D1] | $62.1B [F1] |", DOSSIER);
+  assert.equal(plain(table.segments), "| Q4 FY2026 | 74.4% | {$62.1B} |");
+  assert.deepEqual(table.warnings, []);
+
+  const colon = resolveDossierCitations("Margin: 74.4% [D1].", DOSSIER);
+  assert.equal(plain(colon.segments), "Margin: 74.4%.");
+
+  const dateTag = resolveDossierCitations("NVDA Q4 ended 2026-01-25 [F1].", DOSSIER);
+  assert.equal(plain(dateTag.segments), "NVDA Q4 ended 2026-01-25.");
+  assert.deepEqual(dateTag.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(dateTag.warnings, []);
+
+  const clauseEnd = resolveDossierCitations("With a 74.4% gross margin [D1], revenue hit $62.1B [F1].", DOSSIER);
+  assert.equal(plain(clauseEnd.segments), "With a 74.4% gross margin, revenue hit {$62.1B}.");
+  assert.deepEqual(clauseEnd.warnings, []);
+
+  const spelledDate = resolveDossierCitations("NVDA's fiscal year ended Jan 25, 2026 [F1].", DOSSIER);
+  assert.equal(plain(spelledDate.segments), "NVDA's fiscal year ended Jan 25, 2026.");
+  assert.deepEqual(spelledDate.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(spelledDate.warnings, []);
+
+  const bareYear = resolveDossierCitations("Fiscal year ended in 2026 [F1].", DOSSIER);
+  assert.equal(plain(bareYear.segments), "Fiscal year ended in 2026.");
+  assert.deepEqual(bareYear.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(bareYear.warnings, []);
+
+  const figureThenDate = resolveDossierCitations("Revenue reached $62.1B for the period ended Jan 25, 2026 [F1].", DOSSIER);
+  assert.equal(plain(figureThenDate.segments), "Revenue reached {$62.1B} for the period ended Jan 25, 2026.");
+  assert.deepEqual(figureThenDate.warnings, []);
+});
+
+test("tight precision rejects near-miss numbers, corrects wrong clause figures before fiscal labels, and drops inline copies of withdrawn claims", () => {
+  const hundredMillion: DossierEntry = {
+    kind: "fact", id: "F10", fact_id: FACT_ID, source_id: SRC, binding: binding(FACT_ID), ...base,
+    metric_key: "revenue", label: "Revenue", period: "FY2025", period_end: "2025-12-31", value_text: "$100.00M", numeric_value: "100000000", unit: "currency", currency: "USD",
+  };
+  const docSource = "f4444444-4444-4444-8444-444444444444";
+  const splitSourceClaim: DossierEntry = {
+    kind: "claim", id: "C10", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_source_id: docSource, document_id: DOC_ID,
+    category: "risk.factor", ...base, period: "10-K", published_at: null, text: "Export controls cut margins.",
+  };
+  const custom: TurnDossier = {
+    as_of: DOSSIER.as_of, companies: [], chart_blocks: [],
+    entries: new Map([...DOSSIER.entries, [hundredMillion.id, hundredMillion], [splitSourceClaim.id, splitSourceClaim]]),
+  };
+
+  // 1.4% off at two decimal places must be corrected rather than keeping a verified chip.
+  const nearMiss = resolveDossierCitations("Revenue was $101.40M [F10].", custom);
+  assert.equal(plain(nearMiss.segments), "Revenue was {$100.00M}.");
+  assert.deepEqual(nearMiss.warnings.map((w) => [w.kind, w.id]), [["corrected", "F10"]]);
+
+  // A wrong figure before a trailing fiscal label or descriptive text must be corrected in place.
+  const wrongBeforePeriod = resolveDossierCitations("Revenue was $130M in FY2025 [F10].", custom);
+  assert.equal(plain(wrongBeforePeriod.segments), "Revenue was {$100.00M} in FY2025.");
+  assert.deepEqual(wrongBeforePeriod.warnings.map((w) => [w.kind, w.id]), [["corrected", "F10"]]);
+
+  const wrongBeforeWords = resolveDossierCitations("Revenue was $130M last quarter [F10].", custom);
+  assert.equal(plain(wrongBeforeWords.segments), "Revenue was {$100.00M} last quarter.");
+  assert.deepEqual(wrongBeforeWords.warnings.map((w) => [w.kind, w.id]), [["corrected", "F10"]]);
+
+  const wrongMarginBeforeWords = resolveDossierCitations("Margin was 64% last quarter [D1].", custom);
+  assert.equal(plain(wrongMarginBeforeWords.segments), "Margin was 74.40% last quarter.");
+  assert.deepEqual(wrongMarginBeforeWords.warnings.map((w) => [w.kind, w.id]), [["corrected", "D1"]]);
+
+  // Filing names and bare counts in the clause must not be treated as wrong financial figures.
+  const filingName = resolveDossierCitations("Its 10-K reported revenue of [F1].", custom);
+  assert.equal(plain(filingName.segments), "Its 10-K reported revenue of {$62.10B}.");
+  assert.deepEqual(filingName.warnings, []);
+
+  const bareCount = resolveDossierCitations("Over 5 years, revenue reached [F1].", custom);
+  assert.equal(plain(bareCount.segments), "Over 5 years, revenue reached {$62.10B}.");
+  assert.deepEqual(bareCount.warnings, []);
+
+  // A trailing date that does not match the entry's period attaches no provenance.
+  const mismatchedDate = resolveDossierCitations("Period ended 2024-01-01 [F10].", custom);
+  assert.deepEqual(mismatchedDate.provenance_fact_refs, []);
+
+  // A dropped claim strips an inline quoted copy placed right before the tag.
+  const droppedInline = resolveDossierCitations('Management said "Export controls cut margins." [C10].', custom, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedInline.segments), "Management said (a quote is left out here: it is no longer citable).");
+  assert.doesNotMatch(plain(droppedInline.segments), /Export controls/u);
+
+  // A kept claim whose document has its own source_id seals both source_ids.
+  const bothSources = resolveDossierCitations("Risk: [C10]", custom);
+  assert.deepEqual(bothSources.source_refs, [CLAIM_SRC, docSource]);
+});

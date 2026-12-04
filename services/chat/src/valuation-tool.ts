@@ -1,0 +1,241 @@
+// compute_valuation: a reverse DCF and value-per-share
+// sensitivity on the inputs a turn's dossier already read, with no model call
+// and no database read. Every number is the valuation model's
+// (financial-core/valuation-model.ts) in exact rationals; an input that is not
+// on file, or a model outcome, is a typed decline that shows no number.
+
+import { readFileSync } from "node:fs";
+
+import { parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { BASE_RATE_POINT_PLACES, growthBaseRate, parseGrowthBaseRates, type GrowthBaseRates } from "../../financial-core/src/growth-base-rates.ts";
+import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { requiredGrowth, todaysMultiple, valuePerShare, type ValuationInputs } from "../../financial-core/src/valuation-model.ts";
+import { fixed } from "../../financial-core/src/value-text.ts";
+import type { TurnDossier } from "./dossier.ts";
+
+/** A company's valuation inputs as the dossier read them, each exact decimal text. */
+export type ValuationInputsText = Readonly<{
+  call_date: string;
+  listing_timezone: string;
+  // The latest fiscal year's operating cash flow less capex, USD.
+  free_cash_flow: string;
+  fcf_period_end: string;
+  // The same year's revenue: the base rate's size bucket.
+  revenue: string;
+  // Restated to the cutoff's split basis.
+  shares: string;
+  net_cash: string;
+  price: string;
+  price_date: string;
+  currency: string;
+  reporting_currency: string;
+}>;
+
+export type BaseRateResult =
+  | Readonly<{ kind: "value"; bucket: string; n: number; at_or_above: number; growth: string }>
+  | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | "no_table"; text: string }>;
+
+export type ReverseDcf =
+  | Readonly<{ kind: "value"; inputs: ValuationInputsText; todays_multiple: ExactRational; required_growth: ExactRational; base_rate: BaseRateResult }>
+  | Readonly<{ kind: "declined"; outcome: string; reason_code: string | null; text: string }>;
+
+const ZERO = exact("0")!;
+const HUNDRED = exact("100")!;
+
+function exact(text: string): ExactRational | null {
+  const parsed = parseFinancialDecimal(text);
+  return parsed.ok ? rationalFromDecimal(parsed.value) : null;
+}
+
+function modelInputs(text: ValuationInputsText, requiredReturn: ExactRational): ValuationInputs | null {
+  const [fcf, shares, netCash, price] = [text.free_cash_flow, text.shares, text.net_cash, text.price].map(exact);
+  if (!fcf || !shares || !netCash || !price) return null;
+  return {
+    call_date: text.call_date,
+    listing_timezone: text.listing_timezone,
+    free_cash_flow: fcf,
+    period_end: text.fcf_period_end,
+    shares,
+    net_cash: netCash,
+    price,
+    price_date: text.price_date,
+    currency: { reporting: text.reporting_currency, price: text.currency },
+    required_return: requiredReturn,
+  };
+}
+
+let tables: GrowthBaseRates | null | undefined;
+
+/** The base-rate table data/growth-base-rates/CURRENT names, read once; null when it does not parse. */
+export function currentGrowthBaseRates(): GrowthBaseRates | null {
+  if (tables === undefined) {
+    const directory = new URL("../../financial-core/data/growth-base-rates/", import.meta.url);
+    const name = readFileSync(new URL("CURRENT", directory), "utf8").trim();
+    tables = parseGrowthBaseRates(readFileSync(new URL(`${name}.json`, directory), "utf8"));
+  }
+  return tables;
+}
+
+/** Of the five-year windows that began at this revenue, how many grew free cash flow at least `growth` a year. */
+export function fcfBaseRate(revenue: ExactRational, growth: ExactRational, table = currentGrowthBaseRates()): BaseRateResult {
+  if (table === null) return { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." };
+  // The table's points are stored to four places, so a growth is set against them rounded to the same.
+  const rounded = rationalFromDecimal(roundRational(growth, BASE_RATE_POINT_PLACES))!;
+  const rate = growthBaseRate(table, "fcf", revenue, rounded);
+  if (rate.kind === "outcome") {
+    return { kind: "declined", reason_code: rate.outcome, text: rate.outcome === "no_bucket" ? "No base-rate bucket holds this revenue." : `Too few five-year windows at this revenue scale (${rate.n}) for a base rate.` };
+  }
+  return { kind: "value", bucket: rate.bucket.id, n: rate.n, at_or_above: rate.at_or_above, growth: percent(rounded, 2) };
+}
+
+/** Today's multiple and the five-year FCF growth the price requires when the exit is at it. */
+export function reverseDcf(text: ValuationInputsText, options: Readonly<{ required_return: string }>): ReverseDcf {
+  const inputs = modelInputs(text, exact(options.required_return)!);
+  if (inputs === null) return { kind: "declined", outcome: "missing_inputs", reason_code: "missing_input", text: "An input is not an exact decimal." };
+  const today = todaysMultiple(inputs);
+  if (today.kind === "outcome") return { kind: "declined", outcome: today.outcome, reason_code: today.reason_code, text: today.text };
+  const growth = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: today.value });
+  if (growth.kind === "outcome") return { kind: "declined", outcome: growth.outcome, reason_code: growth.reason_code, text: growth.text };
+  return { kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(exact(text.revenue)!, growth.growth) };
+}
+
+// ---------------------------------------------------------------------------
+// The tool
+
+export const VALUATION_TOOL = "compute_valuation";
+
+export type ValuationRequest = Readonly<{
+  tickers_or_issuers: ReadonlyArray<string>;
+  // Year-5 exit multiples of FCF, e.g. [15, 20]; today's multiple is always run too.
+  exit_multiples?: ReadonlyArray<number | string>;
+  // Annual, as a fraction: 0.1 is 10%.
+  required_return?: number | string;
+  // Annual share-count change as a fraction, compounded over 5 years: -0.02 is 2%/yr net buyback.
+  share_change?: number | string;
+  growth_rates?: ReadonlyArray<number | string>;
+}>;
+
+type Declined = Readonly<{ status: "declined"; reason_code: string; text: string }>;
+type Cell = Readonly<{ value_per_share: string; margin_of_safety: string | null }> | Readonly<{ declined: string }>;
+
+export type CompanyValuation =
+  | Readonly<{
+    query: string;
+    company: string;
+    issuer_id: string;
+    status: "ok";
+    price: string;
+    price_date: string;
+    required_return: string;
+    share_change: string;
+    share_change_basis: "annual";
+    todays_multiple: string;
+    at_todays_multiple: Readonly<{ required_growth: string; base_rate: BaseRateResult }> | Declined;
+    at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string; required_growth: string; base_rate: BaseRateResult } | (Declined & { exit_multiple: string })>>;
+    sensitivity: Readonly<{ growth_rates: ReadonlyArray<string>; exit_multiples: ReadonlyArray<string>; cells: ReadonlyArray<ReadonlyArray<Cell>> }>;
+  }>
+  | (Declined & Readonly<{ query: string; company?: string; issuer_id?: string }>);
+
+export type ValuationToolResult =
+  | Readonly<{ tool: typeof VALUATION_TOOL; status: "ok"; as_of: string; companies: ReadonlyArray<CompanyValuation> }>
+  | Readonly<{ tool: typeof VALUATION_TOOL; status: "invalid_arguments"; reason: string }>;
+
+const DEFAULT_EXIT_MULTIPLES = ["10", "15", "20", "25"];
+const DEFAULT_GROWTH_RATES = ["0", "0.05", "0.1", "0.15", "0.2"];
+const MAX_POINTS = 8;
+const MAX_COMPANIES = 8;
+
+/** The reverse DCF and sensitivity for each company asked about, from the dossier's inputs. */
+export function computeValuation(dossier: TurnDossier, request: ValuationRequest): ValuationToolResult {
+  const invalid = (reason: string): ValuationToolResult => ({ tool: VALUATION_TOOL, status: "invalid_arguments", reason });
+  if (!request || typeof request !== "object") {
+    return invalid("request must be an object");
+  }
+  if (!Array.isArray(request.tickers_or_issuers) || request.tickers_or_issuers.length === 0 || request.tickers_or_issuers.length > MAX_COMPANIES || request.tickers_or_issuers.some((name) => typeof name !== "string" || name.trim() === "")) {
+    return invalid(`tickers_or_issuers must name 1 to ${MAX_COMPANIES} companies`);
+  }
+  if (request.exit_multiples !== undefined && !Array.isArray(request.exit_multiples)) {
+    return invalid(`exit_multiples must be an array of 1 to ${MAX_POINTS} numbers above 0`);
+  }
+  if (request.growth_rates !== undefined && !Array.isArray(request.growth_rates)) {
+    return invalid(`growth_rates must be an array of 1 to ${MAX_POINTS} decimals above -1`);
+  }
+  const requiredReturn = decimalArgument(request.required_return ?? "0.1");
+  const shareChange = decimalArgument(request.share_change ?? "0");
+  const exits = (request.exit_multiples ?? DEFAULT_EXIT_MULTIPLES).map(decimalArgument);
+  const growths = (request.growth_rates ?? DEFAULT_GROWTH_RATES).map(decimalArgument);
+  if (requiredReturn === null || rationalSign(requiredReturn) <= 0) return invalid("required_return must be a decimal above 0, such as 0.1 for 10%");
+  if (shareChange === null || compareRationals(shareChange, exact("-1")!) <= 0) return invalid("share_change must be an annual decimal above -1, such as -0.02 for 2%/yr buybacks");
+  if (exits.length === 0 || exits.length > MAX_POINTS || exits.some((value) => value === null || rationalSign(value) <= 0)) return invalid(`exit_multiples must be 1 to ${MAX_POINTS} numbers above 0`);
+  if (growths.length === 0 || growths.length > MAX_POINTS || growths.some((value) => value === null || compareRationals(value, exact("-1")!) <= 0)) return invalid(`growth_rates must be 1 to ${MAX_POINTS} decimals above -1`);
+  const settings = { requiredReturn, shareChange, exits: exits as ExactRational[], growths: growths as ExactRational[] };
+  return { tool: VALUATION_TOOL, status: "ok", as_of: dossier.as_of, companies: request.tickers_or_issuers.map((query) => companyValuation(dossier, query, settings)) };
+}
+
+function decimalArgument(value: unknown): ExactRational | null {
+  if (typeof value === "number") return Number.isFinite(value) ? exact(String(value)) : null;
+  return typeof value === "string" ? exact(value.trim()) : null;
+}
+
+function companyValuation(
+  dossier: TurnDossier,
+  query: string,
+  settings: Readonly<{ requiredReturn: ExactRational; shareChange: ExactRational; exits: ReadonlyArray<ExactRational>; growths: ReadonlyArray<ExactRational> }>,
+): CompanyValuation {
+  const wanted = query.trim().toLowerCase();
+  const company = dossier.companies.find((entry) => {
+    const profile = entry.profile.status === "ok" ? entry.profile.data : null;
+    return [entry.company, entry.issuer_id, profile?.ticker, profile?.legal_name].some((name) => name?.toLowerCase() === wanted);
+  });
+  if (company === undefined) return { query, status: "declined", reason_code: "not_in_dossier", text: `${query} is not one of the companies this turn read.` };
+  const named = { query, company: company.company, issuer_id: company.issuer_id };
+  if (company.valuation.status !== "ok") {
+    return { ...named, status: "declined", reason_code: company.valuation.status === "read_failed" ? "read_failed" : "missing_inputs", text: company.valuation.status === "read_failed" ? company.valuation.reason : "No price or filed figures are on file." };
+  }
+  const text = company.valuation.data.inputs;
+  const inputs = text && modelInputs(text, settings.requiredReturn);
+  if (!text || !inputs) {
+    const reason = company.valuation.data.reverse_dcf;
+    return { ...named, status: "declined", reason_code: "missing_inputs", text: reason.kind === "declined" ? reason.text : "A valuation input is not on file." };
+  }
+  const today = todaysMultiple(inputs);
+  if (today.kind === "outcome") return { ...named, status: "declined", reason_code: today.outcome, text: today.text };
+  const revenue = exact(text.revenue)!;
+  const solve = (exit: ExactRational) => {
+    const growth = requiredGrowth(inputs, { share_change: settings.shareChange, exit_multiple: exit });
+    return growth.kind === "outcome"
+      ? { status: "declined" as const, reason_code: growth.outcome, text: growth.text }
+      : { required_growth: percent(growth.growth, 1), base_rate: fcfBaseRate(revenue, growth.growth) };
+  };
+  const fmtMoney = (amount: string) => (text.currency.toUpperCase() === "USD" ? `$${amount}` : `${amount} ${text.currency.toUpperCase()}`);
+  const cells = settings.growths.map((growth) => settings.exits.map((exit): Cell => {
+    const value = valuePerShare(inputs, { share_change: settings.shareChange, exit_multiple: exit }, growth);
+    if (value.kind === "outcome") return { declined: value.text };
+    // Margin of safety: how far the price sits below the value, as a share of the value.
+    const margin = rationalSign(value.value) > 0 ? multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, value.value)!, HUNDRED) : null;
+    return { value_per_share: fmtMoney(value.text), margin_of_safety: margin === null ? null : percent(margin, 1, true) };
+  }));
+  return {
+    ...named,
+    status: "ok",
+    price: fmtMoney(fixed(roundRational(inputs.price, 2), 2)),
+    price_date: text.price_date,
+    required_return: percent(multiplyRationals(settings.requiredReturn, HUNDRED)!, 2, true),
+    share_change: percent(multiplyRationals(settings.shareChange, HUNDRED)!, 2, true),
+    share_change_basis: "annual",
+    todays_multiple: today.text,
+    at_todays_multiple: solve(today.value),
+    at_exit_multiples: settings.exits.map((exit) => ({ exit_multiple: `${fixed(roundRational(exit, 2), 2)}x`, ...solve(exit) })),
+    sensitivity: {
+      growth_rates: settings.growths.map((growth) => percent(multiplyRationals(growth, HUNDRED)!, 2, true)),
+      exit_multiples: settings.exits.map((exit) => `${fixed(roundRational(exit, 2), 2)}x`),
+      cells,
+    },
+  };
+}
+
+// A fraction as a percent ("12.3%"), or a percent number as itself when `already` says it is one.
+function percent(value: ExactRational, places: number, already = false): string {
+  const shown = already ? value : multiplyRationals(value, HUNDRED)!;
+  return `${fixed(roundRational(shown, places), places)}%`;
+}

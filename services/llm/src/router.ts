@@ -57,14 +57,20 @@ export type LlmChatRequest = {
   /** Omitted: the provider's default (often a lot of reasoning). Ignored by non-reasoning models. */
   reasoning?: LlmReasoningLevel;
   tools?: ReadonlyArray<LlmTool>;
+  /** Prompt-cache lifetime ("long" is Anthropic's 1h TTL). Omitted: pi-ai's default, "short". */
+  cacheRetention?: "none" | "short" | "long";
 };
 
 export type LlmUsage = {
+  /** Every prompt token, cache reads and writes included. */
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   /** The part of outputTokens spent reasoning, when the provider reports it. */
   reasoningTokens?: number;
+  /** The parts of inputTokens read from and written to the prompt cache, when the provider reports them. */
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
 };
 
 export type LlmChatResult = {

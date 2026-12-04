@@ -2,7 +2,7 @@
 // by code, labelled by a model (what each one is and which values on file it rests on),
 // and judged by code against the frozen golden dataset. It reads app runs and bare runs
 // alike, from each completed turn as renderBlock shows it. The numerals and verdicts are
-// financial-core's figure check, which chat's checked-prose lane is to share (#800); this
+// financial-core's figure check (#800); this
 // file holds the golden pointer, its labeller and the CLI.
 //
 //   node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>...

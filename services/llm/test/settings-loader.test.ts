@@ -128,6 +128,25 @@ test("createLlmRouterFromEnv logs one usage line per completion only when LLM_US
   assert.deepEqual(quiet, []);
 });
 
+test("createLlmRouterFromEnv usage line reports prompt-cache reads and writes when the client reports them", async () => {
+  const logged: string[] = [];
+  const router = await createLlmRouterFromEnv({
+    LLM_CHANNELS: "openai",
+    LLM_OPENAI_PROTOCOL: "openai",
+    LLM_OPENAI_MODELS: "gpt-4.1",
+    LITELLM_MODEL: "openai/gpt-4.1",
+    LLM_USAGE_LOG: "true",
+  }, {
+    createClient: () => async () => ({
+      text: "ok",
+      usage: { inputTokens: 120, outputTokens: 5, totalTokens: 125, cacheReadTokens: 90, cacheWriteTokens: 20 },
+    }),
+    log: (line) => logged.push(line),
+  });
+  await router!.complete({ messages: [{ role: "user", content: "hello" }] });
+  assert.match(logged[0]!, /^\[llm\] openai\/gpt-4\.1 \d+ms tokens in=120 out=5 total=125 cache_read=90 cache_write=20$/);
+});
+
 test("createLlmRouterFromEnv logs a failed attempt with its error code", async () => {
   const logged: string[] = [];
   const router = await createLlmRouterFromEnv({

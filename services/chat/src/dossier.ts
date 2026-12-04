@@ -1,0 +1,1311 @@
+// A turn's Company Dossier: every named company's filed
+// figures, valuation, prices, guidance, insiders, holders, events and claims,
+// read at the turn's cutoff with no model call, each value an entry the answer
+// cites inline ("$62.10B [F1]"). The loaders (dossier-loaders.ts) read rows;
+// this module turns them into entries and sections with exact arithmetic, and
+// renders the Markdown a writer is given. The resolver (citation-resolver.ts)
+// turns the writer's tags back into sealed refs.
+
+import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
+import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
+import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
+import { BALANCE_COMPONENTS, figureLabel, type MetricValueKind } from "../../financial-core/src/definitions.ts";
+import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
+import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
+import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
+import {
+  addRationals,
+  compareRationals,
+  divideRationals,
+  multiplyRationals,
+  rationalFromDecimal,
+  rationalSign,
+  roundRational,
+  subtractRationals,
+  type ExactRational,
+} from "../../financial-core/src/rational.ts";
+import { restateToReference, splitHistoryCovers, splitReferenceDate, type RecordedSplit } from "../../financial-core/src/split-adjustment.ts";
+import { fixed } from "../../financial-core/src/value-text.ts";
+import { SHARE_COUNT_MAX_AGE_DAYS, SHARE_COUNT_SPLIT_WINDOW_DAYS } from "../../financial-engine/src/select-inputs.ts";
+import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
+import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
+
+type IsoDate = string;
+
+export type SectionStatus<T> = Readonly<{ status: "ok"; data: T } | { status: "not_on_file" } | { status: "read_failed"; reason: string }>;
+
+// The facts table's period kinds, which the snapshot verifier binds by
+// (snapshot-verifier.ts requiredFactBindingFields): fiscal_q by fiscal year and
+// period, fiscal_y by fiscal year, ttm and range by start and end, point by end
+// (or as_of when undated).
+export type FactPeriodKind = "point" | "fiscal_q" | "fiscal_y" | "ttm" | "range";
+
+/** A fact's binding as the verifier compares it with the stored fact. */
+export type FactBinding = Readonly<{
+  fact_id: string;
+  unit: string;
+  period_kind: FactPeriodKind;
+  period_start: IsoDate | null;
+  period_end: IsoDate | null;
+  as_of: string;
+  fiscal_year: number | null;
+  fiscal_period: string | null;
+}>;
+
+export type DossierUnit = "currency" | "per_share" | "percent" | "percentage_points" | "multiple" | "shares" | "number";
+
+export type FactEntry = Readonly<{
+  kind: "fact";
+  id: string;
+  fact_id: string;
+  source_id: string;
+  binding: FactBinding;
+  company: string;
+  issuer_id: string;
+  metric_key: string;
+  label: string;
+  period: string;
+  period_end: IsoDate | null;
+  value_text: string;
+  // Exact decimal text, in the unit the value text shows (dollars, shares).
+  numeric_value: string;
+  unit: DossierUnit;
+  currency?: string;
+}>;
+
+export type DerivedEntry = Readonly<{
+  kind: "derived";
+  id: string;
+  company: string;
+  issuer_id: string;
+  label: string;
+  period: string;
+  period_end?: IsoDate;
+  value_text: string;
+  // Exact decimal text (rounded to 10 places when the fraction does not terminate); a percent as its percent number.
+  numeric_value: string;
+  unit: DossierUnit;
+  formula: string;
+  // The fact a chip on this value opens; null when it rests on no one filed fact (a price, a release table).
+  primary_fact_id: string | null;
+  operand_fact_ids: ReadonlyArray<string>;
+  source_ids: ReadonlyArray<string>;
+  bindings: ReadonlyArray<FactBinding>;
+}>;
+
+export type ClaimEntry = Readonly<{
+  kind: "claim";
+  id: string;
+  claim_id: string;
+  source_id: string;
+  document_source_id?: string;
+  document_id: string;
+  category: string;
+  company: string;
+  issuer_id: string;
+  period: string;
+  published_at: string | null;
+  text: string;
+}>;
+
+export type SeriesEntry = Readonly<{
+  kind: "series";
+  id: string;
+  series_ref: string;
+  source_ids: ReadonlyArray<string>;
+  series_spec: Readonly<Record<string, unknown>>;
+  company: string;
+  issuer_id: string;
+  label: string;
+  period: string;
+  // Exactly as the chart labels it (returnLabel / closeLabel), which a series chip must show.
+  value_text: string;
+  numeric_value: string;
+  unit: DossierUnit;
+  end_close_text?: string;
+}>;
+
+export type DossierEntry = FactEntry | DerivedEntry | ClaimEntry | SeriesEntry;
+
+// ---------------------------------------------------------------------------
+// Rows the loaders read
+
+export type FactRow = Readonly<{
+  fact_id: string;
+  source_id: string;
+  metric_key: string;
+  period_kind: FactPeriodKind;
+  period_start: IsoDate | null;
+  period_end: IsoDate | null;
+  fiscal_year: number | null;
+  fiscal_period: string | null;
+  // value_num × scale, exact decimal text.
+  value: string;
+  unit: string;
+  currency: string | null;
+  as_of: string;
+  reported_at: string | null;
+  // Coverage level stored on facts.coverage_level ("full" | "partial" | "sparse" | "unavailable").
+  coverage_level?: string;
+  // Split-adjustment context stored on fact_financial_contexts ("as_filed" | "unadjusted" | "split_adjusted").
+  adjustment_basis?: string | null;
+  // Split-basis date stored on fact_financial_contexts.as_filed_on (count date for shares_outstanding, filing date for EPS/diluted shares).
+  as_filed_on?: IsoDate | null;
+  // Concept scope flags stored on facts.quality_flags (e.g. continuing_operations_ocf, productive_assets_capex).
+  concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
+}>;
+
+export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
+  // Earliest eligible balance period_end known by the cutoff across all history (Rule 12, unverifiedAbsences).
+  earliest_end: IsoDate | null;
+  // Balance dates where a stored row was known by the cutoff but ineligible (Rule 11, e.g. disputed or null value).
+  ineligible_ends: ReadonlyArray<IsoDate>;
+}>>>;
+
+export type SegmentFactRow = FactRow & Readonly<{ segment_name: string }>;
+
+export type ClaimRow = Readonly<{
+  claim_id: string;
+  source_id: string;
+  document_source_id?: string;
+  document_id: string;
+  predicate: string;
+  text: string;
+  published_at: string | null;
+  // The period it explains or the filing it came from, as the dossier names it.
+  period: string;
+}>;
+
+export type Profile = Readonly<{
+  ticker: string | null;
+  legal_name: string;
+  cik: string | null;
+  sector: string | null;
+  industry: string | null;
+  listing_id: string | null;
+  exchange: string | null;
+  listing_timezone: string | null;
+}>;
+
+/** The latest price known by the cutoff: a price observation already restated to the reference date, or a stored bar's close on its range's basis. */
+export type PriceRead = Readonly<{
+  value: string;
+  trade_date: IsoDate;
+  source_id: string;
+  kind: "price_observation" | "market_bar";
+  // The date the close's split basis is as of, for a bar; null when already on the reference date's basis.
+  as_filed_on: IsoDate | null;
+  currency: string;
+  // Explicit frozen-data-mode opt-in allowing a historical bar older than the last completed session.
+  frozen?: boolean;
+}>;
+
+export type PriceSectionStatus =
+  | SectionStatus<PriceRead>
+  | Readonly<{ status: "declined"; reason_code: string; text: string }>;
+
+export type PerfFigure = Readonly<{ metric: string; period?: string; value: string; quantity?: { kind: string; value: number }; series_ref?: string; source_ids: ReadonlyArray<string> }>;
+
+export type PerfRead = Readonly<{
+  // The perf_comparison chart, when the window could be drawn (its pricing disclosure is the turn's, loadTurnDossier).
+  chart_blocks: ReadonlyArray<Record<string, unknown>>;
+  figures: ReadonlyArray<PerfFigure>;
+  // Why no year-to-date chart was drawn.
+  gap: string | null;
+  // The split-adjusted closes a one-year return spans, when a close a year back is stored.
+  one_year: Readonly<{ start_date: IsoDate; start_close: string; end_date: IsoDate; end_close: string; source_id: string }> | null;
+}>;
+
+export type InsiderRow = Readonly<{
+  insider_name: string;
+  insider_role: string;
+  transaction_date: IsoDate;
+  transaction_type: string;
+  shares: string;
+  price: string | null;
+  value: string;
+  source_id: string;
+}>;
+
+export type HolderRow = Readonly<{ filer_name: string; shares: string; value_usd: string; filing_period: IsoDate; filing_date: IsoDate; source_id: string }>;
+
+export type ConsensusRow = Readonly<{ capture_id: string; field_key: string; raw_label: string; raw_value: string; unit: string; captured_on: IsoDate; source_id: string; fiscal_period: string | null }>;
+
+export type GuidanceRead = Readonly<{ record: GuidanceRecord; claims: ReadonlyMap<string, ClaimRow> }>;
+
+export type CompanyRead = Readonly<{
+  issuer_id: string;
+  company: string;
+  profile: SectionStatus<Profile>;
+  facts: SectionStatus<ReadonlyArray<FactRow>>;
+  balance_presence?: SectionStatus<BalanceComponentPresence>;
+  segments: SectionStatus<ReadonlyArray<SegmentFactRow>>;
+  price: PriceSectionStatus;
+  splits: SubjectSplitHistory | null;
+  perf: SectionStatus<PerfRead>;
+  guidance: SectionStatus<GuidanceRead>;
+  non_gaap: SectionStatus<NonGaapHistory>;
+  insiders: SectionStatus<ReadonlyArray<InsiderRow>>;
+  holders: SectionStatus<ReadonlyArray<HolderRow>>;
+  events: SectionStatus<ReadonlyArray<ClaimRow>>;
+  filing_claims: SectionStatus<ReadonlyArray<ClaimRow>>;
+  consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
+}>;
+
+// ---------------------------------------------------------------------------
+// Sections
+
+export const PERIOD_METRICS = [
+  "revenue", "gross_profit", "operating_income", "net_income", "operating_cash_flow", "capex", "free_cash_flow",
+  "sbc", "eps_diluted", "gross_margin", "operating_margin", "net_margin", "revenue_growth_yoy", "fcf_conversion",
+  "cash", "total_debt", "net_cash", "diluted_shares", "sbc_share_of_fcf",
+] as const;
+export type PeriodMetric = (typeof PERIOD_METRICS)[number];
+
+/** One quarter or fiscal year: each metric's entry id. */
+export type PeriodRow = Readonly<{ period: string; period_end: IsoDate; values: Readonly<Partial<Record<PeriodMetric, string>>> }>;
+
+export const VALUATION_METRICS = ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "pe"] as const;
+export type ValuationMetric = (typeof VALUATION_METRICS)[number];
+
+export type ValuationData = Readonly<{
+  values: Readonly<Partial<Record<ValuationMetric, string>>>;
+  // The inputs compute_valuation reruns the model on; null when one is not on file.
+  inputs: ValuationInputsText | null;
+  reverse_dcf: ReverseDcfSection;
+  // What was declined and why ("Share-based multiples are not shown: ...").
+  notes: ReadonlyArray<string>;
+}>;
+
+export type ReverseDcfSection =
+  | Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }>
+  | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
+
+export type SegmentsData = Readonly<{ period: string; period_end: IsoDate; rows: ReadonlyArray<Readonly<{ name: string; revenue: string; share: string | null }>> }>;
+export type PerformanceData = Readonly<{ ytd_return: string | null; last_close: string | null; one_year_return: string | null; notes: ReadonlyArray<string> }>;
+export type GuidanceData = Readonly<{ rows: ReadonlyArray<string>; summary: ReadonlyArray<string> }>;
+export type NonGaapData = Readonly<{ quarters: ReadonlyArray<string>; recurring: ReadonlyArray<string> }>;
+export type HoldersData = Readonly<{ filing_period: IsoDate; ids: ReadonlyArray<string> }>;
+
+export type CompanyDossier = Readonly<{
+  issuer_id: string;
+  company: string;
+  profile: SectionStatus<Profile>;
+  quarterly_financials: SectionStatus<ReadonlyArray<PeriodRow>>;
+  annual_financials: SectionStatus<ReadonlyArray<PeriodRow>>;
+  valuation: SectionStatus<ValuationData>;
+  segments: SectionStatus<SegmentsData>;
+  price_performance: SectionStatus<PerformanceData>;
+  guidance_record: SectionStatus<GuidanceData>;
+  non_gaap: SectionStatus<NonGaapData>;
+  insiders: SectionStatus<ReadonlyArray<string>>;
+  holders: SectionStatus<HoldersData>;
+  events: SectionStatus<ReadonlyArray<string>>;
+  filing_claims: SectionStatus<ReadonlyArray<string>>;
+  consensus: SectionStatus<ReadonlyArray<string>>;
+}>;
+
+export type TurnDossier = Readonly<{
+  as_of: string;
+  companies: ReadonlyArray<CompanyDossier>;
+  entries: ReadonlyMap<string, DossierEntry>;
+  chart_blocks: ReadonlyArray<Record<string, unknown>>;
+}>;
+
+export const QUARTERS_SHOWN = 8;
+export const YEARS_SHOWN = 5;
+export const REQUIRED_RETURN = "0.1";
+
+// ---------------------------------------------------------------------------
+// Exact arithmetic and display
+
+export function rational(text: string): ExactRational | null {
+  const parsed = parseDerivedDecimalText(text);
+  return parsed.ok ? rationalFromDecimal(parsed.value) : null;
+}
+
+const HUNDRED = rational("100")!;
+
+/** Exact decimal text of a value, rounded half-even to 10 places when its fraction does not terminate there. */
+export function decimalText(value: ExactRational): string {
+  return canonicalDecimalString(roundRational(value, 10));
+}
+
+const add = (a: ExactRational | null, b: ExactRational | null) => (a === null || b === null ? null : addRationals(a, b));
+const sub = (a: ExactRational | null, b: ExactRational | null) => (a === null || b === null ? null : subtractRationals(a, b));
+const mul = (a: ExactRational | null, b: ExactRational | null) => (a === null || b === null ? null : multiplyRationals(a, b));
+const div = (a: ExactRational | null, b: ExactRational | null) => (a === null || b === null ? null : divideRationals(a, b));
+
+/** numerator / denominator × 100, or null unless the denominator is positive. */
+export function percentOf(numerator: ExactRational, denominator: ExactRational): ExactRational | null {
+  return rationalSign(denominator) <= 0 ? null : mul(div(numerator, denominator), HUNDRED);
+}
+
+/** (current − prior) / prior × 100, or null unless the prior is positive. */
+export function growthPercent(current: ExactRational, prior: ExactRational): ExactRational | null {
+  return rationalSign(prior) <= 0 ? null : mul(div(sub(current, prior), prior), HUNDRED);
+}
+
+const SCALES: ReadonlyArray<readonly [string, bigint]> = [["T", 10n ** 12n], ["B", 10n ** 9n], ["M", 10n ** 6n]];
+
+function scaledText(value: ExactRational, prefix: string): string {
+  const negative = rationalSign(value) < 0;
+  const magnitude = negative ? subtractRationals(rational("0")!, value)! : value;
+  for (const [suffix, power] of SCALES) {
+    const unit = rational(power.toString())!;
+    if (compareRationals(magnitude, unit) >= 0) return `${negative ? "-" : ""}${prefix}${fixed(roundRational(divideRationals(magnitude, unit)!, 2), 2)}${suffix}`;
+  }
+  return `${negative ? "-" : ""}${prefix}${fixed(roundRational(magnitude, 0), 0)}`;
+}
+
+/** How the dossier shows a value: $62.10B, $1.23, 74.40%, 1.20 pp, 35.12x, 2.45B shares. */
+export function displayValue(value: ExactRational, unit: DossierUnit, currency = "USD"): string {
+  const prefix = currency === "USD" ? "$" : "";
+  const suffix = currency === "USD" ? "" : ` ${currency}`;
+  switch (unit) {
+    case "currency":
+      return `${scaledText(value, prefix)}${suffix}`;
+    case "per_share": {
+      const negative = rationalSign(value) < 0;
+      const magnitude = negative ? subtractRationals(rational("0")!, value)! : value;
+      return `${negative ? "-" : ""}${prefix}${fixed(roundRational(magnitude, 2), 2)}${suffix}`;
+    }
+    case "percent":
+      return `${fixed(roundRational(value, 2), 2)}%`;
+    case "percentage_points":
+      return `${fixed(roundRational(value, 2), 2)} pp`;
+    case "multiple":
+      return `${fixed(roundRational(value, 2), 2)}x`;
+    case "shares":
+      return `${scaledText(value, "")} shares`;
+    case "number":
+      return fixed(roundRational(value, 2), 2);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Entries
+
+const FACT_LABELS: Readonly<Record<string, string>> = {
+  revenue: "Revenue",
+  gross_profit: "Gross profit",
+  operating_income: "Operating income",
+  net_income: "Net income",
+  operating_cash_flow: "Operating cash flow",
+  capex: "Capex",
+  stock_based_compensation: "Stock-based compensation",
+  stock_based_compensation_expense: "Stock-based compensation",
+  eps_diluted: "Diluted EPS",
+  cash_and_equivalents: "Cash and equivalents",
+  weighted_average_diluted_shares: "Diluted shares",
+  shares_outstanding: "Shares outstanding",
+  total_debt: "Total debt",
+};
+
+const UNIT_OF: Readonly<Record<string, DossierUnit>> = {
+  eps_diluted: "per_share",
+  weighted_average_diluted_shares: "shares",
+  shares_outstanding: "shares",
+};
+
+export function factBinding(row: FactRow): FactBinding {
+  return {
+    fact_id: row.fact_id,
+    unit: row.unit,
+    period_kind: row.period_kind,
+    period_start: row.period_start,
+    period_end: row.period_end,
+    as_of: row.as_of,
+    fiscal_year: row.fiscal_year,
+    fiscal_period: row.fiscal_period,
+  };
+}
+
+/** A fact's period as the dossier names it: Q4 FY2026, FY2026, or the date it is at. */
+export function periodLabel(row: Pick<FactRow, "period_kind" | "fiscal_year" | "fiscal_period" | "period_start" | "period_end">): string {
+  if (row.period_kind === "fiscal_q" && row.fiscal_year !== null && row.fiscal_period) return `${row.fiscal_period} FY${row.fiscal_year}`;
+  if (row.period_kind === "fiscal_y" && row.fiscal_year !== null) return `FY${row.fiscal_year}`;
+  if (row.period_kind === "point") return `at ${row.period_end}`;
+  return `${row.period_start} to ${row.period_end}`;
+}
+
+export type Unnumbered<E> = E extends DossierEntry ? Omit<E, "id"> : never;
+
+// The key that makes an entry added twice one entry; a derived value has none.
+const entryKey = (entry: Unnumbered<DossierEntry>): string | undefined =>
+  entry.kind === "fact" ? `fact:${entry.fact_id}` : entry.kind === "claim" ? `claim:${entry.claim_id}` : entry.kind === "series" ? `series:${entry.series_ref}:${entry.label}` : undefined;
+
+// Numbers entries F1, D1, C1, P1 in the order added, so the same reads give the same ids. A fact or claim added twice is one entry.
+// Seeded with a dossier's entries, it numbers on after them and never renumbers one already issued.
+function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
+  const entries = new Map(prior);
+  const counts = { fact: 0, derived: 0, claim: 0, series: 0 };
+  const prefix = { fact: "F", derived: "D", claim: "C", series: "P" } as const;
+  const seen = new Map<string, string>();
+  for (const [id, entry] of prior) {
+    counts[entry.kind] = Math.max(counts[entry.kind], Number(id.slice(1)));
+    const key = entryKey(entry);
+    if (key !== undefined) seen.set(key, id);
+  }
+  const add = (entry: Unnumbered<DossierEntry>): string => {
+    const key = entryKey(entry);
+    const known = key === undefined ? undefined : seen.get(key);
+    if (known !== undefined) return known;
+    counts[entry.kind] += 1;
+    const id = `${prefix[entry.kind]}${counts[entry.kind]}`;
+    entries.set(id, { ...entry, id } as DossierEntry);
+    if (key !== undefined) seen.set(key, id);
+    return id;
+  };
+  return {
+    entries,
+    fact: (row: FactRow, company: Company, label?: string) => {
+      const value = rational(row.value)!;
+      const unit = UNIT_OF[row.metric_key] ?? "currency";
+      const scopedLabel = label === undefined && row.concept_scopes && row.concept_scopes.length > 0
+        ? figureLabel(row.metric_key, row.concept_scopes) ?? undefined
+        : undefined;
+      return add({
+        kind: "fact", fact_id: row.fact_id, source_id: row.source_id, binding: factBinding(row), company: company.label, issuer_id: company.issuer_id,
+        metric_key: row.metric_key, label: label ?? scopedLabel ?? FACT_LABELS[row.metric_key] ?? row.metric_key, period: periodLabel(row), period_end: row.period_end,
+        value_text: displayValue(value, unit, row.currency ?? "USD"), numeric_value: canonicalDecimalString(roundRational(value, 10)), unit,
+        ...(row.currency ? { currency: row.currency } : {}),
+      });
+    },
+    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string> }) =>
+      add({
+        kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
+        ...(input.period_end ? { period_end: input.period_end } : {}),
+        value_text: displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
+        primary_fact_id: input.primary?.fact_id ?? null,
+        operand_fact_ids: input.operands.map((row) => row.fact_id),
+        source_ids: [...new Set([...input.operands.map((row) => row.source_id), ...(input.sources ?? [])])],
+        bindings: input.operands.map(factBinding),
+      }),
+    claim: (row: ClaimRow, company: Company, category: string) =>
+      add({
+        kind: "claim", claim_id: row.claim_id, source_id: row.source_id, ...(row.document_source_id ? { document_source_id: row.document_source_id } : {}), document_id: row.document_id, category, company: company.label,
+        issuer_id: company.issuer_id, period: row.period, published_at: row.published_at, text: row.text,
+      }),
+    series: (entry: Unnumbered<SeriesEntry>) => add(entry),
+  };
+}
+
+type Book = ReturnType<typeof entryBook>;
+export type Company = Readonly<{ issuer_id: string; label: string }>;
+
+// ---------------------------------------------------------------------------
+// Assembly
+
+/** The dossier of a turn from its companies' reads, entries numbered in company order. */
+export function buildTurnDossier(input: Readonly<{ as_of: string; companies: ReadonlyArray<CompanyRead> }>): TurnDossier {
+  return extendTurnDossier({ as_of: input.as_of, companies: [], entries: new Map(), chart_blocks: [] }, { companies: input.companies }).dossier;
+}
+
+export type ClaimAddition = Readonly<{ row: ClaimRow; company: Company; category: string }>;
+
+/**
+ * The dossier with more companies, claims and price series added mid-turn, each numbered after
+ * the entries it already holds, so no id the writer was shown changes. A fact, claim or series
+ * it holds keeps its id. Returns the ids of the claims and series added, in the order given.
+ */
+export function extendTurnDossier(
+  prior: TurnDossier,
+  more: Readonly<{ companies?: ReadonlyArray<CompanyRead>; claims?: ReadonlyArray<ClaimAddition>; series?: ReadonlyArray<Unnumbered<SeriesEntry>> }>,
+): { dossier: TurnDossier; claims: string[]; series: string[] } {
+  const book = entryBook(prior.entries);
+  const reads = more.companies ?? [];
+  const companies = reads.map((read) => companyDossier(read, book, prior.as_of));
+  const claims = (more.claims ?? []).map(({ row, company, category }) => book.claim(row, company, category));
+  const series = (more.series ?? []).map(book.series);
+  return {
+    dossier: {
+      as_of: prior.as_of,
+      companies: [...prior.companies, ...companies],
+      entries: book.entries,
+      chart_blocks: [...prior.chart_blocks, ...reads.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : []))],
+    },
+    claims,
+    series,
+  };
+}
+
+function companyDossier(read: CompanyRead, book: Book, asOf: string): CompanyDossier {
+  const company = { issuer_id: read.issuer_id, label: read.company };
+  const facts = read.facts;
+  const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence) : null;
+  return {
+    issuer_id: read.issuer_id,
+    company: read.company,
+    profile: read.profile,
+    quarterly_financials: periods ? nonEmpty(periods.quarters) : passThrough(facts),
+    annual_financials: periods ? nonEmpty(periods.years) : passThrough(facts),
+    valuation: facts.status === "ok" ? valuationSection(read, facts.data, company, book, asOf) : passThrough(facts),
+    segments: read.segments.status === "ok" ? segmentsSection(read.segments.data, facts.status === "ok" ? facts.data : [], company, book) : passThrough(read.segments),
+    price_performance: read.perf.status === "ok" ? performanceSection(read.perf.data, company, book) : passThrough(read.perf),
+    guidance_record: read.guidance.status === "ok" ? guidanceSection(read.guidance.data, company, book) : passThrough(read.guidance),
+    non_gaap: read.non_gaap.status === "ok" ? nonGaapSection(read.non_gaap.data, company, book) : passThrough(read.non_gaap),
+    insiders: mapRows(read.insiders, (row) => insiderEntry(row, company, book)),
+    holders: read.holders.status === "ok" ? holdersSection(read.holders.data, company, book) : passThrough(read.holders),
+    events: mapRows(read.events, (row) => book.claim(row, company, "event")),
+    filing_claims: mapRows(read.filing_claims, (row) => book.claim(row, company, row.predicate)),
+    consensus: read.consensus.status === "ok" ? nonEmpty(read.consensus.data.flatMap((row) => consensusEntry(row, company, book))) : read.consensus,
+  };
+}
+
+// A section whose read failed fails with it; one with nothing read is not on file.
+function passThrough<T>(status: SectionStatus<unknown>): SectionStatus<T> {
+  return status.status === "ok" ? { status: "not_on_file" } : status;
+}
+
+function nonEmpty<T>(rows: ReadonlyArray<T>): SectionStatus<ReadonlyArray<T>> {
+  return rows.length === 0 ? { status: "not_on_file" } : { status: "ok", data: rows };
+}
+
+function mapRows<R>(section: SectionStatus<ReadonlyArray<R>>, entry: (row: R) => string): SectionStatus<ReadonlyArray<string>> {
+  return section.status === "ok" ? nonEmpty(section.data.map(entry)) : section;
+}
+
+// One fact per metric and period end: the loaders already chose one per period.
+type Period = Readonly<{ end: IsoDate; label: string; facts: ReadonlyMap<string, FactRow> }>;
+
+// Rows in one order whatever order they arrived in, so a period that holds two of a metric keeps the same one.
+const byIdentity = (a: FactRow, b: FactRow) =>
+  (a.period_end ?? "").localeCompare(b.period_end ?? "") || a.metric_key.localeCompare(b.metric_key) || a.period_kind.localeCompare(b.period_kind)
+  || (a.period_start ?? "").localeCompare(b.period_start ?? "") || a.fact_id.localeCompare(b.fact_id);
+
+function sameFactFigure(left: FactRow, right: FactRow): boolean {
+  const a = rational(left.value);
+  const b = rational(right.value);
+  if (a === null || b === null || compareRationals(a, b) !== 0) return false;
+  return (left.currency ?? "").trim().toUpperCase() === (right.currency ?? "").trim().toUpperCase();
+}
+
+function periodsOf(rows: ReadonlyArray<FactRow>, kind: "fiscal_q" | "fiscal_y"): Period[] {
+  const length = kind === "fiscal_q" ? "quarter" : "annual";
+  const byEnd = new Map<IsoDate, Map<string, FactRow>>();
+  const conflicted = new Map<IsoDate, Set<string>>();
+  for (const row of [...rows].sort(byIdentity)) {
+    if (row.period_kind !== kind || row.period_end === null) continue;
+    // A duration that is not one quarter or one year (a year to date) is not this period.
+    if (row.period_start !== null && classifyDuration({ kind: "duration", start: row.period_start, end: row.period_end, fiscal_year: null, fiscal_period: null, calendar_version: null }) !== length) continue;
+    const metrics = byEnd.get(row.period_end) ?? new Map<string, FactRow>();
+    const existing = metrics.get(row.metric_key);
+    if (existing === undefined) {
+      metrics.set(row.metric_key, row);
+    } else if (!sameFactFigure(existing, row)) {
+      const bad = conflicted.get(row.period_end) ?? new Set<string>();
+      bad.add(row.metric_key);
+      conflicted.set(row.period_end, bad);
+    }
+    byEnd.set(row.period_end, metrics);
+  }
+  for (const [end, bad] of conflicted) {
+    const metrics = byEnd.get(end);
+    if (metrics) for (const key of bad) metrics.delete(key);
+  }
+  return [...byEnd.entries()]
+    .filter(([, metrics]) => metrics.has("revenue"))
+    .sort(([a], [b]) => b.localeCompare(a))
+    .map(([end, metrics]) => ({ end, label: periodLabel(metrics.get("revenue")!), facts: metrics }));
+}
+
+// Year-end balances are point facts dated the fiscal year's end (sec-facts-repository.ts).
+function balancesAt(rows: ReadonlyArray<FactRow>, end: IsoDate): Map<string, FactRow> {
+  const found = new Map<string, FactRow>();
+  const conflicted = new Set<string>();
+  for (const row of [...rows].sort(byIdentity)) {
+    if ((row.period_kind !== "point" && row.period_kind !== "fiscal_y") || row.period_end !== end) continue;
+    const existing = found.get(row.metric_key);
+    if (existing === undefined) found.set(row.metric_key, row);
+    else if (!sameFactFigure(existing, row)) conflicted.add(row.metric_key);
+  }
+  for (const key of conflicted) found.delete(key);
+  return found;
+}
+
+function conceptScopesOf(rows: ReadonlyArray<FactRow | undefined>): ConceptScopeV1["kind"][] {
+  return [...new Set(rows.flatMap((row) => row?.concept_scopes ?? []))].sort((a, b) => a.localeCompare(b));
+}
+
+function periodTables(
+  rows: ReadonlyArray<FactRow>,
+  company: Company,
+  book: Book,
+  balancePresence?: SectionStatus<BalanceComponentPresence>,
+): { quarters: PeriodRow[]; years: PeriodRow[] } {
+  const quarters = periodsOf(rows, "fiscal_q");
+  const years = periodsOf(rows, "fiscal_y");
+  return {
+    quarters: quarters.slice(0, QUARTERS_SHOWN).map((period) =>
+      periodRow(period, company, book, quarters.find((prior) => endsQuartersApart(period.end, prior.end, 4)), null, rows, balancePresence)),
+    years: years.slice(0, YEARS_SHOWN).map((period) =>
+      periodRow(period, company, book, years.find((prior) => endsStepsApart(period.end, prior.end, 12)), balancesAt(rows, period.end), rows, balancePresence)),
+  };
+}
+
+function periodRow(
+  period: Period,
+  company: Company,
+  book: Book,
+  prior: Period | undefined,
+  balances: Map<string, FactRow> | null,
+  allRows: ReadonlyArray<FactRow>,
+  balancePresence?: SectionStatus<BalanceComponentPresence>,
+): PeriodRow {
+  const values: Partial<Record<PeriodMetric, string>> = {};
+  const fact = (key: string) => period.facts.get(key);
+  const value = (row: FactRow | undefined) => (row === undefined ? null : rational(row.value));
+  const put = (metric: PeriodMetric, row: FactRow | undefined) => {
+    if (row !== undefined) values[metric] = book.fact(row, company);
+  };
+  const sameCurrencies = (rows: ReadonlyArray<FactRow>) => {
+    const codes = new Set(rows.map((row) => row.currency?.trim().toUpperCase() ?? ""));
+    return codes.size === 1;
+  };
+  const derived = (metric: PeriodMetric, label: string, result: ExactRational | null, unit: DossierUnit, formula: string, operands: ReadonlyArray<FactRow | undefined>) => {
+    if (result === null || operands.some((row) => row === undefined)) return;
+    const used = operands as FactRow[];
+    if (!sameCurrencies(used)) return;
+    values[metric] = book.derived({
+      company, label, period: period.label, period_end: period.end, value: result, unit,
+      ...(used[0]!.currency ? { currency: used[0]!.currency } : {}),
+      formula, primary: used[0]!, operands: used,
+    });
+  };
+  const [revenue, gross, operating, net, netConsolidated, ocf, capex, eps] = ["revenue", "gross_profit", "operating_income", "net_income", "net_income_consolidated", "operating_cash_flow", "capex", "eps_diluted"].map(fact);
+  const sbc = fact("stock_based_compensation") ?? fact("stock_based_compensation_expense");
+  put("revenue", revenue);
+  put("gross_profit", gross);
+  put("operating_income", operating);
+  put("net_income", net);
+  put("operating_cash_flow", ocf);
+  put("capex", capex);
+  // Capex is a nonnegative outflow (definitions.ts), so free cash flow is OCF less it.
+  // Scoped OCF/capex keep their scope-specific FCF label and decline non-comparable FCF ratios (operations.ts ratio).
+  const fcfScopes = conceptScopesOf([ocf, capex]);
+  const fcfLabel = fcfScopes.length > 0 ? figureLabel("free_cash_flow", fcfScopes)! : "Free cash flow";
+  const fcf = ocf && capex ? sub(value(ocf), value(capex)) : null;
+  derived("free_cash_flow", fcfLabel, fcf, "currency", "operating cash flow − capex", [ocf, capex]);
+  put("sbc", sbc);
+  put("eps_diluted", eps);
+  const rev = value(revenue)!;
+  derived("gross_margin", "Gross margin", gross ? percentOf(value(gross)!, rev) : null, "percent", "gross profit / revenue", [gross, revenue]);
+  derived("operating_margin", "Operating margin", operating ? percentOf(value(operating)!, rev) : null, "percent", "operating income / revenue", [operating, revenue]);
+  derived("net_margin", "Net margin", net ? percentOf(value(net)!, rev) : null, "percent", "net income / revenue", [net, revenue]);
+  const priorRevenue = prior?.facts.get("revenue");
+  derived("revenue_growth_yoy", `Revenue growth vs ${prior?.label ?? "a year earlier"}`, priorRevenue ? growthPercent(rev, value(priorRevenue)!) : null, "percent",
+    "(revenue − revenue a year earlier) / revenue a year earlier, matched by period end", [revenue, priorRevenue]);
+  if (fcfScopes.length === 0) {
+    derived("fcf_conversion", "FCF conversion", fcf && netConsolidated ? percentOf(fcf, value(netConsolidated)!) : null, "percent", "free cash flow / consolidated net income", [ocf, capex, netConsolidated]);
+  }
+  if (balances !== null) {
+    put("diluted_shares", fact("weighted_average_diluted_shares"));
+    const cashSum = balanceSum(balances, "cash", allRows, period.end, balancePresence);
+    const debtRow = balances.get("total_debt");
+    const debtSum: BalanceSumResult = debtRow
+      ? { status: "ok", value: value(debtRow)!, rows: [debtRow] }
+      : balanceSum(balances, "debt", allRows, period.end, balancePresence);
+    const cash = cashSum.status === "ok" ? cashSum : null;
+    const debt = debtSum.status === "ok" ? debtSum : null;
+    if (cash && sameCurrencies(cash.rows)) {
+      values.cash = cash.rows.length === 1
+        ? book.fact(cash.rows[0]!, company)
+        : book.derived({ company, label: "Cash and investments", period: period.label, period_end: period.end, value: cash.value, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "sum of cash, equivalents and investment balances", primary: cash.rows[0]!, operands: cash.rows });
+    }
+    if (debt && sameCurrencies(debt.rows)) {
+      values.total_debt = debt.rows.length === 1
+        ? book.fact(debt.rows[0]!, company, "Total debt")
+        : book.derived({ company, label: "Total debt", period: period.label, period_end: period.end, value: debt.value, unit: "currency", ...(debt.rows[0]!.currency ? { currency: debt.rows[0]!.currency } : {}), formula: "sum of debt balances", primary: debt.rows[0]!, operands: debt.rows });
+    }
+    // A debt line not on file is unknown, never zero, so net cash needs one.
+    if (cash && debt && sameCurrencies([...cash.rows, ...debt.rows])) {
+      values.net_cash = book.derived({ company, label: "Net cash", period: period.label, period_end: period.end, value: sub(cash.value, debt.value)!, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "cash and investments − total debt", primary: cash.rows[0]!, operands: [...cash.rows, ...debt.rows] });
+    }
+    if (fcfScopes.length === 0) {
+      derived("sbc_share_of_fcf", "SBC as % of FCF", fcf && sbc && rationalSign(fcf) > 0 ? percentOf(value(sbc)!, fcf) : null, "percent", "stock-based compensation / free cash flow", [sbc, ocf, capex]);
+    }
+  }
+  return { period: period.label, period_end: period.end, values };
+}
+
+type BalanceSumResult =
+  | Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[] }>
+  | Readonly<{ status: "unverified" | "missing" }>;
+
+function balanceSum(
+  balances: ReadonlyMap<string, FactRow>,
+  side: "cash" | "debt",
+  allRows: ReadonlyArray<FactRow>,
+  end: IsoDate,
+  balancePresence?: SectionStatus<BalanceComponentPresence>,
+): BalanceSumResult {
+  if (balancePresence?.status === "read_failed") return { status: "unverified" };
+  const sideComponents = BALANCE_COMPONENTS.filter((component) => component.side === side);
+  const present = new Map<string, FactRow>();
+  for (const component of sideComponents) {
+    if (!balances.has(component.metric_key)) continue;
+    if ("excludes" in component && component.excludes.some((key) => balances.has(key))) continue;
+    present.set(component.metric_key, balances.get(component.metric_key)!);
+  }
+  if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
+  // Mirror bound-evaluation.ts unverifiedAbsences (Rule 12) and select-inputs.ts Rule 11:
+  // never treat a missing optional component as zero if the issuer reported it on or before this balance-sheet date
+  // or if an ineligible row exists for it on this date, unless an equivalent bound component excludes it.
+  const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
+  for (const component of sideComponents) {
+    if (component.required || present.has(component.metric_key)) continue;
+    const explainedByOther = sideComponents.some((other) => {
+      if (!present.has(other.metric_key)) return false;
+      const otherExcludes = "excludes" in other && (other.excludes as ReadonlyArray<string>).includes(component.metric_key);
+      const selfExcludes = "excludes" in component && (component.excludes as ReadonlyArray<string>).includes(other.metric_key);
+      return otherExcludes || selfExcludes;
+    });
+    if (explainedByOther) continue;
+    const record = presence?.[component.metric_key];
+    if (record?.ineligible_ends.includes(end)) return { status: "unverified" };
+    if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
+      return { status: "unverified" };
+    }
+    const reportedEarlier = allRows.some(
+      (row) => row.metric_key === component.metric_key
+        && (row.period_kind === "point" || row.period_kind === "fiscal_y")
+        && row.period_end !== null
+        && row.period_end <= end,
+    );
+    if (reportedEarlier) return { status: "unverified" };
+  }
+  const rows = [...present.values()];
+  const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
+  return total === null ? { status: "missing" } : { status: "ok", value: total, rows };
+}
+
+// ---------------------------------------------------------------------------
+// Valuation
+
+function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
+  if (read.price.status === "declined") {
+    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), notes: [read.price.text] } };
+  }
+  if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
+  const profile = read.profile.status === "ok" ? read.profile.data : null;
+  const zone = profile?.listing_timezone ?? "America/New_York";
+  const price = read.price.data;
+  const notes: string[] = [];
+  const values: Partial<Record<ValuationMetric, string>> = {};
+  const reference = splitReferenceDate(asOf, zone);
+  if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
+    const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), notes: [text] } };
+  }
+  const splits = read.splits?.status === "ok" && splitHistoryCovers(read.splits.checked_at, reference, zone) ? read.splits : null;
+  const restate = (native: ExactRational, kind: MetricValueKind, filedOn: IsoDate): ExactRational | null => {
+    if (filedOn > reference) return null;
+    // Only splits after the filing and by the reference date move a value, so one stated on the reference date already is on its basis.
+    if (filedOn === reference) return native;
+    if (splits === null) return null;
+    const restated = restateToReference({ native, value_kind: kind, as_filed_on: filedOn, reference_date: reference, listing_id: splits.listing_id, listing_timezone: zone, splits: splits.splits });
+    return restated.ok ? restated.value : null;
+  };
+  const restateFact = (row: FactRow, kind: "share_count" | "share_count_average" | "per_share"): RestatedFact => {
+    if (splits === null) return { status: "split_history_unverified" };
+    if (row.adjustment_basis != null && row.adjustment_basis !== "as_filed") return { status: "incompatible_basis" };
+    const asFiledOn = row.adjustment_basis === "as_filed"
+      ? row.as_filed_on ?? null
+      : row.as_filed_on ?? (
+        kind === "share_count" && row.period_end !== null
+          ? row.period_end
+          : row.reported_at !== null
+            ? row.reported_at.slice(0, 10)
+            : localDateOf(Date.parse(row.as_of), zone)
+      );
+    if (asFiledOn === null || asFiledOn > reference) return { status: "incompatible_basis" };
+    if (kind === "share_count" && splitNearCount(asFiledOn, row.reported_at, splits.splits)) {
+      return { status: "incompatible_basis" };
+    }
+    const native = rational(row.value);
+    if (native === null) return { status: "incompatible_basis" };
+    const restated = restateToReference({
+      native,
+      value_kind: kind,
+      as_filed_on: asFiledOn,
+      reference_date: reference,
+      listing_id: splits.listing_id,
+      listing_timezone: zone,
+      splits: splits.splits,
+    });
+    return restated.ok ? { status: "ok", value: restated.value } : { status: "incompatible_basis" };
+  };
+  const priceValue = price.as_filed_on === null ? rational(price.value) : restate(rational(price.value)!, "price", price.as_filed_on);
+  const priceSource = [price.source_id];
+  const priceCurrency = price.currency.trim().toUpperCase();
+  const sameCurrency = (operands: ReadonlyArray<FactRow>, currency: string): boolean =>
+    currency !== "" && operands.every((row) => row.currency !== null && row.currency.trim().toUpperCase() === currency);
+  const plain = (label: string, value: ExactRational, unit: DossierUnit, formula: string, operands: ReadonlyArray<FactRow>, period: string) =>
+    book.derived({ company, label, period, value, unit, currency: priceCurrency, formula, primary: null, operands, sources: priceSource });
+  if (priceValue === null) {
+    const text = "The price is not shown: the split history is not verified through the cutoff, so the stored close cannot be put on its share basis.";
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), notes: [text] } };
+  }
+  values.price = plain(price.kind === "price_observation" ? "Share price" : "Last close", priceValue, "per_share",
+    price.kind === "price_observation" ? `latest price observation known by the cutoff, traded ${price.trade_date}` : `close of the ${price.trade_date} session (split-adjusted market bar)`, [], `on ${price.trade_date}`);
+
+  const years = periodsOf(rows, "fiscal_y");
+  const latest = years[0];
+  const period = `at the ${price.trade_date} price`;
+  const facts = latest?.facts;
+  const eps = facts?.get("eps_diluted");
+
+  // Resolve share-count eligibility separately from P/E so issuers with missing, partial, stale,
+  // or split-ambiguous share counts still receive P/E when price, EPS, and split history are valid.
+  let shareDecline: { reason: string; text: string } | null = null;
+  let shareRow: FactRow | null = null;
+  let shares: ExactRational | null = null;
+  const shareSelection = latestShares(rows, latest, asOf);
+  if (shareSelection.status !== "ok") {
+    const [reason, text] = shareSelection.status === "partial"
+      ? ["incompatible_scope", "Market cap, enterprise value, and reverse DCF are not shown: the stored share count is partial and does not cover all share classes."]
+      : shareSelection.status === "stale"
+        ? ["stale_input", "Market cap, enterprise value, and reverse DCF are not shown: the latest share count on file is stale."]
+        : shareSelection.status === "conflict"
+          ? ["conflicting_evidence", "Market cap, enterprise value, and reverse DCF are not shown: conflicting share counts are on file for the latest filing."]
+          : ["missing_input", "Market cap, enterprise value, and reverse DCF are not shown: no share count is on file."];
+    shareDecline = { reason, text };
+    notes.push(text);
+  } else {
+    const candidate = shareSelection.row;
+    const shareKind = candidate.metric_key === "shares_outstanding" ? "share_count" : "share_count_average";
+    const restatedShares = restateFact(candidate, shareKind);
+    if (restatedShares.status !== "ok") {
+      const [reason, text] = restatedShares.status === "split_history_unverified"
+        ? ["split_history_unverified", "Share-based multiples are not shown: the split history is not verified through the cutoff."]
+        : ["incompatible_basis", "Market cap, enterprise value, and reverse DCF are not shown: the share count's split basis is ambiguous or unverified around a stock split."];
+      shareDecline = { reason, text };
+      notes.push(text);
+    } else {
+      shareRow = candidate;
+      shares = restatedShares.value;
+    }
+  }
+
+  let cash: Extract<BalanceSumResult, { status: "ok" }> | null = null;
+  let debt: Extract<BalanceSumResult, { status: "ok" }> | null = null;
+  let balanceRows: FactRow[] = [];
+  let netCash: ExactRational | null = null;
+  const ocf = facts?.get("operating_cash_flow");
+  const capex = facts?.get("capex");
+  const fcfScopes = conceptScopesOf([ocf, capex]);
+  const operating = facts?.get("operating_income");
+
+  if (shareRow !== null && shares !== null) {
+    values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow] });
+    const marketCap = mul(priceValue, shares)!;
+    values.market_cap = plain("Market cap", marketCap, "currency", "price × shares", [shareRow], period);
+
+    const balances = latest ? balancesAt(rows, latest.end) : new Map<string, FactRow>();
+    const cashSum: BalanceSumResult = latest ? balanceSum(balances, "cash", rows, latest.end, read.balance_presence) : { status: "missing" };
+    const debtRow = balances.get("total_debt");
+    const debtSum: BalanceSumResult = debtRow
+      ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow] }
+      : latest
+        ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence)
+        : { status: "missing" };
+    cash = cashSum.status === "ok" ? cashSum : null;
+    debt = debtSum.status === "ok" ? debtSum : null;
+    balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
+    const balanceCurrencyOk = cash !== null && debt !== null && sameCurrency(balanceRows, priceCurrency);
+    netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
+    if (balanceCurrencyOk && netCash !== null) {
+      const ev = sub(marketCap, netCash)!;
+      values.enterprise_value = plain("Enterprise value", ev, "currency", "market cap − net cash", [shareRow, ...balanceRows], period);
+      if (ocf && capex) {
+        if (sameCurrency([ocf, capex], priceCurrency)) {
+          const fcf = sub(rational(ocf.value), rational(capex.value))!;
+          if (rationalSign(fcf) > 0) {
+            const evFcfLabel = fcfScopes.length > 0
+              ? `EV / ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}`
+              : `EV / ${latest!.label} FCF`;
+            values.ev_to_fcf = plain(evFcfLabel, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow, ...balanceRows, ocf, capex], period);
+          }
+          if (fcfScopes.length > 0) notes.push(`Note: ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}.`);
+        } else {
+          notes.push(`EV / ${latest!.label} FCF is not shown: cash-flow figures are not in ${priceCurrency}.`);
+        }
+      }
+      if (operating && rationalSign(rational(operating.value)!) > 0) {
+        if (sameCurrency([operating], priceCurrency)) {
+          values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow, ...balanceRows, operating], period);
+        } else {
+          notes.push(`EV / ${latest!.label} operating income is not shown: operating income is not in ${priceCurrency}.`);
+        }
+      }
+    } else if (cash && debt) {
+      notes.push(`Enterprise value is not shown: price is in ${priceCurrency} while balance-sheet figures are in another currency.`);
+    } else if (cashSum.status === "unverified" || debtSum.status === "unverified") {
+      notes.push("Enterprise value is not shown: a previously reported cash or debt balance component is missing or ineligible for the latest fiscal year, so it cannot be treated as zero.");
+    } else {
+      notes.push("Enterprise value is not shown: the latest fiscal year's cash or debt balances are not on file.");
+    }
+  }
+
+  if (eps) {
+    if (sameCurrency([eps], priceCurrency)) {
+      const restatedEps = restateFact(eps, "per_share");
+      if (restatedEps.status === "ok" && rationalSign(restatedEps.value) > 0) {
+        values.pe = plain(`P/E on ${latest!.label} diluted EPS`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+      } else if (restatedEps.status === "incompatible_basis") {
+        notes.push("P/E is not shown: diluted EPS does not have a verifiable as-filed split basis.");
+      } else if (restatedEps.status === "split_history_unverified" && shareDecline?.reason !== "split_history_unverified") {
+        notes.push("P/E is not shown: the split history is not verified through the cutoff.");
+      }
+    } else {
+      notes.push(`P/E is not shown: price is in ${priceCurrency} while diluted EPS is not in ${priceCurrency}.`);
+    }
+  }
+
+  if (shareDecline !== null || shareRow === null || shares === null) {
+    const decline = shareDecline ?? { reason: "missing_input", text: "No share count is on file." };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), notes } };
+  }
+
+  const revenue = facts?.get("revenue");
+  const reportingCurrency = ocf?.currency?.trim().toUpperCase() ?? "";
+  const fcfOperandsMatch = ocf && capex && revenue && sameCurrency([ocf, capex, revenue, ...balanceRows], reportingCurrency);
+  const inputs: ValuationInputsText | null = latest && ocf && capex && netCash !== null && revenue && fcfOperandsMatch
+    ? {
+      call_date: localDateOf(Date.parse(asOf), zone),
+      listing_timezone: zone,
+      free_cash_flow: decimalText(sub(rational(ocf.value), rational(capex.value))!),
+      fcf_period_end: latest.end,
+      revenue: revenue.value,
+      shares: decimalText(shares),
+      net_cash: decimalText(netCash),
+      price: decimalText(priceValue),
+      price_date: price.trade_date,
+      currency: priceCurrency,
+      reporting_currency: reportingCurrency,
+    }
+    : null;
+  if (inputs === null) {
+    if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), notes } };
+    }
+    const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
+    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
+  }
+  const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
+  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, priceSource), notes } };
+}
+
+function declined(reason_code: string, text: string): ReverseDcfSection {
+  return { kind: "declined", reason_code, text };
+}
+
+function reverseDcfSection(result: ReverseDcf, company: Company, book: Book, operands: ReadonlyArray<FactRow>, sources: ReadonlyArray<string>): ReverseDcfSection {
+  if (result.kind === "declined") return declined(result.reason_code ?? result.outcome, result.text);
+  const entry = (label: string, value: ExactRational, unit: DossierUnit, formula: string) =>
+    book.derived({ company, label, period: `at the ${result.inputs.price_date} price`, value, unit, formula, primary: null, operands, sources });
+  return {
+    kind: "value",
+    required_return: REQUIRED_RETURN,
+    todays_multiple: entry("Today's EV / FCF (reverse DCF)", result.todays_multiple, "multiple", "(price × shares − net cash) / free cash flow"),
+    required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price"),
+    base_rate: result.base_rate.kind === "value"
+      ? book.derived({ company, label: `Share of ${result.base_rate.n} five-year windows (${result.base_rate.bucket}) whose FCF grew at least as fast`, period: "SEC filers' history", value: percentOf(rational(String(result.base_rate.at_or_above))!, rational(String(result.base_rate.n))!)!, unit: "percent", formula: `${result.base_rate.at_or_above} of ${result.base_rate.n} windows`, primary: null, operands: [] })
+      : null,
+    base_rate_note: result.base_rate.kind === "value" ? `${result.base_rate.at_or_above} of ${result.base_rate.n} five-year windows at this revenue scale grew FCF at least that fast` : result.base_rate.text,
+  };
+}
+
+type RestatedFact =
+  | Readonly<{ status: "ok"; value: ExactRational }>
+  | Readonly<{ status: "split_history_unverified" | "incompatible_basis" }>;
+
+type ShareSelection =
+  | Readonly<{ status: "ok"; row: FactRow }>
+  | Readonly<{ status: "partial" | "stale" | "conflict" | "missing" }>;
+
+// Rule 10 (select-inputs.ts): a split within SHARE_COUNT_SPLIT_WINDOW_DAYS of the count date,
+// or after it and on or before the filing date, leaves a cover-page share count's split basis unknown.
+function splitNearCount(countDate: IsoDate, reportedAt: string | null, splits: ReadonlyArray<RecordedSplit>): boolean {
+  if (reportedAt === null) return true;
+  const parsed = Date.parse(reportedAt);
+  if (Number.isNaN(parsed)) return true;
+  const reportedDate = new Date(parsed).toISOString().slice(0, 10);
+  const from = dayNumber(countDate) - SHARE_COUNT_SPLIT_WINDOW_DAYS;
+  const to = Math.max(dayNumber(countDate) + SHARE_COUNT_SPLIT_WINDOW_DAYS, dayNumber(reportedDate));
+  return splits.some((split) => dayNumber(split.execution_date) >= from && dayNumber(split.execution_date) <= to);
+}
+
+// Shares outstanding from the newest filing known by the cutoff; else the latest fiscal year's diluted weighted average.
+// Partial, conflicting, or stale (> SHARE_COUNT_MAX_AGE_DAYS) cover counts decline issuer-wide valuation rather than falling back.
+function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined, asOf: string): ShareSelection {
+  const outstanding = rows.filter((row) => row.metric_key === "shares_outstanding" && row.period_end !== null);
+  if (outstanding.length > 0) {
+    const filedAt = (row: FactRow) => Date.parse(row.reported_at ?? `${row.period_end}T00:00:00.000Z`);
+    const latestFiled = Math.max(...outstanding.map(filedAt));
+    const newest = outstanding.filter((row) => filedAt(row) === latestFiled);
+    if (newest.some((row) => row.coverage_level !== undefined && row.coverage_level !== "full")) {
+      return { status: "partial" };
+    }
+    const parsedValues = newest.map((row) => rational(row.value));
+    if (parsedValues.some((val) => val === null || compareRationals(val, parsedValues[0]!) !== 0)) {
+      return { status: "conflict" };
+    }
+    const chosen = [...newest].sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.fact_id.localeCompare(b.fact_id))[0]!;
+    if (freshnessAt(chosen.period_end!, asOf, SHARE_COUNT_MAX_AGE_DAYS) === "stale") {
+      return { status: "stale" };
+    }
+    return { status: "ok", row: chosen };
+  }
+  const diluted = latest?.facts.get("weighted_average_diluted_shares");
+  if (diluted === undefined) return { status: "missing" };
+  if (diluted.coverage_level !== undefined && diluted.coverage_level !== "full") return { status: "partial" };
+  return { status: "ok", row: diluted };
+}
+
+// ---------------------------------------------------------------------------
+// The other sections
+
+function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: ReadonlyArray<FactRow>, company: Company, book: Book): SectionStatus<SegmentsData> {
+  // The latest period's quarter before its fiscal year, when both end that day.
+  const latest = [...rows].filter((row) => row.period_end !== null)
+    .sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.period_kind.localeCompare(b.period_kind) || a.fact_id.localeCompare(b.fact_id))[0];
+  if (latest === undefined) return { status: "not_on_file" };
+  const shown = rows.filter((row) => row.period_end === latest.period_end && row.period_kind === latest.period_kind)
+    .sort((a, b) => a.segment_name.localeCompare(b.segment_name) || a.fact_id.localeCompare(b.fact_id));
+  // Shares of the company's revenue for the same period when it is on file; else of the segments' sum.
+  const total = issuerRows.find((row) => row.metric_key === "revenue" && row.period_kind === latest.period_kind && row.period_end === latest.period_end);
+  const sum = shown.reduce<ExactRational | null>((acc, row) => add(acc, rational(row.value)), rational("0"));
+  const denominator = total ? rational(total.value) : sum;
+  return {
+    status: "ok",
+    data: {
+      period: periodLabel(latest),
+      period_end: latest.period_end!,
+      rows: shown.map((row) => {
+        const share = denominator === null ? null : percentOf(rational(row.value)!, denominator);
+        return {
+          name: row.segment_name,
+          revenue: book.fact(row, company, `${row.segment_name} revenue`),
+          share: share === null ? null : book.derived({ company, label: `${row.segment_name} share of revenue`, period: periodLabel(row), period_end: row.period_end!, value: share, unit: "percent",
+            formula: total ? "segment revenue / company revenue" : "segment revenue / sum of segment revenue", primary: row, operands: total ? [row, total] : shown }),
+        };
+      }),
+    },
+  };
+}
+
+function performanceSection(read: PerfRead, company: Company, book: Book): SectionStatus<PerformanceData> {
+  const series = (metric: string) => {
+    const figure = read.figures.find((entry) => entry.metric === metric);
+    if (!figure?.series_ref) return null;
+    const spec = specOf(read.chart_blocks, figure.series_ref);
+    return book.series({
+      kind: "series", series_ref: figure.series_ref, source_ids: figure.source_ids, series_spec: spec ?? {}, company: company.label, issuer_id: company.issuer_id,
+      label: metric === "Price return" ? "Year-to-date price return" : "Last close", period: figure.period ?? "year to date", value_text: figure.value,
+      // The chart's return is a fraction; the entry, like its label, is in percent.
+      numeric_value: numericOf(figure, metric === "Price return"), unit: metric === "Price return" ? "percent" : "per_share",
+      ...(metric === "Last close" ? { end_close_text: figure.value } : {}),
+    });
+  };
+  const notes = read.gap === null ? [] : [read.gap];
+  let oneYear: string | null = null;
+  if (read.one_year !== null) {
+    const growth = growthPercent(rational(read.one_year.end_close)!, rational(read.one_year.start_close)!);
+    if (growth !== null) {
+      oneYear = book.derived({ company, label: "One-year price return (split-adjusted closes)", period: `${read.one_year.start_date} close to ${read.one_year.end_date} close`, value: growth, unit: "percent",
+        formula: "(end close − start close) / start close", primary: null, operands: [], sources: [read.one_year.source_id] });
+    }
+  } else notes.push("A one-year return is not shown: no stored close from a year before the cutoff.");
+  const ytd = series("Price return");
+  const close = series("Last close");
+  return ytd === null && close === null && oneYear === null ? { status: "not_on_file" } : { status: "ok", data: { ytd_return: ytd, last_close: close, one_year_return: oneYear, notes } };
+}
+
+/** A chart figure's exact value: a return, a fraction, in percent. */
+export function numericOf(figure: Pick<PerfFigure, "quantity">, percent: boolean): string {
+  const value = figure.quantity === undefined ? null : rational(String(figure.quantity.value));
+  return value === null ? "" : decimalText(percent ? mul(value, HUNDRED)! : value);
+}
+
+function specOf(blocks: ReadonlyArray<Record<string, unknown>>, seriesRef: string): Record<string, unknown> | undefined {
+  for (const block of blocks) {
+    const specs = Array.isArray(block.provenance_series_specs) ? block.provenance_series_specs as Array<Record<string, unknown>> : [];
+    const spec = specs.find((entry) => entry.series_ref === seriesRef);
+    if (spec) return spec;
+  }
+  return undefined;
+}
+
+const usd = (value: number) => `$${value.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const releaseNumber = (value: number, unit: string) => (unit === "percent" ? `${value}%` : unit === "usd_per_share" || Math.abs(value) < 1000 ? usd(value) : displayValue(rational(String(value))!, "currency"));
+
+function guidanceSection(read: GuidanceRead, company: Company, book: Book): SectionStatus<GuidanceData> {
+  const { rows, hit_rates } = read.record;
+  if (rows.length === 0) return { status: "not_on_file" };
+  const lines = rows.map((row) => {
+    const unit = row.unit;
+    const guide = row.guided.low === row.guided.high ? releaseNumber(row.guided.low, unit) : `${releaseNumber(row.guided.low, unit)} to ${releaseNumber(row.guided.high, unit)}`;
+    const claim = row.guided.source.claim_id ? read.claims.get(row.guided.source.claim_id) : undefined;
+    const tag = claim ? ` [${book.claim(claim, company, "guidance")}]` : "";
+    const actual = row.actual ? `reported ${releaseNumber(row.actual.value, unit)}` : "not yet reported";
+    const outcome = row.outcome === "not_comparable" ? `not comparable (${row.reason?.replaceAll("_", " ")})` : row.outcome.replaceAll("_", " ");
+    return `${row.quarter_end ? `quarter ended ${row.quarter_end}` : "next quarter"}: ${row.metric.replaceAll("_", " ")} (${row.basis === "gaap" ? "GAAP" : "non-GAAP"}) guided ${guide}${tag}, ${actual}: ${outcome}`;
+  });
+  const summary = hit_rates.map((rate) => `${rate.metric.replaceAll("_", " ")} (${rate.basis === "gaap" ? "GAAP" : "non-GAAP"}): met or beat ${rate.hits} of ${rate.compared} guides`);
+  return { status: "ok", data: { rows: lines, summary } };
+}
+
+function nonGaapSection(history: NonGaapHistory, company: Company, book: Book): SectionStatus<NonGaapData> {
+  const quarters = history.quarters.filter((quarter) => quarter.reconciled).slice(0, HISTORY_QUARTERS);
+  if (quarters.length === 0) return { status: "not_on_file" };
+  const ids = quarters.flatMap((quarter) => {
+    const entry = (label: string, value: number, unit: DossierUnit, formula: string) =>
+      book.derived({ company, label, period: `quarter ended ${quarter.quarter_end}`, period_end: quarter.quarter_end, value: rational(String(value))!, unit, formula: `${formula} (earnings release filed ${quarter.filed_on})`, primary: null, operands: [], sources: [quarter.source_id] });
+    return [
+      ...(quarter.eps ? [entry("Non-GAAP minus GAAP diluted EPS", quarter.eps.spread, "per_share", `non-GAAP ${quarter.eps.non_gaap} − GAAP ${quarter.eps.gaap}`)] : []),
+      ...(quarter.operating_margin ? [entry("Non-GAAP minus GAAP operating margin", quarter.operating_margin.spread.value, "percentage_points", `non-GAAP ${quarter.operating_margin.non_gaap_pct}% − GAAP ${quarter.operating_margin.gaap_pct}%`)] : []),
+      ...(quarter.sbc?.share_pct != null ? [entry("Stock-based compensation share of non-GAAP net income", quarter.sbc.share_pct, "percent", "stock-based compensation added back / non-GAAP net income")] : []),
+    ];
+  });
+  const recurring = history.categories.filter((category) => category.recurring).map((category) => `${category.label} (in ${category.quarters} of ${category.of} quarters)`);
+  return ids.length === 0 && recurring.length === 0 ? { status: "not_on_file" } : { status: "ok", data: { quarters: ids, recurring } };
+}
+
+function insiderEntry(row: InsiderRow, company: Company, book: Book): string {
+  const action = row.transaction_type === "buy" ? "bought" : row.transaction_type === "sell" ? "sold" : row.transaction_type;
+  return book.derived({
+    company, label: `${row.insider_name} (${row.insider_role}) ${action} ${Number(row.shares).toLocaleString("en-US")} shares${row.price ? ` at $${row.price}` : ""}`,
+    period: `on ${row.transaction_date}`, period_end: row.transaction_date, value: rational(row.value)!, unit: "currency", formula: "Form 4 transaction value", primary: null, operands: [], sources: [row.source_id],
+  });
+}
+
+function holdersSection(rows: ReadonlyArray<HolderRow>, company: Company, book: Book): SectionStatus<HoldersData> {
+  if (rows.length === 0) return { status: "not_on_file" };
+  return {
+    status: "ok",
+    data: {
+      filing_period: rows[0]!.filing_period,
+      ids: rows.map((row) => book.derived({
+        company, label: `${row.filer_name}: ${displayValue(rational(row.shares)!, "shares")}`, period: `13F for the period ended ${row.filing_period}`, period_end: row.filing_period,
+        value: rational(row.value_usd)!, unit: "currency", formula: `Form 13F position value, filed ${row.filing_date}`, primary: null, operands: [], sources: [row.source_id],
+      })),
+    },
+  };
+}
+
+const CONSENSUS_UNITS: Readonly<Record<string, DossierUnit>> = { usd_per_share: "per_share", percent: "percent", usd: "currency", recommendation_1_to_5: "number" };
+
+// A capture whose value is not a number ("-" for none) states nothing, so it is left out, never read as zero.
+function consensusEntry(row: ConsensusRow, company: Company, book: Book): string[] {
+  const value = rational(row.raw_value.replace(/[%,$\s]/gu, ""));
+  if (value === null) return [];
+  return [book.derived({
+    company, label: `Analyst consensus: ${row.raw_label}${row.fiscal_period ? ` (${row.fiscal_period})` : ""}`, period: `captured ${row.captured_on}`,
+    value, unit: CONSENSUS_UNITS[row.unit] ?? "number", formula: `attributed consensus as captured (${row.field_key}); never a model input`, primary: null, operands: [], sources: [row.source_id],
+  })];
+}
+
+// ---------------------------------------------------------------------------
+// Markdown
+
+const METRIC_LABELS: Readonly<Record<PeriodMetric, string>> = {
+  revenue: "revenue", gross_profit: "gross profit", operating_income: "operating income", net_income: "net income",
+  operating_cash_flow: "OCF", capex: "capex", free_cash_flow: "FCF", sbc: "SBC", eps_diluted: "diluted EPS",
+  gross_margin: "gross margin", operating_margin: "operating margin", net_margin: "net margin", revenue_growth_yoy: "revenue YoY",
+  fcf_conversion: "FCF/consolidated net income", cash: "cash", total_debt: "debt", net_cash: "net cash", diluted_shares: "diluted shares", sbc_share_of_fcf: "SBC/FCF",
+};
+
+const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
+  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["valuation", "valuation"],
+  ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
+  ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K and management claims"], ["consensus", "analyst consensus"],
+];
+
+/** The dossier as a writer reads it: every value and claim tagged with its entry id; sections not on file folded into one line per company. */
+export function renderDossierMarkdown(dossier: TurnDossier): string {
+  const tagged = (id: string | undefined) => {
+    if (id === undefined) return null;
+    const entry = dossier.entries.get(id)!;
+    return entry.kind === "claim" ? `"${entry.text}" [${id}]` : `${entry.value_text} [${id}]`;
+  };
+  const named = (id: string) => {
+    const entry = dossier.entries.get(id)!;
+    return entry.kind === "claim" ? tagged(id)! : `${entry.label}, ${entry.period}: ${tagged(id)}`;
+  };
+  const out = [`# Company dossier, as of ${dossier.as_of}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; quote a claim by its tag alone, as `[C1]`."];
+  for (const company of dossier.companies) {
+    out.push("", `## ${company.company}`);
+    const sections = company as unknown as Record<string, SectionStatus<unknown>>;
+    if (company.profile.status === "ok") {
+      const p = company.profile.data;
+      out.push(`${p.legal_name}${p.ticker ? ` (${p.ticker}${p.exchange ? `, ${p.exchange}` : ""})` : ""}${p.cik ? `, CIK ${p.cik}` : ""}${p.sector ? `, ${p.sector}` : ""}${p.industry ? ` / ${p.industry}` : ""}.`);
+    }
+    const periods = (title: string, section: SectionStatus<ReadonlyArray<PeriodRow>>) => {
+      if (section.status !== "ok") return;
+      out.push("", `### ${title}`);
+      for (const row of section.data) {
+        const cells = PERIOD_METRICS.flatMap((metric) => {
+          const id = row.values[metric];
+          if (!id) return [];
+          const entry = dossier.entries.get(id)!;
+          const label = (metric === "operating_cash_flow" || metric === "capex" || metric === "free_cash_flow")
+            && entry.kind !== "claim" && entry.kind !== "series" && entry.label.includes("(")
+            ? entry.label
+            : METRIC_LABELS[metric];
+          return [`${label} ${tagged(id)}`];
+        });
+        out.push(`- ${row.period} (ended ${row.period_end}): ${cells.join("; ")}`);
+      }
+    };
+    periods("Quarters (newest first)", company.quarterly_financials);
+    periods("Fiscal years (newest first)", company.annual_financials);
+    if (company.valuation.status === "ok") {
+      const v = company.valuation.data;
+      out.push("", "### Valuation");
+      for (const metric of VALUATION_METRICS) if (v.values[metric]) out.push(`- ${named(v.values[metric])}`);
+      if (v.reverse_dcf.kind === "value") {
+        out.push(`- ${named(v.reverse_dcf.todays_multiple)}`, `- ${named(v.reverse_dcf.required_growth)}`);
+        if (v.reverse_dcf.base_rate) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}: ${tagged(v.reverse_dcf.base_rate)}`);
+        else if (v.reverse_dcf.base_rate_note) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}`);
+      } else out.push(`- Reverse DCF: ${v.reverse_dcf.text}`);
+      for (const note of v.notes) out.push(`- ${note}`);
+    }
+    if (company.segments.status === "ok") {
+      const s = company.segments.data;
+      out.push("", `### Segments, ${s.period}`);
+      for (const row of s.rows) out.push(`- ${row.name}: ${tagged(row.revenue)}${row.share ? `, ${tagged(row.share)} of revenue` : ""}`);
+    }
+    if (company.price_performance.status === "ok") {
+      const p = company.price_performance.data;
+      out.push("", "### Price performance");
+      for (const id of [p.ytd_return, p.last_close, p.one_year_return]) if (id) out.push(`- ${named(id)}`);
+      for (const note of p.notes) out.push(`- ${note}`);
+    }
+    if (company.guidance_record.status === "ok") {
+      out.push("", "### Guidance record", ...company.guidance_record.data.rows.map((row) => `- ${row}`), ...company.guidance_record.data.summary.map((row) => `- ${row}`));
+    }
+    if (company.non_gaap.status === "ok") {
+      out.push("", "### Non-GAAP vs GAAP", ...company.non_gaap.data.quarters.map((id) => `- ${named(id)}`));
+      if (company.non_gaap.data.recurring.length > 0) out.push(`- Recurring add-backs: ${company.non_gaap.data.recurring.join("; ")}`);
+    }
+    const list = (title: string, section: SectionStatus<ReadonlyArray<string>>) => {
+      if (section.status === "ok") out.push("", `### ${title}`, ...section.data.map((id) => `- ${named(id)}`));
+    };
+    list("Insider open-market trades of $100k or more, last 365 days", company.insiders);
+    if (company.holders.status === "ok") out.push("", `### Top 13F holders, period ended ${company.holders.data.filing_period}`, ...company.holders.data.ids.map((id) => `- ${named(id)}`));
+    list("8-K events, last 365 days", company.events);
+    list("10-K and management claims", company.filing_claims);
+    list("Analyst consensus (attributed, within 7 days of the cutoff)", company.consensus);
+    const missing = SECTION_NAMES.filter(([key]) => sections[key]!.status === "not_on_file").map(([, name]) => name);
+    const failed = SECTION_NAMES.flatMap(([key, name]) => {
+      const section = sections[key]!;
+      return section.status === "read_failed" ? [`${name} (${section.reason})`] : [];
+    });
+    if (missing.length > 0) out.push("", `Not on file: ${missing.join(", ")}.`);
+    if (failed.length > 0) out.push(`Could not be read just now, so nothing is said about them: ${failed.join(", ")}.`);
+  }
+  return `${out.join("\n")}\n`;
+}

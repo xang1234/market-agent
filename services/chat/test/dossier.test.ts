@@ -1,0 +1,525 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { stableUuid } from "../src/chat-ids.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS } from "./dossier-fixtures.ts";
+
+const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
+const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
+
+const PRICE = ok({ value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+const SPLITS_NONE = { status: "ok" as const, listing_id: LISTING, timezone: "America/New_York", checked_at: "2026-09-01T12:00:00.000Z", splits: [] };
+
+test("each quarter's margins are exact, and its year-over-year growth is matched by end date, not by fiscal label", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] });
+  const quarters = dossier.companies[0]!.quarterly_financials;
+  assert.equal(quarters.status, "ok");
+  const latest = quarters.data[0]!;
+  assert.equal(latest.period, "Q2 FY2027");
+  const margin = derived(dossier, latest.values.gross_margin);
+  // 46,200 / 62,100 = 74.39613526570048...%: rounded half-even to ten places, shown to two.
+  assert.equal(margin.numeric_value, "74.3961352657");
+  assert.equal(margin.value_text, "74.40%");
+  assert.equal(margin.primary_fact_id, QUARTERS.find((row) => row.metric_key === "gross_profit")!.fact_id);
+  assert.deepEqual(margin.operand_fact_ids, [QUARTERS.find((row) => row.metric_key === "gross_profit")!.fact_id, QUARTERS.find((row) => row.metric_key === "revenue")!.fact_id]);
+  // The year-ago quarter ended 2025-07-27 (labelled Q1 FY2026); the quarter labelled Q2 FY2026 ended 2025-10-26.
+  const growth = derived(dossier, latest.values.revenue_growth_yoy);
+  assert.equal(growth.numeric_value, "35");
+  assert.equal(growth.label, "Revenue growth vs Q1 FY2026");
+  // FCF is OCF less capex, exactly; its conversion divides by net income.
+  assert.equal(derived(dossier, latest.values.free_cash_flow).numeric_value, "28500000000");
+  assert.equal(derived(dossier, latest.values.fcf_conversion).numeric_value, "80.5084745763");
+  // An older quarter whose year-ago quarter is not on file has no growth at all.
+  assert.equal(quarters.data.at(-1)!.values.revenue_growth_yoy, undefined);
+});
+
+test("a fiscal year carries its balances, and net cash needs a debt line on file", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS])] });
+  const years = dossier.companies[0]!.annual_financials;
+  assert.equal(years.status, "ok");
+  const fy = years.data[0]!;
+  assert.equal(entry(dossier, fy.values.net_cash).numeric_value, "32000000000");
+  assert.equal(derived(dossier, fy.values.sbc_share_of_fcf).value_text, "5.00%");
+  assert.equal(years.data[1]!.values.net_cash, undefined, "FY2025 has no balances on file, so no net cash, never zero debt");
+
+  const noDebt = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "long_term_debt_noncurrent")])] });
+  const fyNoDebt = noDebt.companies[0]!.annual_financials;
+  assert.equal(fyNoDebt.status, "ok");
+  assert.equal(fyNoDebt.data[0]!.values.net_cash, undefined);
+});
+
+test("the markdown is deterministic, tags every value, and gives the same ids whatever order the rows arrive in", () => {
+  const rows = [...QUARTERS, ...YEARS];
+  const first = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows)] }));
+  for (const order of [[...rows].reverse(), [...rows].sort((a, b) => a.fact_id.localeCompare(b.fact_id))]) {
+    assert.equal(renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(order)] })), first);
+  }
+  assert.match(first, /- Q2 FY2027 \(ended 2026-07-26\): revenue \$62\.10B \[F1\]; gross profit \$46\.20B \[F2\];/u);
+  assert.match(first, /gross margin 74\.40% \[D\d+\]/u);
+  // Every number on a period line carries a tag.
+  for (const line of first.split("\n").filter((text) => /^- (Q\d|FY)/u.test(text))) {
+    for (const cell of line.split(": ").slice(1).join(": ").split("; ")) assert.match(cell, /\[[FD]\d+\]$/u, cell);
+  }
+});
+
+test("sections not on file fold into one quiet line, and a failed read says nothing about its section", () => {
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(QUARTERS, { insiders: { status: "read_failed", reason: "the read failed (SQLSTATE 42P01)" } })],
+  });
+  const markdown = renderDossierMarkdown(dossier);
+  const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
+  assert.equal(missing.length, 1);
+  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K and management claims, analyst consensus.");
+  assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
+  assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
+  assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");
+});
+
+test("valuation multiples and the reverse DCF come from the price, split-restated shares and the latest fiscal year", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE })] });
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  const { values, reverse_dcf, inputs } = valuation.data;
+  // 178.40 × 24.3B shares
+  assert.equal(entry(dossier, values.market_cap).numeric_value, "4335120000000");
+  assert.equal(entry(dossier, values.enterprise_value).numeric_value, "4303120000000");
+  // (4,303.12B) / (90B − 10B)
+  assert.equal(entry(dossier, values.ev_to_fcf).value_text, "53.79x");
+  assert.equal(entry(dossier, values.pe).value_text, "44.60x");
+  assert.equal(derived(dossier, values.market_cap).primary_fact_id, null, "a price-based value rests on no one filed fact");
+  assert.deepEqual(inputs && { fcf: inputs.free_cash_flow, shares: inputs.shares, net_cash: inputs.net_cash, price: inputs.price }, { fcf: "80000000000", shares: "24300000000", net_cash: "32000000000", price: "178.4" });
+  assert.equal(reverse_dcf.kind, "value");
+  assert.equal(entry(dossier, reverse_dcf.todays_multiple).value_text, "53.79x");
+  assert.match(entry(dossier, reverse_dcf.required_growth).value_text, /^\d+\.\d\d%$/u);
+  assert.match(reverse_dcf.base_rate_note ?? "", /^\d+ of \d+ five-year windows at this revenue scale grew FCF at least that fast$/u);
+});
+
+test("a split after the share count was filed restates shares and EPS; without verified split history, share-based multiples decline", () => {
+  const split = { ...SPLITS_NONE, splits: [{ execution_date: "2026-06-10", split_from: "1", split_to: "4", provider_ref: null }] };
+  const restated = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: split })] });
+  const valuation = restated.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(entry(restated, valuation.data.values.shares).numeric_value, "97200000000");
+  assert.equal(entry(restated, valuation.data.values.pe).value_text, "178.40x");
+
+  for (const splits of [null, { ...SPLITS_NONE, checked_at: "2026-08-01T00:00:00.000Z" }, { status: "gap" as const, reason_code: "split_history_missing" as const }]) {
+    const unverified = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits })] });
+    const section = unverified.companies[0]!.valuation;
+    assert.equal(section.status, "ok");
+    assert.equal(section.data.values.market_cap, undefined);
+    assert.deepEqual(section.data.notes, ["Share-based multiples are not shown: the split history is not verified through the cutoff."]);
+    assert.equal(section.data.reverse_dcf.kind, "declined");
+  }
+});
+
+test("a year-to-date chart's series and a one-year return become entries; a missing FCF declines the reverse DCF with its reason", () => {
+  const seriesRef = "11111111-1111-4111-8111-111111111111";
+  const chart = { kind: "perf_comparison", data_ref: { kind: "perf_comparison", id: "c", params: { series_refs: [seriesRef] } }, provenance_series_specs: [{ series_ref: seriesRef, source_id: PRICE_SOURCE, end_close: 178.4, currency: "USD" }] };
+  const perf = ok({
+    chart_blocks: [chart],
+    figures: [
+      { metric: "Price return", period: "the year to date", value: "12.5%", quantity: { kind: "fraction", value: 0.125 }, series_ref: seriesRef, source_ids: [PRICE_SOURCE] },
+      { metric: "Last close", period: "the Aug 31, 2026 session", value: "$178.40", quantity: { kind: "amount", value: 178.4 }, series_ref: seriesRef, source_ids: [PRICE_SOURCE] },
+    ],
+    gap: null,
+    one_year: { start_date: "2025-08-29", start_close: "160", end_date: "2026-08-31", end_close: "178.4", source_id: PRICE_SOURCE },
+  });
+  const noFcf: FactRow[] = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "operating_cash_flow")];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(noFcf, { price: PRICE, splits: SPLITS_NONE, perf })] });
+  const company = dossier.companies[0]!;
+  assert.equal(company.price_performance.status, "ok");
+  const ytd = entry(dossier, company.price_performance.data.ytd_return);
+  assert.equal(ytd.kind, "series");
+  assert.equal(ytd.kind === "series" && ytd.value_text, "12.5%");
+  assert.equal(ytd.numeric_value, "12.5", "in percent, as its label");
+  assert.equal(entry(dossier, company.price_performance.data.one_year_return).value_text, "11.50%");
+  assert.deepEqual(dossier.chart_blocks, [chart]);
+  assert.equal(company.valuation.status, "ok");
+  assert.deepEqual(company.valuation.data.reverse_dcf, { kind: "declined", reason_code: "missing_input", text: "The reverse DCF is not computed: FY2026 operating cash flow and capex not on file." });
+  assert.equal(company.valuation.data.values.ev_to_fcf, undefined);
+});
+
+test("segments show each one's revenue and its share of the company's revenue for the same period", () => {
+  const segments = [
+    { ...fact("revenue", "fiscal_q", "2026-07-26", "55200000000", { fiscal_year: 2027, fiscal_period: "Q2" }), fact_id: "22222222-2222-4222-8222-222222222222", segment_name: "Data Center" },
+    { ...fact("revenue", "fiscal_q", "2026-07-26", "6900000000", { fiscal_year: 2027, fiscal_period: "Q2" }), fact_id: "33333333-3333-4333-8333-333333333333", segment_name: "Gaming" },
+    { ...fact("revenue", "fiscal_q", "2026-04-26", "50000000000", { fiscal_year: 2027, fiscal_period: "Q1" }), fact_id: "44444444-4444-4444-8444-444444444444", segment_name: "Data Center" },
+  ];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok(segments) })] });
+  const section = dossier.companies[0]!.segments;
+  assert.equal(section.status, "ok");
+  assert.equal(section.data.period, "Q2 FY2027");
+  assert.deepEqual(section.data.rows.map((row) => [row.name, entry(dossier, row.revenue).value_text, entry(dossier, row.share!).value_text]), [
+    ["Data Center", "$55.20B", "88.89%"],
+    ["Gaming", "$6.90B", "11.11%"],
+  ]);
+  assert.deepEqual(derived(dossier, section.data.rows[0]!.share!).source_ids, [SOURCE]);
+  // The same rows in another order give the same section.
+  const reversed = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok([...segments].reverse()) })] });
+  assert.equal(renderDossierMarkdown(reversed), renderDossierMarkdown(dossier));
+});
+
+test("a consensus capture with no number is left out, never read as zero, and a rating reads as a plain number", () => {
+  const capture = (field: string, raw: string, unit: string) => ({ capture_id: field, field_key: field, raw_label: field, raw_value: raw, unit, captured_on: "2026-08-28", source_id: SOURCE, fiscal_period: null });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share"), capture("recommendation_mean", "1.80", "recommendation_1_to_5")]) })] });
+  const section = dossier.companies[0]!.consensus;
+  assert.equal(section.status, "ok");
+  assert.deepEqual(section.data.map((id) => entry(dossier, id).value_text), ["1.80"]);
+  const none = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share")]) })] });
+  assert.equal(none.companies[0]!.consensus.status, "not_on_file");
+});
+
+test("a dossier extended mid-turn numbers on after its entries, and an entry it holds keeps its id", () => {
+  const first = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] });
+  const peer = stableUuid("dossier-test:peer");
+  const peerRows = QUARTERS.map((row) => ({ ...row, fact_id: stableUuid(`peer:${row.fact_id}`) }));
+  const claim = { claim_id: stableUuid("dossier-test:claim"), source_id: SOURCE, document_id: stableUuid("dossier-test:doc"), predicate: "risk.factor", text: "We depend on foundries.", published_at: null, period: "10-K" };
+  const { dossier, claims } = extendTurnDossier(first, {
+    companies: [companyRead(peerRows, { issuer_id: peer, company: "PEER" })],
+    claims: [{ row: claim, company: { issuer_id: peer, label: "PEER" }, category: "risk.factor" }],
+  });
+  for (const [id, held] of first.entries) assert.deepEqual(dossier.entries.get(id), held, `${id} is unchanged`);
+  const max = (book: TurnDossier, prefix: string) => Math.max(0, ...[...book.entries.keys()].filter((id) => id.startsWith(prefix)).map((id) => Number(id.slice(1))));
+  const added = [...dossier.entries.keys()].filter((id) => !first.entries.has(id));
+  assert.ok(added.length > 0);
+  assert.ok(added.every((id) => Number(id.slice(1)) > max(first, id[0]!)), `new ids follow the old: ${added.join(" ")}`);
+  assert.deepEqual(dossier.companies.map((company) => company.company), ["ACME", "PEER"]);
+  // The same claim added again is the same entry.
+  const again = extendTurnDossier(dossier, { claims: [{ row: claim, company: { issuer_id: peer, label: "PEER" }, category: "risk.factor" }] });
+  assert.deepEqual(again.claims, claims);
+  assert.equal(again.dossier.entries.size, dossier.entries.size);
+});
+
+test("filings in CAD paired with a USD price never mix currencies in EV, multiples, or reverse DCF", () => {
+  const cadRows = [...QUARTERS, ...YEARS].map((row) => (row.currency === null ? row : { ...row, currency: "CAD" }));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(cadRows, { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.match(entry(dossier, annual.data[0]!.values.free_cash_flow).value_text, /CAD$/u);
+  assert.match(entry(dossier, annual.data[0]!.values.net_cash).value_text, /CAD$/u);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(valuation.data.values.enterprise_value, undefined);
+  assert.equal(valuation.data.values.ev_to_fcf, undefined);
+  assert.equal(valuation.data.values.ev_to_ebit, undefined);
+  assert.equal(valuation.data.values.pe, undefined);
+  assert.ok(valuation.data.notes.some((note) => note.includes("Enterprise value is not shown")));
+  assert.ok(valuation.data.notes.some((note) => note.includes("P/E is not shown")));
+  assert.equal(valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(valuation.data.reverse_dcf.reason_code, "incompatible_currency");
+
+  // Mixed filing currencies (OCF in CAD, capex in USD) also decline FCF and reverse DCF.
+  const mixed = [...QUARTERS, ...YEARS].map((row) => (row.metric_key === "operating_cash_flow" ? { ...row, currency: "CAD" } : row));
+  const mixedDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(mixed, { price: PRICE, splits: SPLITS_NONE })] });
+  assert.equal(mixedDossier.companies[0]!.annual_financials.status === "ok" && mixedDossier.companies[0]!.annual_financials.data[0]!.values.free_cash_flow, undefined);
+  assert.equal(mixedDossier.companies[0]!.valuation.status === "ok" && mixedDossier.companies[0]!.valuation.data.reverse_dcf.kind === "declined" && mixedDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_currency");
+});
+
+test("concept-scoped OCF or capex preserves scoped labels and declines SBC/FCF and FCF conversion ratios", () => {
+  const scopedRows = [...QUARTERS, ...YEARS].map((row) => {
+    if (row.metric_key === "operating_cash_flow") return { ...row, concept_scopes: ["continuing_operations_ocf" as const] };
+    if (row.metric_key === "capex") return { ...row, concept_scopes: ["productive_assets_capex" as const] };
+    return row;
+  });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(scopedRows, { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  const fy = annual.data[0]!;
+  assert.equal(entry(dossier, fy.values.free_cash_flow).label, "Free cash flow (continuing-operations OCF less productive-asset capex)");
+  assert.equal(entry(dossier, fy.values.operating_cash_flow).label, "Operating cash flow (continuing operations, excludes discontinued operations)");
+  assert.equal(entry(dossier, fy.values.capex).label, "Capital expenditures (productive-asset cash payments, may include intangibles)");
+  assert.equal(fy.values.sbc_share_of_fcf, undefined, "SBC/FCF declines on scoped FCF");
+  assert.equal(fy.values.fcf_conversion, undefined, "FCF conversion declines on scoped FCF");
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.match(entry(dossier, valuation.data.values.ev_to_fcf).label, /continuing-operations OCF less productive-asset capex/u);
+  assert.match(renderDossierMarkdown(dossier), /Free cash flow \(continuing-operations OCF less productive-asset capex\)/u);
+});
+
+test("a previously reported or ineligible balance component cannot be treated as zero in total debt, net cash, or EV", () => {
+  // Issuer reported long_term_debt_current in FY2025, then omitted it in FY2026: absence is unverified.
+  const priorCurrentDebt = fact("long_term_debt_current", "point", "2025-01-26", "2000000000", { fiscal_year: 2025, fiscal_period: "FY" });
+  const unverified = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, priorCurrentDebt], { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = unverified.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.equal(annual.data[0]!.values.total_debt, undefined);
+  assert.equal(annual.data[0]!.values.net_cash, undefined);
+  const valuation = unverified.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(valuation.data.values.enterprise_value, undefined);
+  assert.equal(valuation.data.reverse_dcf.kind, "declined");
+  assert.ok(valuation.data.notes.some((note) => note.includes("cannot be treated as zero")));
+
+  // An ineligible balance component at the FY2026 balance date (e.g. disputed row) also blocks total debt and EV.
+  const ineligible = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS], {
+      price: PRICE,
+      splits: SPLITS_NONE,
+      balance_presence: ok({ long_term_debt_current: { earliest_end: null, ineligible_ends: ["2026-01-25"] } }),
+    })],
+  });
+  assert.equal(ineligible.companies[0]!.annual_financials.status === "ok" && ineligible.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
+  assert.equal(ineligible.companies[0]!.valuation.status === "ok" && ineligible.companies[0]!.valuation.data.values.enterprise_value, undefined);
+
+  // When an excluding component is present (marketable_securities_current explains missing short_term_investments), cash still sums cleanly.
+  const mktCurr = fact("marketable_securities_current", "point", "2026-01-25", "5000000000", { fiscal_year: 2026, fiscal_period: "FY" });
+  const priorSti = fact("short_term_investments", "point", "2025-01-26", "4000000000", { fiscal_year: 2025, fiscal_period: "FY" });
+  const explained = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, mktCurr, priorSti], { price: PRICE, splits: SPLITS_NONE })] });
+  assert.equal(explained.companies[0]!.annual_financials.status === "ok" && entry(explained, explained.companies[0]!.annual_financials.data[0]!.values.cash).numeric_value, "45000000000");
+});
+
+test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
+  // With noncontrolling interest ($125B consolidated vs $100B parent), $80B FCF converts at 64.00%, not 80.00%.
+  const withNci = [...QUARTERS, ...YEARS].map((row) =>
+    row.metric_key === "net_income_consolidated" && row.period_kind === "fiscal_y" ? { ...row, value: "125000000000" } : row,
+  );
+  const nciDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(withNci)] });
+  assert.equal(nciDossier.companies[0]!.annual_financials.status, "ok");
+  assert.equal(derived(nciDossier, nciDossier.companies[0]!.annual_financials.data[0]!.values.fcf_conversion).value_text, "64.00%");
+
+  // Without net_income_consolidated, FCF conversion declines rather than dividing by parent-attributable net_income.
+  const withoutConsolidated = [...QUARTERS, ...YEARS].filter((row) => row.metric_key !== "net_income_consolidated");
+  const declinedDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(withoutConsolidated)] });
+  assert.equal(declinedDossier.companies[0]!.annual_financials.status, "ok");
+  assert.equal(declinedDossier.companies[0]!.annual_financials.data[0]!.values.fcf_conversion, undefined);
+});
+
+test("partial share counts decline issuer-wide valuation rather than understating market cap or falling back to older counts", () => {
+  const olderFull = fact("shares_outstanding", "point", "2026-02-20", "24500000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const latestPartial = fact("shares_outstanding", "point", "2026-05-20", "12000000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
+    coverage_level: "partial",
+  });
+  const partialRows = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), olderFull, latestPartial];
+  const partialDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(partialRows, { price: PRICE, splits: SPLITS_NONE })] });
+  const partialVal = partialDossier.companies[0]!.valuation;
+  assert.equal(partialVal.status, "ok");
+  assert.equal(partialVal.data.values.shares, undefined);
+  assert.equal(partialVal.data.values.market_cap, undefined);
+  assert.equal(partialVal.data.values.enterprise_value, undefined);
+  assert.equal(partialVal.data.values.ev_to_fcf, undefined);
+  assert.equal(entry(partialDossier, partialVal.data.values.pe).value_text, "44.60x", "P/E still computes when share count is partial");
+  assert.equal(partialVal.data.inputs, null);
+  assert.equal(partialVal.data.reverse_dcf.kind, "declined");
+  assert.equal(partialVal.data.reverse_dcf.reason_code, "incompatible_scope");
+
+  // Same filing with both a full and partial row also declines.
+  const sameFilingFull = fact("shares_outstanding", "point", "2026-05-19", "24300000000", {
+    fact_id: stableUuid("dossier-test:shares-same-filing-full"),
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const mixedFiling = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), sameFilingFull, latestPartial], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(mixedFiling.companies[0]!.valuation.status, "ok");
+  assert.equal(mixedFiling.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(mixedFiling.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_scope");
+
+  // A newer full count supersedes an older partial count.
+  const olderPartial = fact("shares_outstanding", "point", "2026-02-20", "12000000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "partial",
+  });
+  const newerFull = fact("shares_outstanding", "point", "2026-05-20", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const superseded = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), olderPartial, newerFull], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(superseded.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(superseded, superseded.companies[0]!.valuation.data.values.shares).numeric_value, "24300000000");
+});
+
+test("stale outstanding-share counts (> 130 days before cutoff) decline issuer-wide valuation", () => {
+  const withoutShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding")];
+  // 2026-04-23 is 131 days before 2026-09-01 -> stale; must decline rather than falling back to annual diluted shares.
+  const staleShares = fact("shares_outstanding", "point", "2026-04-23", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-04-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const staleDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, staleShares], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(staleDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(staleDossier.companies[0]!.valuation.data.values.shares, undefined);
+  assert.equal(staleDossier.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(entry(staleDossier, staleDossier.companies[0]!.valuation.data.values.pe).value_text, "44.60x", "P/E still computes when share count is stale");
+  assert.equal(staleDossier.companies[0]!.valuation.data.inputs, null);
+  assert.equal(staleDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(staleDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "stale_input");
+
+  // 2026-04-24 is exactly 130 days before 2026-09-01 -> fresh.
+  const boundaryFresh = fact("shares_outstanding", "point", "2026-04-24", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-04-26T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const freshDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, boundaryFresh], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(freshDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(freshDossier, freshDossier.companies[0]!.valuation.data.values.shares).numeric_value, "24300000000");
+});
+
+test("share counts and EPS use recorded split-basis dates and decline ambiguous share-count splits", () => {
+  const twoForOne = { ...SPLITS_NONE, splits: [{ execution_date: "2026-06-10", split_from: "1", split_to: "2", provider_ref: null }] };
+  const withoutShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding")];
+
+  // Split between cover-page count date (2026-06-01) and filing date (2026-06-20): basis is ambiguous, decline instead of halving market cap.
+  const splitBetweenCountAndFiling = fact("shares_outstanding", "point", "2026-06-01", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-06-20T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "as_filed",
+    as_filed_on: "2026-06-01",
+  });
+  const betweenDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, splitBetweenCountAndFiling], { price: PRICE, splits: twoForOne })],
+  });
+  assert.equal(betweenDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(betweenDossier.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(entry(betweenDossier, betweenDossier.companies[0]!.valuation.data.values.pe).value_text, "89.20x", "P/E still computes with split-restated EPS");
+  assert.equal(betweenDossier.companies[0]!.valuation.data.inputs, null);
+  assert.equal(betweenDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(betweenDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+
+  // Split within 7 days before the count date (2026-06-15 vs 2026-06-10 split): also ambiguous.
+  const splitWithinWindow = fact("shares_outstanding", "point", "2026-06-15", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-06-20T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "as_filed",
+    as_filed_on: "2026-06-15",
+  });
+  const windowDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, splitWithinWindow], { price: PRICE, splits: twoForOne })],
+  });
+  assert.equal(windowDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(windowDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(windowDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+
+  // Pre-split count with recorded as_filed_on well before split restates cleanly, and EPS uses its recorded as_filed_on rather than reported_at.
+  const cleanPreSplit = fact("shares_outstanding", "point", "2026-05-20", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "as_filed",
+    as_filed_on: "2026-05-20",
+  });
+  const epsRecordedBasis = withoutShares.map((row) =>
+    row.metric_key === "eps_diluted" && row.period_kind === "fiscal_y"
+      ? { ...row, reported_at: "2026-06-20T00:00:00.000Z", adjustment_basis: "as_filed", as_filed_on: "2026-06-01" }
+      : row,
+  );
+  const cleanDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...epsRecordedBasis, cleanPreSplit], { price: PRICE, splits: twoForOne })],
+  });
+  assert.equal(cleanDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(cleanDossier, cleanDossier.companies[0]!.valuation.data.values.shares).numeric_value, "48600000000");
+  // EPS $4.00 restated from as_filed_on 2026-06-01 across the 2026-06-10 2:1 split -> $2.00; $178.40 / $2.00 = 89.20x.
+  assert.equal(entry(cleanDossier, cleanDossier.companies[0]!.valuation.data.values.pe).value_text, "89.20x");
+
+  // A non-as_filed adjustment_basis (e.g. split_adjusted with no reference date) declines.
+  const splitAdjustedShares = fact("shares_outstanding", "point", "2026-05-20", "24300000000", {
+    fiscal_year: 2027,
+    fiscal_period: "Q1",
+    reported_at: "2026-05-25T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "split_adjusted",
+  });
+  const unverifiedBasis = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, splitAdjustedShares], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(unverifiedBasis.companies[0]!.valuation.status, "ok");
+  assert.equal(unverifiedBasis.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(unverifiedBasis.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+});
+
+test("P/E still computes with no share count on file, and conflicting period facts are declined", () => {
+  const noShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding" && row.metric_key !== "weighted_average_diluted_shares")];
+  const peOnly = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(noShares, { price: PRICE, splits: SPLITS_NONE })] });
+  const valuation = peOnly.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(valuation.data.values.market_cap, undefined);
+  assert.equal(valuation.data.values.enterprise_value, undefined);
+  assert.equal(entry(peOnly, valuation.data.values.pe).value_text, "44.60x");
+  assert.equal(valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(valuation.data.reverse_dcf.reason_code, "missing_input");
+
+  // Two conflicting gross_profit rows for the same quarter omit gross_profit and gross_margin instead of picking one.
+  const conflictingGp = fact("gross_profit", "fiscal_q", "2026-07-26", "40000000000", {
+    fact_id: stableUuid("dossier-test:conflicting-gp"),
+    period_start: "2026-04-27",
+    fiscal_year: 2027,
+    fiscal_period: "Q2",
+  });
+  const conflicted = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, conflictingGp])] });
+  const quarters = conflicted.companies[0]!.quarterly_financials;
+  assert.equal(quarters.status, "ok");
+  assert.equal(quarters.data[0]!.values.gross_profit, undefined);
+  assert.equal(quarters.data[0]!.values.gross_margin, undefined);
+});
+
+test("a stale cached bar declines valuation in live mode, while frozen-data mode explicitly permits historical bars", () => {
+  const staleBarData = { value: "178.40", trade_date: "2026-08-28", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-28", currency: "USD" };
+  const live = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: ok(staleBarData), splits: SPLITS_NONE })] });
+  assert.equal(live.companies[0]!.valuation.status, "ok");
+  assert.equal(live.companies[0]!.valuation.data.values.price, undefined);
+  assert.equal(live.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(live.companies[0]!.valuation.data.values.pe, undefined);
+  assert.equal(live.companies[0]!.valuation.data.inputs, null);
+  assert.equal(live.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(live.companies[0]!.valuation.data.reverse_dcf.reason_code, "stale_input");
+
+  const frozen = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: ok({ ...staleBarData, frozen: true }), splits: SPLITS_NONE })] });
+  assert.equal(frozen.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(frozen, frozen.companies[0]!.valuation.data.values.price).value_text, "$178.40");
+  assert.equal(entry(frozen, frozen.companies[0]!.valuation.data.values.pe).value_text, "44.60x");
+
+  // A declined price read (e.g. conflicting price observations) declines all valuation outputs with its reason.
+  const conflicted = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS], {
+      price: { status: "declined", reason_code: "conflicting_evidence", text: "The price is not shown: conflicting market price observations are on file at the latest trade time." },
+      splits: SPLITS_NONE,
+    })],
+  });
+  const conflictedVal = conflicted.companies[0]!.valuation;
+  assert.equal(conflictedVal.status, "ok");
+  assert.deepEqual(conflictedVal.data.values, {});
+  assert.equal(conflictedVal.data.inputs, null);
+  assert.equal(conflictedVal.data.reverse_dcf.kind, "declined");
+  assert.equal(conflictedVal.data.reverse_dcf.reason_code, "conflicting_evidence");
+});

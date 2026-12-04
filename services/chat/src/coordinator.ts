@@ -137,8 +137,16 @@ export type ChatAnalystToolRuntimeResult = {
   // what is left: its blocks and, while a judge reads it, its judging.
   without?: (dropped: DroppedClaims) => Pick<ChatAnalystToolRuntimeResult, "blocks" | "judging">;
   // The answer call's token usage, reported on turn.completed so evals can
-  // measure it (#181); not saved.
-  answer_usage?: { input_tokens: number; output_tokens: number; reasoning_tokens?: number };
+  // measure it (#181); not saved. A multi-call answer sums its calls, with
+  // the prompt cache's reads and writes when the provider reports them.
+  answer_usage?: {
+    input_tokens: number;
+    output_tokens: number;
+    reasoning_tokens?: number;
+    cache_read_tokens?: number;
+    cache_write_tokens?: number;
+    llm_calls?: number;
+  };
 };
 
 export type ChatAnalystToolRuntime = (
@@ -415,13 +423,13 @@ export function createChatCoordinator(
     renderSubjectClarification: options.renderSubjectClarification,
   });
   const { financialRuntime } = options;
-  // Without the analyst agent the financial lane takes its turns and hands the rest to subjectAware. With it, the lane first
-  // claims the fixed asks it answers with no model (#715, #803), and every other turn is the agent's, a fixed ask the lane
-  // gives back included. A company the agent leaves to be picked goes to the lane's take, which hands on to subjectAware, never back.
+  // Without the analyst agent the financial lane takes its turns and hands the rest to subjectAware. With it, every turn
+  // is the agent's, Calls and valuation comparisons included, so no single-ticker ask is taken from it first. A company
+  // the agent leaves to be picked goes to the lane's take, which hands on to subjectAware, never back.
   const financialLane = financialAwareRunner(subjectAware, { take: financialRuntime?.take, persistAssistantMessage });
-  const agentSeat = options.analystAgent
-    && analystAgentSeat({ next: subjectAware, picking: financialLane }, options.analystAgent, { persistAssistantMessage, verificationMode: options.verificationMode ?? "strict" });
-  const seat: ChatTurnRunner = agentSeat ? financialAwareRunner(agentSeat, { take: financialRuntime?.claim, persistAssistantMessage }) : financialLane;
+  const seat: ChatTurnRunner = options.analystAgent
+    ? analystAgentSeat({ next: subjectAware, picking: financialLane }, options.analystAgent, { persistAssistantMessage, verificationMode: options.verificationMode ?? "strict" })
+    : financialLane;
   const runner = workSummaryRunner(threadTitleGenerationRunner(runActivityReportingRunner(offeredChoicesRunner(readingRunner(seat, options.readQuestion), options.financialRuntime), options.runActivity), {
     generateThreadTitle: options.generateThreadTitle,
     onThreadTitleGenerationError: options.onThreadTitleGenerationError,
