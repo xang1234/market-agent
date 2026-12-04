@@ -1,0 +1,107 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { stableUuid } from "../src/chat-ids.ts";
+import { buildTurnDossier, rational, type FactRow } from "../src/dossier.ts";
+import { computeValuation, currentGrowthBaseRates, fcfBaseRate, reverseDcf } from "../src/valuation-tool.ts";
+import { growthBaseRate } from "../../financial-core/src/growth-base-rates.ts";
+import { rationalFromDecimal, roundRational, type ExactRational } from "../../financial-core/src/rational.ts";
+import { valuePerShare } from "../../financial-core/src/valuation-model.ts";
+import { AS_OF, companyRead, LISTING, ok, PRICE_SOURCE, QUARTERS, YEARS } from "./dossier-fixtures.ts";
+
+const exact = (text: string): ExactRational => rational(text)!;
+const PRICE = ok({ value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+const SPLITS = { status: "ok" as const, listing_id: LISTING, timezone: "America/New_York", checked_at: "2026-09-01T12:00:00.000Z", splits: [] };
+const ROWS = [...QUARTERS, ...YEARS];
+
+function other(name: string, rows: ReadonlyArray<FactRow>) {
+  const issuer = stableUuid(`valuation-test:${name}`);
+  return companyRead(rows.map((row) => ({ ...row, fact_id: stableUuid(`${name}:${row.fact_id}`) })), {
+    issuer_id: issuer,
+    company: name,
+    profile: ok({ ticker: name, legal_name: `${name} Inc.`, cik: null, sector: null, industry: null, listing_id: LISTING, exchange: "XNAS", listing_timezone: "America/New_York" }),
+    price: PRICE,
+    splits: SPLITS,
+  });
+}
+
+const negativeFcf = ROWS.map((row) => (row.metric_key === "capex" && row.period_kind === "fiscal_y" ? { ...row, value: "95000000000" } : row));
+const noOcf = ROWS.filter((row) => !(row.metric_key === "operating_cash_flow" && row.period_kind === "fiscal_y"));
+const DOSSIER = buildTurnDossier({
+  as_of: AS_OF,
+  companies: [companyRead(ROWS, { price: PRICE, splits: SPLITS }), other("BURN", negativeFcf), other("THIN", noOcf)],
+});
+
+test("the reverse DCF solves the growth whose value per share is the price, and sets it against the FCF base rate", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"] });
+  assert.equal(result.status, "ok");
+  const acme = result.companies[0]!;
+  assert.equal(acme.status, "ok");
+  assert.equal(acme.todays_multiple, "53.79x");
+  assert.equal(acme.price, "$178.40");
+  assert.equal(acme.required_return, "10.00%");
+  assert.ok(!("status" in acme.at_todays_multiple));
+  const { required_growth, base_rate } = acme.at_todays_multiple as { required_growth: string; base_rate: ReturnType<typeof fcfBaseRate> };
+  // At the growth solved for, the model's value per share is the price, to within the solve's bracket.
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  assert.equal(solved.kind, "value");
+  assert.equal(required_growth, `${(Number(roundRational(solved.required_growth, 3).coefficient) / 10).toFixed(1)}%`);
+  const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
+  const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
+  assert.equal(atSolved.kind, "value");
+  assert.ok(Math.abs(Number(atSolved.text) - 178.4) < 0.05, atSolved.text);
+  // The odds are the table's own count for FY2026 revenue of $200B at that growth.
+  const direct = growthBaseRate(currentGrowthBaseRates()!, "fcf", exact("200000000000"), rationalFromDecimal(roundRational(solved.required_growth, 4))!);
+  assert.equal(direct.kind, "value");
+  assert.deepEqual(base_rate, { kind: "value", bucket: "revenue_50B_plus", n: direct.n, at_or_above: direct.at_or_above, growth: base_rate.kind === "value" ? base_rate.growth : "" });
+});
+
+test("the sensitivity matrix values each growth and exit multiple exactly, with the margin of safety against the price", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["acme"], growth_rates: [0, 0.1, "0.2"], exit_multiples: [10, 20, 25] });
+  assert.equal(result.status, "ok");
+  const acme = result.companies[0]!;
+  assert.equal(acme.status, "ok");
+  assert.deepEqual(acme.sensitivity.growth_rates, ["0.00%", "10.00%", "20.00%"]);
+  assert.deepEqual(acme.sensitivity.exit_multiples, ["10.00x", "20.00x", "25.00x"]);
+  // Checked independently with exact fractions: V(0, 10x) = 34.2387, V(10%, 20x) = 83.6214, V(20%, 25x) = 150.0144.
+  assert.deepEqual(acme.sensitivity.cells[0]![0], { value_per_share: "$34.24", margin_of_safety: "-421.0%" });
+  assert.deepEqual(acme.sensitivity.cells[1]![1], { value_per_share: "$83.62", margin_of_safety: "-113.3%" });
+  assert.deepEqual(acme.sensitivity.cells[2]![2], { value_per_share: "$150.01", margin_of_safety: "-18.9%" });
+  assert.deepEqual(acme.at_exit_multiples.map((row) => row.exit_multiple), ["10.00x", "20.00x", "25.00x"]);
+});
+
+test("several companies compare in one call, in the order asked, and each decline is typed and shows no number", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME", "burn", "THIN", "ZZZZ"] });
+  assert.equal(result.status, "ok");
+  assert.deepEqual(result.companies.map((company) => [company.query, company.status, company.status === "declined" ? company.reason_code : null]), [
+    ["ACME", "ok", null],
+    ["burn", "declined", "non_positive_free_cash_flow"],
+    ["THIN", "declined", "missing_inputs"],
+    ["ZZZZ", "declined", "not_in_dossier"],
+  ]);
+  for (const company of result.companies.filter((entry) => entry.status === "declined")) {
+    assert.deepEqual(Object.keys(company).filter((key) => !["query", "company", "issuer_id", "status", "reason_code", "text"].includes(key)), []);
+    assert.doesNotMatch(company.text, /\d+\.\d+x|\$\d/u, company.text);
+  }
+  assert.match((result.companies[2] as { text: string }).text, /FY2026 operating cash flow and capex not on file/u);
+});
+
+test("arguments outside the model's ranges are refused before anything runs", () => {
+  for (const request of [
+    { tickers_or_issuers: [] },
+    { tickers_or_issuers: ["ACME"], required_return: 0 },
+    { tickers_or_issuers: ["ACME"], share_change: "-1" },
+    { tickers_or_issuers: ["ACME"], exit_multiples: [0] },
+    { tickers_or_issuers: ["ACME"], growth_rates: ["-1.5"] },
+    { tickers_or_issuers: ["ACME"], growth_rates: ["ten percent"] },
+    { tickers_or_issuers: ["ACME"], exit_multiples: Array.from({ length: 9 }, (_, i) => i + 1) },
+  ]) {
+    assert.equal(computeValuation(DOSSIER, request).status, "invalid_arguments", JSON.stringify(request));
+  }
+});
+
+test("a revenue no bucket holds declines the base rate rather than inventing one", () => {
+  assert.deepEqual(fcfBaseRate(exact("0"), exact("0.1")), { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
+});

@@ -1,0 +1,171 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { buildTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS } from "./dossier-fixtures.ts";
+
+const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
+const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
+
+const PRICE = ok({ value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+const SPLITS_NONE = { status: "ok" as const, listing_id: LISTING, timezone: "America/New_York", checked_at: "2026-09-01T12:00:00.000Z", splits: [] };
+
+test("each quarter's margins are exact, and its year-over-year growth is matched by end date, not by fiscal label", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] });
+  const quarters = dossier.companies[0]!.quarterly_financials;
+  assert.equal(quarters.status, "ok");
+  const latest = quarters.data[0]!;
+  assert.equal(latest.period, "Q2 FY2027");
+  const margin = derived(dossier, latest.values.gross_margin);
+  // 46,200 / 62,100 = 74.39613526570048...%: rounded half-even to ten places, shown to two.
+  assert.equal(margin.numeric_value, "74.3961352657");
+  assert.equal(margin.value_text, "74.40%");
+  assert.equal(margin.primary_fact_id, QUARTERS.find((row) => row.metric_key === "gross_profit")!.fact_id);
+  assert.deepEqual(margin.operand_fact_ids, [QUARTERS.find((row) => row.metric_key === "gross_profit")!.fact_id, QUARTERS.find((row) => row.metric_key === "revenue")!.fact_id]);
+  // The year-ago quarter ended 2025-07-27 (labelled Q1 FY2026); the quarter labelled Q2 FY2026 ended 2025-10-26.
+  const growth = derived(dossier, latest.values.revenue_growth_yoy);
+  assert.equal(growth.numeric_value, "35");
+  assert.equal(growth.label, "Revenue growth vs Q1 FY2026");
+  // FCF is OCF less capex, exactly; its conversion divides by net income.
+  assert.equal(derived(dossier, latest.values.free_cash_flow).numeric_value, "28500000000");
+  assert.equal(derived(dossier, latest.values.fcf_conversion).numeric_value, "80.5084745763");
+  // An older quarter whose year-ago quarter is not on file has no growth at all.
+  assert.equal(quarters.data.at(-1)!.values.revenue_growth_yoy, undefined);
+});
+
+test("a fiscal year carries its balances, and net cash needs a debt line on file", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS])] });
+  const years = dossier.companies[0]!.annual_financials;
+  assert.equal(years.status, "ok");
+  const fy = years.data[0]!;
+  assert.equal(entry(dossier, fy.values.net_cash).numeric_value, "32000000000");
+  assert.equal(derived(dossier, fy.values.sbc_share_of_fcf).value_text, "5.00%");
+  assert.equal(years.data[1]!.values.net_cash, undefined, "FY2025 has no balances on file, so no net cash, never zero debt");
+
+  const noDebt = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "long_term_debt_noncurrent")])] });
+  const fyNoDebt = noDebt.companies[0]!.annual_financials;
+  assert.equal(fyNoDebt.status, "ok");
+  assert.equal(fyNoDebt.data[0]!.values.net_cash, undefined);
+});
+
+test("the markdown is deterministic, tags every value, and gives the same ids whatever order the rows arrive in", () => {
+  const rows = [...QUARTERS, ...YEARS];
+  const first = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows)] }));
+  for (const order of [[...rows].reverse(), [...rows].sort((a, b) => a.fact_id.localeCompare(b.fact_id))]) {
+    assert.equal(renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(order)] })), first);
+  }
+  assert.match(first, /- Q2 FY2027 \(ended 2026-07-26\): revenue \$62\.10B \[F1\]; gross profit \$46\.20B \[F2\];/u);
+  assert.match(first, /gross margin 74\.40% \[D\d+\]/u);
+  // Every number on a period line carries a tag.
+  for (const line of first.split("\n").filter((text) => /^- (Q\d|FY)/u.test(text))) {
+    for (const cell of line.split(": ").slice(1).join(": ").split("; ")) assert.match(cell, /\[[FD]\d+\]$/u, cell);
+  }
+});
+
+test("sections not on file fold into one quiet line, and a failed read says nothing about its section", () => {
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(QUARTERS, { insiders: { status: "read_failed", reason: "the read failed (SQLSTATE 42P01)" } })],
+  });
+  const markdown = renderDossierMarkdown(dossier);
+  const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
+  assert.equal(missing.length, 1);
+  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K and management claims, analyst consensus.");
+  assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
+  assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
+  assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");
+});
+
+test("valuation multiples and the reverse DCF come from the price, split-restated shares and the latest fiscal year", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE })] });
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  const { values, reverse_dcf, inputs } = valuation.data;
+  // 178.40 × 24.3B shares
+  assert.equal(entry(dossier, values.market_cap).numeric_value, "4335120000000");
+  assert.equal(entry(dossier, values.enterprise_value).numeric_value, "4303120000000");
+  // (4,303.12B) / (90B − 10B)
+  assert.equal(entry(dossier, values.ev_to_fcf).value_text, "53.79x");
+  assert.equal(entry(dossier, values.pe).value_text, "44.60x");
+  assert.equal(derived(dossier, values.market_cap).primary_fact_id, null, "a price-based value rests on no one filed fact");
+  assert.deepEqual(inputs && { fcf: inputs.free_cash_flow, shares: inputs.shares, net_cash: inputs.net_cash, price: inputs.price }, { fcf: "80000000000", shares: "24300000000", net_cash: "32000000000", price: "178.4" });
+  assert.equal(reverse_dcf.kind, "value");
+  assert.equal(entry(dossier, reverse_dcf.todays_multiple).value_text, "53.79x");
+  assert.match(entry(dossier, reverse_dcf.required_growth).value_text, /^\d+\.\d\d%$/u);
+  assert.match(reverse_dcf.base_rate_note ?? "", /^\d+ of \d+ five-year windows at this revenue scale grew FCF at least that fast$/u);
+});
+
+test("a split after the share count was filed restates shares and EPS; without verified split history, share-based multiples decline", () => {
+  const split = { ...SPLITS_NONE, splits: [{ execution_date: "2026-06-10", split_from: "1", split_to: "4", provider_ref: null }] };
+  const restated = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: split })] });
+  const valuation = restated.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.equal(entry(restated, valuation.data.values.shares).numeric_value, "97200000000");
+  assert.equal(entry(restated, valuation.data.values.pe).value_text, "178.40x");
+
+  for (const splits of [null, { ...SPLITS_NONE, checked_at: "2026-08-01T00:00:00.000Z" }, { status: "gap" as const, reason_code: "split_history_missing" as const }]) {
+    const unverified = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits })] });
+    const section = unverified.companies[0]!.valuation;
+    assert.equal(section.status, "ok");
+    assert.equal(section.data.values.market_cap, undefined);
+    assert.deepEqual(section.data.notes, ["Share-based multiples are not shown: the split history is not verified through the cutoff."]);
+    assert.equal(section.data.reverse_dcf.kind, "declined");
+  }
+});
+
+test("a year-to-date chart's series and a one-year return become entries; a missing FCF declines the reverse DCF with its reason", () => {
+  const seriesRef = "11111111-1111-4111-8111-111111111111";
+  const chart = { kind: "perf_comparison", data_ref: { kind: "perf_comparison", id: "c", params: { series_refs: [seriesRef] } }, provenance_series_specs: [{ series_ref: seriesRef, source_id: PRICE_SOURCE, end_close: 178.4, currency: "USD" }] };
+  const perf = ok({
+    chart_blocks: [chart],
+    figures: [
+      { metric: "Price return", period: "the year to date", value: "12.5%", quantity: { kind: "fraction", value: 0.125 }, series_ref: seriesRef, source_ids: [PRICE_SOURCE] },
+      { metric: "Last close", period: "the Aug 31, 2026 session", value: "$178.40", quantity: { kind: "amount", value: 178.4 }, series_ref: seriesRef, source_ids: [PRICE_SOURCE] },
+    ],
+    gap: null,
+    one_year: { start_date: "2025-08-29", start_close: "160", end_date: "2026-08-31", end_close: "178.4", source_id: PRICE_SOURCE },
+  });
+  const noFcf: FactRow[] = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "operating_cash_flow")];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(noFcf, { price: PRICE, splits: SPLITS_NONE, perf })] });
+  const company = dossier.companies[0]!;
+  assert.equal(company.price_performance.status, "ok");
+  const ytd = entry(dossier, company.price_performance.data.ytd_return);
+  assert.equal(ytd.kind, "series");
+  assert.equal(ytd.kind === "series" && ytd.value_text, "12.5%");
+  assert.equal(ytd.numeric_value, "12.5", "in percent, as its label");
+  assert.equal(entry(dossier, company.price_performance.data.one_year_return).value_text, "11.50%");
+  assert.deepEqual(dossier.chart_blocks, [chart]);
+  assert.equal(company.valuation.status, "ok");
+  assert.deepEqual(company.valuation.data.reverse_dcf, { kind: "declined", reason_code: "missing_input", text: "The reverse DCF is not computed: FY2026 operating cash flow and capex not on file." });
+  assert.equal(company.valuation.data.values.ev_to_fcf, undefined);
+});
+
+test("segments show each one's revenue and its share of the company's revenue for the same period", () => {
+  const segments = [
+    { ...fact("revenue", "fiscal_q", "2026-07-26", "55200000000", { fiscal_year: 2027, fiscal_period: "Q2" }), fact_id: "22222222-2222-4222-8222-222222222222", segment_name: "Data Center" },
+    { ...fact("revenue", "fiscal_q", "2026-07-26", "6900000000", { fiscal_year: 2027, fiscal_period: "Q2" }), fact_id: "33333333-3333-4333-8333-333333333333", segment_name: "Gaming" },
+    { ...fact("revenue", "fiscal_q", "2026-04-26", "50000000000", { fiscal_year: 2027, fiscal_period: "Q1" }), fact_id: "44444444-4444-4444-8444-444444444444", segment_name: "Data Center" },
+  ];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok(segments) })] });
+  const section = dossier.companies[0]!.segments;
+  assert.equal(section.status, "ok");
+  assert.equal(section.data.period, "Q2 FY2027");
+  assert.deepEqual(section.data.rows.map((row) => [row.name, entry(dossier, row.revenue).value_text, entry(dossier, row.share!).value_text]), [
+    ["Data Center", "$55.20B", "88.89%"],
+    ["Gaming", "$6.90B", "11.11%"],
+  ]);
+  assert.deepEqual(derived(dossier, section.data.rows[0]!.share!).source_ids, [SOURCE]);
+  // The same rows in another order give the same section.
+  const reversed = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok([...segments].reverse()) })] });
+  assert.equal(renderDossierMarkdown(reversed), renderDossierMarkdown(dossier));
+});
+
+test("a consensus capture with no number is left out, never read as zero, and a rating reads as a plain number", () => {
+  const capture = (field: string, raw: string, unit: string) => ({ capture_id: field, field_key: field, raw_label: field, raw_value: raw, unit, captured_on: "2026-08-28", source_id: SOURCE, fiscal_period: null });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share"), capture("recommendation_mean", "1.80", "recommendation_1_to_5")]) })] });
+  const section = dossier.companies[0]!.consensus;
+  assert.equal(section.status, "ok");
+  assert.deepEqual(section.data.map((id) => entry(dossier, id).value_text), ["1.80"]);
+  const none = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share")]) })] });
+  assert.equal(none.companies[0]!.consensus.status, "not_on_file");
+});
