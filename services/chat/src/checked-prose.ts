@@ -10,12 +10,14 @@
 import { sentenceStarts } from "../../evidence/src/canonical-text.ts";
 import {
   atPrecisionOf,
+  boundBreaker,
   DERIVATIONS,
   enumerateNumerals,
   linkedVerdict,
   linksAs,
   statedFigures,
   verdictFor,
+  wordSign,
   type Derivation,
   type FigureLabel,
   type Numeral,
@@ -134,14 +136,15 @@ export async function checkedProse(input: CheckedProseInput, models: CheckedPros
   const recheck = edited.size === 0 ? null : await step("check_corrections", "Checking the corrections", () =>
     checkRound(models, packet, input.question, lead, parts, { ...texts, ...edits }, edited, draft.labelled.ok));
   // A check that failed on the corrections but not on the draft found nothing because it
-  // read nothing, so every edit keeps the checked draft; so does an edit with a numeral the
-  // checks did not settle.
+  // read nothing, so every edit keeps the checked draft; so does an edit with more numerals
+  // the checks did not settle than its draft sentence had.
   const unchecked = recheck !== null && ((draft.labelled.ok && !recheck.labelled.ok) || (draft.related.ok && !recheck.related.ok));
+  const unsettled = (version: Version) => version.numerals.filter(isUnsettled).length;
   const final = parts.map((part) => {
     const before = draft.versions[part.id]!;
     const after = recheck?.versions[part.id];
-    const unsettled = draft.labelled.ok && after?.numerals.some(isUnsettled);
-    return kept(after === undefined || unchecked || unsettled || problemCount(after) > problemCount(before) ? before : after);
+    const lessSettled = draft.labelled.ok && after !== undefined && unsettled(after) > unsettled(before);
+    return kept(after === undefined || unchecked || lessSettled || problemCount(after) > problemCount(before) ? before : after);
   });
   return { ...head, rewrite: { request, edits, recheck }, final };
 }
@@ -190,21 +193,26 @@ function answerNumerals(text: string, packet: EvidencePacket): Numeral[] {
 // --- citations -----------------------------------------------------------------------
 
 // The packet ids the writer puts right after a figure, in one bracket: "74.40% [F40]",
-// "+58% [F4, F8]", or a run, "[F125–F132]" or "[F125-F132]".
-const CITATION = /\[F\d+(?:\s*[–-]\s*F\d+)?(?:\s*,\s*F\d+(?:\s*[–-]\s*F\d+)?)*\]/gu;
+// "+58% [F4, F8]" or "[F4; F8]", or a run, "[F125–F132]", "[F125-132]", with any dash.
+const CITATION = /\[F\d+(?:\s*[-–—−]\s*F?\d+)?(?:\s*[,;]\s*F\d+(?:\s*[-–—−]\s*F?\d+)?)*\]/gu;
 
 // One bracket of a sentence. start takes in the spaces before it, which go with it when it
-// is dropped. figure is the start of the stated figure it cites, the nearest before it in
-// its sentence, or null; adjacent brackets ("[F4][F8]") cite one figure, so they merge.
-// refs are its ids that name a value: one the packet holds, with a quantity (no ranking or gap).
+// is dropped; a bracket with none before it to keep, at the start of a line, takes the
+// spaces after it instead, so no space doubles. figure is the start of the stated figure
+// right before it, with only spaces or the brackets of its run ("[F4][F8]") between, or
+// null: a bracket anywhere else cites nothing. refs are its ids that name a value: one the
+// packet holds, with a quantity (no ranking or gap).
 type Citation = Readonly<{ start: number; end: number; figure: number | null; refs: ReadonlyArray<PacketRef> }>;
 
 function citations(text: string, packet: EvidencePacket): Citation[] {
   const brackets = [...text.matchAll(CITATION)];
   const stated = statedFigures(text).filter((numeral) => !brackets.some((match) => numeral.start >= match.index && numeral.end <= match.index + match[0].length));
   const number = (id: string) => Number(id.slice(1));
-  return brackets.map((match) => {
-    const ids = match[0].slice(1, -1).split(",").flatMap((run) => {
+  const cited: Citation[] = [];
+  // Where the bracket before this one closed.
+  let closed = -1;
+  for (const match of brackets) {
+    const ids = match[0].slice(1, -1).split(/[,;]/u).flatMap((run) => {
       const [from, to = from] = run.match(/\d+/gu)!.map(Number);
       return packet.figures.filter((figure) => number(figure.id) >= Math.min(from!, to!) && number(figure.id) <= Math.max(from!, to!)).map((figure) => figure.id);
     });
@@ -212,9 +220,14 @@ function citations(text: string, packet: EvidencePacket): Citation[] {
       const ref = parsePacketRef(id, packet);
       return ref && packetValue(packet, ref) !== undefined ? [ref] : [];
     });
-    const spaces = /[ \t]*$/u.exec(text.slice(0, match.index))![0].length;
-    return { start: match.index - spaces, end: match.index + match[0].length, figure: stated.filter((numeral) => numeral.end <= match.index).at(-1)?.start ?? null, refs: uniqueRefs(refs) };
-  });
+    const spaced = match.index - /[ \t]*$/u.exec(text.slice(0, match.index))![0].length;
+    const figure = spaced === closed ? cited.at(-1)!.figure : (stated.find((numeral) => numeral.end === spaced)?.start ?? null);
+    closed = match.index + match[0].length;
+    const start = Math.max(spaced, cited.at(-1)?.end ?? 0);
+    const end = start === 0 || /\s/u.test(text[start - 1]!) ? closed + /^[ \t]*/u.exec(text.slice(closed))![0].length : closed;
+    cited.push({ start, end, figure, refs: uniqueRefs(refs) });
+  }
+  return cited;
 }
 
 // The entries a sentence's brackets cite for one of its figures.
@@ -224,13 +237,17 @@ const citedFor = (cited: ReadonlyArray<Citation>, numeral: Numeral) => uniqueRef
 const unmarked = (text: string, packet: EvidencePacket) => citations(text, packet).reduceRight((rest, { start, end }) => rest.slice(0, start) + rest.slice(end), text);
 
 // How the labeller's label and the writer's citation settle a figure. With no citation, or
-// when they agree (a reported source among the cited ids, or a derivation whose every
-// operand is), the label stands, so a wrong figure is struck and sent back. A name stays a
-// name. When they disagree, or the writer cited a figure the labeller left out or found
-// off file, the figure links if it holds against either reading (the cited entry first,
-// read as reported with the label's sign and scale, when it is one); otherwise it is
-// unsettled: plain, never struck nor sent back. So a figure is struck or sent back only when
-// the writer cited nothing or the two agree.
+// when they agree (the citation names exactly the label's entries: a reported source, or a
+// derivation's operands), the label stands, so a wrong figure is struck and sent back. A
+// name stays a name. When they disagree, or the writer cited a figure the labeller left out
+// or found off file, the figure links if it holds against either reading, the citation's
+// first; otherwise it is unsettled: plain, never struck nor sent back. So a figure is struck
+// or sent back only when the writer cited nothing or the two agree.
+//
+// The citation read alone is its one entry as reported, with the sign the labelled figure
+// is compared with (wordSign) and its scale; or the label's range or bound over its
+// entries, one operand each. ponytail: no other derivation reads from a citation, which
+// names no order; "[F4, F8]" with growth over them in either order agrees.
 type Settled = Pick<CheckedNumeral, "label" | "verdict">;
 type Readings = Readonly<{ labelled: Settled; cited: Settled | null }>;
 const UNSETTLED: Settled = { label: null, verdict: null };
@@ -246,15 +263,17 @@ export function settle(numeral: Numeral, label: NumeralLabel | null, cited: Read
   const read = (figure: FigureLabel<PacketRef>): Settled =>
     ({ label: { kind: "figure", label: figure }, verdict: verdictFor(numeral, claimSized(figure, packet), (ref) => packetValue(packet, ref)) });
   const figure = label?.kind === "figure" ? label.label : null;
-  const among = (refs: ReadonlyArray<PacketRef>) => refs.every((ref) => cited.some((entry) => sameRef(entry, ref)));
-  const agrees = figure?.basis === "reported" ? among([figure.source]) : figure?.basis === "derived" && among(figure.operands.flatMap(operandRefs));
-  const relation = cited.length === 0 ? "uncited" : label?.kind === "name" ? "name" : agrees ? "agree" : "disagree";
-  const { sign, scale } = figure !== null && figure.basis !== "off_file" ? figure : { sign: null, scale: null };
-  return SETTLE[relation]({
-    labelled: figure === null ? { label, verdict: null } : read(figure),
-    cited: cited.length === 1 ? read({ basis: "reported", source: cited[0]!, sign, scale }) : null,
-  });
+  const entries = uniqueRefs(cited);
+  const same = (refs: ReadonlyArray<PacketRef>) => uniqueRefs(refs).length === entries.length && refs.every((ref) => entries.some((entry) => sameRef(entry, ref)));
+  const agrees = figure?.basis === "reported" ? same([figure.source]) : figure?.basis === "derived" && same(figure.operands.flatMap(operandRefs));
+  const relation = entries.length === 0 ? "uncited" : label?.kind === "name" ? "name" : agrees ? "agree" : "disagree";
+  const alone: FigureLabel<PacketRef> | null = entries.length === 1
+    ? { basis: "reported", source: entries[0]!, sign: figure === null ? null : wordSign(figure), scale: figure?.basis === "off_file" ? null : (figure?.scale ?? null) }
+    : figure?.basis === "derived" && RANGES.includes(figure.derivation) ? { ...figure, operands: entries.map((ref) => ({ add: [ref], subtract: [], over: null })) } : null;
+  return SETTLE[relation]({ labelled: figure === null ? { label, verdict: null } : read(figure), cited: alone && read(alone) });
 }
+
+const RANGES: ReadonlyArray<Derivation> = ["lowest", "highest", "floor", "ceiling"];
 
 // --- the checks ----------------------------------------------------------------------
 
@@ -334,7 +353,7 @@ function rewriteRequest(parts: ReadonlyArray<Part>, round: CheckRound, packet: E
     const problems: Problem[] = [
       ...version.numerals.flatMap((entry): Problem[] => {
         if (entry.verdict?.kind === "wrong" && entry.label?.kind === "figure") {
-          const breaks = boundBreak(entry.numeral, entry.label.label, entry.verdict.expected);
+          const breaks = boundBreak(entry.numeral, entry.label.label, entry.verdict.expected, packet);
           if (breaks !== null) return [{ kind: "broken_bound", text: entry.numeral.text, breaks }];
           return [{ kind: "wrong_figure", text: entry.numeral.text, data: atPrecisionOf(entry.numeral, entry.verdict.expected, claimSized(entry.label.label, packet)) }];
         }
@@ -347,12 +366,12 @@ function rewriteRequest(parts: ReadonlyArray<Part>, round: CheckRound, packet: E
   });
 }
 
-// What breaks a floor or a ceiling: the operand past it, at a hundredth of the bound's last
-// place, where it shows the break; null for any other figure.
-function boundBreak(numeral: Numeral, label: FigureLabel<PacketRef>, expected: Quantity): string | null {
-  if (label.basis !== "derived" || (label.derivation !== "floor" && label.derivation !== "ceiling")) return null;
-  const data = atPrecisionOf(numeral, expected, label, 2);
-  return label.derivation === "floor" ? `not below every value it bounds: the lowest is ${data}` : `not above every value it bounds: the highest is ${data}`;
+// What breaks a floor or a ceiling: the operand past it, as boundBreaker writes it; null for
+// any other figure.
+function boundBreak(numeral: Numeral, label: FigureLabel<PacketRef>, expected: Quantity, packet: EvidencePacket): string | null {
+  const data = boundBreaker(numeral, label, expected, (ref) => packetValue(packet, ref));
+  if (data === null) return null;
+  return label.basis === "derived" && label.derivation === "floor" ? `not below every value it bounds: the lowest is ${data}` : `not above every value it bounds: the highest is ${data}`;
 }
 
 function problemText(problem: Problem): string {
@@ -579,53 +598,60 @@ export function proseSegments(checked: CheckedProse, packet: EvidencePacket, sea
   const gone = new Set([...(dropped?.withdrawn ?? []), ...(dropped?.unchecked ?? [])]);
   const claims = new Map(packet.claims.map((claim) => [claim.id, claim]));
   const isGone = (claim: PacketClaim | undefined) => claim !== undefined && gone.has(claim.claim_id);
-  // §7 question 1: when the labeller failed, every figure is plain under the note.
+  // §7 question 1: when the labeller failed, a figure links only by a citation that holds,
+  // and the rest are plain under the note.
   const figuresChecked = checked.draft.labelled.ok;
   const segments: ProseSegment[] = [{ type: "text", text: checked.lead }];
-  let untraced = 0;
+  // The figures left plain: untraced when the labeller ran, unchecked when it failed.
+  let plain = 0;
   checked.final.forEach((version, i) => {
     const { text } = version;
     if (text === "" || [...text.matchAll(MARKER)].some((match) => isGone(claims.get(match[1]!)))) return;
-    const spans: Array<{ start: number; end: number; segment: ProseSegment }> = [];
+    const cited = citations(text, packet);
+    const spans: Array<{ start: number; end: number; segments: ProseSegment[] }> = [];
     const overlaps = (start: number, end: number) => spans.some((span) => span.start < end && start < span.end);
-    // A contradicted comparison is struck whole, over any figure or claim inside its quote.
+    // A contradicted comparison is struck whole, over any figure or claim inside its quote and
+    // any citation it cuts, and shown without its citations; one that is only citations is not.
     // ponytail: of two overlapping quotes the first is struck alone; merge them if that shows up.
     for (const finding of version.findings) {
-      const start = text.indexOf(finding.quote);
-      const end = start + finding.quote.length;
-      if (!overlaps(start, end)) spans.push({ start, end, segment: { type: "struck", text: unmarked(finding.quote, packet), reason: unmarked(finding.correction, packet) } });
+      let start = text.indexOf(finding.quote);
+      let end = start + finding.quote.length;
+      for (const citation of cited) if (citation.start < end && start < citation.end) [start, end] = [Math.min(start, citation.start), Math.max(end, citation.end)];
+      const quoted = cited.filter((citation) => citation.start >= start && citation.end <= end).reduceRight((rest, citation) => rest.slice(0, citation.start - start) + rest.slice(citation.end - start), text.slice(start, end));
+      const [struck, reason] = [quoted.trim(), unmarked(finding.correction, packet).trim()];
+      if (struck === "" || reason === "" || overlaps(start, end)) continue;
+      const [lead, trail] = [/^\s*/u.exec(quoted)![0], /\s*$/u.exec(quoted)![0]];
+      spans.push({ start, end, segments: [{ type: "text", text: lead }, { type: "struck", text: struck, reason }, { type: "text", text: trail }] });
     }
-    for (const citation of citations(text, packet)) {
-      if (!overlaps(citation.start, citation.end)) spans.push({ start: citation.start, end: citation.end, segment: { type: "text", text: "" } });
+    for (const citation of cited) {
+      if (!overlaps(citation.start, citation.end)) spans.push({ start: citation.start, end: citation.end, segments: [] });
     }
     for (const match of text.matchAll(MARKER)) {
       const claim = claims.get(match[1]!);
       const end = match.index + match[0].length;
-      if (claim && !overlaps(match.index, end)) spans.push({ start: match.index, end, segment: sealer.quote(claim) });
+      if (claim && !overlaps(match.index, end)) spans.push({ start: match.index, end, segments: [sealer.quote(claim)] });
     }
+    // When the labeller failed, every stated figure that does not link is unchecked.
+    const stated = new Set(statedFigures(text).map((numeral) => numeral.start));
     for (const entry of version.numerals) {
       if (overlaps(entry.numeral.start, entry.numeral.end)) continue;
-      if (entry.label?.kind !== "figure") {
-        if (entry.label === null && figuresChecked) untraced += 1;
-        continue;
-      }
       // After a labeller failure a figure has a label only from a citation that holds (settle).
-      const shown = figureSegment(entry, entry.label.label, packet, sealer, isGone);
-      if (shown) spans.push({ start: entry.numeral.start, end: entry.numeral.end, segment: shown });
-      else if (figuresChecked) untraced += 1;
+      const shown = entry.label?.kind === "figure" ? figureSegment(entry, entry.label.label, packet, sealer, isGone) : null;
+      if (shown) spans.push({ start: entry.numeral.start, end: entry.numeral.end, segments: [shown] });
+      else if (figuresChecked ? entry.label?.kind !== "name" : stated.has(entry.numeral.start)) plain += 1;
     }
     let at = 0;
     for (const span of spans.sort((a, b) => a.start - b.start)) {
-      segments.push({ type: "text", text: text.slice(at, span.start) } as const, span.segment);
+      segments.push({ type: "text", text: text.slice(at, span.start) } as const, ...span.segments);
       at = span.end;
     }
     segments.push({ type: "text", text: text.slice(at) + checked.sentences[i]!.after });
   });
   const notes = [
     ...(checked.cut_off ? [CUT_OFF] : []),
-    ...(figuresChecked ? [] : [FIGURES_UNCHECKED]),
+    ...(figuresChecked || plain === 0 ? [] : [FIGURES_UNCHECKED]),
     ...(checked.draft.related.ok ? [] : [RELATIONS_UNCHECKED]),
-    ...(untraced === 0 ? [] : [`${untraced} figure${untraced === 1 ? "" : "s"} could not be traced to the sources read.`]),
+    ...(!figuresChecked || plain === 0 ? [] : [`${plain} figure${plain === 1 ? "" : "s"} could not be traced to the sources read.`]),
     ...(dropped ? droppedNotes(dropped) : []),
   ];
   const body = joinedText(segments);
@@ -653,7 +679,7 @@ function figureSegment(entry: CheckedNumeral, label: FigureLabel<PacketRef>, pac
   const sealed = sources.every((source) => source !== null) ? (sources as SourceRef[]) : null;
   const text = entry.numeral.text;
   if (entry.verdict.kind === "wrong") {
-    const reason = boundBreak(entry.numeral, label, entry.verdict.expected) ?? `the sources give ${atPrecisionOf(entry.numeral, entry.verdict.expected, claimSized(label, packet))}`;
+    const reason = boundBreak(entry.numeral, label, entry.verdict.expected, packet) ?? `the sources give ${atPrecisionOf(entry.numeral, entry.verdict.expected, claimSized(label, packet))}`;
     return { type: "struck", text, reason, ...(sealed ? { sources: sealed } : {}) };
   }
   if (sealed === null) return null;

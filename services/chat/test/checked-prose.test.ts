@@ -538,6 +538,7 @@ test("a citation and a label settle a figure by one table: struck or sent back o
   assert.equal(settled("10.6%", offFile, ["F41"]), `${F41} matched`);
   assert.equal(settled("13%", offFile, ["F41"]), "unsettled");
   assert.equal(settled("10.62%", null, ["F41", "F42"]), "unsettled", "two cited entries are no one reported value");
+  assert.equal(settled("12.00%", asReported("F41"), ["F41", "F42"]), "unsettled", "a citation naming more entries than the label disagrees");
   // The cited reading takes the labeller's scale: 62,100 in a table in millions.
   assert.equal(settled("62,100", asReported(idOf("Revenue", "Q3 FY2026"), { scale: "millions" }), [REVENUE]), `${JSON.stringify(ref(REVENUE))} matched`);
   // The invariant, over every label and citation: struck or sent back only uncited or agreed.
@@ -547,7 +548,7 @@ test("a citation and a label settle a figure by one table: struck or sent back o
         const { label: kept, verdict } = settle(at(text), label, cited.map(ref), SPREAD);
         if (verdict?.kind !== "wrong" && !(kept?.kind === "figure" && kept.label.basis === "off_file")) continue;
         const named = label?.kind !== "figure" ? null : label.label.basis === "reported" ? [label.label.source] : label.label.basis === "derived" ? label.label.operands.flatMap((operand) => operand.add) : null;
-        assert.ok(cited.length === 0 || named?.every((entry) => cited.some((id) => JSON.stringify(ref(id)) === JSON.stringify(entry))), `${text} ${JSON.stringify(label)} cited ${cited}`);
+        assert.ok(cited.length === 0 || (named?.length === cited.length && named.every((entry) => cited.some((id) => JSON.stringify(ref(id)) === JSON.stringify(entry)))), `${text} ${JSON.stringify(label)} cited ${cited}`);
       }
     }
   }
@@ -588,6 +589,87 @@ test("a labeller failure still links the cited figures that hold, and strikes no
   const { segments, kinds } = await lane({ draft: "Revenue reached $62.1B [F8], up from $39.3B, and gross margin was 75.0% [F12].", labels: new Error("labeller down") });
   assert.deepEqual(kinds(), ["draft", "label", "relation"]);
   assert.equal(shown(segments), `Revenue reached {$62.1B}, up from $39.3B, and gross margin was 75.0%.${UNCHECKED}`);
+});
+
+test("a labeller failure leaves no note when every figure in the text links", async () => {
+  const { segments } = await lane({ draft: "Revenue reached $62.1B [F8] in Q4 FY2026.", labels: new Error("labeller down") });
+  assert.equal(shown(segments), "Revenue reached {$62.1B} in Q4 FY2026.");
+});
+
+test("a citation agrees with a label only when both name the same entries", async () => {
+  const gap = await lane({ draft: "Revenue rose $22.8B [F4, F8].", labels: { "$22.8B": reported(REVENUE) }, edits: new Error("rewrite down") });
+  assert.deepEqual(gap.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(gap.segments), "Revenue rose $22.8B.\n\n_1 figure could not be traced to the sources read._");
+  // The labeller left F1 out of the range the writer cited: the citation's own range holds.
+  const band = await lane({ draft: "Operating margin ranged from 46.49% [F1–F4].", labels: { "46.49%": derived("lowest", ["F2"], ["F3"], ["F4"]) }, edits: new Error("rewrite down") }, { packet: QUARTERLY });
+  assert.equal(shown(band.segments), "Operating margin ranged from {46.49%}.");
+  assert.deepEqual(figures(band.segments)[0]!.sources.map((source) => source.ref_id), ["r-F1", "r-F2", "r-F3", "r-F4"]);
+  const neither = await lane({ draft: "Operating margin ranged from 46.60% [F1–F4].", labels: { "46.60%": derived("lowest", ["F2"], ["F3"], ["F4"]) }, edits: new Error("rewrite down") }, { packet: QUARTERLY });
+  assert.deepEqual(neither.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(neither.segments), "Operating margin ranged from 46.60%.\n\n_1 figure could not be traced to the sources read._");
+});
+
+test("a bracket cites only the figure right before it, and leaves no double space", async () => {
+  const later = await lane({ draft: "Operating margin was 10.62% [F41], below the next quarter [F42].", labels: { "10.62%": reported("F42") }, edits: new Error("rewrite down") }, { packet: SPREAD });
+  assert.deepEqual(later.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(later.segments), "Operating margin was {10.62%}, below the next quarter.");
+  assert.deepEqual(figures(later.segments).map((figure) => figure.sources.map((source) => source.ref_id)), [["r-F41"]]);
+  // The year is right before the bracket, so the bracket cites the year, and $62.1B goes uncited.
+  const year = await lane({ draft: "Revenue reached $62.1B in 2026 [F8].", labels: { "$62.1B": reported(REVENUE) } });
+  assert.equal(shown(year.segments), "Revenue reached {$62.1B} in 2026.");
+  const leading = await lane({ draft: "Revenue reached $62.1B. [F8] Gross margin was 74.40%[F12] for the quarter.", labels: { "$62.1B": reported(REVENUE), "74.40%": reported(GROSS_MARGIN) } });
+  assert.equal(shown(leading.segments), "Revenue reached {$62.1B}. Gross margin was {74.40%} for the quarter.");
+});
+
+test("a citation reads ranges with any dash or a bare end, and lists with commas or semicolons", async () => {
+  const { segments, calls } = await lane({
+    draft: "Operating margin ranged from 46.49% [F1–4] to 47.18% [F1; F2; F3; F4], stayed above 46% [F1—F4] and under 48% [F1 − F4].",
+    labels: { "46.49%": derived("lowest", ...EACH_QUARTER), "47.18%": derived("highest", ...EACH_QUARTER), "46%": derived("floor", ...EACH_QUARTER), "48%": derived("ceiling", ...EACH_QUARTER) },
+  }, { packet: QUARTERLY });
+  assert.deepEqual(marked(calls[1]!.request).map(([, text]) => text), ["46.49%", "47.18%", "46%", "48%"]);
+  assert.equal(shown(segments), "Operating margin ranged from {46.49%} to {47.18%}, stayed above {46%} and under {48%}.");
+});
+
+test("the cited reading takes the sign the labelled figure is compared with", async () => {
+  const { segments } = await lane({ draft: "Operating margin fell to 10.62% [F41].", labels: { "10.62%": { ...derived("margin", [YEAR_AGO], [REVENUE]), sign: "-" } } }, { packet: SPREAD });
+  assert.equal(shown(segments), "Operating margin fell to {10.62%}.");
+  assert.deepEqual(figures(segments)[0]!.sources.map((source) => source.ref_id), ["r-F41"]);
+});
+
+test("a broken bound is struck naming what breaks it as the bound compared it: by size for a loss, else signed", async () => {
+  const loss = (id: string, value: number): PacketFigure =>
+    ({ id, metric: "Operating income", period: id, value: `-$${-value / 1e6}M`, quantity: { kind: "amount", value }, result_id: `r-${id}`, source_ids: [] });
+  const LOSSES: EvidencePacket = { ...PACKET, figures: [loss("F1", -134e6), loss("F2", -180e6)] };
+  const bound = (derivation: string) => ({ ...derived(derivation, ["F1"], ["F2"]), sign: "-" });
+  const under = await lane({ draft: "Operating losses stayed under $200M.", labels: { "$200M": bound("ceiling") } }, { packet: LOSSES });
+  assert.equal(shown(under.segments), "Operating losses stayed under {$200M}.");
+  const above = await lane({ draft: "Operating losses stayed above $200M.", labels: { "$200M": bound("floor") }, edits: new Error("rewrite down") }, { packet: LOSSES });
+  assert.equal(shown(above.segments), "Operating losses stayed above ~~$200M~~ (not below every value it bounds: the lowest is $134.00M).");
+  const MIXED: EvidencePacket = { ...PACKET, figures: [quarter("F1", "Q1 FY2026", -0.2), quarter("F2", "Q2 FY2026", 0.1)] };
+  const margin = await lane({ draft: "Operating margin stayed above 5%.", labels: { "5%": derived("floor", ["F1"], ["F2"]) }, edits: new Error("rewrite down") }, { packet: MIXED });
+  assert.equal(shown(margin.segments), "Operating margin stayed above ~~5%~~ (not below every value it bounds: the lowest is -20.00%).");
+});
+
+test("an edit that fixes one figure and leaves another no less settled than before is kept", async () => {
+  const { segments } = await lane({
+    draft: "Operating margin was 12.00% [F41] and revenue reached $72.1B [F8].",
+    labels: { "12.00%": reported("F42"), "$72.1B": reported(REVENUE), "$62.1B": reported(REVENUE) },
+    edits: () => [{ sentence: "s1", text: "Operating margin was 12.00% [F41] and revenue reached $62.1B [F8]." }],
+  }, { packet: SPREAD });
+  assert.equal(shown(segments), "Operating margin was 12.00% and revenue reached {$62.1B}.\n\n_1 figure could not be traced to the sources read._");
+});
+
+test("a relation finding takes in any citation it cuts, shows without markers, and is dropped when only markers are left", async () => {
+  const finding = (quote: string, correction: string) => [{ quote, problem: "the sources say otherwise", correction }];
+  const marker = await lane({ draft: "Revenue reached $62.1B [F8], below a year ago.", labels: { "$62.1B": reported(REVENUE) }, findings: finding("Revenue reached $62.1B [F8]", "[F4]"), edits: new Error("rewrite down") });
+  assert.equal(shown(marker.segments), "Revenue reached {$62.1B}, below a year ago.");
+  const leading = await lane({ draft: "Revenue reached $62.1B [F8] and fell.", labels: { "$62.1B": reported(REVENUE) }, findings: finding("[F8] and fell", "and rose [F8]"), edits: new Error("rewrite down") });
+  assert.equal(shown(leading.segments), "Revenue reached {$62.1B} ~~and fell~~ (and rose).");
+  const cut = await lane({ draft: "Revenue grew 58% [F4, F8], below a year ago.", labels: { "58%": derived("growth", [YEAR_AGO], [REVENUE]) }, findings: finding("F8], below a year ago", "above a year ago"), edits: new Error("rewrite down") });
+  assert.equal(shown(cut.segments), "Revenue grew {58%}~~, below a year ago~~ (above a year ago).");
+  for (const segment of [marker, leading, cut].flatMap((run) => run.segments)) {
+    if (segment.type === "struck") assert.ok(/^\S/u.test(segment.text) && segment.reason !== "", JSON.stringify(segment));
+  }
 });
 
 // The #800 eval had two turns that labelled no figure, and no reply kept to say why.
