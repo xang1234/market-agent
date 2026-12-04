@@ -223,6 +223,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
   });
 
   await t.test("Postgres reads preserve quality_flags concept scopes and block balance sums on ineligible balance rows", async () => {
+    const nvdaListingId = nvda!.profile.status === "ok" ? nvda!.profile.data.listing_id! : assert.fail("nvda listing");
     await client.query(
       `update facts f set quality_flags = '[{"kind":"continuing_operations_ocf"}]'::jsonb
          from metrics m
@@ -241,7 +242,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
          from metrics m where m.metric_key = 'long_term_debt_current'`,
       [NVDA],
     );
-    const checked = await loadTurnDossier(client, { issuer_ids: [NVDA], ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    const checked = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdaListingId }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
     const fy = checked.companies[0]!.annual_financials;
     assert.equal(fy.status, "ok");
     assert.equal(fy.data[0]!.values.sbc_share_of_fcf, undefined, "continuing_operations_ocf declines SBC/FCF");
@@ -252,8 +253,67 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(fy.data[0]!.values.total_debt, undefined, "disputed long_term_debt_current blocks total debt sum");
     assert.equal(fy.data[0]!.values.net_cash, undefined, "disputed long_term_debt_current blocks net cash");
     assert.equal(checked.companies[0]!.valuation.status, "ok");
+    assert.ok(checked.companies[0]!.valuation.data.values.market_cap, "market cap still computes on NVDA listing");
     assert.equal(checked.companies[0]!.valuation.data.values.enterprise_value, undefined);
     assert.equal(checked.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  });
+
+  await t.test("Postgres reads enforce share-count coverage_level and fact_financial_contexts.as_filed_on split checks", async () => {
+    const nvdaListingId = nvda!.profile.status === "ok" ? nvda!.profile.data.listing_id! : assert.fail("nvda listing");
+    const filingSource = (await client.query<{ id: string }>(
+      `select source_id::text as id from facts where subject_id = $1::uuid and period_kind = 'point' limit 1`,
+      [NVDA],
+    )).rows[0]!.id;
+    // Full cover count dated 2026-06-01, filed 2026-06-20, with a 2:1 split on 2026-06-10 in between -> ambiguous split basis.
+    const splitBoundId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'issuer', $1::uuid, m.metric_id, 'point', '2026-06-01'::date, 2027, 'Q1', 24300000000, 'shares', null,
+              '2026-06-20T00:00:00Z'::timestamptz, '2026-06-20T00:00:00Z'::timestamptz, '2026-06-20T00:00:00Z'::timestamptz,
+              $2::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+         from metrics m where m.metric_key = 'shares_outstanding'
+       returning fact_id::text as id`,
+      [NVDA, filingSource],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into fact_financial_contexts
+         (fact_id, context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis, as_filed_on, share_basis, fiscal_calendar_version, disclosure_relation)
+       values ($1::uuid, 'sec_companyfacts.v1', 'instant', 'consolidated', '[]'::jsonb, 'as_reported', 'as_filed', '2026-06-01'::date, 'not_applicable', 'sec_edgar.v1', 'original')`,
+      [splitBoundId],
+    );
+    await client.query(
+      `insert into listing_splits (listing_id, execution_date, split_from, split_to, source_id)
+       values ($1::uuid, '2026-06-10'::date, 1, 2, '00000000-0000-4000-a000-000000000009'::uuid)`,
+      [nvdaListingId],
+    );
+    const ambiguous = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdaListingId }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    assert.equal(ambiguous.companies[0]!.valuation.status, "ok");
+    assert.equal(ambiguous.companies[0]!.valuation.data.values.market_cap, undefined);
+    assert.equal(ambiguous.companies[0]!.valuation.data.inputs, null);
+    assert.equal(ambiguous.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+    assert.equal(ambiguous.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+
+    // Newer multi-class partial cover count declines issuer-wide valuation with incompatible_scope.
+    const partialSource = (await client.query<{ id: string }>(
+      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+       values ('sec_edgar', 'filing', 'https://www.sec.gov/nvda-10q-q2-fy2027-partial', 'primary', 'public', '2026-07-20T00:00:00Z'::timestamptz)
+       returning source_id::text as id`,
+    )).rows[0]!.id;
+    await client.query(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'issuer', $1::uuid, m.metric_id, 'point', '2026-07-15'::date, 2027, 'Q2', 12000000000, 'shares', null,
+              '2026-07-20T00:00:00Z'::timestamptz, '2026-07-20T00:00:00Z'::timestamptz, '2026-07-20T00:00:00Z'::timestamptz,
+              $2::uuid, 'reported', 'authoritative', 'filing_time', 'partial', 1
+         from metrics m where m.metric_key = 'shares_outstanding'`,
+      [NVDA, partialSource],
+    );
+    const partial = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdaListingId }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
+    assert.equal(partial.companies[0]!.valuation.status, "ok");
+    assert.equal(partial.companies[0]!.valuation.data.values.market_cap, undefined);
+    assert.equal(partial.companies[0]!.valuation.data.inputs, null);
+    assert.equal(partial.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+    assert.equal(partial.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_scope");
   });
 });
 

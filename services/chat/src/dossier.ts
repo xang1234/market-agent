@@ -11,7 +11,7 @@ import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-ga
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
 import { BALANCE_COMPONENTS, figureLabel, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
-import { classifyDuration, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
+import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { localDateOf } from "../../financial-core/src/public-time.ts";
 import {
   addRationals,
@@ -24,8 +24,9 @@ import {
   subtractRationals,
   type ExactRational,
 } from "../../financial-core/src/rational.ts";
-import { restateToReference, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { restateToReference, splitHistoryCovers, splitReferenceDate, type RecordedSplit } from "../../financial-core/src/split-adjustment.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
+import { SHARE_COUNT_SPLIT_WINDOW_DAYS } from "../../financial-engine/src/select-inputs.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -144,6 +145,12 @@ export type FactRow = Readonly<{
   currency: string | null;
   as_of: string;
   reported_at: string | null;
+  // Coverage level stored on facts.coverage_level ("full" | "partial" | "sparse" | "unavailable").
+  coverage_level?: string;
+  // Split-adjustment context stored on fact_financial_contexts ("as_filed" | "unadjusted" | "split_adjusted").
+  adjustment_basis?: string | null;
+  // Split-basis date stored on fact_financial_contexts.as_filed_on (count date for shares_outstanding, filing date for EPS/diluted shares).
+  as_filed_on?: IsoDate | null;
   // Concept scope flags stored on facts.quality_flags (e.g. continuing_operations_ocf, productive_assets_capex).
   concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
 }>;
@@ -756,11 +763,41 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const reference = splitReferenceDate(asOf, zone);
   const splits = read.splits?.status === "ok" && splitHistoryCovers(read.splits.checked_at, reference, zone) ? read.splits : null;
   const restate = (native: ExactRational, kind: MetricValueKind, filedOn: IsoDate): ExactRational | null => {
+    if (filedOn > reference) return null;
     // Only splits after the filing and by the reference date move a value, so one stated on the reference date already is on its basis.
-    if (filedOn >= reference) return native;
+    if (filedOn === reference) return native;
     if (splits === null) return null;
     const restated = restateToReference({ native, value_kind: kind, as_filed_on: filedOn, reference_date: reference, listing_id: splits.listing_id, listing_timezone: zone, splits: splits.splits });
     return restated.ok ? restated.value : null;
+  };
+  const restateFact = (row: FactRow, kind: "share_count" | "share_count_average" | "per_share"): RestatedFact => {
+    if (splits === null) return { status: "split_history_unverified" };
+    if (row.adjustment_basis != null && row.adjustment_basis !== "as_filed") return { status: "incompatible_basis" };
+    const asFiledOn = row.adjustment_basis === "as_filed"
+      ? row.as_filed_on ?? null
+      : row.as_filed_on ?? (
+        kind === "share_count" && row.period_end !== null
+          ? row.period_end
+          : row.reported_at !== null
+            ? row.reported_at.slice(0, 10)
+            : localDateOf(Date.parse(row.as_of), zone)
+      );
+    if (asFiledOn === null || asFiledOn > reference) return { status: "incompatible_basis" };
+    if (kind === "share_count" && splitNearCount(asFiledOn, row.reported_at, splits.splits)) {
+      return { status: "incompatible_basis" };
+    }
+    const native = rational(row.value);
+    if (native === null) return { status: "incompatible_basis" };
+    const restated = restateToReference({
+      native,
+      value_kind: kind,
+      as_filed_on: asFiledOn,
+      reference_date: reference,
+      listing_id: splits.listing_id,
+      listing_timezone: zone,
+      splits: splits.splits,
+    });
+    return restated.ok ? { status: "ok", value: restated.value } : { status: "incompatible_basis" };
   };
   const priceValue = price.as_filed_on === null ? rational(price.value) : restate(rational(price.value)!, "price", price.as_filed_on);
   const priceSource = [price.source_id];
@@ -778,18 +815,31 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
 
   const years = periodsOf(rows, "fiscal_y");
   const latest = years[0];
-  const shareRow = latestShares(rows, latest);
-  const filedOn = (row: FactRow) => localDateOf(Date.parse(row.reported_at ?? row.as_of), zone);
-  const shares = shareRow && splits ? restate(rational(shareRow.value)!, "share_count", filedOn(shareRow)) : null;
-  if (shareRow === null) notes.push("Share-based multiples are not shown: no share count is on file.");
-  else if (splits === null) notes.push("Share-based multiples are not shown: the split history is not verified through the cutoff.");
-  if (shares === null) {
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("missing_input", notes[0] ?? "No share count is on file."), notes } };
+  const shareSelection = latestShares(rows, latest);
+  if (shareSelection.status !== "ok") {
+    const reason = shareSelection.status === "partial" ? "incompatible_scope" : "missing_input";
+    const text = shareSelection.status === "partial"
+      ? "Share-based multiples are not shown: the stored share count is partial and does not cover all share classes."
+      : "Share-based multiples are not shown: no share count is on file.";
+    notes.push(text);
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(reason, text), notes } };
   }
+  const shareRow = shareSelection.row;
+  const shareKind = shareRow.metric_key === "shares_outstanding" ? "share_count" : "share_count_average";
+  const restatedShares = restateFact(shareRow, shareKind);
+  if (restatedShares.status !== "ok") {
+    const reason = restatedShares.status === "split_history_unverified" ? "split_history_unverified" : "incompatible_basis";
+    const text = restatedShares.status === "split_history_unverified"
+      ? "Share-based multiples are not shown: the split history is not verified through the cutoff."
+      : "Share-based multiples are not shown: the share count's split basis is ambiguous or unverified around a stock split.";
+    notes.push(text);
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(reason, text), notes } };
+  }
+  const shares = restatedShares.value;
   const period = `at the ${price.trade_date} price`;
-  values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow!), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow!] });
+  values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow] });
   const marketCap = mul(priceValue, shares)!;
-  values.market_cap = plain("Market cap", marketCap, "currency", "price × shares", [shareRow!], period);
+  values.market_cap = plain("Market cap", marketCap, "currency", "price × shares", [shareRow], period);
 
   const facts = latest?.facts;
   const balances = latest ? balancesAt(rows, latest.end) : new Map<string, FactRow>();
@@ -812,7 +862,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
   if (balanceCurrencyOk && netCash !== null) {
     const ev = sub(marketCap, netCash)!;
-    values.enterprise_value = plain("Enterprise value", ev, "currency", "market cap − net cash", [shareRow!, ...balanceRows], period);
+    values.enterprise_value = plain("Enterprise value", ev, "currency", "market cap − net cash", [shareRow, ...balanceRows], period);
     if (ocf && capex) {
       if (sameCurrency([ocf, capex], priceCurrency)) {
         const fcf = sub(rational(ocf.value), rational(capex.value))!;
@@ -820,7 +870,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
           const evFcfLabel = fcfScopes.length > 0
             ? `EV / ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}`
             : `EV / ${latest!.label} FCF`;
-          values.ev_to_fcf = plain(evFcfLabel, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow!, ...balanceRows, ocf, capex], period);
+          values.ev_to_fcf = plain(evFcfLabel, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow, ...balanceRows, ocf, capex], period);
         }
         if (fcfScopes.length > 0) notes.push(`Note: ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}.`);
       } else {
@@ -829,7 +879,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
     if (operating && rationalSign(rational(operating.value)!) > 0) {
       if (sameCurrency([operating], priceCurrency)) {
-        values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow!, ...balanceRows, operating], period);
+        values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow, ...balanceRows, operating], period);
       } else {
         notes.push(`EV / ${latest!.label} operating income is not shown: operating income is not in ${priceCurrency}.`);
       }
@@ -843,8 +893,12 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   }
   if (eps) {
     if (sameCurrency([eps], priceCurrency)) {
-      const restatedEps = restate(rational(eps.value)!, "per_share", filedOn(eps));
-      if (restatedEps !== null && rationalSign(restatedEps) > 0) values.pe = plain(`P/E on ${latest!.label} diluted EPS`, div(priceValue, restatedEps)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+      const restatedEps = restateFact(eps, "per_share");
+      if (restatedEps.status === "ok" && rationalSign(restatedEps.value) > 0) {
+        values.pe = plain(`P/E on ${latest!.label} diluted EPS`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+      } else if (restatedEps.status !== "ok") {
+        notes.push("P/E is not shown: diluted EPS does not have a verifiable as-filed split basis.");
+      }
     } else {
       notes.push(`P/E is not shown: price is in ${priceCurrency} while diluted EPS is not in ${priceCurrency}.`);
     }
@@ -875,7 +929,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
   }
-  const operands = [shareRow!, ocf!, capex!, ...cash!.rows, ...debt!.rows];
+  const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
   return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, priceSource), notes } };
 }
 
@@ -899,11 +953,44 @@ function reverseDcfSection(result: ReverseDcf, company: Company, book: Book, ope
   };
 }
 
-// Shares outstanding known by the cutoff, the latest; else the latest fiscal year's diluted weighted average.
-function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined): FactRow | null {
-  const outstanding = rows.filter((row) => row.metric_key === "shares_outstanding" && row.period_end !== null)
-    .sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.fact_id.localeCompare(b.fact_id))[0];
-  return outstanding ?? latest?.facts.get("weighted_average_diluted_shares") ?? null;
+type RestatedFact =
+  | Readonly<{ status: "ok"; value: ExactRational }>
+  | Readonly<{ status: "split_history_unverified" | "incompatible_basis" }>;
+
+type ShareSelection =
+  | Readonly<{ status: "ok"; row: FactRow }>
+  | Readonly<{ status: "partial" | "missing" }>;
+
+// Rule 10 (select-inputs.ts): a split within SHARE_COUNT_SPLIT_WINDOW_DAYS of the count date,
+// or after it and on or before the filing date, leaves a cover-page share count's split basis unknown.
+function splitNearCount(countDate: IsoDate, reportedAt: string | null, splits: ReadonlyArray<RecordedSplit>): boolean {
+  if (reportedAt === null) return true;
+  const parsed = Date.parse(reportedAt);
+  if (Number.isNaN(parsed)) return true;
+  const reportedDate = new Date(parsed).toISOString().slice(0, 10);
+  const from = dayNumber(countDate) - SHARE_COUNT_SPLIT_WINDOW_DAYS;
+  const to = Math.max(dayNumber(countDate) + SHARE_COUNT_SPLIT_WINDOW_DAYS, dayNumber(reportedDate));
+  return splits.some((split) => dayNumber(split.execution_date) >= from && dayNumber(split.execution_date) <= to);
+}
+
+// Shares outstanding from the newest filing known by the cutoff; else the latest fiscal year's diluted weighted average.
+// Partial coverage on the newest filing's count declines issuer-wide valuation rather than falling back to an older count.
+function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined): ShareSelection {
+  const outstanding = rows.filter((row) => row.metric_key === "shares_outstanding" && row.period_end !== null);
+  if (outstanding.length > 0) {
+    const filedAt = (row: FactRow) => Date.parse(row.reported_at ?? `${row.period_end}T00:00:00.000Z`);
+    const latestFiled = Math.max(...outstanding.map(filedAt));
+    const newest = outstanding.filter((row) => filedAt(row) === latestFiled);
+    if (newest.some((row) => row.coverage_level !== undefined && row.coverage_level !== "full")) {
+      return { status: "partial" };
+    }
+    const chosen = [...newest].sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.fact_id.localeCompare(b.fact_id))[0]!;
+    return { status: "ok", row: chosen };
+  }
+  const diluted = latest?.facts.get("weighted_average_diluted_shares");
+  if (diluted === undefined) return { status: "missing" };
+  if (diluted.coverage_level !== undefined && diluted.coverage_level !== "full") return { status: "partial" };
+  return { status: "ok", row: diluted };
 }
 
 // ---------------------------------------------------------------------------

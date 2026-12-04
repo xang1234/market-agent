@@ -250,15 +250,19 @@ export async function loadIssuerProfile(db: QueryExecutor, read: IssuerRead): Pr
   return { status: "ok", data: { ...profile, exchange: mic } };
 }
 
-type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes"> & {
+type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes" | "coverage_level" | "adjustment_basis" | "as_filed_on"> & {
   as_of: Date;
   reported_at: Date | null;
   concept_scope: string | null;
+  coverage_level: string;
+  adjustment_basis: string | null;
+  as_filed_on: string | null;
 };
 
 const FACT_COLUMNS = `f.fact_id::text as fact_id, f.source_id::text as source_id, m.metric_key, f.period_kind,
             f.period_start::text as period_start, f.period_end::text as period_end, f.fiscal_year, f.fiscal_period,
             (f.value_num * f.scale)::text as value, f.unit, f.currency, f.as_of, f.reported_at,
+            f.coverage_level::text as coverage_level, ctx.adjustment_basis as adjustment_basis, ctx.as_filed_on::text as as_filed_on,
             jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf")')->>'kind' as concept_scope`;
 
 // One fact per metric and period: authoritative first, then the latest known, then by id.
@@ -266,13 +270,16 @@ const FACT_PRIORITY = `case f.verification_status when 'authoritative' then 0 wh
 
 const OPTIONAL_BALANCE_METRICS = BALANCE_COMPONENTS.filter((component) => !component.required).map((component) => component.metric_key);
 
-function factRow({ concept_scope, ...row }: FactDbRow): FactRow {
+function factRow({ concept_scope, coverage_level, adjustment_basis, as_filed_on, ...row }: FactDbRow): FactRow {
   const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" ? [concept_scope] : [];
   return {
     ...row,
     period_kind: row.period_kind as FactPeriodKind,
     as_of: iso(row.as_of),
     reported_at: row.reported_at === null ? null : iso(row.reported_at),
+    coverage_level,
+    ...(adjustment_basis !== null ? { adjustment_basis } : {}),
+    ...(as_filed_on !== null ? { as_filed_on } : {}),
     ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
   };
 }
@@ -321,10 +328,15 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
 /** The issuer's filed figures the dossier reads, known by the cutoff, one per metric and period, from the last seven years. */
 export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Promise<FactRow[]> {
   const { rows } = await db.query<FactDbRow>(
-    `select distinct on (m.metric_key, f.period_kind, f.period_end, f.period_start) ${FACT_COLUMNS}
+    `select distinct on (
+              m.metric_key, f.period_kind, f.period_end, f.period_start,
+              case when m.metric_key = 'shares_outstanding' then f.reported_at end,
+              case when m.metric_key = 'shares_outstanding' then f.coverage_level end
+            ) ${FACT_COLUMNS}
        from facts f
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
+       left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
       where f.subject_kind = 'issuer'
         and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
         and m.metric_key = any($2::text[])
@@ -334,7 +346,10 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
         and f.verification_status <> 'disputed'
         and (s.user_id is null or s.user_id = $3::uuid)
         and ${factKnownAtSql("f", "$5::timestamptz")}
-      order by m.metric_key, f.period_kind, f.period_end, f.period_start, ${FACT_PRIORITY}`,
+      order by m.metric_key, f.period_kind, f.period_end, f.period_start,
+               case when m.metric_key = 'shares_outstanding' then f.reported_at end,
+               case when m.metric_key = 'shares_outstanding' then f.coverage_level end,
+               ${FACT_PRIORITY}`,
     [read.issuer_id, DOSSIER_METRICS, read.user_id, daysBefore(read.as_of, 7 * 366), read.as_of],
   );
   return rows.map(factRow);
@@ -348,6 +363,7 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
        join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
        join metrics m on m.metric_id = f.metric_id and m.metric_key = 'revenue'
        join sources s on s.source_id = f.source_id
+       left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
       where current_issuer_id(sg.issuer_id) = current_issuer_id($1::uuid)
         and sg.axis = 'business'
         and sg.parent_segment_id is null

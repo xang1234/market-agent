@@ -286,3 +286,145 @@ test("FCF conversion divides by consolidated net income, and declines when only 
   assert.equal(declinedDossier.companies[0]!.annual_financials.status, "ok");
   assert.equal(declinedDossier.companies[0]!.annual_financials.data[0]!.values.fcf_conversion, undefined);
 });
+
+test("partial share counts decline issuer-wide valuation rather than understating market cap or falling back to older counts", () => {
+  const olderFull = fact("shares_outstanding", "point", "2025-11-20", "24500000000", {
+    fiscal_year: 2026,
+    fiscal_period: "Q3",
+    reported_at: "2025-11-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const latestPartial = fact("shares_outstanding", "point", "2026-02-20", "12000000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "partial",
+  });
+  const partialRows = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), olderFull, latestPartial];
+  const partialDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(partialRows, { price: PRICE, splits: SPLITS_NONE })] });
+  const partialVal = partialDossier.companies[0]!.valuation;
+  assert.equal(partialVal.status, "ok");
+  assert.equal(partialVal.data.values.shares, undefined);
+  assert.equal(partialVal.data.values.market_cap, undefined);
+  assert.equal(partialVal.data.values.enterprise_value, undefined);
+  assert.equal(partialVal.data.values.ev_to_fcf, undefined);
+  assert.equal(partialVal.data.inputs, null);
+  assert.equal(partialVal.data.reverse_dcf.kind, "declined");
+  assert.equal(partialVal.data.reverse_dcf.reason_code, "incompatible_scope");
+
+  // Same filing with both a full and partial row also declines.
+  const sameFilingFull = fact("shares_outstanding", "point", "2026-02-19", "24300000000", {
+    fact_id: stableUuid("dossier-test:shares-same-filing-full"),
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const mixedFiling = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), sameFilingFull, latestPartial], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(mixedFiling.companies[0]!.valuation.status, "ok");
+  assert.equal(mixedFiling.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(mixedFiling.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_scope");
+
+  // A newer full count supersedes an older partial count.
+  const olderPartial = fact("shares_outstanding", "point", "2025-11-20", "12000000000", {
+    fiscal_year: 2026,
+    fiscal_period: "Q3",
+    reported_at: "2025-11-25T00:00:00.000Z",
+    coverage_level: "partial",
+  });
+  const newerFull = fact("shares_outstanding", "point", "2026-02-20", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "full",
+  });
+  const superseded = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding"), olderPartial, newerFull], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(superseded.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(superseded, superseded.companies[0]!.valuation.data.values.shares).numeric_value, "24300000000");
+});
+
+test("share counts and EPS use recorded split-basis dates and decline ambiguous share-count splits", () => {
+  const twoForOne = { ...SPLITS_NONE, splits: [{ execution_date: "2026-06-10", split_from: "1", split_to: "2", provider_ref: null }] };
+  const withoutShares = [...QUARTERS, ...YEARS.filter((row) => row.metric_key !== "shares_outstanding")];
+
+  // Split between cover-page count date (2026-06-01) and filing date (2026-06-20): basis is ambiguous, decline instead of halving market cap.
+  const splitBetweenCountAndFiling = fact("shares_outstanding", "point", "2026-06-01", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "Q1",
+    reported_at: "2026-06-20T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "as_filed",
+    as_filed_on: "2026-06-01",
+  });
+  const betweenDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, splitBetweenCountAndFiling], { price: PRICE, splits: twoForOne })],
+  });
+  assert.equal(betweenDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(betweenDossier.companies[0]!.valuation.data.values.market_cap, undefined);
+  assert.equal(betweenDossier.companies[0]!.valuation.data.inputs, null);
+  assert.equal(betweenDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(betweenDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+
+  // Split within 7 days before the count date (2026-06-15 vs 2026-06-10 split): also ambiguous.
+  const splitWithinWindow = fact("shares_outstanding", "point", "2026-06-15", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "Q1",
+    reported_at: "2026-06-20T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "as_filed",
+    as_filed_on: "2026-06-15",
+  });
+  const windowDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, splitWithinWindow], { price: PRICE, splits: twoForOne })],
+  });
+  assert.equal(windowDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(windowDossier.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(windowDossier.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+
+  // Pre-split count with recorded as_filed_on well before split restates cleanly, and EPS uses its recorded as_filed_on rather than reported_at.
+  const cleanPreSplit = fact("shares_outstanding", "point", "2026-02-20", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "as_filed",
+    as_filed_on: "2026-02-20",
+  });
+  const epsRecordedBasis = withoutShares.map((row) =>
+    row.metric_key === "eps_diluted" && row.period_kind === "fiscal_y"
+      ? { ...row, reported_at: "2026-06-20T00:00:00.000Z", adjustment_basis: "as_filed", as_filed_on: "2026-06-01" }
+      : row,
+  );
+  const cleanDossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...epsRecordedBasis, cleanPreSplit], { price: PRICE, splits: twoForOne })],
+  });
+  assert.equal(cleanDossier.companies[0]!.valuation.status, "ok");
+  assert.equal(entry(cleanDossier, cleanDossier.companies[0]!.valuation.data.values.shares).numeric_value, "48600000000");
+  // EPS $4.00 restated from as_filed_on 2026-06-01 across the 2026-06-10 2:1 split -> $2.00; $178.40 / $2.00 = 89.20x.
+  assert.equal(entry(cleanDossier, cleanDossier.companies[0]!.valuation.data.values.pe).value_text, "89.20x");
+
+  // A non-as_filed adjustment_basis (e.g. split_adjusted with no reference date) declines.
+  const splitAdjustedShares = fact("shares_outstanding", "point", "2026-02-20", "24300000000", {
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    reported_at: "2026-02-25T00:00:00.000Z",
+    coverage_level: "full",
+    adjustment_basis: "split_adjusted",
+  });
+  const unverifiedBasis = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([...withoutShares, splitAdjustedShares], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(unverifiedBasis.companies[0]!.valuation.status, "ok");
+  assert.equal(unverifiedBasis.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
+  assert.equal(unverifiedBasis.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
+});
