@@ -1,0 +1,291 @@
+// The dossier's inline citations as sealed refs, with no
+// model call. A writer cites a figure as "$62.10B [F1]" and quotes a claim as
+// "[C3]"; this turns each tag into a rich_text ref segment the snapshot seal
+// verifies (fact, claim and series refs, Path A), and collects what the seal
+// needs: the facts and their bindings, sources, claims, documents and price
+// series. A figure the writer got wrong never keeps a verified chip: it shows
+// the dossier's value instead, and the warning says so. A tag the dossier does
+// not hold is dropped, never shown.
+
+import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
+import { compareRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { stableUuid } from "./chat-ids.ts";
+import type { DroppedClaims } from "./coordinator.ts";
+import type { DossierEntry, DossierUnit, FactBinding, TurnDossier } from "./dossier.ts";
+
+export type TextSegment = Readonly<{ type: "text"; text: string }>;
+// Only the keys blockSchema.json's RefSegment allows.
+export type RefSegment = Readonly<{ type: "ref"; ref_kind: "fact" | "claim" | "series"; ref_id: string; format: string }>;
+export type CitationSegment = TextSegment | RefSegment;
+
+export type CitationWarning = Readonly<{
+  kind: "unknown_id" | "corrected" | "dropped_claim" | "unsealable";
+  id: string;
+  detail: string;
+}>;
+
+export type ResolvedCitations = Readonly<{
+  segments: ReadonlyArray<CitationSegment>;
+  provenance_fact_refs: ReadonlyArray<string>;
+  fact_bindings: ReadonlyArray<FactBinding>;
+  source_refs: ReadonlyArray<string>;
+  claim_refs: ReadonlyArray<string>;
+  document_refs: ReadonlyArray<string>;
+  provenance_series_specs: ReadonlyArray<Readonly<Record<string, unknown>>>;
+  warnings: ReadonlyArray<CitationWarning>;
+}>;
+
+export type ResolveOptions = Readonly<{
+  dropped?: DroppedClaims;
+  // The series whose perf_comparison chart ships in the same message: only their chips can match what a chart shows.
+  includeSeriesRefs?: ReadonlySet<string>;
+}>;
+
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const TAG = /\[\s*([FDCP]\d+(?:\s*,\s*[FDCP]\d+)*)\s*\]/gu;
+// A number as a writer states one, right before its tag: -$1,234.5M, (134)M, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
+// Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
+const NUMBER = /(?<![\w.%)])(?<token>(?<sign>[-−])?(?<open>\()?(?:US)?(?<dollar>\$)?\s?(?<digits>\d[\d,]*(?:\.\d+)?)(?:\s?(?<suffix>%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b))?(?<close>\))?)\s*$/u;
+const OPEN_QUOTES = /["“'‘]\s*$/u;
+const CLOSE_QUOTES = /^\s*["”'’]/u;
+
+const MULTIPLIERS: Readonly<Record<string, bigint>> = {
+  K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
+  B: 10n ** 9n, billion: 10n ** 9n, bn: 10n ** 9n, T: 10n ** 12n, trillion: 10n ** 12n,
+};
+
+const DROPPED_TEXT = {
+  withdrawn: "(a quote is left out here: it is no longer citable)",
+  unchecked: "(a quote is left out here: it was being updated, so it could not be checked)",
+} as const;
+
+function exact(text: string): ExactRational | null {
+  const parsed = parseDerivedDecimalText(text);
+  return parsed.ok ? rationalFromDecimal(parsed.value) : null;
+}
+
+type Written = Readonly<{ token: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain" }>;
+
+/** The number a writer put right before a tag, exactly, with half its last written place, or null. */
+export function writtenNumber(before: string): Written | null {
+  const match = NUMBER.exec(before);
+  const groups = match?.groups;
+  if (!groups) return null;
+  const digits = groups.digits!.replaceAll(",", "");
+  const base = exact(digits);
+  if (base === null) return null;
+  const suffix = groups.suffix ?? "";
+  const multiplier = MULTIPLIERS[suffix] ?? 1n;
+  const scale = exact(multiplier.toString())!;
+  const negative = Boolean(groups.sign) || (Boolean(groups.open) && Boolean(groups.close));
+  const magnitude = multiplyRationals(base, scale)!;
+  const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
+  const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
+  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : groups.dollar || multiplier !== 1n ? "money" : "plain";
+  return { token: groups.token!, value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind };
+}
+
+const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> = {
+  currency: ["money", "plain"],
+  per_share: ["money", "plain"],
+  percent: ["percent", "plain"],
+  percentage_points: ["pp", "percent", "plain"],
+  multiple: ["multiple", "plain"],
+  shares: ["money", "plain"],
+  number: ["plain"],
+};
+
+/** Whether a written number states the dossier's value: same sign and unit, within 1.5% or half its own last place. */
+export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit }>): boolean {
+  const actual = exact(entry.numeric_value);
+  if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind)) return false;
+  if (rationalSign(written.value) !== rationalSign(actual)) return false;
+  const gap = abs(subtractRationals(written.value, actual)!);
+  const relative = multiplyRationals(abs(actual), exact("0.015")!)!;
+  return compareRationals(gap, relative) <= 0 || compareRationals(gap, written.halfUnit) <= 0;
+}
+
+function abs(value: ExactRational): ExactRational {
+  return rationalSign(value) < 0 ? subtractRationals(exact("0")!, value)! : value;
+}
+
+type Numeric = Extract<DossierEntry, { kind: "fact" | "derived" | "series" }>;
+
+/** The writer's Markdown with every dossier tag resolved into ref segments, and what its seal needs. */
+export function resolveDossierCitations(markdown: string, dossier: TurnDossier, options: ResolveOptions = {}): ResolvedCitations {
+  const segments: CitationSegment[] = [];
+  const warnings: CitationWarning[] = [];
+  const facts = new Set<string>();
+  const bindings = new Map<string, FactBinding>();
+  const sources = new Set<string>();
+  const claims = new Set<string>();
+  const documents = new Set<string>();
+  const specs = new Map<string, Readonly<Record<string, unknown>>>();
+  const withdrawn = new Set(options.dropped?.withdrawn ?? []);
+  const unchecked = new Set(options.dropped?.unchecked ?? []);
+  const text = (value: string) => {
+    if (value === "") return;
+    const last = segments.at(-1);
+    if (last?.type === "text") segments[segments.length - 1] = { type: "text", text: last.text + value };
+    else segments.push({ type: "text", text: value });
+  };
+  const provenance = (entry: Numeric) => {
+    if (entry.kind === "series") {
+      entry.source_ids.forEach((id) => sources.add(id));
+      return;
+    }
+    const factBindings = entry.kind === "fact" ? [entry.binding] : entry.bindings;
+    for (const binding of factBindings) {
+      if (!UUID_V4.test(binding.fact_id)) continue;
+      facts.add(binding.fact_id);
+      if (!bindings.has(binding.fact_id)) bindings.set(binding.fact_id, binding);
+    }
+    (entry.kind === "fact" ? [entry.source_id] : entry.source_ids).forEach((id) => sources.add(id));
+  };
+  // The chip a numeric entry shows, or plain text when it cannot be sealed as one.
+  const numericSegment = (entry: Numeric, shown: string): CitationSegment => {
+    provenance(entry);
+    if (entry.kind === "fact" && UUID_V4.test(entry.fact_id)) return { type: "ref", ref_kind: "fact", ref_id: entry.fact_id, format: shown };
+    if (entry.kind === "derived" && entry.primary_fact_id !== null && UUID_V4.test(entry.primary_fact_id) && entry.bindings.some((binding) => binding.fact_id === entry.primary_fact_id)) {
+      return { type: "ref", ref_kind: "fact", ref_id: entry.primary_fact_id, format: shown };
+    }
+    if (entry.kind === "series" && options.includeSeriesRefs?.has(entry.series_ref) && UUID_V4.test(entry.series_ref)) {
+      specs.set(entry.series_ref, entry.series_spec);
+      // A series chip shows exactly the chart's label for it (snapshot-verifier.ts verifySeriesRefFormats).
+      return { type: "ref", ref_kind: "series", ref_id: entry.series_ref, format: entry.value_text };
+    }
+    return { type: "text", text: shown };
+  };
+
+  let at = 0;
+  for (const match of markdown.matchAll(TAG)) {
+    let before = markdown.slice(at, match.index);
+    let after = match.index + match[0].length;
+    const ids = match[1]!.split(",").map((id) => id.trim());
+    const known = ids.flatMap((id) => {
+      const entry = dossier.entries.get(id);
+      if (entry === undefined) warnings.push({ kind: "unknown_id", id, detail: `the dossier holds no ${id}, so the tag was dropped` });
+      return entry === undefined ? [] : [entry];
+    });
+    const numeric = known.filter((entry): entry is Numeric => entry.kind !== "claim");
+    const quoted = known.filter((entry): entry is Extract<DossierEntry, { kind: "claim" }> => entry.kind === "claim");
+    const out: CitationSegment[] = [];
+
+    if (numeric.length > 0) {
+      const written = writtenNumber(before);
+      // The number belongs to the first entry it states; else to the first entry, which corrects it.
+      const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
+      if (written) before = before.slice(0, before.length - written.token.length - (before.length - before.trimEnd().length));
+      const holds = written !== null && writtenMatches(written, owner);
+      if (written && !holds) {
+        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+      }
+      const segment = numericSegment(owner, holds ? written!.token.trim() : owner.value_text);
+      if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
+        warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
+      }
+      out.push(segment);
+      // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
+      numeric.filter((entry) => entry !== owner).forEach(provenance);
+    } else if (known.length === 0 && quoted.length === 0) {
+      // A tag that named nothing: drop it and the space before it when punctuation follows.
+      if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length) before = before.trimEnd();
+    }
+
+    quoted.forEach((claim, index) => {
+      if (index > 0 || out.length > 0) out.push({ type: "text", text: out.length > 0 && index === 0 ? " " : "; " });
+      if (withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id)) {
+        const why = withdrawn.has(claim.claim_id) ? "withdrawn" : "unchecked";
+        warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
+        out.push({ type: "text", text: DROPPED_TEXT[why] });
+        return;
+      }
+      if (!UUID_V4.test(claim.claim_id)) {
+        warnings.push({ kind: "unsealable", id: claim.id, detail: "its claim id is not a UUIDv4, so it is quoted as plain text" });
+        out.push({ type: "text", text: claim.text });
+        return;
+      }
+      claims.add(claim.claim_id);
+      sources.add(claim.source_id);
+      if (UUID_V4.test(claim.document_id)) documents.add(claim.document_id);
+      out.push({ type: "ref", ref_kind: "claim", ref_id: claim.claim_id, format: claim.text });
+    });
+
+    if (quoted.length > 0 && numeric.length === 0) {
+      // A quote the writer wrapped in quotation marks keeps only the chip's.
+      if (OPEN_QUOTES.test(before) && CLOSE_QUOTES.test(markdown.slice(after))) {
+        before = before.replace(OPEN_QUOTES, "");
+        after += CLOSE_QUOTES.exec(markdown.slice(after))![0].length;
+      }
+      // A quote that ends its own sentence needs no second period.
+      const last = out.at(-1)!;
+      if (/[.!?]["”]?$/u.test((last.type === "ref" ? last.format : last.text).trim()) && markdown[after] === ".") after += 1;
+    }
+    text(before);
+    for (const segment of out) segment.type === "text" ? text(segment.text) : segments.push(segment);
+    at = after;
+  }
+  text(markdown.slice(at));
+
+  return {
+    segments,
+    provenance_fact_refs: [...facts],
+    fact_bindings: [...bindings.values()],
+    source_refs: [...sources],
+    claim_refs: [...claims],
+    document_refs: [...documents],
+    provenance_series_specs: [...specs.values()],
+    warnings,
+  };
+}
+
+export type DossierBlockInput = Readonly<{
+  snapshot_id: string;
+  as_of: string;
+  markdown: string;
+  dossier: TurnDossier;
+  dropped?: DroppedClaims;
+  includeSeriesRefs?: ReadonlySet<string>;
+  subject_refs?: ReadonlyArray<Readonly<{ kind: string; id: string }>>;
+  tool_call_ids?: ReadonlyArray<string>;
+}>;
+
+/**
+ * The answer's rich_text block, ready to seal: its segments, its facts'
+ * bindings in data_ref.params, and the seal's provenance fields as the chat
+ * seal reads them (local-runtime.ts manifestFromBlockRefs): source_refs,
+ * claim_refs, document_refs, provenance_fact_refs, provenance_series_specs,
+ * subject_refs and tool_call_ids. The same input with `dropped` builds the
+ * block without the claims the seal left out.
+ */
+export function buildDossierRichTextBlock(input: DossierBlockInput): { block: Record<string, unknown>; warnings: ReadonlyArray<CitationWarning> } {
+  const resolved = resolveDossierCitations(input.markdown, input.dossier, {
+    ...(input.dropped ? { dropped: input.dropped } : {}),
+    ...(input.includeSeriesRefs ? { includeSeriesRefs: input.includeSeriesRefs } : {}),
+  });
+  const id = stableUuid(`block:${input.snapshot_id}:dossier-answer`);
+  const block = {
+    id,
+    kind: "rich_text",
+    snapshot_id: input.snapshot_id,
+    data_ref: { kind: "rich_text", id, ...(resolved.fact_bindings.length > 0 ? { params: { fact_bindings: resolved.fact_bindings } } : {}) },
+    source_refs: resolved.source_refs,
+    as_of: input.as_of,
+    segments: resolved.segments,
+    claim_refs: resolved.claim_refs,
+    document_refs: resolved.document_refs,
+    provenance_fact_refs: resolved.provenance_fact_refs,
+    ...(resolved.provenance_series_specs.length > 0 ? { provenance_series_specs: resolved.provenance_series_specs } : {}),
+    subject_refs: input.subject_refs ?? input.dossier.companies.map((company) => ({ kind: "issuer", id: company.issuer_id })),
+    tool_call_ids: input.tool_call_ids ?? [],
+  };
+  return { block, warnings: resolved.warnings };
+}
+
+/** The series refs the given chart blocks draw, for includeSeriesRefs. */
+export function chartSeriesRefs(blocks: ReadonlyArray<Record<string, unknown>>): Set<string> {
+  return new Set(blocks.flatMap((block) => {
+    const params = (block.data_ref as { params?: { series_refs?: unknown } } | undefined)?.params;
+    return block.kind === "perf_comparison" && Array.isArray(params?.series_refs) ? params.series_refs.filter((ref): ref is string => typeof ref === "string") : [];
+  }));
+}

@@ -1,0 +1,136 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+
+import { buildDossierRichTextBlock, chartSeriesRefs, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
+import type { DossierEntry, TurnDossier } from "../src/dossier.ts";
+
+const FACT_ID = "a1111111-1111-4111-8111-111111111111";
+const OTHER_FACT = "a2222222-2222-4222-8222-222222222222";
+const CLAIM_ID = "c1111111-1111-4111-8111-111111111111";
+const DOC_ID = "d1111111-1111-4111-8111-111111111111";
+const SERIES_REF = "e1111111-1111-4111-8111-111111111111";
+const SRC = "f1111111-1111-4111-8111-111111111111";
+const CLAIM_SRC = "f2222222-2222-4222-8222-222222222222";
+const PRICE_SRC = "f3333333-3333-4333-8333-333333333333";
+
+const binding = (fact_id: string) => ({ fact_id, unit: "currency", period_kind: "fiscal_q" as const, period_start: "2025-10-27", period_end: "2026-01-25", as_of: "2026-09-01T00:00:00.000Z", fiscal_year: 2026, fiscal_period: "Q4" });
+const base = { company: "NVDA", issuer_id: "b1111111-1111-4111-8111-111111111111" };
+
+const ENTRIES: ReadonlyArray<DossierEntry> = [
+  { kind: "fact", id: "F1", fact_id: FACT_ID, source_id: SRC, binding: binding(FACT_ID), ...base, metric_key: "revenue", label: "Revenue", period: "Q4 FY2026", period_end: "2026-01-25", value_text: "$62.10B", numeric_value: "62100000000", unit: "currency", currency: "USD" },
+  { kind: "fact", id: "F2", fact_id: OTHER_FACT, source_id: SRC, binding: binding(OTHER_FACT), ...base, metric_key: "gross_profit", label: "Gross profit", period: "Q4 FY2026", period_end: "2026-01-25", value_text: "$46.20B", numeric_value: "46200000000", unit: "currency", currency: "USD" },
+  { kind: "derived", id: "D1", ...base, label: "Gross margin", period: "Q4 FY2026", value_text: "74.40%", numeric_value: "74.3961352657", unit: "percent", formula: "gross profit / revenue", primary_fact_id: OTHER_FACT, operand_fact_ids: [OTHER_FACT, FACT_ID], source_ids: [SRC], bindings: [binding(OTHER_FACT), binding(FACT_ID)] },
+  { kind: "derived", id: "D2", ...base, label: "Market cap", period: "at the 2026-08-31 price", value_text: "$4.34T", numeric_value: "4335120000000", unit: "currency", formula: "price × shares", primary_fact_id: null, operand_fact_ids: [], source_ids: [PRICE_SRC], bindings: [] },
+  { kind: "derived", id: "D3", ...base, label: "Operating loss", period: "Q2 2025", value_text: "-$134.00M", numeric_value: "-134000000", unit: "currency", formula: "reported", primary_fact_id: null, operand_fact_ids: [], source_ids: [SRC], bindings: [] },
+  { kind: "claim", id: "C1", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID, category: "management.explanation.gross_margin", ...base, period: "quarter ended 2025-06-28", published_at: "2025-08-05T00:00:00.000Z", text: "Export controls led to approximately $800 million in inventory charges." },
+  { kind: "claim", id: "C2", claim_id: "c2222222-2222-4222-8222-222222222222", source_id: CLAIM_SRC, document_id: DOC_ID, category: "risk.factor", ...base, period: "10-K", published_at: null, text: "We depend on third-party foundries" },
+  { kind: "series", id: "P1", series_ref: SERIES_REF, source_ids: [PRICE_SRC], series_spec: { series_ref: SERIES_REF, source_id: PRICE_SRC, end_close: 178.4, currency: "USD" }, ...base, label: "Year-to-date price return", period: "the year to date", value_text: "12.5%", numeric_value: "12.5", unit: "percent" },
+];
+
+const DOSSIER: TurnDossier = { as_of: "2026-09-01T00:00:00.000Z", companies: [], entries: new Map(ENTRIES.map((entry) => [entry.id, entry])), chart_blocks: [] };
+const refs = (segments: ReadonlyArray<{ type: string }>) => segments.filter((segment) => segment.type === "ref");
+const plain = (segments: ReadonlyArray<{ type: string; text?: string; format?: string }>) => segments.map((segment) => segment.text ?? `{${segment.format}}`).join("");
+
+test("a fact tag binds the number before it as a fact chip, keeping the writer's rounding", () => {
+  const resolved = resolveDossierCitations("Revenue reached $62.1B [F1] in the quarter.", DOSSIER);
+  assert.deepEqual(resolved.segments, [
+    { type: "text", text: "Revenue reached " },
+    { type: "ref", ref_kind: "fact", ref_id: FACT_ID, format: "$62.1B" },
+    { type: "text", text: " in the quarter." },
+  ]);
+  assert.deepEqual(resolved.provenance_fact_refs, [FACT_ID]);
+  assert.deepEqual(resolved.fact_bindings, [binding(FACT_ID)]);
+  assert.deepEqual(resolved.source_refs, [SRC]);
+  assert.deepEqual(resolved.warnings, []);
+});
+
+test("a derived tag chips its primary fact and seals every operand; a price-based one is plain text with its source", () => {
+  const resolved = resolveDossierCitations("Gross margin was 74.4% [D1], on a market cap of $4.3 trillion [D2].", DOSSIER);
+  assert.deepEqual(refs(resolved.segments), [{ type: "ref", ref_kind: "fact", ref_id: OTHER_FACT, format: "74.4%" }]);
+  assert.equal(plain(resolved.segments), "Gross margin was {74.4%}, on a market cap of $4.3 trillion.");
+  assert.deepEqual(resolved.provenance_fact_refs, [OTHER_FACT, FACT_ID]);
+  assert.deepEqual(resolved.fact_bindings.map((entry) => entry.fact_id), [OTHER_FACT, FACT_ID]);
+  assert.deepEqual(resolved.source_refs, [SRC, PRICE_SRC]);
+});
+
+test("a number that contradicts its entry never keeps a verified chip: the chip shows the dossier's value and a warning names it", () => {
+  const resolved = resolveDossierCitations("Revenue reached $71.4B [F1]; margin 64% [D1]; loss $134M [D3].", DOSSIER);
+  assert.deepEqual(refs(resolved.segments), [
+    { type: "ref", ref_kind: "fact", ref_id: FACT_ID, format: "$62.10B" },
+    { type: "ref", ref_kind: "fact", ref_id: OTHER_FACT, format: "74.40%" },
+  ]);
+  // A sign is part of the figure: a loss written as a gain is wrong.
+  assert.equal(plain(resolved.segments), "Revenue reached {$62.10B}; margin {74.40%}; loss -$134.00M.");
+  assert.deepEqual(resolved.warnings.map((warning) => [warning.kind, warning.id]), [["corrected", "F1"], ["corrected", "D1"], ["corrected", "D3"]]);
+});
+
+test("written numbers parse exactly, and match within display rounding but not past it", () => {
+  assert.deepEqual(writtenNumber("loss of ($134.5M) ")?.token, "($134.5M)");
+  assert.equal(writtenNumber("FY2026 "), null, "a fiscal label is not a figure");
+  assert.equal(writtenNumber("from 46.88%-47.18%")?.token, "47.18%", "a range's dash is no minus sign");
+  const revenue = ENTRIES[0] as Extract<DossierEntry, { kind: "fact" }>;
+  for (const [text, holds] of [["$62B ", true], ["$62.1 billion ", true], ["62,100 million ", true], ["$63B ", true], ["$63.1B ", false], ["-$62.1B ", false], ["62.1% ", false]] as const) {
+    assert.equal(writtenMatches(writtenNumber(text)!, revenue), holds, text);
+  }
+});
+
+test("a bracket of several ids chips the number for the one it states and seals the rest", () => {
+  const resolved = resolveDossierCitations("Margin hit 74.40% [F1, D1].", DOSSIER);
+  assert.deepEqual(refs(resolved.segments), [{ type: "ref", ref_kind: "fact", ref_id: OTHER_FACT, format: "74.40%" }]);
+  assert.deepEqual(resolved.warnings, []);
+  assert.deepEqual(new Set(resolved.provenance_fact_refs), new Set([OTHER_FACT, FACT_ID]));
+  const mixed = resolveDossierCitations("Margin fell to 74.4% [D1, C1]", DOSSIER);
+  assert.equal(plain(mixed.segments), "Margin fell to {74.4%} {Export controls led to approximately $800 million in inventory charges.}");
+});
+
+test("a claim tag quotes the claim, without doubled quotation marks or a doubled period", () => {
+  const resolved = resolveDossierCitations('Management said "[C1]". It also warned [C2].', DOSSIER);
+  assert.equal(plain(resolved.segments), "Management said {Export controls led to approximately $800 million in inventory charges.} It also warned {We depend on third-party foundries}.");
+  assert.deepEqual(resolved.claim_refs, [CLAIM_ID, "c2222222-2222-4222-8222-222222222222"]);
+  assert.deepEqual(resolved.document_refs, [DOC_ID]);
+  assert.deepEqual(resolved.source_refs, [CLAIM_SRC]);
+});
+
+test("a claim the seal dropped becomes plain wording, and seals nothing", () => {
+  const dropped = { withdrawn: [CLAIM_ID], unchecked: ["c2222222-2222-4222-8222-222222222222"] };
+  const resolved = resolveDossierCitations("Management said [C1]. It also warned [C2]", DOSSIER, { dropped });
+  assert.equal(plain(resolved.segments), "Management said (a quote is left out here: it is no longer citable). It also warned (a quote is left out here: it was being updated, so it could not be checked)");
+  assert.deepEqual(resolved.claim_refs, []);
+  assert.deepEqual(resolved.source_refs, []);
+  assert.deepEqual(resolved.warnings.map((warning) => warning.kind), ["dropped_claim", "dropped_claim"]);
+});
+
+test("an id the dossier does not hold is stripped, never shown", () => {
+  const resolved = resolveDossierCitations("Revenue grew fast [F999]. Margin 74.4% [D1, F404].", DOSSIER);
+  assert.equal(plain(resolved.segments), "Revenue grew fast. Margin {74.4%}.");
+  assert.deepEqual(resolved.warnings.map((warning) => [warning.kind, warning.id]), [["unknown_id", "F999"], ["unknown_id", "F404"]]);
+  assert.doesNotMatch(plain(resolved.segments), /\[/u);
+});
+
+test("a series tag is a series chip in the chart's own label only when its chart ships in the message", () => {
+  const withChart = resolveDossierCitations("The stock is up 12.50% [P1] this year.", DOSSIER, { includeSeriesRefs: new Set([SERIES_REF]) });
+  assert.deepEqual(refs(withChart.segments), [{ type: "ref", ref_kind: "series", ref_id: SERIES_REF, format: "12.5%" }]);
+  assert.deepEqual(withChart.provenance_series_specs, [ENTRIES[7]!.kind === "series" && ENTRIES[7]!.series_spec]);
+  assert.deepEqual(withChart.source_refs, [PRICE_SRC]);
+  const without = resolveDossierCitations("The stock is up 12.50% [P1] this year.", DOSSIER, { includeSeriesRefs: new Set() });
+  assert.deepEqual(refs(without.segments), []);
+  assert.equal(plain(without.segments), "The stock is up 12.50% this year.");
+  assert.deepEqual(without.provenance_series_specs, []);
+  assert.deepEqual(without.source_refs, [PRICE_SRC]);
+});
+
+test("the block carries only RefSegment keys the block schema allows, and the seal's provenance fields", () => {
+  const schema = JSON.parse(readFileSync(new URL("../../../web/src/blocks/blockSchema.json", import.meta.url), "utf8"));
+  const allowed = new Set(Object.keys(schema.$defs.RefSegment.properties));
+  const { block } = buildDossierRichTextBlock({
+    snapshot_id: "5a111111-1111-4111-8111-111111111111", as_of: DOSSIER.as_of, dossier: DOSSIER,
+    markdown: "Revenue $62.1B [F1], margin 74.4% [D1]; management said [C1] Up 12.5% [P1].", includeSeriesRefs: new Set([SERIES_REF]),
+  });
+  for (const segment of block.segments as Array<Record<string, unknown>>) {
+    if (segment.type === "ref") for (const key of Object.keys(segment)) assert.ok(allowed.has(key), key);
+  }
+  assert.deepEqual(Object.keys(block).sort((a, b) => a.localeCompare(b)), ["as_of", "claim_refs", "data_ref", "document_refs", "id", "kind", "provenance_fact_refs", "provenance_series_specs", "segments", "snapshot_id", "source_refs", "subject_refs", "tool_call_ids"]);
+  assert.deepEqual((block.data_ref as { params: { fact_bindings: unknown[] } }).params.fact_bindings.length, 2);
+  assert.deepEqual(chartSeriesRefs([{ kind: "perf_comparison", data_ref: { kind: "perf_comparison", id: "x", params: { series_refs: [SERIES_REF] } } }]), new Set([SERIES_REF]));
+});
