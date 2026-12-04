@@ -409,6 +409,13 @@ test("an engine result in percentage points and a claim's points are points too"
   assert.deepEqual(statedQuantity(numeral("3.1 points")), { kind: "points", value: 0.031 });
 });
 
+test("the lowest or highest of margin changes is in points, so a percent for one is wrong", () => {
+  const margins: ValueOf<string> = (ref) => fraction(({ m1: 0.5, m2: 0.4, m3: 0.35 } as Record<string, number>)[ref]!);
+  const steps = derived("highest", [total(["m1"], ["m2"]), total(["m2"], ["m3"])]);
+  assert.deepEqual(verdictFor(numeral("10%"), steps, margins), { kind: "wrong", expected: { kind: "points", value: 0.5 - 0.4 } }, "ten points shown as a percent");
+  assert.deepEqual(verdictFor(numeral("10 points"), steps, margins), { kind: "derived_ok" });
+});
+
 test("an underscore ends a numeral's suffix and lets a sign start one, as in Markdown italics", () => {
   const [revenue] = enumerateNumerals("_$62.1B_");
   assert.deepEqual([revenue!.text, revenue!.value], ["$62.1B", 62.1e9]);

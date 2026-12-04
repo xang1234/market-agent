@@ -236,9 +236,10 @@ export function derive<R>(label: Extract<FigureLabel<R>, { basis: "derived" }>, 
     const least = derivation === "lowest" || derivation === "highest" ? 2 : 1;
     if (operands.length < least) return least === 1 ? `${derivation} needs an operand` : `${derivation} needs two operands or more, got ${operands.length}`;
     if (failed !== undefined) return failed;
-    if (!oneKind(quantities)) return `a ${derivation} of ratios and amounts`;
-    const terms = quantities.map((term) => term.value);
-    return { kind: quantities[0]!.kind, value: derivation === "sum" ? terms.reduce((sum, term) => sum + term, 0) : EXTREMES[derivation](...terms) };
+    const read = isExtreme(derivation) ? quantities.map((quantity, i) => asRanged(operands[i]!, quantity)) : quantities;
+    if (!oneKind(read)) return `a ${derivation} of ratios and amounts`;
+    const terms = read.map((term) => term.value);
+    return { kind: read[0]!.kind, value: derivation === "sum" ? terms.reduce((sum, term) => sum + term, 0) : EXTREMES[derivation](...terms) };
   }
   const level = derivation === "margin" || derivation === "share_of_total" || derivation === "ratio";
   if (level && operands.length === 1 && operands[0]!.over?.length) {
@@ -269,13 +270,15 @@ const isExtreme = (derivation: Derivation): derivation is keyof typeof EXTREMES 
 export type Bound<R> = Extract<FigureLabel<R>, { basis: "derived" }> & Readonly<{ derivation: "floor" | "ceiling" }>;
 const isBound = <R>(label: FigureLabel<R>): label is Bound<R> => label.basis === "derived" && (label.derivation === "floor" || label.derivation === "ceiling");
 
-// A floor or a ceiling's operands as it compares them, once derive has read each. A
-// difference of two fractions is a change in points ("within 0.2 points of the peak").
+// An operand's value as a range or a bound reads it: a difference of two fractions with no
+// denominator is a change in points ("the largest step was 0.34 points", "within 0.2 points
+// of the peak"), so "10%" for a ten-point change is points shown as a percent.
+const asRanged = <R>(operand: Operand<R>, value: Quantity): Quantity =>
+  value.kind === "fraction" && operand.subtract.length > 0 && operand.over === null ? { kind: "points", value: value.value } : value;
+
+// A floor or a ceiling's operands as it compares them, once derive has read each.
 function boundOperands<R>(label: Bound<R>, valueOf: ValueOf<R>): Quantity[] {
-  return label.operands.map((operand): Quantity => {
-    const value = operandValue(operand, valueOf) as Quantity;
-    return value.kind === "fraction" && operand.subtract.length > 0 && operand.over === null ? { kind: "points", value: value.value } : value;
-  });
+  return label.operands.map((operand) => asRanged(operand, operandValue(operand, valueOf) as Quantity));
 }
 
 const SCALE_WORDS = { thousands: 1e3, millions: 1e6, billions: 1e9 } as const;
