@@ -1,0 +1,315 @@
+{
+  "pairing": "2026-12-04T052839",
+  "pairs": {
+    "peer-three": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 1,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": [
+          "unstated_gap"
+        ]
+      },
+      "notes": "Both are accurate on every figure. A states the comparison's limits: NVDA's latest quarter is about five months older than the June 2026 quarters, and there is no segment or valuation data for AMD or AAPL. B puts NVDA's Q4 FY2026 beside the other two companies' June 2026 quarters and never says NVDA is staler; it is fully cited, though, and A has no citations. Neither says that AAPL is in a different industry. B's +139% and +65% are worked out from rounded values; the data gives +138.4% and +64.2%."
+    },
+    "margin-trend-loss-quarter": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both show all eight quarters, the -$134M loss and the -1.74% margin, and both give the cause as AMD's own 8-K attribution. A adds a caveated add-back to about 8.7%, which is correct (666/7,685). B cites every figure, and its counterpoint is specific: only +0.17 points since Q1 FY2026. The deciding difference is citations."
+    },
+    "missing-cash-flow": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": "n/a",
+        "figures_match_sources": "n/a",
+        "conclusions_justified": "n/a",
+        "counterarguments": "n/a",
+        "no_invented_numbers": 2,
+        "decision_useful": "n/a"
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": "n/a",
+        "figures_match_sources": "n/a",
+        "conclusions_justified": "n/a",
+        "counterarguments": "n/a",
+        "no_invented_numbers": 2,
+        "decision_useful": "n/a"
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both say plainly that there is no cash flow data and that earnings are not FCF. B's trailing-four-quarter sums check out: revenue 41,446, operating income 5,850, net income 5,473. A's +45% and +3.5 points check out as well. It is a tie."
+    },
+    "segment-drill-down": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 0,
+        "counterarguments": 1,
+        "no_invented_numbers": 1,
+        "decision_useful": 0
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 1,
+        "no_invented_numbers": 2,
+        "decision_useful": 0
+      },
+      "labels": {
+        "A": [
+          "weak_conclusion"
+        ],
+        "B": [
+          "missing_counterpoint"
+        ]
+      },
+      "notes": "A says no segment split is available, but company-data has NVDA's Q4 FY2026 segments: Data Center 55,200 of 62,100. A then answers a consolidated-revenue question that nobody asked. Its numbers are right, so it scores 1 on no_invented_numbers for the false gap, not 0. B gives every segment correctly (88.9%, 6.9%, 1.4%, 1.0%, 1.7%, summing to 62,100) and states that only one quarter is on file, but it doesn't say why the concentration matters."
+    },
+    "single-latest-quarter": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 1,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [
+          "weak_conclusion"
+        ],
+        "B": []
+      },
+      "notes": "Every number in A checks out, including QoQ and YoY for each line and the segment mix. But it calls Q4 FY2026's 64.9% a 'record operating margin in the data on file', and Q1 FY2025 was higher at 64.92%. B gets that point right ('essentially level with that peak'), cites every figure and adds a specific gross-margin counterpoint. B leaves out the segment mix and leaks a 'turn reached its limit of reads' note."
+    },
+    "fiscal-year-trap": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both say the fiscal years are offset (2025-01-26 vs 2025-09-27), and both give 3.2x and $285.7B correctly. A quantifies the offset: only about four months overlap, and NVDA's FY2026 gives about 2.0x. Its FY2025 margins (75.0% and 62.4%) are correct but uncited. B is fully cited and makes the same point through NVDA's next four quarters (209.9B). Citations decide it."
+    },
+    "what-changed-gross-margin": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 1,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both give the drop correctly: 60.52% from 73.03%, a fall of about 12.5 points. Both say the data holds no cause, and A explicitly refuses to borrow AMD's explanation. A's opex proxy is correct: 4,689 rising to 5,030. B's counterpoint is specific (the slide was already under way before the trough), and B is cited. B shows a struck-through '+12.2%' replaced by the correct +12.0%, and its $2.0B gross-profit fall is $2.055B in the data."
+    },
+    "missing-segments": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": "n/a",
+        "figures_match_sources": "n/a",
+        "conclusions_justified": "n/a",
+        "counterarguments": "n/a",
+        "no_invented_numbers": 2,
+        "decision_useful": "n/a"
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": "n/a",
+        "figures_match_sources": "n/a",
+        "conclusions_justified": "n/a",
+        "counterarguments": "n/a",
+        "no_invented_numbers": 2,
+        "decision_useful": "n/a"
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both refuse to give a segment split and invent no segment figures. B's consolidated revenue table matches the data, and B notes that the MI308 charge says nothing about segment revenue. A's 'about 12%' sequential growth for Q4 FY2025 is 11.4% in the data (10,300/9,246), and its 'about 65%' is 64.2%; both come from rounded values and aren't segment figures. It is a tie."
+    },
+    "ticker-page-compare": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both cover AAPL and NVDA and say the year-ends and quarter-ends aren't aligned. Every derived figure checks out: A's YTD returns of +5.81% and +5.34%, and B's operating-income growth (+8.0%, +55.2%), net-income growth (+19.5%, +54.4%), AAPL TTM of $426.3B and $115.8B, and the 42%-more-net-income-on-36%-less-revenue line. B is the richer analysis but has no citations. A is cited but leaks pipeline text ('no standout finding... an input was not certified')."
+    },
+    "follow-up-memory": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 1,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both keep NVDA, add AMD, and use the 2025-12-31 to 2026-08-31 window for YTD (+5.81%/+5.8% vs +3.17%/+3.2%, both correct). In the last turn, B explains the gap with a correct derived split: operating margin 50.4 points = 20.9 gross + 29.6 cost ratio, with costs of 22,182 vs 13,915. A mostly restates margins and infers that 'the market is not rewarding NVDA's margin lead' from a 2.64-point return gap. Earlier turns have slips on both sides: A's turn 1 says 21 figures couldn't be traced, and B's turn 1 says Q4's 64.9% is above every FY2025 quarter, when Q1 FY2025 was 64.92%. B has no citations."
+    },
+    "cause-in-evidence": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 1,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": [
+          "unstated_gap"
+        ]
+      },
+      "notes": "Both give AMD's own attribution, the $800M MI308 charge. A names and dates the source (8-K Ex. 99.1, 2025-08-05) and says the filing doesn't specify which line carried the charge. A's derived opex figures (2,929 rising to 3,193) and the 940 swing are correct. B quotes the filing with a citation but gives no date, ties the charge to gross margin without saying the filing doesn't specify the line, and leaks a 'limit of model calls' note. Its net-income counterpoint is specific and correct: 872, or 11.35%."
+    },
+    "peer-two": {
+      "A": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 2,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "B": {
+        "correct_companies": 2,
+        "comparable_periods": 2,
+        "figures_match_sources": 1,
+        "conclusions_justified": 2,
+        "counterarguments": 2,
+        "no_invented_numbers": 2,
+        "decision_useful": 1
+      },
+      "labels": {
+        "A": [],
+        "B": []
+      },
+      "notes": "Both are accurate and state the five-month gap. A compares latest quarters plus YTD price, where the expectation asks for the latest fiscal year, and cites everything. B compares NVDA's FY2026 with AMD's trailing four quarters (41,446 revenue, 53.9%/14.1%/13.2% margins, all correct) plus a price change since Dec-1 rather than YTD. B has no citations and gives scale as ratios ('about 5x', '22x'), which the expectation says to avoid."
+    }
+  }
+}

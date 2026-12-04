@@ -63,6 +63,8 @@ type Script = {
   edits?: ((sentences: RewriteSentence[]) => ReadonlyArray<object>) | Error;
   // The replies to the second label and relation calls, when they differ from the first.
   recheck?: Pick<Script, "labels" | "findings">;
+  // The labeller writes a block with no figures first, then corrects it.
+  relabelled?: true;
 };
 type Call = { kind: "draft" | "label" | "relation" | "rewrite"; model: string; request: LlmChatRequest };
 
@@ -95,10 +97,13 @@ function scripted(script: Script) {
         if (labels === "omitted") return { text: fence("labels", { labels: [], figures: [] }) };
         const table = (labels ?? {}) as Record<string, object>;
         const numbers = marked(request);
-        return { text: fence("labels", {
+        const reply = fence("labels", {
           labels: numbers.filter(([, text]) => !(text in table)).map(([id]) => id),
           figures: numbers.filter(([, text]) => text in table).map(([id, text]) => ({ id, ...table[text] })),
-        }) };
+        });
+        // As the 2026-12-04 eval's labeller did once: a block with no figures, then the reply.
+        const relabelled = `${fence("labels", { labels: numbers.map(([id]) => id), figures: [] })}\n\nCorrection: the block above is malformed, so here is the correct reply.\n\n${reply}`;
+        return { text: script.relabelled ? relabelled : reply };
       }
       case "relation":
         failed(findings);
@@ -768,6 +773,11 @@ test("an edit that rewrites an unsettled figure's form, not its value, is kept",
     edits: () => [{ sentence: "s1", text: "Operating margin was 15% [F41] and revenue reached $62.1B [F8]." }],
   }, { packet: SPREAD });
   assert.equal(shown(segments), "Operating margin was 15% and revenue reached {$62.1B}.\n\n_1 figure could not be traced to the sources read._");
+});
+
+test("a labeller that corrects its own reply is read by its last block", async () => {
+  const { segments } = await lane({ draft: "Revenue reached $62.1B, up 58% on the year.", labels: { "$62.1B": reported(REVENUE), "58%": derived("growth", [YEAR_AGO], [REVENUE]) }, relabelled: true });
+  assert.equal(shown(segments), "Revenue reached {$62.1B}, up {58%} on the year.");
 });
 
 test("a draft the model could not write is no answer", async () => {

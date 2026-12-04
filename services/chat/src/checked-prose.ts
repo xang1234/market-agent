@@ -553,14 +553,19 @@ function rewriteMessages(input: CheckedProseInput, draft: string, request: Rewri
 
 // --- replies, read at the boundary ----------------------------------------------------
 
+// The last block of the name that parses. A model that corrects its reply ("the block above
+// is malformed, so here is the correct one") means its last; the 2026-12-04 eval's labeller
+// did so once, and reading its first block left 21 figures unlabelled.
 function fenced(text: string, name: string): unknown {
-  const written = new RegExp(`\`\`\`${name}[ \\t]*\\r?\\n([\\s\\S]*?)(?:\`\`\`|$)`, "u").exec(text)?.[1];
-  if (written === undefined) return undefined;
-  try {
-    return JSON.parse(written);
-  } catch {
-    return undefined;
+  const blocks = [...text.matchAll(new RegExp(`\`\`\`${name}[ \\t]*\\r?\\n([\\s\\S]*?)(?:\`\`\`|$)`, "gu"))].map((match) => match[1]!);
+  for (const written of blocks.reverse()) {
+    try {
+      return JSON.parse(written);
+    } catch {
+      // A block cut off or malformed: an earlier one may still be whole.
+    }
   }
+  return undefined;
 }
 
 // An unknown numeral id is ignored; a source the packet does not hold makes the figure off_file.
