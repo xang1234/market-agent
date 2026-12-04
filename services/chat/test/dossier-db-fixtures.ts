@@ -3,7 +3,8 @@
 // golden cutoff or another user's), for the suites that read a dossier on Postgres.
 import { createHash, randomUUID } from "node:crypto";
 
-import { recordFactPrecisionAttestation } from "../../evidence/src/financial-attestations.ts";
+import { recordFactPrecisionAttestation, recordSourcePublicationAttestation } from "../../evidence/src/financial-attestations.ts";
+import { recordFactFinancialContext } from "../../evidence/src/financial-context.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { GOLDEN_AS_OF, GOLDEN_COMPANIES, MARKET_SOURCE_ID } from "./golden/dataset.ts";
 
@@ -17,13 +18,30 @@ const LATER = "2026-10-01T00:00:00.000Z";
 
 export type Db = { query: (text: string, values?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
 
-async function source(db: Db, kind: string, url: string, user: string | null = null): Promise<string> {
+async function source(db: Db, kind: string, url: string, user: string | null = null, publishedAt: string | null = KNOWN): Promise<string> {
+  const hash = createHash("sha256").update(url).digest("hex");
   const { rows } = await db.query(
-    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
-     values ('sec_edgar', $1::source_kind, $2, 'primary', 'public', $3::timestamptz, $4::uuid) returning source_id::text as id`,
-    [kind, url, KNOWN, user],
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id, content_hash)
+     values ('sec_edgar', $1::source_kind, $2, 'primary', 'public', $3::timestamptz, $4::uuid, $5) returning source_id::text as id`,
+    [kind, url, publishedAt ?? KNOWN, user, `sha256:${hash}`],
   );
-  return rows[0]!.id as string;
+  const id = rows[0]!.id as string;
+  if (kind === "filing" && publishedAt !== null) {
+    await recordSourcePublicationAttestation(db as never, {
+      source_id: id,
+      document_id: null,
+      source_version_hash: hash,
+      available_not_before: null,
+      available_no_later_than: publishedAt,
+      timing_precision: "instant",
+      source_timezone: "UTC",
+      proof_method: "controlled_public_fetch",
+      proof_ref: url,
+      proof_hash: hash,
+      mapping_version: "dossier-fixture-declaration.v1",
+    });
+  }
+  return id;
 }
 
 async function document(db: Db, sourceId: string, title: string, publishedAt: string, readState: unknown = null): Promise<string> {
@@ -49,8 +67,11 @@ async function claim(db: Db, input: { documentId: string; sourceId: string; pred
 }
 
 export async function seedNvdaRows(db: Db) {
-  const filing = await source(db, "filing", "https://www.sec.gov/nvda-10k-fy2026");
-  const fact = async (metric: string, kind: string, end: string, value: string, extra: { start?: string; fy?: number; fp?: string; reported?: string } = {}) => {
+  const filing = await source(db, "filing", "https://www.sec.gov/nvda-10k-fy2026", null, KNOWN);
+  const q1Filing = await source(db, "filing", "https://www.sec.gov/nvda-10q-q1-fy2027", null, "2026-05-25T00:00:00.000Z");
+  const lateFiling = await source(db, "filing", "https://www.sec.gov/nvda-10q-q2-fy2027", null, LATER);
+  const fact = async (metric: string, kind: string, end: string, value: string, extra: { start?: string; fy?: number; fp?: string; reported?: string; sourceId?: string } = {}) => {
+    const reportedAt = extra.reported ?? KNOWN;
     const { rows } = await db.query(
       `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
                           as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
@@ -59,16 +80,33 @@ export async function seedNvdaRows(db: Db) {
          from metrics m where m.metric_key = $2
        returning fact_id::text as id`,
       [NVDA, metric, kind, extra.start ?? null, end, extra.fy ?? 2026, extra.fp ?? "FY", value, metric.includes("shares") ? "shares" : metric === "eps_diluted" ? "currency_per_share" : "currency",
-        metric.includes("shares") ? null : "USD", extra.reported ?? KNOWN, filing],
+        metric.includes("shares") ? null : "USD", reportedAt, extra.sourceId ?? filing],
     );
+    const factId = rows[0]!.id as string;
     const locator = `dossier-db-fixtures:${metric}:${kind}:${end}`;
     await recordFactPrecisionAttestation(db as never, {
-      fact_id: rows[0]!.id as string,
+      fact_id: factId,
       precision_class: "source_token_preserved",
       raw_token: value,
       token_proof_hash: createHash("sha256").update(`${locator}=${value}`).digest("hex"),
       source_locator: locator,
       validation_method: "dossier_fixture_declared_token.v1",
+    });
+    const splitRestated = metric === "shares_outstanding" || metric === "eps_diluted" || metric === "weighted_average_diluted_shares";
+    await recordFactFinancialContext(db as never, {
+      fact_id: factId,
+      context_version: "dossier_fixture_context.v1",
+      period_type: kind === "point" ? "instant" : "duration",
+      dimension_scope: "consolidated",
+      dimension_members: [],
+      reporting_basis: "as_reported",
+      ...(splitRestated
+        ? { adjustment_basis: "as_filed" as const, as_filed_on: metric === "shares_outstanding" ? end : reportedAt.slice(0, 10) }
+        : { adjustment_basis: "unadjusted" as const }),
+      share_basis: metric === "eps_diluted" || metric === "weighted_average_diluted_shares" ? "diluted" : "not_applicable",
+      fiscal_calendar_version: "dossier_fixture_fiscal_year.v1",
+      disclosure_relation: "original",
+      source_context_ref: locator,
     });
   };
   const fy = { start: "2025-01-27", fy: 2026, fp: "FY" };
@@ -83,9 +121,9 @@ export async function seedNvdaRows(db: Db) {
   await fact("capex", "fiscal_q", "2026-01-25", "1700000000", { start: "2025-10-27", fy: 2026, fp: "Q4" });
   await fact("cash_and_equivalents", "point", "2026-01-25", "43200000000");
   await fact("long_term_debt_noncurrent", "point", "2026-01-25", "8500000000");
-  await fact("shares_outstanding", "point", "2026-05-20", "24300000000", { fy: 2027, fp: "Q1", reported: "2026-05-25T00:00:00.000Z" });
+  await fact("shares_outstanding", "point", "2026-05-20", "24300000000", { fy: 2027, fp: "Q1", reported: "2026-05-25T00:00:00.000Z", sourceId: q1Filing });
   // Filed after the cutoff: not known at it.
-  await fact("shares_outstanding", "point", "2026-08-20", "1", { reported: LATER, fy: 2027, fp: "Q2" });
+  await fact("shares_outstanding", "point", "2026-08-20", "1", { reported: LATER, fy: 2027, fp: "Q2", sourceId: lateFiling });
   await db.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, $2::timestamptz, $3::uuid)`, [NVDA_LISTING, GOLDEN_AS_OF, MARKET_SOURCE_ID]);
 
   // The guidance in the Q3 release for Q4, and Q4's reported revenue in the next.

@@ -11,7 +11,8 @@ import test from "node:test";
 import { Pool } from "pg";
 
 import { bootstrapDatabase, connectedClient, dockerAvailable, registerLifoCleanup } from "../../../db/test/docker-pg.ts";
-import { recordFactPrecisionAttestation } from "../../evidence/src/financial-attestations.ts";
+import { recordFactPrecisionAttestation, recordSourcePublicationAttestation } from "../../evidence/src/financial-attestations.ts";
+import { recordFactFinancialContext } from "../../evidence/src/financial-context.ts";
 import { loadEvidenceInspection } from "../../evidence/src/inspector.ts";
 import { loadVerifierFactsForRefs, loadVerifierRowsForRefs } from "../../evidence/src/local-runtime-evidence.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
@@ -270,13 +271,32 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
         source_locator: locator,
         validation_method: "dossier_test_declared_token.v1",
       });
+    const pubSource = async (url: string, publishedAt: string) => {
+      const hash = createHash("sha256").update(url).digest("hex");
+      const id = (await client.query<{ id: string }>(
+        `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
+         values ('sec_edgar', 'filing', $1, 'primary', 'public', $2::timestamptz, $3)
+         returning source_id::text as id`,
+        [url, publishedAt, `sha256:${hash}`],
+      )).rows[0]!.id;
+      await recordSourcePublicationAttestation(client, {
+        source_id: id,
+        document_id: null,
+        source_version_hash: hash,
+        available_not_before: null,
+        available_no_later_than: publishedAt,
+        timing_precision: "instant",
+        source_timezone: "UTC",
+        proof_method: "controlled_public_fetch",
+        proof_ref: url,
+        proof_hash: hash,
+        mapping_version: "dossier-test-declaration.v1",
+      });
+      return id;
+    };
 
     // Facts without a precision proof or explicitly marked legacy_unverified are excluded from issuer and segment reads.
-    const unverifiedSource = (await client.query<{ id: string }>(
-      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
-       values ('sec_edgar', 'filing', 'https://www.sec.gov/nvda-legacy-unverified', 'primary', 'public', '2026-04-01T00:00:00Z'::timestamptz)
-       returning source_id::text as id`,
-    )).rows[0]!.id;
+    const unverifiedSource = await pubSource("https://www.sec.gov/nvda-legacy-unverified", "2026-04-01T00:00:00Z");
     const legacyFactId = (await client.query<{ id: string }>(
       `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
                           as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
@@ -288,6 +308,19 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
       [NVDA, unverifiedSource],
     )).rows[0]!.id;
     await recordFactPrecisionAttestation(client, { fact_id: legacyFactId, precision_class: "legacy_unverified", validation_method: "backfill:value_mismatch" });
+    await recordFactFinancialContext(client, {
+      fact_id: legacyFactId,
+      context_version: "sec_companyfacts.v1",
+      period_type: "duration",
+      dimension_scope: "consolidated",
+      dimension_members: [],
+      reporting_basis: "as_reported",
+      adjustment_basis: "unadjusted",
+      share_basis: "not_applicable",
+      fiscal_calendar_version: "sec_edgar.v1",
+      disclosure_relation: "original",
+      source_context_ref: "dossier-test:legacy",
+    });
     const unattestedSegId = (await client.query<{ id: string }>(
       `insert into segments (issuer_id, axis, name, definition_as_of) values ($1::uuid, 'business', 'Legacy Unverified Segment', '2026-01-25T00:00:00Z'::timestamptz)
        returning segment_id::text as id`,
@@ -310,11 +343,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(segmentFacts.some((row) => row.fact_id === legacySegFactId), false, "legacy_unverified segment fact is excluded");
 
     // Full cover count dated 2026-06-01, filed 2026-06-20, with a 2:1 split on 2026-06-10 in between -> ambiguous split basis.
-    const splitBoundSource = (await client.query<{ id: string }>(
-      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
-       values ('sec_edgar', 'filing', 'https://www.sec.gov/nvda-10q-q1-fy2027-split', 'primary', 'public', '2026-06-20T00:00:00Z'::timestamptz)
-       returning source_id::text as id`,
-    )).rows[0]!.id;
+    const splitBoundSource = await pubSource("https://www.sec.gov/nvda-10q-q1-fy2027-split", "2026-06-20T00:00:00Z");
     const splitBoundId = (await client.query<{ id: string }>(
       `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
                           as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
@@ -344,12 +373,8 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(ambiguous.companies[0]!.valuation.data.reverse_dcf.kind, "declined");
     assert.equal(ambiguous.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_basis");
 
-    // Newer multi-class partial cover count declines issuer-wide valuation with incompatible_scope.
-    const partialSource = (await client.query<{ id: string }>(
-      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
-       values ('sec_edgar', 'filing', 'https://www.sec.gov/nvda-10q-q2-fy2027-partial', 'primary', 'public', '2026-07-20T00:00:00Z'::timestamptz)
-       returning source_id::text as id`,
-    )).rows[0]!.id;
+    // Newer multi-class partial cover count (stored with no financial context, matching secCoverCount) declines with incompatible_scope.
+    const partialSource = await pubSource("https://www.sec.gov/nvda-10q-q2-fy2027-partial", "2026-07-20T00:00:00Z");
     const partialId = (await client.query<{ id: string }>(
       `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
                           as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
@@ -370,11 +395,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(partial.companies[0]!.valuation.data.reverse_dcf.reason_code, "incompatible_scope");
 
     // A stale newest cover count (> 130 days old at the cutoff) declines with stale_input while preserving P/E.
-    const staleSource = (await client.query<{ id: string }>(
-      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
-       values ('sec_edgar', 'filing', 'https://www.sec.gov/nvda-stale-shares', 'primary', 'public', '2026-08-01T00:00:00Z'::timestamptz)
-       returning source_id::text as id`,
-    )).rows[0]!.id;
+    const staleSource = await pubSource("https://www.sec.gov/nvda-stale-shares", "2026-08-01T00:00:00Z");
     const staleId = (await client.query<{ id: string }>(
       `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
                           as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
@@ -386,6 +407,20 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
       [NVDA, staleSource],
     )).rows[0]!.id;
     await prove(staleId, "24300000000", "dossier-test:shares-stale");
+    await recordFactFinancialContext(client, {
+      fact_id: staleId,
+      context_version: "sec_companyfacts.v1",
+      period_type: "instant",
+      dimension_scope: "consolidated",
+      dimension_members: [],
+      reporting_basis: "as_reported",
+      adjustment_basis: "as_filed",
+      as_filed_on: "2026-02-20",
+      share_basis: "not_applicable",
+      fiscal_calendar_version: "sec_edgar.v1",
+      disclosure_relation: "original",
+      source_context_ref: "dossier-test:shares-stale",
+    });
     const stale = await loadTurnDossier(client, { issuer_ids: [NVDA], listing_ids: { [NVDA]: nvdaListingId }, ...read, snapshot_id: randomUUID(), frozen_prices: true });
     assert.equal(stale.companies[0]!.valuation.status, "ok");
     assert.equal(stale.companies[0]!.valuation.data.values.market_cap, undefined);
@@ -405,12 +440,29 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
         source_locator: locator,
         validation_method: "dossier_test_declared_token.v1",
       });
-    const newSource = async (url: string) => (await client.query<{ id: string }>(
-      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
-       values ('sec_edgar', 'filing', $1, 'primary', 'public', '2026-06-01T00:00:00Z'::timestamptz)
-       returning source_id::text as id`,
-      [url],
-    )).rows[0]!.id;
+    const newSource = async (url: string) => {
+      const hash = createHash("sha256").update(url).digest("hex");
+      const id = (await client.query<{ id: string }>(
+        `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
+         values ('sec_edgar', 'filing', $1, 'primary', 'public', '2026-06-01T00:00:00Z'::timestamptz, $2)
+         returning source_id::text as id`,
+        [url, `sha256:${hash}`],
+      )).rows[0]!.id;
+      await recordSourcePublicationAttestation(client, {
+        source_id: id,
+        document_id: null,
+        source_version_hash: hash,
+        available_not_before: null,
+        available_no_later_than: "2026-06-01T00:00:00Z",
+        timing_precision: "instant",
+        source_timezone: "UTC",
+        proof_method: "controlled_public_fetch",
+        proof_ref: url,
+        proof_hash: hash,
+        mapping_version: "dossier-test-declaration.v1",
+      });
+      return id;
+    };
 
     // 1. unverified_restatement on Q1 FY2026 gross_profit declines that metric/period instead of publishing an unresolved value.
     const q1Gp = (await client.query<{ fact_id: string; period_start: string; period_end: string; value_num: string }>(
@@ -486,6 +538,19 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
       [NVDA, q3Op.period_start, q3Op.period_end, conflictSource],
     )).rows[0]!.id;
     await prove(conflictId, "12345000000", "dossier-test:conflicting-original");
+    await recordFactFinancialContext(client, {
+      fact_id: conflictId,
+      context_version: "sec_companyfacts.v1",
+      period_type: "duration",
+      dimension_scope: "consolidated",
+      dimension_members: [],
+      reporting_basis: "as_reported",
+      adjustment_basis: "unadjusted",
+      share_basis: "not_applicable",
+      fiscal_calendar_version: "sec_edgar.v1",
+      disclosure_relation: "original",
+      source_context_ref: "dossier-test:conflicting-original",
+    });
 
     // 4. Conflicting eligible originals for Data Center segment revenue decline Data Center for that period.
     const dcSeg = (await client.query<{ segment_id: string; period_start: string; period_end: string }>(
@@ -513,6 +578,152 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(facts.some((row) => row.metric_key === "operating_income" && row.period_end === q3Op.period_end), false, "conflicting originals decline Q3 operating_income");
     const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
     assert.equal(segments.some((row) => row.segment_name === "Data Center" && row.period_end === dcSeg.period_end), false, "conflicting segment originals decline Data Center");
+  });
+
+  await t.test("Postgres reads require consolidated financial context on issuer facts and conservative publication proofs on issuer and segment facts", async () => {
+    const prove = async (factId: string, token: string, locator: string) =>
+      recordFactPrecisionAttestation(client, {
+        fact_id: factId,
+        precision_class: "source_token_preserved",
+        raw_token: token,
+        token_proof_hash: createHash("sha256").update(`${locator}=${token}`).digest("hex"),
+        source_locator: locator,
+        validation_method: "dossier_test_declared_token.v1",
+      });
+    const insertSource = async (url: string, pub?: { at: string; precision: "instant" | "date"; tz: string }) => {
+      const hash = createHash("sha256").update(url).digest("hex");
+      const id = (await client.query<{ id: string }>(
+        `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
+         values ('sec_edgar', 'filing', $1, 'primary', 'public', '2026-05-01T00:00:00Z'::timestamptz, $2)
+         returning source_id::text as id`,
+        [url, `sha256:${hash}`],
+      )).rows[0]!.id;
+      if (pub) {
+        await recordSourcePublicationAttestation(client, {
+          source_id: id,
+          document_id: null,
+          source_version_hash: hash,
+          available_not_before: null,
+          available_no_later_than: pub.at,
+          timing_precision: pub.precision,
+          source_timezone: pub.tz,
+          proof_method: "controlled_public_fetch",
+          proof_ref: url,
+          proof_hash: hash,
+          mapping_version: "dossier-test-declaration.v1",
+        });
+      }
+      return id;
+    };
+    const validSource = await insertSource("https://www.sec.gov/nvda-context-check", { at: "2026-05-01T00:00:00Z", precision: "instant", tz: "UTC" });
+    const unattestedPubSource = await insertSource("https://www.sec.gov/nvda-no-pub-proof");
+    // Date-precision proof on 2026-09-01 in America/New_York -> conservative upper bound is 2026-09-02T03:59:59.999Z > GOLDEN_AS_OF.
+    const latePubSource = await insertSource("https://www.sec.gov/nvda-late-pub-proof", { at: "2026-09-01T00:00:00Z", precision: "date", tz: "America/New_York" });
+
+    // 1. Issuer fact with segment-scoped financial context is rejected.
+    const segmentScopedId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'issuer', $1::uuid, m.metric_id, 'fiscal_q', '2023-01-30'::date, '2023-04-30'::date, 2024, 'Q1', 888000000000, 'currency', 'USD',
+              '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz,
+              $2::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+         from metrics m where m.metric_key = 'revenue'
+       returning fact_id::text as id`,
+      [NVDA, validSource],
+    )).rows[0]!.id;
+    await prove(segmentScopedId, "888000000000", "dossier-test:segment-scoped-issuer");
+    await recordFactFinancialContext(client, {
+      fact_id: segmentScopedId,
+      context_version: "sec_companyfacts.v1",
+      period_type: "duration",
+      dimension_scope: "segment",
+      dimension_members: [{ axis: "ProductOrServiceAxis", member: "DataCenterMember" }],
+      reporting_basis: "as_reported",
+      adjustment_basis: "unadjusted",
+      share_basis: "not_applicable",
+      fiscal_calendar_version: "sec_edgar.v1",
+      disclosure_relation: "original",
+      source_context_ref: "dossier-test:segment-scoped-issuer",
+    });
+
+    // 2. Issuer fact with no financial context is rejected.
+    const noContextId = (await client.query<{ id: string }>(
+      `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                          as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+       select 'issuer', $1::uuid, m.metric_id, 'fiscal_q', '2023-05-01'::date, '2023-07-30'::date, 2024, 'Q2', 777000000000, 'currency', 'USD',
+              '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz,
+              $2::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+         from metrics m where m.metric_key = 'revenue'
+       returning fact_id::text as id`,
+      [NVDA, validSource],
+    )).rows[0]!.id;
+    await prove(noContextId, "777000000000", "dossier-test:no-context-issuer");
+
+    // 3. Issuer facts with missing publication proof or post-cutoff date-precision publication proof are rejected.
+    const insertPubFact = async (sourceId: string, start: string, end: string, fp: string, token: string, locator: string) => {
+      const id = (await client.query<{ id: string }>(
+        `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                            as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+         select 'issuer', $1::uuid, m.metric_id, 'fiscal_q', $2::date, $3::date, 2024, $4, $5::numeric, 'currency', 'USD',
+                '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz,
+                $6::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+           from metrics m where m.metric_key = 'revenue'
+         returning fact_id::text as id`,
+        [NVDA, start, end, fp, token, sourceId],
+      )).rows[0]!.id;
+      await prove(id, token, locator);
+      await recordFactFinancialContext(client, {
+        fact_id: id,
+        context_version: "sec_companyfacts.v1",
+        period_type: "duration",
+        dimension_scope: "consolidated",
+        dimension_members: [],
+        reporting_basis: "as_reported",
+        adjustment_basis: "unadjusted",
+        share_basis: "not_applicable",
+        fiscal_calendar_version: "sec_edgar.v1",
+        disclosure_relation: "original",
+        source_context_ref: locator,
+      });
+      return id;
+    };
+    const noPubIssuerId = await insertPubFact(unattestedPubSource, "2023-07-31", "2023-10-29", "Q3", "666000000000", "dossier-test:no-pub-issuer");
+    const latePubIssuerId = await insertPubFact(latePubSource, "2023-10-30", "2024-01-28", "Q4", "555000000000", "dossier-test:late-pub-issuer");
+
+    // 4. Segment facts with missing or post-cutoff publication proof are rejected.
+    const pubSegId = (await client.query<{ id: string }>(
+      `insert into segments (issuer_id, axis, name, definition_as_of) values ($1::uuid, 'business', 'Unproven Pub Segment', '2026-01-25T00:00:00Z'::timestamptz)
+       returning segment_id::text as id`,
+      [NVDA],
+    )).rows[0]!.id;
+    const insertPubSegFact = async (sourceId: string, token: string, locator: string) => {
+      const id = (await client.query<{ id: string }>(
+        `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                            as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
+         select 'segment', $1::uuid, m.metric_id, 'fiscal_q', '2025-10-27'::date, '2026-01-25'::date, 2026, 'Q4', $2::numeric, 'currency', 'USD',
+                '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz, '2026-05-01T00:00:00Z'::timestamptz,
+                $3::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+           from metrics m where m.metric_key = 'revenue'
+         returning fact_id::text as id`,
+        [pubSegId, token, sourceId],
+      )).rows[0]!.id;
+      await prove(id, token, locator);
+      return id;
+    };
+    const noPubSegId = await insertPubSegFact(unattestedPubSource, "444000000000", "dossier-test:no-pub-seg");
+    const latePubSegId = await insertPubSegFact(latePubSource, "333000000000", "dossier-test:late-pub-seg");
+
+    const facts = await loadIssuerFacts(client, { issuer_id: NVDA, ...read });
+    for (const [id, label] of [
+      [segmentScopedId, "segment-scoped issuer fact"],
+      [noContextId, "missing-context issuer fact"],
+      [noPubIssuerId, "unattested-publication issuer fact"],
+      [latePubIssuerId, "post-cutoff date-precision issuer fact"],
+    ] as const) {
+      assert.equal(facts.some((row) => row.fact_id === id), false, `${label} is excluded`);
+    }
+    const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    assert.equal(segments.some((row) => row.fact_id === noPubSegId || row.fact_id === latePubSegId), false, "unproven or post-cutoff segment facts are excluded");
   });
 });
 
