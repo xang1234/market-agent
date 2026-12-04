@@ -640,15 +640,17 @@ test("the cited reading takes the sign the labelled figure is compared with", as
   assert.deepEqual(figures(segments)[0]!.sources.map((source) => source.ref_id), ["r-F41"]);
 });
 
-test("a broken bound is struck naming what breaks it as the bound compared it: by size for a loss, else signed", async () => {
+test("a broken bound is struck naming what breaks it, signed; an unsigned bound over losses stays plain", async () => {
   const loss = (id: string, value: number): PacketFigure =>
     ({ id, metric: "Operating income", period: id, value: `-$${-value / 1e6}M`, quantity: { kind: "amount", value }, result_id: `r-${id}`, source_ids: [] });
   const LOSSES: EvidencePacket = { ...PACKET, figures: [loss("F1", -134e6), loss("F2", -180e6)] };
   const bound = (derivation: string) => ({ ...derived(derivation, ["F1"], ["F2"]), sign: "-" });
+  // "Under $200M" may bound the losses' size or the income's value, and the check reads no word.
   const under = await lane({ draft: "Operating losses stayed under $200M.", labels: { "$200M": bound("ceiling") } }, { packet: LOSSES });
-  assert.equal(shown(under.segments), "Operating losses stayed under {$200M}.");
-  const above = await lane({ draft: "Operating losses stayed above $200M.", labels: { "$200M": bound("floor") }, edits: new Error("rewrite down") }, { packet: LOSSES });
-  assert.equal(shown(above.segments), "Operating losses stayed above ~~$200M~~ (not below every value it bounds: the lowest is $134.00M).");
+  assert.deepEqual(under.kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(under.segments), "Operating losses stayed under $200M.\n\n_1 figure could not be traced to the sources read._");
+  const income = await lane({ draft: "Operating income stayed above $100M.", labels: { "$100M": bound("floor") } }, { packet: LOSSES });
+  assert.equal(shown(income.segments), "Operating income stayed above $100M.\n\n_1 figure could not be traced to the sources read._", "never linked as holding");
   const MIXED: EvidencePacket = { ...PACKET, figures: [quarter("F1", "Q1 FY2026", -0.2), quarter("F2", "Q2 FY2026", 0.1)] };
   const margin = await lane({ draft: "Operating margin stayed above 5%.", labels: { "5%": derived("floor", ["F1"], ["F2"]) }, edits: new Error("rewrite down") }, { packet: MIXED });
   assert.equal(shown(margin.segments), "Operating margin stayed above ~~5%~~ (not below every value it bounds: the lowest is -20.00%).");
@@ -687,6 +689,55 @@ test("each round keeps the labeller's and the relation check's replies as writte
   assert.equal(checked.draft.replies.labeller, fence("labels", { labels: [], figures: [{ id: "n1", ...reported(REVENUE) }] }));
   assert.equal(checked.draft.replies.relation, fence("findings", []));
   assert.deepEqual(checked.rewrite?.recheck?.replies, { labeller: null, relation: fence("findings", []) }, "a failed call wrote no reply");
+});
+
+test("a citation that disagrees with a bound over sums is not read over its entries one by one", async () => {
+  // Each quarter's margin is under 50%; their sum is not.
+  const summed = { basis: "derived", derivation: "ceiling", operands: [{ add: ["F1", "F2", "F3", "F4"], subtract: [], over: null }], sign: null, scale: null };
+  const { segments, kinds } = await lane({ draft: "Operating margin summed under 50% [F1, F2].", labels: { "50%": summed }, edits: new Error("rewrite down") }, { packet: QUARTERLY });
+  assert.deepEqual(kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(segments), "Operating margin summed under 50%.\n\n_1 figure could not be traced to the sources read._");
+});
+
+test("an edit that trades a draft's unsettled figure for a new unsettled one keeps the draft", async () => {
+  const { segments } = await lane({
+    draft: "Operating margin was 12.00% [F41] and revenue reached $72.1B [F8].",
+    labels: { "12.00%": reported("F42"), "$72.1B": reported(REVENUE), "$82.1B": reported(REVENUE) },
+    edits: () => [{ sentence: "s1", text: `Revenue reached $82.1B [${YEAR_AGO}].` }],
+  }, { packet: SPREAD });
+  assert.equal(shown(segments), "Operating margin was 12.00% and revenue reached ~~$72.1B~~ (the sources give $62.1B).\n\n_1 figure could not be traced to the sources read._");
+});
+
+test("negative points that break a bound stated as a percent keep their minus sign", async () => {
+  const spread = (id: string, value: number): PacketFigure =>
+    ({ id, metric: "Margin spread", period: id, value: `${(value * 100).toFixed(1)} pts`, quantity: { kind: "points", value }, result_id: `r-${id}`, source_ids: [] });
+  const SPREADS: EvidencePacket = { ...PACKET, figures: [spread("F1", -0.152), spread("F2", 0.164)] };
+  const { segments } = await lane({ draft: "The margin spread stayed above 10%.", labels: { "10%": derived("floor", ["F1"], ["F2"]) }, edits: new Error("rewrite down") }, { packet: SPREADS });
+  assert.equal(shown(segments), "The margin spread stayed above ~~10%~~ (the sources give -15.20 percentage points).");
+});
+
+test("a run of brackets that leads its text, or follows an open parenthesis, leaves no doubled space", async () => {
+  const leading = await lane({ draft: `Revenue reached $62.1B. [${YEAR_AGO}][${REVENUE}] Gross margin was 74.40%.`, labels: { "$62.1B": reported(REVENUE), "74.40%": reported(GROSS_MARGIN) } });
+  assert.equal(shown(leading.segments), "Revenue reached {$62.1B}. Gross margin was {74.40%}.");
+  const opened = await lane({ draft: `Revenue reached $62.1B ([${REVENUE}] the latest quarter).`, labels: { "$62.1B": reported(REVENUE) } });
+  assert.equal(shown(opened.segments), "Revenue reached {$62.1B} (the latest quarter).");
+});
+
+test("an italic figure keeps its scale and its citation, and a run binds through closing marks", async () => {
+  const italic = await lane({ draft: `Revenue reached _$62.1B_ [${REVENUE}].`, labels: { "$62.1B": reported(REVENUE) }, edits: new Error("rewrite down") });
+  assert.equal(shown(italic.segments), "Revenue reached _{$62.1B}_.");
+  const bold = await lane({ draft: "Operating margin stayed above **46% [F1]** [F2–F4].", labels: { "46%": derived("floor", ...EACH_QUARTER) } }, { packet: QUARTERLY });
+  assert.deepEqual(figures(bold.segments).map((figure) => figure.sources.map((source) => source.ref_id)), [["r-F1", "r-F2", "r-F3", "r-F4"]]);
+});
+
+test("a relation finding about citations alone sends nothing back", async () => {
+  const { segments, kinds } = await lane({
+    draft: `Revenue reached $62.1B [${REVENUE}].`,
+    labels: { "$62.1B": reported(REVENUE) },
+    findings: [{ quote: `Revenue reached $62.1B [${REVENUE}]`, problem: "it cites the wrong entry", correction: `[${YEAR_AGO}]` }],
+  });
+  assert.deepEqual(kinds(), ["draft", "label", "relation"], "nothing goes back");
+  assert.equal(shown(segments), "Revenue reached {$62.1B}.");
 });
 
 test("a draft the model could not write is no answer", async () => {

@@ -349,19 +349,19 @@ test("a ceiling holds when no operand rises above it, over a gap too", () => {
   const gap = (text: string, other: string) => verdictFor(numeral(text), derived("ceiling", [total(["Q3"], [other])]), marginOf);
   assert.deepEqual(gap("0.2 points", "Q4"), { kind: "derived_ok" });
   assert.deepEqual(gap("0.2 points", "Q2"), { kind: "wrong", expected: { kind: "points", value: 0.4718 - 0.4688 } });
-  // A bound by size: an operating loss "under $200M" every quarter.
-  const losses: ValueOf<string> = (ref) => amount(({ a: -134e6, b: -180e6, c: -260e6 } as Record<string, number>)[ref]!);
-  assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("b")]), losses), { kind: "derived_ok" });
-  assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("c")]), losses), { kind: "wrong", expected: amount(-260e6) });
 });
 
-test("a bound compares signed, but a loss stated as a size by its size, whatever sign the labeller gives it", () => {
+test("a bound compares signed whatever sign the labeller gives it, and judges no unsigned bound over losses", () => {
   const mixed: ValueOf<string> = (ref) => fraction(({ q1: -0.2, q2: 0.1, q3: 0.05 } as Record<string, number>)[ref]!);
   assert.deepEqual(verdictFor(numeral("5%"), derived("floor", [of("q1"), of("q2")]), mixed), { kind: "wrong", expected: fraction(-0.2) }, "above 5% breaks on -20%");
   assert.deepEqual(verdictFor(numeral("10%"), derived("ceiling", [of("q1"), of("q3")]), mixed), { kind: "derived_ok" }, "under 10% holds on -20%");
+  // "Losses stayed under $200M" bounds their size; "operating income stayed above $100M" their
+  // value. The words decide, and the check reads none, so it judges neither.
   const losses: ValueOf<string> = (ref) => amount(({ a: -134e6, b: -180e6 } as Record<string, number>)[ref]!);
-  assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("b")], { sign: "-" }), losses), { kind: "derived_ok" }, "losses stayed under $200M");
-  assert.deepEqual(verdictFor(numeral("$200M"), derived("floor", [of("a"), of("b")], { sign: "-" }), losses), { kind: "wrong", expected: amount(-134e6) }, "losses stayed above $200M");
+  const unsigned = { kind: "not_checkable", reason: "a ceiling over losses, unsigned" };
+  assert.deepEqual(verdictFor(numeral("$200M"), derived("ceiling", [of("a"), of("b")], { sign: "-" }), losses), unsigned, "losses stayed under $200M");
+  assert.deepEqual(verdictFor(numeral("$100M"), derived("floor", [of("a"), of("b")]), losses), { ...unsigned, reason: "a floor over losses, unsigned" }, "operating income stayed above $100M");
+  assert.deepEqual(verdictFor(numeral("-$100M"), derived("floor", [of("a"), of("b")]), losses), { kind: "wrong", expected: amount(-180e6) }, "a signed bound compares signed");
   // Only an amount reads as a loss stated by its size: negative margins compare signed.
   const negativeMargins: ValueOf<string> = (ref) => fraction(({ q1: -0.06, q2: -0.08 } as Record<string, number>)[ref]!);
   assert.deepEqual(verdictFor(numeral("5%"), derived("floor", [of("q1"), of("q2")]), negativeMargins), { kind: "wrong", expected: fraction(-0.08) }, "above 5% breaks on -6% and -8%");
@@ -405,4 +405,12 @@ test("an engine result in percentage points and a claim's points are points too"
   assert.deepEqual(verdictFor(numeral("3.3%"), { basis: "reported", source: "r", sign: null, scale: null }, () => points), { kind: "wrong", expected: points });
   assert.deepEqual(verdictFor(numeral("3.3 points"), { basis: "reported", source: "r", sign: null, scale: null }, () => points), { kind: "matched" });
   assert.deepEqual(statedQuantity(numeral("3.1 points")), { kind: "points", value: 0.031 });
+});
+
+test("an underscore ends a numeral's suffix and lets a sign start one, as in Markdown italics", () => {
+  const [revenue] = enumerateNumerals("_$62.1B_");
+  assert.deepEqual([revenue!.text, revenue!.value], ["$62.1B", 62.1e9]);
+  const [margin] = enumerateNumerals("above _-10%_");
+  assert.deepEqual([margin!.text, margin!.value, margin!.signed], ["-10%", -10, true]);
+  assert.deepEqual(enumerateNumerals("FY2026 at 5Bay").map((numeral) => numeral.text), ["2026", "5"], "a letter still ends no suffix");
 });
