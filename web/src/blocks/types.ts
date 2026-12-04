@@ -95,7 +95,7 @@ export type RefSegment =
 // A source a linked figure cites (#800): a ref as RefSegment states it, plus,
 // for a claim, which of the figures its text states (counted from 1).
 export type SourceRef = { ref_kind: 'result' | 'fact' | 'series' | 'claim'; ref_id: string; format?: string; period?: string; numeral?: number }
-export type FigureDerivation = 'margin' | 'growth' | 'difference' | 'ratio' | 'share_of_total' | 'sum'
+export type FigureDerivation = 'margin' | 'growth' | 'difference' | 'ratio' | 'share_of_total' | 'sum' | 'lowest' | 'highest' | 'floor' | 'ceiling'
 // Indexes into a figure's sources: those added, less those subtracted, over the sum of those in over.
 export type FigureOperand = { add: ReadonlyArray<number>; subtract: ReadonlyArray<number>; over: ReadonlyArray<number> | null }
 // A figure the prose states, linked to the sources the seal checked it against.

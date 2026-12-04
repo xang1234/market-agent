@@ -75,6 +75,19 @@ test('a near figure\'s page is headed with "≈" before it', async () => {
   })
 })
 
+test('an extreme or a bound names each operand as a value', async () => {
+  const result = (id: string, format: string, period: string) => ({ ref_kind: 'result', ref_id: `9${id}111111-1111-4111-9111-111111111111`, format, period }) as const
+  const sources = [result('1', '46.49%', 'Q1 FY2026'), result('2', '46.88%', 'Q2 FY2026'), result('3', '47.18%', 'Q3 FY2026')]
+  const operands = sources.map((_, index) => ({ add: [index], subtract: [], over: null }))
+  const shown = { highest: 'Highest', lowest: 'Lowest', floor: 'Lower bound', ceiling: 'Upper bound' } as const
+  for (const [derivation, name] of Object.entries(shown) as Array<[keyof typeof shown, string]>) {
+    await renderPage({ type: 'figure', text: '47.18%', sources, derivation, operands }, [], async (panel) => {
+      assert.equal(panel.querySelector('h2 + p')!.textContent, `${name}, computed from 3 sources`)
+      assert.deepEqual([...panel.querySelectorAll('ol[aria-label="Calculation"] > li')].map((item) => item.textContent), ['Value 1 46.49%, Q1 FY2026', 'Value 2 46.88%, Q2 FY2026', 'Value 3 47.18%, Q3 FY2026'])
+    })
+  }
+})
+
 test('an operand shows what it adds, subtracts and divides by', async () => {
   const result = (id: string, format: string) => ({ ref_kind: 'result', ref_id: `9${id}111111-1111-4111-9111-111111111111`, format }) as const
   const change: FigureSegment = {

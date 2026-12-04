@@ -174,6 +174,14 @@ test("a derived figure seals on what its sources recompute to", async () => {
   assert.deepEqual(await codes(seal([{ ...margin, derivation: "average" }])), ["invalid_verifier_input"]);
 });
 
+test("a lowest, highest, floor or ceiling figure seals on what its sources hold", async () => {
+  // $44.1B, $46.7B, $57.0B and $62.1B.
+  const quarters = ["Q1 FY2026", "Q2 FY2026", "Q3 FY2026", "Q4 FY2026"].map((period) => result("Revenue", period));
+  const over = (text: string, derivation: string) => ({ type: "figure", text, sources: quarters, derivation, operands: quarters.map((_, index) => ({ add: [index], subtract: [], over: null })) });
+  for (const figure of [over("$44.1B", "lowest"), over("$62.1B", "highest"), over("$40B", "floor"), over("$65B", "ceiling")]) assert.deepEqual(await seal([figure]), SEALED, figure.derivation);
+  for (const figure of [over("$46.7B", "lowest"), over("$57.0B", "highest"), over("$50B", "floor"), over("$60B", "ceiling")]) assert.deepEqual(await codes(seal([figure])), ["figure_text_mismatch"], figure.derivation);
+});
+
 test("a figure on a claim's stated figure reads the sealed claim's text", async () => {
   assert.deepEqual(await seal([{ type: "figure", text: "$51.2B", sources: [CLAIM_SOURCE(1)] }]), SEALED);
   assert.deepEqual(await seal([{ type: "figure", text: "66%", sources: [CLAIM_SOURCE(2)] }]), SEALED);
