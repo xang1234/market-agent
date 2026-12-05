@@ -102,7 +102,13 @@ export async function backfillIssuerFilings(
   for (const candidate of candidates) {
     const existingDocumentId = await findLiveDocumentIdByAccession(deps.db, candidate.accession);
     if (existingDocumentId !== null) {
-      if ((await withTransaction(deps.db, (tx) => storeOnIssuer(tx, async () => existingDocumentId))) === null) break;
+      if ((await withTransaction(deps.db, (tx) => storeOnIssuer(tx, async () => {
+        await tx.db.query(
+          `update documents set published_at = $2::timestamptz where document_id = $1::uuid and published_at is null`,
+          [existingDocumentId, `${candidate.filedDate}T00:00:00Z`],
+        );
+        return existingDocumentId;
+      }))) === null) break;
       skipped += 1;
       continue;
     }
