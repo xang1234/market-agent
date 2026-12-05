@@ -32,6 +32,15 @@ export function stableUuid(seed: string): string {
   ].join("-");
 }
 
+/**
+ * The block of a question asking which companies to look at, bound to its
+ * snapshot so a later turn can tell from the saved block alone that the reply
+ * answers it (thread-context.ts lastAnswerAskedForCompanies).
+ */
+export function scopeClarificationBlockId(snapshotId: string): string {
+  return stableUuid(`scope-clarification:${snapshotId}`);
+}
+
 /** A note in an answer: one plain sentence, citing nothing. */
 export function noteBlock(input: { snapshotId: string; asOf: string }, key: string, text: string): Record<string, unknown> {
   const id = stableUuid(`block:${input.snapshotId}:${key}`);

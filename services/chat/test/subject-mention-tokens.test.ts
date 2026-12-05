@@ -25,7 +25,7 @@ async function covered(userIntent: string, prior: string[] = []) {
       observed = context;
       context.emit("turn.completed", { message_id: "m" });
     },
-    loadPriorSubjects: async () => prior.map(resolved) as never,
+    loadPriorSubjects: async () => ({ subjects: prior.map(resolved) as never, askedForCompanies: false }),
   }).getOrCreateTurn({ threadId: "thread-1", runId: `run-${Math.random()}`, userIntent });
   await turn.completed;
   const context = observed as ChatTurnRunContext | null;

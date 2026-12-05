@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
-import { loadPriorScope, loadPriorSubjects, loadRecentConversation } from "../src/thread-context.ts";
+import { noteBlock, scopeClarificationBlockId } from "../src/chat-ids.ts";
+import { lastAnswerAskedForCompanies, loadPriorScope, loadPriorSubjects, loadRecentConversation } from "../src/thread-context.ts";
 import { fakeQuery } from "./fake-query.ts";
 
 const THREAD_ID = "11111111-1111-4111-a111-111111111111";
@@ -189,4 +190,13 @@ test("a clarification saved as its question reads with the options it offered, f
   assert.deepEqual(await loadRecentConversation(db, { threadId: THREAD_ID, limit: 6 }), [
     { role: "assistant", text: "Which margin would you like? Gross margin; Operating margin" },
   ]);
+});
+
+test("the last answer asked which companies to look at only when it is the coordinator's scope question", async () => {
+  const lastAnswer = (blocks?: unknown) => ({ query: fakeQuery(() => ({ rows: blocks === undefined ? [] : [{ blocks }] })) });
+  const snapshotId = "22222222-2222-4222-a222-222222222222";
+  const asked = { id: scopeClarificationBlockId(snapshotId), kind: "rich_text", snapshot_id: snapshotId, segments: [] };
+  assert.equal(await lastAnswerAskedForCompanies(lastAnswer([asked]), { threadId: THREAD_ID }), true);
+  assert.equal(await lastAnswerAskedForCompanies(lastAnswer([noteBlock({ snapshotId, asOf: "2026-01-01T00:00:00.000Z" }, "note", "A note.")]), { threadId: THREAD_ID }), false);
+  assert.equal(await lastAnswerAskedForCompanies(lastAnswer(), { threadId: THREAD_ID }), false);
 });

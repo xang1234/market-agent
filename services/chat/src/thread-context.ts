@@ -4,6 +4,7 @@
 
 import { hydrateSubjectRef, type HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
 import type { SubjectRef } from "../../shared/src/subject-ref.ts";
+import { scopeClarificationBlockId } from "./chat-ids.ts";
 import { parseResearchScope, type ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution } from "./subjects.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
@@ -57,6 +58,23 @@ export async function loadPriorSubjects(
     }
   }
   return [...handoffs.values()].map(resolutionFromHandoff);
+}
+
+// Whether the thread's last answer asked which companies to look at (the
+// coordinator's scope clarification), so the companies a reply names replace
+// the previous ones instead of joining them past the cap.
+export async function lastAnswerAskedForCompanies(db: QueryExecutor, input: { threadId: string }): Promise<boolean> {
+  const { rows } = await db.query<{ blocks: unknown }>(
+    `select blocks
+       from chat_messages
+      where thread_id = $1::uuid
+        and role = 'assistant'
+      order by created_at desc
+      limit 1`,
+    [input.threadId],
+  );
+  const [block] = Array.isArray(rows[0]?.blocks) ? rows[0].blocks : [];
+  return typeof block?.snapshot_id === "string" && block.id === scopeClarificationBlockId(block.snapshot_id);
 }
 
 // An engine answer seals its companies as issuers, which hydrate with no

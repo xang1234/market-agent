@@ -1,6 +1,6 @@
-import { answerMessageId, contentHashForText, stableUuid } from "./chat-ids.ts";
+import { answerMessageId, contentHashForText, scopeClarificationBlockId, stableUuid } from "./chat-ids.ts";
 import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
-import { companyKey, extractSubjectMentions } from "./subject-extraction.ts";
+import { companyKey, subjectMentionsIn } from "./subject-extraction.ts";
 import {
   createChatSseSequencer,
   type ChatSseEvent,
@@ -248,11 +248,18 @@ export type ChatCoordinator = {
 export type ChatVerificationMode = "strict" | "display_unverified";
 
 // The companies the thread's previous answer covered, re-hydrated, so a
-// follow-up ("compare it with AMD") can refer back to them.
+// follow-up ("compare it with AMD") can refer back to them, and whether the
+// last answer asked which companies to look at, so a reply naming some
+// replaces them.
 export type ChatPriorSubjectsLoader = (input: {
   threadId: string;
   userId?: string;
-}) => Promise<ReadonlyArray<ChatResolvedSubjectPreResolution>>;
+}) => Promise<ChatPriorSubjects>;
+
+export type ChatPriorSubjects = {
+  subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>;
+  askedForCompanies: boolean;
+};
 
 export type ChatCoordinatorOptions = {
   runner?: ChatTurnRunner;
@@ -1060,12 +1067,18 @@ async function resolveTurnSubjects(
 ): Promise<TurnSubjects> {
   const text = nonEmptySubjectText(context.userIntent);
   const loadingPrior = loadPriorSubjects
-    ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) }).then(distinctCompanies)
-    : Promise.resolve([]);
-  const [named, prior] = await Promise.all([
-    text ? resolveNamedSubjects(text, preResolve, loadingPrior) : namesOf([]),
+    ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) })
+    : Promise.resolve({ subjects: [], askedForCompanies: false });
+  // A reply to the question of which companies to look at names them; it refers back to none.
+  const referable = loadingPrior.then((prior) => (prior.askedForCompanies ? [] : prior.subjects));
+  const [named, { subjects, askedForCompanies }] = await Promise.all([
+    text ? resolveNamedSubjects(text, preResolve, referable) : namesOf([]),
     loadingPrior,
   ]);
+  if (askedForCompanies && named.resolved.length + named.ambiguous.length > 0) return listed([], named);
+  // A peer the analyst added rides in the saved answer's companies after the
+  // ones the turn named; carrying them all past the cap would ask on every turn.
+  const prior = distinctCompanies(subjects).slice(0, MAX_TURN_SUBJECTS);
   return listed(prior, newNames(named, prior).length > 0 ? named : { ...named, resolved: [] });
 }
 
@@ -1127,8 +1140,10 @@ async function isReplyAfterCompany(
   whole: ChatResolvedSubjectPreResolution,
   prior: Promise<ReadonlyArray<ChatResolvedSubjectPreResolution>>,
 ): Promise<boolean> {
-  return text === text.toLowerCase() && whole.handoff.display_labels.ticker === text.toUpperCase() && (await prior).length > 0;
+  return text === text.toLowerCase() && matchedAsTicker(text, whole) && (await prior).length > 0;
 }
+
+const matchedAsTicker = (text: string, subject: ChatResolvedSubjectPreResolution) => subject.handoff.display_labels.ticker === text.toUpperCase();
 
 async function resolveNamedSubjects(
   text: string,
@@ -1136,12 +1151,20 @@ async function resolveNamedSubjects(
   prior: Promise<ReadonlyArray<ChatResolvedSubjectPreResolution>>,
 ): Promise<Names> {
   // The whole message first, so a bare ticker, a company name, or a theme
-  // resolves exactly as before; otherwise every ticker it mentions, in order,
-  // but one written only inside a metric's or facet's name ("FREE CASH FLOW").
+  // resolves exactly as before; otherwise every ticker and name it mentions,
+  // in order, but one written only inside a metric's or facet's name ("FREE
+  // CASH FLOW").
   const whole = await preResolve({ text, exactOnly: true });
-  if (whole.status === "resolved" && !(await isReplyAfterCompany(text, whole, prior))) return namesOf([whole]);
+  if (whole.status === "needs_clarification" || (whole.status === "resolved" && !(await isReplyAfterCompany(text, whole, prior)))) return namesOf([whole]);
   const named = companyNameIn(text);
-  return namesOf(await Promise.all(extractSubjectMentions(text).filter((mention) => named(mention)).map((mention) => preResolve({ text: mention, exactOnly: true }))));
+  const mentions = subjectMentionsIn(text).filter((mention) => named(mention.text, { capital: mention.name }));
+  return namesOf((await Promise.all(mentions.map(async (mention) => {
+    if (!mention.name) return [await preResolve({ text: mention.text, exactOnly: true })];
+    // A name matches by the names companies go by ("Apple" is Apple Inc.), but
+    // a capitalized word that matched only as a ticker ("Now", "Key") is prose.
+    const found = await preResolve({ text: mention.text });
+    return found.status === "not_found" || (found.status === "resolved" && matchedAsTicker(mention.text, found)) ? [] : [found];
+  }))).flat());
 }
 
 // One entry per company: two listings of the same issuer collapse.
@@ -1188,12 +1211,13 @@ async function emitClarificationTurn(
   persistAssistantMessage: ChatAssistantMessageCommit | undefined,
 ) {
   const turnId = context.turnId ?? context.runId;
-  const blockId = stableUuid(`scope-clarification:${context.threadId}:${turnId}`);
+  const snapshotId = stableUuid(`scope-snapshot:${context.threadId}:${turnId}`);
+  const blockId = scopeClarificationBlockId(snapshotId);
   context.emit("turn.started", {});
   await emitClarification(context, {
     blocks: [createRichTextBlock({
       id: blockId,
-      snapshotId: stableUuid(`scope-snapshot:${context.threadId}:${turnId}`),
+      snapshotId,
       text,
       title: "Clarify request",
     })],

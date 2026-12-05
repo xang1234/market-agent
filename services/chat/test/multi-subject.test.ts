@@ -8,6 +8,8 @@ import {
   type ChatTurnRunContext,
 } from "../src/coordinator.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "../src/subjects.ts";
+import { lastAnswerAskedForCompanies } from "../src/thread-context.ts";
+import { fakeQuery } from "./fake-query.ts";
 import { readMessage } from "./read-message-fixture.ts";
 
 const LISTING_IDS: Record<string, string> = {
@@ -87,7 +89,7 @@ async function subjectsForTurn(
   };
 }
 
-const priorOf = (...tickers: string[]) => async () => tickers.map(resolved);
+const priorOf = (...tickers: string[]) => async () => ({ subjects: tickers.map(resolved), askedForCompanies: false });
 
 test("a message naming two companies resolves both, in the order written", async () => {
   const { tickers, primary } = await subjectsForTurn("Compare NVDA and AMD");
@@ -282,8 +284,6 @@ test("with no reading, a follow-up keeps the previous companies unless it names 
   const fresh = await subjectsForTurn("Compare NVDA and XYZQ", { loadPriorSubjects: priorOf() });
   assert.deepEqual([fresh.tickers, fresh.context?.unresolvedMentions], [["NVDA"], ["XYZQ"]], "a fresh question names the one not found");
   assert.deepEqual((await subjectsForTurn("Compare with AMD", {}, "NVDA")).tickers, ["NVDA"], "the page's company alone");
-  const failing = { readQuestion: async () => { throw new Error("provider down"); } };
-  assert.deepEqual((await subjectsForTurn("Drop AMD", { ...two, ...failing })).tickers, ["NVDA", "AMD"], "a reading that failed");
 });
 
 test("a new company named after any previous answer is added beside its companies, which the analyst reads the question for", async () => {
@@ -366,4 +366,76 @@ test("a capitalized ticker after a company is added beside it (#623)", async () 
   for (const question of ["and MSFT?", "MSFT"]) {
     assert.deepEqual((await subjectsForTurn(question, aapl)).tickers, ["AAPL", "MSFT"], question);
   }
+});
+
+test("a normal follow-up adds the company it names beside the previous ones", async () => {
+  assert.deepEqual((await subjectsForTurn("Analyze AAPL", { loadPriorSubjects: priorOf("NVDA") })).tickers, ["NVDA", "AAPL"]);
+});
+
+// A thread whose last answer is the one the coordinator saved, read back as
+// the local runtime reads it, beside the previous answer's companies.
+function thread(...tickers: string[]): Partial<ChatCoordinatorOptions> {
+  let saved: unknown;
+  const db = { query: fakeQuery(() => ({ rows: saved === undefined ? [] : [{ blocks: saved }] })) };
+  return {
+    persistAssistantMessage: async (input) => {
+      saved = input.blocks;
+      return readMessage({ snapshot_id: "snapshot-1", message_id: "message-1" });
+    },
+    loadPriorSubjects: async ({ threadId }) => ({ subjects: tickers.map(resolved), askedForCompanies: await lastAnswerAskedForCompanies(db, { threadId }) }),
+  };
+}
+
+test("a reply to the company cap's question looks at the companies it names, never asks again", async () => {
+  const cap = /An answer covers at most 5 companies/;
+  const five = thread("NVDA", "AMD", "MSFT", "GOOG", "META");
+  assert.match(await askedFor("What about AAPL?", five), cap);
+  assert.deepEqual((await subjectsForTurn("NVDA and AAPL", five)).tickers, ["NVDA", "AAPL"]);
+  assert.deepEqual((await subjectsForTurn("AAPL", five)).tickers, ["AAPL"]);
+  assert.deepEqual((await subjectsForTurn("aapl", { ...five, ...asTheResolverReads })).tickers, ["AAPL"], "a lowercase ticker answers it, not replies to the five");
+  assert.deepEqual((await subjectsForTurn("Why?", five)).tickers,["NVDA", "AMD", "MSFT", "GOOG", "META"], "naming none keeps them");
+  const two = thread("NVDA", "AMD");
+  assert.match(await askedFor("Compare it with AAPL MSFT GOOG META", two), cap);
+  assert.deepEqual((await subjectsForTurn("AAPL, MSFT, GOOG, META", two)).tickers, ["AAPL", "MSFT", "GOOG", "META"]);
+});
+
+test("after an answer that added peers past the cap, a follow-up carries the first five and naming none never asks", async () => {
+  const peers = { loadPriorSubjects: priorOf("NVDA", "AMD", "AAPL", "MSFT", "GOOG", "META", "TSLA") };
+  assert.deepEqual((await subjectsForTurn("Why?", peers)).tickers, ["NVDA", "AMD", "AAPL", "MSFT", "GOOG"]);
+});
+
+test("a whole message the resolver finds ambiguous asks which company it means", async () => {
+  const twoGoBy = async ({ text }: { text: string }) => text === "Alphabet"
+    ? { status: "needs_clarification", input_text: text, normalized_input: text, candidates: [], message: "Which Alphabet do you mean?" } as ChatSubjectPreResolution
+    : preResolveSubject({ text });
+  assert.match(await askedFor("Alphabet", { preResolveSubject: twoGoBy, loadPriorSubjects: priorOf() }), /Which Alphabet do you mean\?/);
+  assert.match(await askedFor("googl", { ...asTheResolverReads, loadPriorSubjects: priorOf() }), /Which Alphabet share class do you mean\?/);
+});
+
+// The resolver finds a name by the name a company goes by only for more than
+// a message's words as written (#668); a capitalized word may be a ticker.
+const GOES_BY: Record<string, string> = { Apple: "AAPL", Alphabet: "GOOG", Microsoft: "MSFT", Nvidia: "NVDA", Hello: "META", Monday: "AMD", "Texas Instruments": "TSLA" };
+const byName = {
+  preResolveSubject: async ({ text, exactOnly }: { text: string; exactOnly?: true }) =>
+    GOES_BY[text] && !exactOnly ? { ...resolved(GOES_BY[text]!), input_text: text } : asTheResolverReads.preResolveSubject({ text }),
+};
+
+test("a company named by name in a sentence is that company, beside any ticker, in the order written", async () => {
+  const fresh = { ...byName, loadPriorSubjects: priorOf() };
+  assert.deepEqual((await subjectsForTurn("How is Apple doing?", fresh)).tickers, ["Apple"]);
+  assert.deepEqual((await subjectsForTurn("Compare Alphabet and Microsoft revenue", fresh)).tickers, ["Alphabet", "Microsoft"]);
+  assert.deepEqual((await subjectsForTurn("Analyze Nvidia", fresh)).tickers, ["Nvidia"]);
+  assert.deepEqual((await subjectsForTurn("Compare Alphabet with MSFT and Texas Instruments", fresh)).tickers, ["Alphabet", "MSFT", "Texas Instruments"]);
+  assert.deepEqual((await subjectsForTurn("What about Apple?", { ...byName, loadPriorSubjects: priorOf("NVDA") })).tickers, ["NVDA", "Apple"], "a follow-up adds it");
+});
+
+test("a message's opening word, a metric's name, a day, or a capitalized word that matches only as a ticker names no company", async () => {
+  const fresh = { ...byName, loadPriorSubjects: priorOf() };
+  for (const question of ["Hello", "Hello, how are you?", "Compare Revenue and Net Income", "Show the Operating Margin and Free Cash Flow", "What is happening Now?"]) {
+    const { tickers, context } = await subjectsForTurn(question, fresh);
+    assert.deepEqual([tickers, context?.unresolvedMentions ?? []], [[], []], question);
+  }
+  assert.deepEqual((await subjectsForTurn("What is NVDA's revenue?", fresh)).tickers, ["NVDA"]);
+  assert.deepEqual((await subjectsForTurn("What happened to NVDA on Monday?", fresh)).tickers, ["NVDA"], "a day is a date");
+  assert.deepEqual((await subjectsForTurn("Drop AMD", { ...byName, loadPriorSubjects: priorOf("NVDA", "AMD") })).tickers, ["NVDA", "AMD"]);
 });

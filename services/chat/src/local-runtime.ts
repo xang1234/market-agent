@@ -19,7 +19,7 @@ import type {
 import { isUuid } from "./chat-ids.ts";
 import { resolveResearchScope, type ResearchScope } from "./research-scope.ts";
 import { frozenDataMode, hydrateYtdBars, turnNow } from "./ytd-hydration.ts";
-import { loadPriorScope, loadPriorSubjects as loadThreadPriorSubjects, loadRecentConversation } from "./thread-context.ts";
+import { lastAnswerAskedForCompanies, loadPriorScope, loadPriorSubjects as loadThreadPriorSubjects, loadRecentConversation } from "./thread-context.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import { cachedAnalystRunner } from "./cached-analyst.ts";
 import { ChatSnapshotSealError, createChatMessagePersistence, saveChatMessageWorkSummary, type ChatSealResult } from "./messages.ts";
@@ -94,8 +94,13 @@ async function continuedScope(threadId: string, companies: ResearchScope["compan
 }
 
 // The previous answer's companies, for follow-ups ("compare it with AMD").
-export const loadPriorSubjects: ChatPriorSubjectsLoader = ({ threadId }) =>
-  loadThreadPriorSubjects(pool(), { threadId });
+export const loadPriorSubjects: ChatPriorSubjectsLoader = async ({ threadId }) => {
+  const [subjects, askedForCompanies] = await Promise.all([
+    loadThreadPriorSubjects(pool(), { threadId }),
+    lastAnswerAskedForCompanies(pool(), { threadId }),
+  ]);
+  return { subjects, askedForCompanies };
+};
 
 // The turn's canonical companies, primary first, as its scope records them.
 function companiesOf(subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>): ResearchScope["companies"] {

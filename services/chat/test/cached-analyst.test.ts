@@ -240,6 +240,21 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.deepEqual(segmentsOf(after).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact"], "the figure stays");
   });
 
+  await t.test("a company resolved to its instrument, as an ISIN resolves, reads its issuer's dossier", async () => {
+    const { rows: [instrument] } = await client.query<{ instrument_id: string }>(`select instrument_id::text as instrument_id from instruments where issuer_id = $1::uuid limit 1`, [NVDA]);
+    const router = scripted([(request) => {
+      const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      return { text: `Revenue was ${revenue.value} [${revenue.tag}].` };
+    }]);
+    const subject = { status: "resolved", input_text: "US67066G1040", subject_ref: { kind: "instrument", id: instrument!.instrument_id }, display_label: "NVDA", handoff: { display_labels: { ticker: "NVDA" } } };
+    const result = await agentOf(router)({
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "How did revenue do?", subjectPreResolutions: [subject] as never,
+      emit: () => ({ type: "noop" } as never),
+    });
+    assert.equal(router.sent.length, 1, "the analyst answers instead of asking for a company");
+    assert.deepEqual((result as ChatAnalystAnswer).blocks[0]!.subject_refs, [{ kind: "issuer", id: NVDA }]);
+  });
+
   await t.test("a whole first turn through the coordinator resolves its company, seals in strict mode, and reports its usage", async () => {
     const previous = process.env.CHAT_DATABASE_URL;
     process.env.CHAT_DATABASE_URL = databaseUrl;

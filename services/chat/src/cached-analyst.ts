@@ -247,13 +247,17 @@ async function turnCompanies(deps: CachedAnalystDeps, context: ChatTurnRunContex
   return { named: distinctIssuers(named.flat()), resolved: preset, notFound: context.unresolvedMentions ?? [] };
 }
 
+// A listing's or an instrument's issuer (an ISIN resolves to its instrument).
+const ISSUER_OF = new Map([
+  ["listing", `select i.issuer_id::text as issuer_id from listings l join instruments i on i.instrument_id = l.instrument_id where l.listing_id = $1::uuid`],
+  ["instrument", `select issuer_id::text as issuer_id from instruments where instrument_id = $1::uuid`],
+]);
+
 async function issuerOf(db: QueryExecutor, ref: Readonly<{ kind: string; id: string }>): Promise<string | null> {
   if (ref.kind === "issuer") return ref.id.toLowerCase();
-  if (ref.kind !== "listing") return null;
-  const { rows } = await db.query<{ issuer_id: string }>(
-    `select i.issuer_id::text as issuer_id from listings l join instruments i on i.instrument_id = l.instrument_id where l.listing_id = $1::uuid`,
-    [ref.id],
-  );
+  const sql = ISSUER_OF.get(ref.kind);
+  if (sql === undefined) return null;
+  const { rows } = await db.query<{ issuer_id: string }>(sql, [ref.id]);
   return rows[0]?.issuer_id.toLowerCase() ?? null;
 }
 
