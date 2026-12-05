@@ -33,6 +33,8 @@ import {
 } from "./coordinator.ts";
 import { extendTurnDossier, numericOf, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
 import {
+  CATALYST_LIMIT,
+  CATALYST_LOOKBACK_DAYS,
   loadCompanyReads,
   loadIssuerEvents,
   loadIssuerGuidance,
@@ -40,6 +42,7 @@ import {
   loadIssuerInsiders,
   loadIssuerProfile,
   loadIssuerSegments,
+  loadRecentCatalysts,
   loadTurnDossier,
   searchIssuerDocuments,
   type IssuerRead,
@@ -311,10 +314,10 @@ const INSTRUCTIONS = [
   "You are a buy-side equity analyst writing for an individual investor deciding what to do with a stock. Answer in Markdown.",
   "",
   "How to answer:",
-  "- Lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
+  "- Lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why. When missing inputs block a full valuation call, still state the decision rule: what would make you buy, and what would make you pass, once they arrive.",
   "- **What the price implies**: ground valuation in the reverse DCF, the FCF growth today's price requires, set against the base rate of five-year FCF growth at that revenue scale, and in EV/FCF, EV/EBIT and P/E. Call compute_valuation whenever the question asks for custom exit multiples, a hurdle rate, scenario sensitivities, or a Call on one or more stocks.",
   "- **Business & earnings quality**, whenever on file: FCF conversion, SBC as a share of FCF, GAAP versus non-GAAP add-backs, segment concentration, the guidance beat/miss record, net cash or debt, Form 4 insider buys and sells, 13F holders, and 8-K events.",
-  "- **Bull case, bear case, and falsifiers**: name the concrete metric, margin or filing event that would break each thesis.",
+  "- **Bull case, bear case, and falsifiers**: give each case its own falsifier, the concrete metric, margin or filing event that would prove the bull wrong and, separately, the one that would prove the bear wrong. Never restate a bull risk as the bear's falsifier.",
   "- When companies' fiscal years or quarters end months apart, say so wherever you compare their periods.",
   "",
   "Fact integrity:",
@@ -324,7 +327,7 @@ const INSTRUCTIONS = [
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
   "",
-  "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
+  "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
 function systemPrompt(dossier: TurnDossier, notes: ReadonlyArray<string>): string {
@@ -370,6 +373,20 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   { name: "get_insider_trades", description: "Officers' and directors' open-market buys and sells of $100k or more in the 365 days to the cutoff (Form 4).", parameters: companyOnly },
   { name: "get_institutional_holders", description: "The largest 13F positions of the latest period filed by the cutoff.", parameters: companyOnly },
   { name: "get_material_events", description: "Material events 8-Ks reported in the 365 days to the cutoff, as quotable claims with tags.", parameters: companyOnly },
+  {
+    name: "get_recent_catalysts",
+    description: "A company's catalysts in the days before the cutoff, newest first: earnings-release and management commentary, guidance changes, 10-Q and 8-K claims, corporate events (M&A, product launches, lawsuits, guidance updates), and stored press releases, transcripts and news articles, each quotable claim with a tag and each source with its URL.",
+    parameters: {
+      type: "object",
+      properties: {
+        company,
+        lookback_days: { type: "integer", minimum: CATALYST_LOOKBACK_DAYS.min, maximum: CATALYST_LOOKBACK_DAYS.max, description: `Days before the cutoff to read; default ${CATALYST_LOOKBACK_DAYS.fallback}.` },
+        limit: { type: "integer", minimum: CATALYST_LIMIT.min, maximum: CATALYST_LIMIT.max },
+      },
+      required: ["company"],
+      additionalProperties: false,
+    },
+  },
   {
     name: "search_filings",
     description: "A company's filings and releases published by the cutoff, newest first, optionally by title words, and its latest 10-K's business, competition, customer and risk claims, each with a tag to quote.",
@@ -503,6 +520,25 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     get_insider_trades: forCompany(async (found) => rows(found, await loadIssuerInsiders(db, issuerRead(found.issuer_id)), "trades")),
     get_institutional_holders: forCompany(async (found) => rows(found, await loadIssuerHolders(db, issuerRead(found.issuer_id)), "holders")),
     get_material_events: forCompany(async (found) => rows(found, quotable(found, await loadIssuerEvents(db, issuerRead(found.issuer_id)), () => "event"), "events")),
+    get_recent_catalysts: forCompany(async (found, args) => {
+      const recent = await loadRecentCatalysts(db, {
+        ...issuerRead(found.issuer_id),
+        ...(typeof args.lookback_days === "number" ? { lookback_days: args.lookback_days } : {}),
+        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
+      });
+      const header = { company: found.label, lookback_days: recent.lookback_days, as_of: state.read.as_of };
+      if (recent.claims.length + recent.events.length + recent.documents.length === 0) return json("not_on_file", header);
+      const claims = [...new Map([...recent.claims, ...recent.events.flatMap((event) => event.claims)].map((row) => [row.claim_id, row])).values()];
+      const quoted = quotable(found, claims, (predicate) => predicate);
+      const tagOf = new Map(claims.map((row, index) => [row.claim_id, quoted[index]!.tag]));
+      const disclosed = (disclosure: string | null): JsonObject => (disclosure ? { source_disclosure: disclosure } : {});
+      return json("ok", {
+        ...header,
+        claims: claims.map((row, index) => ({ ...quoted[index]!, predicate: row.predicate, title: row.document_title, url: row.url, ...disclosed(row.source_disclosure) })),
+        events: recent.events.map((event) => ({ event_type: event.event_type, occurred_at: event.occurred_at, form: event.form, item_code: event.item_code, tags: event.claims.map((row) => tagOf.get(row.claim_id)!) })),
+        documents: recent.documents.map((doc) => ({ title: doc.title, kind: doc.kind, published_at: doc.published_at, provider: doc.provider, accession: doc.accession, url: doc.url, ...disclosed(doc.source_disclosure) })),
+      });
+    }),
     search_filings: forCompany(async (found, args) => {
       const [documents, tenK] = await Promise.all([
         searchIssuerDocuments(db, { ...issuerRead(found.issuer_id), ...(typeof args.query === "string" ? { query: args.query } : {}), ...(typeof args.limit === "number" ? { limit: args.limit } : {}) }),
@@ -592,6 +628,7 @@ const TOOL_WORDS: Readonly<Record<string, (who: string) => string>> = {
   get_insider_trades: (who) => `Reading ${who}'s insider trades`,
   get_institutional_holders: (who) => `Reading ${who}'s 13F holders`,
   get_material_events: (who) => `Reading ${who}'s 8-K events`,
+  get_recent_catalysts: (who) => `Reading ${who}'s recent catalysts`,
   search_filings: (who) => `Searching ${who}'s filings`,
   get_price_performance: (who) => `Charting ${who}'s price returns`,
 };
