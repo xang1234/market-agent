@@ -331,13 +331,19 @@ test("a label figure counts only beside its unit's words, an aside qualifies onl
   assert.deepEqual(read(`Jensen Huang sold 100k shares at $180 [${trade}].`), ["Jensen Huang sold 100k shares at $180.", []]);
   assert.deepEqual(read(`He sold at $180 per share [${trade}].`), ["He sold at $180 per share.", []]);
   assert.deepEqual(read(`The trade was worth $180 [${trade}].`), ["The trade was worth $18.00M.", [["corrected", trade]]], "a price needs per-share words beside it");
+  assert.deepEqual(read(`The transaction was valued at $180 [${trade}].`), ["The transaction was valued at $18.00M.", [["corrected", trade]]], "valued at is a transaction total, not a per-share price");
+  assert.deepEqual(read(`He sold at $200 per share [${trade}].`), ["He sold at $180.00 per share.", [["corrected", trade]]], "wrong per-share price corrects to the per-share figure, not the transaction total");
 
   assert.deepEqual(read(`Vanguard reported 2.09B shares, but position value was ($378.00B) [${vanguard}].`),
     ["Vanguard reported 2.09B shares, but position value was $378.00B.", [["corrected", vanguard]]], "was: ($378.00B), unchecked");
 
   assert.deepEqual(read(`With forecasts unavailable, the last close: [${close}].`), ["With forecasts unavailable, the last close: $178.40.", []], "was: the last close:.");
+  assert.deepEqual(read(`FCF is unavailable, per the filing [${close}].`), ["FCF is unavailable, per the filing.", []], "an attribution after a comma does not cancel an absence phrase");
+  assert.deepEqual(read(`whose FCF grew at least 7.99% a year: [${close}].`), ["whose FCF grew at least 7.99% a year: $178.40.", []], "a bare tag after a colon does not overwrite an earlier hurdle");
 
   const bare = resolveDossierCitations("Revenue and gross profit: [F1] [F2].", DOSSIER);
   assert.deepEqual([plain(bare.segments), bare.warnings], ["Revenue and gross profit: {$62.10B} {$46.20B}.", []], "was: {$62.10B}.");
   assert.deepEqual(bare.provenance_fact_refs, [FACT_ID, OTHER_FACT]);
+  const reordered = resolveDossierCitations("Values: [F1] [F2,F1].", DOSSIER);
+  assert.deepEqual([plain(reordered.segments), reordered.warnings], ["Values: {$62.10B} {$46.20B}.", []]);
 });

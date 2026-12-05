@@ -61,7 +61,8 @@ const BRACKET = /\[[^\]]*\]/gu;
 const SHARE_WORD = /^\s*(?:shares?|sh)\b/iu;
 const HOLDING_VERB = /\b(?:holds?|holding|held|owns?|owned|owning)\s+$/iu;
 const PER_SHARE_WORD = /^\s*(?:\/\s*sh(?:are)?|per\s+share|a\s+share)\b/iu;
-const PRICE_AT = /\bat\s+$/iu;
+const PRICE_AT = /\b(?:sold|bought|purchased|acquired|disposed|exercised|priced|traded)\b(?:[^,;:.]|(?<=\d),(?=\d))*\bat\s+$/iu;
+const ATTRIBUTION = /^\s*(?:per|according\s+to|from|in|as\s+of|as\s+reported|based\s+on)\b/iu;
 const LABEL_CONTEXT: Readonly<Partial<Record<DossierUnit, (lead: string, rest: string) => boolean>>> = {
   shares: (lead, rest) => SHARE_WORD.test(rest) || HOLDING_VERB.test(lead),
   per_share: (lead, rest) => PER_SHARE_WORD.test(rest) || PRICE_AT.test(lead),
@@ -124,7 +125,7 @@ export function writtenNumber(before: string): Written | null {
 type ClauseHit = Readonly<{ start: number; end: number; written: Written }>;
 
 function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null; labelled: boolean; absent: boolean } {
-  const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(". "));
+  const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(":"), before.lastIndexOf(". "));
   const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
   const clause = before.slice(clauseStart);
   const dateSpans = [...clause.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [clauseStart + span.index, clauseStart + span.index + span[0].length] as const);
@@ -145,13 +146,20 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
       unmatched = { start, end, written };
     }
   }
-  const phrase = clause.slice(clause.lastIndexOf(",") + 1);
+  const comma = clause.lastIndexOf(",");
+  const phrase = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? clause : clause.slice(comma + 1);
   return { matched, unmatched, labelled, absent: ABSENCE.test(phrase) && !EXPECTS_VALUE.test(phrase) };
 }
 
 function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: string, rest: string): boolean {
   return numeric.some((entry) => entry.kind === "derived" && (entry.label_figures ?? []).some((figure) =>
     writtenMatches(written, figure) && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true));
+}
+
+function labelReplacement(entry: Numeric, lead: string, rest: string): string | null {
+  if (entry.kind !== "derived") return null;
+  const hit = (entry.label_figures ?? []).find((figure) => figure.value_text !== undefined && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true);
+  return hit?.value_text ?? null;
 }
 
 function leadOf(before: string, written: Written): string {
@@ -321,12 +329,13 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // is corrected in place rather than surviving unchecked or being duplicated at the tag.
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
-        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
+        const expected = labelReplacement(owner, prefix, tail) ?? owner.value_text;
+        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
         before = prefix;
-        out.push(numericSegment(owner, owner.value_text));
+        out.push(numericSegment(owner, expected));
         if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== owner).forEach(provenance);
@@ -338,8 +347,12 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         numeric.forEach(provenance);
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
       } else if (written === null && brackets.length > 1) {
+        const byId = new Map(numeric.map((entry) => [entry.id, entry]));
         for (const bracket of brackets) {
-          const [owner, ...rest] = numeric.filter((entry) => bracket.match(TAG_ID)!.includes(entry.id));
+          const [owner, ...rest] = [...new Set(bracket.match(TAG_ID) ?? [])].flatMap((id) => {
+            const entry = byId.get(id);
+            return entry ? [entry] : [];
+          });
           if (owner === undefined) continue;
           if (out.length > 0) out.push({ type: "text", text: " " });
           out.push(numericSegment(owner, owner.value_text));

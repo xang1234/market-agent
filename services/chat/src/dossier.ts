@@ -97,7 +97,7 @@ export type DerivedEntry = Readonly<{
   series_refs?: ReadonlyArray<string>;
 }>;
 
-export type LabelFigure = Readonly<{ numeric_value: string; unit: DossierUnit }>;
+export type LabelFigure = Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>;
 
 export type ClaimEntry = Readonly<{
   kind: "claim";
@@ -498,6 +498,7 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
     },
     spread: (input: { company: Company; label: string; period: string; value: ExactRational; unit: DossierUnit; formula: string; operands: ReadonlyArray<NumericEntry> }) => {
       const seriesRefs = input.operands.flatMap((entry) => (entry.kind === "series" ? [entry.series_ref] : []));
+      const scopes = [...new Set(input.operands.flatMap((entry) => (entry.kind === "derived" ? entry.concept_scopes ?? [] : [])))];
       return add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         value_text: displayValue(input.value, input.unit), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
@@ -506,6 +507,7 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         source_ids: [...new Set(input.operands.flatMap((entry) => (entry.kind === "fact" ? [entry.source_id] : entry.source_ids)))],
         bindings: [...new Map(input.operands.flatMap((entry) => (entry.kind === "fact" ? [entry.binding] : entry.kind === "derived" ? entry.bindings : [])).map((binding) => [binding.fact_id, binding])).values()],
         ...(seriesRefs.length > 0 ? { series_refs: seriesRefs } : {}),
+        ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
       });
     },
     claim: (row: ClaimRow, company: Company, category: string) =>
@@ -1207,7 +1209,10 @@ function insiderEntry(row: InsiderRow, company: Company, book: Book): string {
   return book.derived({
     company, label: `${row.insider_name} (${row.insider_role}) ${action} ${Number(row.shares).toLocaleString("en-US")} shares${row.price ? ` at $${row.price}` : ""}`,
     period: `on ${row.transaction_date}`, period_end: row.transaction_date, value: rational(row.value)!, unit: "currency", formula: "Form 4 transaction value", primary: null, operands: [], sources: [row.source_id],
-    label_figures: [{ numeric_value: row.shares, unit: "shares" }, ...(row.price ? [{ numeric_value: row.price, unit: "per_share" as const }] : [])],
+    label_figures: [
+      { numeric_value: row.shares, unit: "shares", value_text: displayValue(rational(row.shares)!, "shares") },
+      ...(row.price ? [{ numeric_value: row.price, unit: "per_share" as const, value_text: displayValue(rational(row.price)!, "per_share") }] : []),
+    ],
   });
 }
 
@@ -1220,7 +1225,7 @@ function holdersSection(rows: ReadonlyArray<HolderRow>, company: Company, book: 
       ids: rows.map((row) => book.derived({
         company, label: `${row.filer_name}: ${displayValue(rational(row.shares)!, "shares")}`, period: `13F for the period ended ${row.filing_period}`, period_end: row.filing_period,
         value: rational(row.value_usd)!, unit: "currency", formula: `Form 13F position value, filed ${row.filing_date}`, primary: null, operands: [], sources: [row.source_id],
-        label_figures: [{ numeric_value: row.shares, unit: "shares" }],
+        label_figures: [{ numeric_value: row.shares, unit: "shares", value_text: displayValue(rational(row.shares)!, "shares") }],
       })),
     },
   };
@@ -1359,7 +1364,9 @@ function comparisonMarkdown(companies: ReadonlyArray<CompanyDossier>, comparison
   const warning = calendarWarning(companies);
   const spreads = comparison.spreads.flatMap((pair) => pair.ids).flatMap((id) => {
     const entry = entries.get(id);
-    return entry?.kind === "derived" ? [`- ${entry.label}: ${tagged(id)}`] : [];
+    if (entry?.kind !== "derived") return [];
+    const scope = entry.concept_scopes ? ` (${figureLabel("free_cash_flow", entry.concept_scopes)})` : "";
+    return [`- ${entry.label}${scope}: ${tagged(id)}`];
   });
   return [
     "## Side-by-side comparison",

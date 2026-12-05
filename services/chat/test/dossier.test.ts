@@ -588,7 +588,10 @@ test("a comparison keeps each company's FCF definition and growth hurdle in its 
   assert.ok(!labels.some((label) => label.startsWith("EV/FCF spread")), "continuing-operations FCF against FCF gives no EV/FCF spread");
   assert.ok(labels.some((label) => label.startsWith("EV/EBIT spread")));
   const same = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, continuingOcf([...QUARTERS, ...YEARS]), halfPrice)] });
-  assert.ok(same.comparison!.spreads[0]!.ids.some((id) => derived(same, id).label.startsWith("EV/FCF spread")), "one FCF definition on both sides still spreads");
+  const sameEvFcf = same.comparison!.spreads[0]!.ids.map((id) => derived(same, id)).find((item) => item.label.startsWith("EV/FCF spread"));
+  assert.ok(sameEvFcf, "one FCF definition on both sides still spreads");
+  assert.deepEqual(sameEvFcf.concept_scopes, ["continuing_operations_ocf"]);
+  assert.match(renderDossierMarkdown(same), /- EV\/FCF spread .* \(Free cash flow \(continuing-operations OCF less PP&E cash capex\)\): /u);
 
   const markdown = renderDossierMarkdown(mixed);
   const row = (name: string) => markdown.split("\n").find((line) => line.startsWith(`| ${name} |`));
