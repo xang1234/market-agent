@@ -11,7 +11,6 @@
     "dev": "node --experimental-strip-types src/dev.ts",
     "seed:golden": "node --experimental-strip-types scripts/seed-golden-dev.ts",
     "golden:live": "node --experimental-strip-types scripts/golden-live-check.ts",
-    "scope:eval": "node --experimental-strip-types scripts/scope-eval.ts",
     "test": "node --experimental-strip-types --test \"test/**/*.test.ts\""
   },
   "dependencies": {

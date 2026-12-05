@@ -3,8 +3,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createChatCoordinator, type ChatAnalystToolRuntime, type ChatCoordinatorOptions } from "../src/coordinator.ts";
-import type { ChatFinancialRuntime, ChatFinancialTurn } from "../src/financial-runtime.ts";
+import { createChatCoordinator, type ChatAnalystAgent, type ChatCoordinatorOptions } from "../src/coordinator.ts";
 import { readMessage } from "./read-message-fixture.ts";
 
 const SEALED = readMessage({
@@ -26,7 +25,7 @@ const SEALED_WIRE = {
   block_proofs: { "block-1": { evidence: "unknown", calculation: "not_verified", public_by_cutoff: "unknown" } },
 };
 
-const verifiedRuntime: ChatAnalystToolRuntime = async (context) => ({
+const verifiedRuntime: ChatAnalystAgent = async (context) => ({
   snapshot_id: "11111111-1111-4111-a111-111111111111",
   verification: { ok: true, failures: [] },
   tool_calls: [],
@@ -40,10 +39,6 @@ const verifiedRuntime: ChatAnalystToolRuntime = async (context) => ({
     segments: [{ type: "text", text: "Sealed." }],
   }],
 });
-
-function financialRuntime(turn: ChatFinancialTurn): ChatFinancialRuntime {
-  return { take: async () => async () => turn, everyOfferedChoice: async () => null, assertReady: async () => {} };
-}
 
 const ambiguous: ChatCoordinatorOptions["preResolveSubject"] = async ({ text }) => ({
   status: "needs_clarification",
@@ -69,19 +64,9 @@ async function completion(options: ChatCoordinatorOptions) {
 const persistSealed = async () => SEALED;
 
 const PERSISTED_PATHS: ReadonlyArray<[string, ChatCoordinatorOptions]> = [
-  ["a verified answer", { analystToolRuntime: verifiedRuntime }],
-  ["a subject clarification", { analystToolRuntime: verifiedRuntime, preResolveSubject: ambiguous }],
-  ["a financial clarification", {
-    analystToolRuntime: verifiedRuntime,
-    financialRuntime: financialRuntime({
-      kind: "clarification",
-      clarification: { clarification_id: "c1", kind: "subject", question: "Which company?", choices: [] } as never,
-    }),
-  }],
-  ["a financial gap", {
-    analystToolRuntime: verifiedRuntime,
-    financialRuntime: financialRuntime({ kind: "gap", reason_code: "run_failed", text: "The calculation could not be completed." }),
-  }],
+  ["a verified answer", { analystAgent: verifiedRuntime }],
+  ["a subject clarification", { analystAgent: verifiedRuntime, preResolveSubject: ambiguous }],
+  ["a request to name a company", { analystAgent: async () => null }],
 ];
 
 for (const [path, options] of PERSISTED_PATHS) {
@@ -125,53 +110,10 @@ for (const [path, options] of PERSISTED_PATHS) {
   });
 }
 
-test("a published financial answer is committed before it emits any answer block", async () => {
-  const published = readMessage({ message_id: "44444444-4444-4444-a444-444444444444", snapshot_id: "55555555-5555-4555-a555-555555555555", blocks: [{ id: "financial-block-1", kind: "financial_answer" }] });
-  const { atCommit, after } = await eventsAtCommit((commit) => ({
-    analystToolRuntime: verifiedRuntime,
-    financialRuntime: {
-      assertReady: async () => {},
-      everyOfferedChoice: async () => null,
-      take: async () => async () => (commit(), { kind: "published", run_id: "run-9", message_id: "44444444-4444-4444-a444-444444444444", message: published }),
-    },
-  }));
-  assert.deepEqual(atCommit, ["turn.started"]);
-  assert.deepEqual(after, ["block.began", "block.completed", "turn.completed"]);
-});
-
-test("a financial answer published in its own transaction completes with that message", async () => {
-  const published = readMessage({
-    message_id: "44444444-4444-4444-a444-444444444444",
-    snapshot_id: "55555555-5555-4555-a555-555555555555",
-    blocks: [{ id: "financial-block-1", kind: "financial_answer" }],
-    block_proofs: { "financial-block-1": { evidence: "linked", calculation: "verified", public_by_cutoff: "proven" } },
-  });
-  const { completed, events } = await completion({
-    analystToolRuntime: verifiedRuntime,
-    financialRuntime: financialRuntime({ kind: "published", run_id: "run-9", message_id: "44444444-4444-4444-a444-444444444444", message: published }),
-    persistAssistantMessage: async () => assert.fail("the publication transaction already wrote the message"),
-  });
-
-  assert.deepEqual(completed.message, published);
-  assert.equal(completed.message_id, "44444444-4444-4444-a444-444444444444");
-  assert.deepEqual(completed.financial, { run_id: "run-9" });
-  assert.deepEqual(
-    events.filter((event) => event.type !== "turn.started" && event.type !== "turn.completed").map((event) => [event.type, event.snapshot_id ?? event.block_id]),
-    [["snapshot.sealed", "55555555-5555-4555-a555-555555555555"], ["block.began", "financial-block-1"], ["block.completed", "financial-block-1"]],
-  );
-});
-
 test("a coordinator without persistence completes with its own message id and no message", async () => {
-  const { completed } = await completion({ analystToolRuntime: verifiedRuntime });
+  const { completed } = await completion({ analystAgent: verifiedRuntime });
   assert.equal(completed.message_id, "c1e13554-66f8-43f9-8f14-73fa76ded5e4");
   assert.equal("message" in completed, false);
-
-  const { completed: gap } = await completion({
-    analystToolRuntime: verifiedRuntime,
-    financialRuntime: financialRuntime({ kind: "gap", reason_code: "run_failed", text: "The calculation could not be completed." }),
-  });
-  assert.equal(gap.message_id, "3480e4c6-be0f-4ea0-8676-fa438d9ccda4");
-  assert.equal("message" in gap, false);
 });
 
 test("a persistence hook that resolves to another thread's message, or a user message, fails the turn on its contract", async () => {
@@ -179,7 +121,7 @@ test("a persistence hook that resolves to another thread's message, or a user me
     { thread_id: "thread-2" },
     { role: "user" as const },
   ].map(async (wrong) => {
-    const turn = createChatCoordinator({ analystToolRuntime: verifiedRuntime, persistAssistantMessage: async () => ({ ...SEALED, ...wrong }) })
+    const turn = createChatCoordinator({ analystAgent: verifiedRuntime, persistAssistantMessage: async () => ({ ...SEALED, ...wrong }) })
       .getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userIntent: "Analyze GOOG" });
     await turn.completed;
     const last = turn.events.at(-1) as Record<string, unknown> & { type: string };

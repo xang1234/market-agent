@@ -3,15 +3,11 @@ import type { QueryExecutor } from '../../agents/src/agent-repo.ts';
 import type { ThesisEvidence, ThesisRef } from '../../agents/src/thesis-evaluator.ts';
 import type { JsonObject } from '../../observability/src/types.ts';
 import type { ThesisVersion, ConditionAssessment } from '../../agents/src/thesis-types.ts';
-import { runRegisteredAnalystTool } from '../../chat/src/analyst-tools.ts';
-import { ANALYST_AGENT_BUNDLE_ID } from '../../chat/src/bundle-routing.ts';
-import type { ChatTurnRunContext } from '../../chat/src/coordinator.ts';
-import { buildEvidencePacket, mergePackets, packetForModel, type EvidencePacket } from '../../chat/src/evidence-packet.ts';
-import { certifiedFinancials } from '../../chat/src/financial-runtime.ts';
-import { LATEST } from '../../chat/src/scope-figures.ts';
-import { createRuntimeAuthority } from '../../financial-core/src/index.ts';
+import { createRuntimeAuthority, type FinancialAnswerContent } from '../../financial-core/src/index.ts';
+import { buildDeterministicPlan } from '../../financial-engine/src/planner.ts';
+import { publishRequest } from '../../financial-engine/src/request.ts';
 import type { SavedRuleDeps } from '../../financial-engine/src/saved-rule.ts';
-import { issuerLabels, loadLocalRuntimeEvidence, type LocalRuntimeClaimEvidence } from '../../evidence/src/local-runtime-evidence.ts';
+import { issuerLabels, loadLatestFilingClaims, loadLocalRuntimeEvidence, type FilingClaimRead, type FilingItemRead, type LocalRuntimeClaimEvidence, type TenKFiling } from '../../evidence/src/local-runtime-evidence.ts';
 import { buildClaimBackedSealInput, buildFactBackedSealInput, toSealFactRow, type ClaimSealDocument } from '../../snapshot/src/seal-input.ts';
 import { sealSnapshotInTransaction, snapshotTransactionClient } from '../../snapshot/src/snapshot-sealer.ts';
 import { mergeSealInputs } from '../../snapshot/src/seal-input-merge.ts';
@@ -40,9 +36,8 @@ export type ThesisPacket = {
   evidence: ThesisEvidence;
 };
 const NO_EVIDENCE: ThesisEvidence = { packet: {}, refs: {} };
-const QUIET = (() => undefined) as unknown as ChatTurnRunContext['emit'];
-const FIGURES_ASK = "The company's latest fiscal year income statement, as certified figures.";
 const NO_FIGURES = 'No certified figures were computed for this run.';
+const TEN_K_PREDICATES = ['business.description', 'business.products', 'business.customers', 'business.competition', 'risk.factor'];
 
 export async function loadThesisPacket(db: QueryExecutor, input: {
   thesis: ThesisVersion;
@@ -53,12 +48,12 @@ export async function loadThesisPacket(db: QueryExecutor, input: {
 }): Promise<ThesisPacket> {
   const subject = input.thesis.subject_ref;
   const narrative = input.thesis.conditions.some(condition => !condition.metric);
-  const filings = narrative ? await runRegisteredAnalystTool(db, 'get_claims', { subject_refs: [subject] }, { as_of: input.asOf, user_id: input.userId }) : null;
+  const filings = narrative ? await loadLatestFilingClaims(db, { issuer_ids: [subject.id], role: 'subject', predicates: TEN_K_PREDICATES, as_of: input.asOf, user_id: input.userId }) : null;
   const evidence = await loadLocalRuntimeEvidence(db, {
     subject_refs: [subject], user_id: input.userId,
     source_categories: ['filings', 'transcripts', 'news', 'issuer_ir'],
     limit: 100, as_of: input.asOf,
-    first_claim_ids: filings?.status === 'ok' && 'claims' in filings ? filings.claims.map(claim => claim.claim_id) : [],
+    first_claim_ids: filings?.claims.map(claim => claim.claim_id) ?? [],
   });
   const claims = [...evidence.claims];
   const documents = [...evidence.verifier_documents];
@@ -95,67 +90,141 @@ export async function loadThesisPacket(db: QueryExecutor, input: {
   return { claims, documents, facts: rows, evidence: analyst };
 }
 
+type Figure = { result_id: string; metric: string; period: string; value: string };
+
 async function analystEvidence(
   db: QueryExecutor,
   input: { thesis: ThesisVersion; userId: string; asOf: string; runId: string; financial: SavedRuleDeps },
   claims: ReadonlyArray<LocalRuntimeClaimEvidence>,
-  filings: Awaited<ReturnType<typeof runRegisteredAnalystTool>>,
+  filings: FilingClaimRead,
 ): Promise<ThesisEvidence> {
   const issuer = input.thesis.subject_ref.id.toLowerCase();
   const label = (await issuerLabels(db, [issuer], input.asOf))[0]?.label;
   if (label === undefined)
     throw new Error(`The thesis company ${issuer} is not on file.`);
   const figures = await certifiedFigures(input, issuer, label);
-  const factsOf = await figureFacts(db, figures.figures.flatMap(figure => figure.result_id ? [figure.result_id] : []));
-  const cited = { ...figures, figures: figures.figures.filter(figure => figure.gap === undefined && factsOf.has(figure.result_id ?? '')) };
-  const tenKReadStates = 'claims' in filings ? { ...filings, claims: [] } : filings;
-  const packet = mergePackets({
-    engine: cited.figures.length ? [cited] : [],
-    route: buildEvidencePacket({ factBlocks: [], cutoff: input.asOf, claims: { claims } }),
-    analyst: [tenKReadStates],
-    figuresAskedFor: [label],
-    notes: cited.figures.length ? [] : [NO_FIGURES],
-    labels: new Map([[issuer, label]]),
-    cutoff: input.asOf,
-  });
+  const factsOf = await figureFacts(db, figures.map(figure => figure.result_id));
+  const cited = figures.filter(figure => factsOf.has(figure.result_id)).map((figure, index) => ({ ...figure, id: `F${index + 1}` }));
+  const numbered = claims.map((claim, index) => ({ claim, id: `C${index + 1}` }));
+  const gaps = [...(cited.length ? [] : [NO_FIGURES]), ...filingGaps(filings, issuer, label)];
+  const packet = {
+    route: cited.length ? 'financial_engine' : 'analyst_agent',
+    figures: cited.map(({ id, metric, period, value }) => ({ company: label, id, metric, period, value })),
+    coverage: [{ company: label, status: cited.length ? 'shown' : 'not_shown' }],
+    ...(gaps.length ? { gaps } : {}),
+    ...(numbered.length ? {
+      claims: numbered.map(({ claim, id }) => ({
+        id, text: claim.text_canonical, predicate: claim.predicate, stance: STANCE[claim.polarity] ?? 'unclassified',
+        ...(claim.effective_time ? { effective_time: claim.effective_time } : {}),
+        ...(claim.published_at ? { published_at: claim.published_at } : {}),
+      })),
+    } : {}),
+    ...(filings.truncated ? { claims_truncated: true } : {}),
+  };
   const refs: Record<string, ThesisRef> = Object.fromEntries([
-    ...packet.figures.map(figure => [figure.id, {
+    ...cited.map(figure => [figure.id, {
       claim_refs: [],
-      fact_refs: factsOf.get(figure.result_id!)!,
-      figure_refs: [{ result_id: figure.result_id!, measure: figure.metric.trim(), period: figure.period?.trim() || null, value: figure.value.trim() }],
+      fact_refs: factsOf.get(figure.result_id)!,
+      figure_refs: [{ result_id: figure.result_id, measure: figure.metric.trim(), period: figure.period.trim() || null, value: figure.value.trim() }],
     }] as const),
-    ...packet.claims.map(claim => [claim.id, { claim_refs: [claim.claim_id], fact_refs: [], figure_refs: [] }] as const),
+    ...numbered.map(({ claim, id }) => [id, { claim_refs: [claim.claim_id], fact_refs: [], figure_refs: [] }] as const),
   ]);
-  const { cutoff: _cutoff, ...sameEveryRun } = packetForModel(packet);
-  return { packet: sameEveryRun as JsonObject, refs };
+  return { packet: packet as JsonObject, refs };
 }
+
+const STANCE: Readonly<Record<string, string>> = { positive: 'supporting', negative: 'challenging', neutral: 'neutral' };
+
+const MARGINS = [['gross_margin', 'gross_profit'], ['operating_margin', 'operating_income'], ['net_margin', 'net_income']] as const;
+const LATEST_FY = { kind: 'latest', period_type: 'annual', offset: 0 } as const;
+const reported = (metric: string) => ({ node_id: `${metric}_latest_fy`, operation: 'reported_metric', subject_slot: 'a', metric_key: metric, period: LATEST_FY });
+const INCOME_STATEMENT = [
+  ...['revenue', ...MARGINS.map(([, numerator]) => numerator)].map(reported),
+  ...MARGINS.map(([metric, numerator]) => ({ node_id: `${metric}_latest_fy`, operation: metric, numerator: `${numerator}_latest_fy`, revenue: 'revenue_latest_fy' })),
+];
 
 async function certifiedFigures(
   input: { thesis: ThesisVersion; userId: string; asOf: string; runId: string; financial: SavedRuleDeps },
   issuer: string,
   label: string,
-): Promise<EvidencePacket> {
-  const outcome = await certifiedFinancials({ ...input.financial, planningModel: null, clock: () => new Date(input.asOf) }, {
-    context: { threadId: input.runId, runId: input.runId, turnId: 'thesis', userId: input.userId, userIntent: FIGURES_ASK, bundleId: ANALYST_AGENT_BUNDLE_ID, emit: QUIET },
-    subjects: [{ mention: label, resolution: { status: 'resolved', subject_ref: { kind: 'issuer', id: issuer }, label } }],
-    choice: { kind: 'kept_figures', metrics: ['income_statement'], period: LATEST },
-    labels: new Map([[issuer, label]]),
-    authority: createRuntimeAuthority({
-      owner_user_id: input.userId,
-      egress_channel: 'thesis',
-      parent: { kind: 'thesis_version', id: input.thesis.thesis_version_id, version: `v${input.thesis.version}` },
-      allowed_source_classes: ['sec_filing'],
-      feature: { surface: 'thesis', capability: 'thesis-evidence', mode: 'enforce' },
-      approval_state: 'not_required',
-      lease: null,
+): Promise<Figure[]> {
+  const authority = createRuntimeAuthority({
+    owner_user_id: input.userId,
+    egress_channel: 'thesis',
+    parent: { kind: 'thesis_version', id: input.thesis.thesis_version_id, version: `v${input.thesis.version}` },
+    allowed_source_classes: ['sec_filing'],
+    feature: { surface: 'thesis', capability: 'thesis-evidence', mode: 'enforce' },
+    approval_state: 'not_required',
+    lease: null,
+  });
+  const outcome = await publishRequest(input.financial.pool, {
+    authority,
+    request_key: `thesis:${input.runId}:figures`,
+    plan: async () => buildDeterministicPlan({
+      plan_id: randomUUID(),
+      origin: { kind: 'chat_request', ref: `chat:${input.runId}:thesis` },
+      knowledge_cutoff: new Date(input.asOf).toISOString(),
+      cutoff_timezone: 'UTC',
+      reporting_basis: 'as_restated',
+      freshness_max_age_days: null,
+      authority,
+      parent_limits: {},
+      max_model_calls: 0,
+      requested_subjects: [{ mention: label, resolution: { status: 'resolved', subject_ref: { kind: 'issuer', id: issuer }, label } }],
+      publication_unit_kind: 'chat_section',
+    }, {
+      subjects: [{ slot_id: 'a', mention: label }],
+      operations: INCOME_STATEMENT,
+      outputs: INCOME_STATEMENT.map(node => ({ output_id: `out_${node.node_id}`, node_id: node.node_id })),
+      thresholds: [],
     }),
-    requestKey: `thesis:${input.runId}:figures`,
+    evidence: input.financial.evidence,
     persistParent: async () => {},
   });
-  // A company with nothing on file still publishes, with gap figures, so any other outcome is a fault the run fails on.
-  if (outcome.status !== 'published')
-    throw new Error(`Certified figures were not computed (${outcome.status}${'reason' in outcome ? `: ${outcome.reason}` : ''}).`);
-  return outcome.packet();
+  const [unit] = outcome.status === 'driven' ? outcome.report?.finalized ?? [] : [];
+  if (unit?.result.status !== 'published') {
+    const status = outcome.status !== 'driven' ? `${outcome.status}${'reason' in outcome ? `: ${outcome.reason}` : ''}`
+      : outcome.report === null || unit?.result.status === 'existing' || (!unit && outcome.report.existing > 0) ? 'existing'
+      : unit?.result.status ?? outcome.report.execution;
+    throw new Error(`Certified figures were not computed (${status}).`);
+  }
+  return engineFigures(unit.result.publication.block.financial);
+}
+
+function engineFigures(content: FinancialAnswerContent): Figure[] {
+  return content.results.flatMap(({ result_id, measure_label_id, period_label_id, presented }) => presented.kind === 'value'
+    ? [{ result_id, metric: content.labels[measure_label_id]!.text, period: content.labels[period_label_id]!.text, value: presented.text }]
+    : []);
+}
+
+function filingGaps(filings: FilingClaimRead, issuer: string, label: string): string[] {
+  const named = (id: string, fallback: string) => (id.toLowerCase() === issuer ? label : fallback);
+  return [
+    ...filings.reads.filter(read => read.state !== 'read' || read.newer_unread !== null).map(read => `${readText({ ...read, filer_label: named(read.filer_issuer_id, read.filer_label) })}.`),
+    ...filings.no_filing.map(company => `${named(company.issuer_id, company.label)} has no 10-K on file, so no business or risk factor claims from one.`),
+  ];
+}
+
+const TEN_K_ITEM_NAMES: Readonly<Record<FilingItemRead['item'], string>> = { '1': 'Item 1 (business)', '1A': 'Item 1A (risk factors)' };
+const UNREAD_TEXT: Readonly<Record<Exclude<FilingItemRead['state'], 'read' | 'cut'>, string>> = {
+  unread: 'was not read',
+  not_found: 'was not found in the filing',
+  not_sectioned: 'has not been read yet',
+  not_yet_extracted: 'was not read by the cutoff',
+};
+
+function filingLabel(filing: Pick<TenKFiling, 'title' | 'accession' | 'published_at' | 'link'>): string {
+  return [filing.title ?? 'filing', filing.accession && `accession ${filing.accession}`, filing.published_at && `filed ${filing.published_at.slice(0, 10)}`, filing.link]
+    .filter(Boolean).join(', ');
+}
+
+function readText(read: FilingItemRead): string {
+  const item = TEN_K_ITEM_NAMES[read.item];
+  const chosen = read.state === 'read' ? ''
+    : read.state === 'cut' ? `${item} was read in part, ${read.cut!.prompts} of ${read.cut!.of} prompts, so claims from the rest of it are missing`
+    : `${item} ${UNREAD_TEXT[read.state]}, so no claims from it are on file`;
+  if (read.newer_unread === null) return `${read.filer_label}'s ${filingLabel(read.filing)}: ${chosen}`;
+  const from = `${read.filer_label}'s ${item} claims come from its ${filingLabel(read.filing)}${chosen && `, where ${chosen}`}`;
+  return `${from}. In its newer ${filingLabel(read.newer_unread)}, ${item} ${UNREAD_TEXT[read.newer_unread.state]}`;
 }
 
 // ponytail: one dependency level, which every income statement figure has (a margin reads two reported lines).

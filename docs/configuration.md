@@ -50,7 +50,6 @@ With `LLM_USAGE_LOG=true`, which `DEV_MODE=analyst` sets, each model call writes
 
 | Variable | Effect |
 |---|---|
-| `CHAT_ANALYST_AGENT=1` | Answers every chat turn that names a company through the analyst agent on `AGENT_LITELLM_MODEL`: one prompt-cached conversation of one to five calls over the turn's Company Dossier, with up to 24 local reads (`services/chat/src/cached-analyst.ts`). Calls and valuation comparisons included. A company still to be picked goes to the financial lane, which asks; a turn the agent gives back, or whose model fails, falls back to the analyst path. `.env.dev.example` sets it. Unset, or any other value, chat runs without the agent. |
 | `CHAT_SCOPE_PROPOSAL=off` | Skips the short model call that picks which metrics and facets a question asks for. A follow-up then keeps the previous scope, except for any period it names. |
 | `CHAT_TRACE_DIR` | Writes a trace of each answer turn, including the judge's verdicts, to this directory. Each judged turn also logs one `[chat] judge` line. |
 | `CHAT_VERIFICATION_MODE=display_unverified` | Shows answers that fail verification, labelled **Unverified** with the reasons, and never saves them. The default, `strict`, shows only an error. The chat server refuses this value when `NODE_ENV=production`. |

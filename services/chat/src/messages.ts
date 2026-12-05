@@ -1,5 +1,4 @@
 import { createHash, randomUUID } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { PERF_POINTS } from "../../market/src/perf-points.ts";
 
 import {
@@ -177,21 +176,13 @@ export async function persistChatMessageAfterSnapshotSeal(
 
 export async function persistChatMessageAfterSnapshotSealWithPool(
   pool: ChatMessageClientPool,
-  input: PersistChatMessageAfterSnapshotSealInput & {
-    // Between the seal and the save: given the sealed snapshot and the proofs
-    // of the blocks it sealed, the blocks to save instead. No connection is
-    // held while it runs.
-    reveal?: (sealed: { snapshot_id: string; block_proofs: Readonly<Record<string, BlockProof>> }) =>
-      Promise<{ blocks: JsonValue; content_hash: string }>;
-  },
+  input: PersistChatMessageAfterSnapshotSealInput,
 ): Promise<PersistChatMessageAfterSnapshotSealResult> {
   const seal = await input.sealSnapshot();
   if (!isVerifiedSeal(seal)) {
     return Object.freeze({ ok: false, seal });
   }
-  const sealed = sealedBlocks(input, seal);
-  const saved = input.reveal ? { ...sealed, ...(await revealed(pool, sealed.blocks, seal.snapshot.snapshot_id, input.reveal)) } : sealed;
-
+  const saved = sealedBlocks(input, seal);
   return withPoolClient(pool, (client) => persistSealedChatMessage(chatMessageTransactionClient(client), saved, seal), destroyAfterFailedRollback);
 }
 
@@ -199,34 +190,6 @@ export async function persistChatMessageAfterSnapshotSealWithPool(
 function sealedBlocks<T extends { blocks: JsonValue; content_hash: string }>(input: T, seal: ChatSealResult): T {
   if (seal.blocks === undefined) return input;
   return { ...input, blocks: seal.blocks as JsonValue, content_hash: contentHashForText(JSON.stringify(seal.blocks)) };
-}
-
-// The blocks a reveal returns, once their proofs are read off the snapshot
-// just sealed, as a message read would. They must read as the sealed blocks
-// do to the verifier and to a proof, which read every block whole but a
-// rich_text block's text segments (snapshot-verifier.ts extractBlockRefs and
-// its ref format checks, block-proof.ts): anything else is not saved.
-async function revealed(
-  pool: ChatMessageClientPool,
-  blocks: JsonValue,
-  snapshotId: string,
-  reveal: NonNullable<Parameters<typeof persistChatMessageAfterSnapshotSealWithPool>[1]["reveal"]>,
-): Promise<{ blocks: JsonValue; content_hash: string }> {
-  const snapshots = await withPoolClient(pool, (client) => loadSealedSnapshots(client, [snapshotId, ...blockSnapshotIds(blocks)], Array.isArray(blocks) ? blocks : []));
-  const shown = await reveal({ snapshot_id: snapshotId, block_proofs: blockProofs({ blocks, snapshot_id: snapshotId }, snapshots) });
-  if (!isDeepStrictEqual(sealedView(shown.blocks), sealedView(blocks))) {
-    throw new Error("a revealed answer may differ from the sealed one only in its text; it was not saved");
-  }
-  return shown;
-}
-
-function sealedView(blocks: JsonValue): unknown[] {
-  const isText = (segment: unknown) => (segment as { type?: unknown } | null)?.type === "text";
-  return (Array.isArray(blocks) ? blocks : []).map((block) =>
-    block !== null && typeof block === "object" && !Array.isArray(block) && block.kind === "rich_text" && Array.isArray(block.segments)
-      ? { ...block, segments: block.segments.filter((segment: unknown) => !isText(segment)) }
-      : block
-  );
 }
 
 export function createChatMessagePersistence(
@@ -241,14 +204,6 @@ export function createChatMessagePersistence(
       content_hash: message.content_hash,
       ...(message.answered_by ? { answered_by: message.answered_by } : {}),
       ...(message.research_scope ? { research_scope: message.research_scope as JsonValue } : {}),
-      ...(message.reveal
-        ? {
-          reveal: async (sealed: { snapshot_id: string; block_proofs: Readonly<Record<string, BlockProof>> }) => {
-            const shown = await message.reveal!(sealed);
-            return { blocks: shown.blocks as JsonValue, content_hash: shown.content_hash };
-          },
-        }
-        : {}),
       sealSnapshot: () => input.sealSnapshot(message),
     });
 
@@ -329,14 +284,6 @@ export async function saveChatMessageWorkSummary(
         set work_summary = $3::json
       where message_id = $1::uuid and thread_id = $2::uuid and role = 'assistant'`,
     [input.message_id, input.thread_id, serializeJsonValue(input.work_summary)],
-  );
-}
-
-export function blockHeads(message: Pick<ChatMessageRow, "blocks">): Array<{ id: string; kind: string }> {
-  return (Array.isArray(message.blocks) ? message.blocks : []).flatMap((block) =>
-    block !== null && typeof block === "object" && !Array.isArray(block) && typeof block.id === "string" && typeof block.kind === "string"
-      ? [{ id: block.id, kind: block.kind }]
-      : []
   );
 }
 

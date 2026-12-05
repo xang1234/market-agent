@@ -5,7 +5,7 @@ import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 import {
   createChatCoordinator,
-  type ChatAnalystToolRuntime,
+  type ChatAnalystAgent,
   type ChatTurnRunner,
 } from "../src/coordinator.ts";
 import { createChatServer, createSseFrameWriter, type ChatServerOptions } from "../src/http.ts";
@@ -37,22 +37,15 @@ async function startServer(
   return `http://127.0.0.1:${port}`;
 }
 
-const defaultTestRuntime: ChatAnalystToolRuntime = async (context) => {
+const defaultTestRuntime: ChatAnalystAgent = async (context) => {
   const turnId = context.turnId ?? context.runId;
   const snapshotId = "11111111-1111-4111-a111-111111111111";
   const query = context.userIntent?.trim() || "Start a research thread";
+  context.emit("tool.started", { tool_call_id: "tool-backed-1", tool_name: "get_quote", arguments: { query } });
+  context.emit("tool.completed", { tool_call_id: "tool-backed-1", tool_name: "get_quote", status: "ok" });
   return {
     snapshot_id: snapshotId,
     verification: { ok: true, failures: [] },
-    tool_calls: [
-      {
-        tool_call_id: "tool-backed-1",
-        tool_name: "get_quote",
-        status: "ok",
-        bundle_id: context.bundleId,
-        arguments: { query },
-      },
-    ],
     blocks: [
       {
         id: "block-tool-backed-1",
@@ -74,10 +67,10 @@ const defaultTestRuntime: ChatAnalystToolRuntime = async (context) => {
 };
 
 function withDefaultTestRuntime(options: ChatServerOptions): ChatServerOptions {
-  if (options.coordinator || options.analystToolRuntime) {
+  if (options.coordinator || options.analystAgent) {
     return options;
   }
-  return { ...options, analystToolRuntime: defaultTestRuntime };
+  return { ...options, analystAgent: defaultTestRuntime };
 }
 
 async function getRaw(base: string, path: string): Promise<{ status: number; body: string }> {

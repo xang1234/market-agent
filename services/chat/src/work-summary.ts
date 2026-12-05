@@ -1,5 +1,4 @@
 import type { JsonValue } from "../../observability/src/types.ts";
-import type { ChatTurnEmit, ChatTurnRunner } from "./coordinator.ts";
 import type { ChatSseEventType } from "./sse.ts";
 
 // When each plan event of a turn was emitted, in ms from the turn's start, and
@@ -45,45 +44,35 @@ const PLAN_FIELDS = [
   "kind",
 ] as const;
 
-export function workSummaryRunner(
-  runner: ChatTurnRunner,
-  options: { save?: ChatWorkSummarySave; now: () => number },
-): ChatTurnRunner {
-  const { save, now } = options;
-  if (!save) return runner;
-
-  return async (context) => {
-    const startedAt = now();
-    const events: WorkEvent[] = [];
-    let saving: Promise<void> | null = null;
-    const emit: ChatTurnEmit = (type, payload = {}) => {
+export function workSummaryRecorder(
+  threadId: string,
+  save: ChatWorkSummarySave | undefined,
+  now: () => number,
+): { record(type: ChatSseEventType, payload: Record<string, unknown>): Record<string, unknown>; saved(): Promise<void> } {
+  const startedAt = now();
+  const events: WorkEvent[] = [];
+  let saving: Promise<void> | null = null;
+  return {
+    record(type, payload) {
+      if (!save) return payload;
       const at_ms = now() - startedAt;
-      // As the turn's stream has it: the turn emits its own turn.started before
-      // any other event, and drops one that repeats it with nothing new. The
-      // first is timed from the turn's start: what the turn does before it
-      // emits anything (reading the question) is the planner's work.
       const first = !events.some((event) => event.type === "turn.started");
       if (first && type !== "turn.started") events.push({ type: "turn.started", at_ms: 0 });
       const repeat = type === "turn.started" && !first && Object.keys(payload).length === 0;
       if (PLAN_EVENT_TYPES.has(type) && !repeat) events.push(planEvent(type, first && type === "turn.started" ? 0 : at_ms, payload));
       // An unverified answer is not saved, so there is no message to record on.
-      if (type !== "turn.completed" || saving !== null || typeof payload.message_id !== "string" || payload.unverified !== undefined) {
-        return context.emit(type, payload);
-      }
+      if (type !== "turn.completed" || saving !== null || typeof payload.message_id !== "string" || payload.unverified !== undefined) return payload;
       const work_summary: WorkSummary = { elapsed_ms: at_ms, events: [...events] };
-      saving = save({ thread_id: context.threadId, message_id: payload.message_id, work_summary }).catch((error: unknown) => {
+      saving = save({ thread_id: threadId, message_id: payload.message_id, work_summary }).catch((error: unknown) => {
         // The answer is saved and shown; only its "Worked for" line is lost on reload.
         console.error("[chat] saving the turn's work summary failed", error);
       });
-      // The completion carries it too, so the answer shows the line before any reload.
       const message = payload.message;
-      return context.emit(type, isRecord(message) ? { ...payload, message: { ...message, work_summary } } : payload);
-    };
-    try {
-      await runner({ ...context, emit });
-    } finally {
+      return isRecord(message) ? { ...payload, message: { ...message, work_summary } } : payload;
+    },
+    saved: async () => {
       await saving;
-    }
+    },
   };
 }
 

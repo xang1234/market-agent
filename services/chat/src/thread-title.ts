@@ -2,10 +2,10 @@ import {
   generateThreadTitle,
   type ThreadTitleModel,
 } from "../../summary/src/title-generator.ts";
+import { createLlmRouterFromEnv, type LlmChatClient, type LlmSettingsLoaderEnv } from "../../llm/src/index.ts";
 import type { ChatThreadTitleGenerator } from "./coordinator.ts";
-import {
-  type ChatThreadsDb,
-} from "./threads-repo.ts";
+import type { ChatThreadsDb } from "./threads-repo.ts";
+import { TITLE_DEADLINES, withDeadlines, type ModelDeadlines } from "./turn-deadline.ts";
 
 export type CreateThreadTitleGenerationJobInput = {
   db: ChatThreadsDb;
@@ -40,5 +40,29 @@ export function createThreadTitleGenerationJob(
           and title is null`,
       [job.userId, job.threadId, title],
     );
+  };
+}
+
+export function createLlmThreadTitleModel(options: {
+  env?: LlmSettingsLoaderEnv;
+  createClient?: () => Promise<LlmChatClient> | LlmChatClient;
+  deadlines?: ModelDeadlines;
+} = {}): ThreadTitleModel {
+  return async (input) => {
+    const router = await createLlmRouterFromEnv(options.env ?? process.env, { createClient: options.createClient });
+    if (!router) throw new Error("LLM router is not configured");
+    const result = await router.complete({
+      messages: [
+        { role: "system", content: "Create a short, specific research chat title. Return only the title." },
+        { role: "user", content: [`User intent: ${input.userIntent ?? ""}`, `Assistant answer: ${input.assistantText}`].join("\n") },
+      ],
+      temperature: 0.2,
+      // A title is short, but reasoning models think before answering; 32 tokens
+      // truncates them mid-thought and yields an empty title. Leave room to reason.
+      maxTokens: 512,
+      reasoning: "off",
+    }, withDeadlines(options.deadlines ?? TITLE_DEADLINES));
+    if (result.truncated) throw new Error("thread title was cut off at the token limit");
+    return result.text;
   };
 }

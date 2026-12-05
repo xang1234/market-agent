@@ -358,7 +358,7 @@ test("under DEV_PROFILE=chat a VITE_* change restarts the app process, which ser
 
 test("DEV_NO_KEYS=true pins recorded LLM replies and ignores .env.dev's LLM settings", async () => {
   const printLlmEnv =
-    'printf "%s|%s|%s|%s|%s|<%s>|<%s>|%s" "${LLM_CHANNELS:-}" "${LLM_FIXTURE_MODELS:-}" "${LITELLM_MODEL:-}" "${LLM_REPLAY_FILE:-}" "${VITE_MA_FLAG_LLM_SETTINGS:-}" "${LITELLM_FALLBACK_MODELS-unset}" "${LLM_SETTINGS_ENV_FILE-unset}" "${MA_FLAG_LLM_SETTINGS:-}" && printf "|<%s>|<%s>" "${EXTRACTION_LITELLM_MODEL-unset}" "${JUDGE_LITELLM_MODEL-unset}" && printf "|<%s>|<%s>" "${ANALYZE_LITELLM_MODEL-unset}" "${CHAT_ANALYST_AGENT-unset}" && printf "|<%s>" "${CHECK_LITELLM_MODEL-unset}"';
+    'printf "%s|%s|%s|%s|%s|<%s>|<%s>|%s" "${LLM_CHANNELS:-}" "${LLM_FIXTURE_MODELS:-}" "${LITELLM_MODEL:-}" "${LLM_REPLAY_FILE:-}" "${VITE_MA_FLAG_LLM_SETTINGS:-}" "${LITELLM_FALLBACK_MODELS-unset}" "${LLM_SETTINGS_ENV_FILE-unset}" "${MA_FLAG_LLM_SETTINGS:-}" && printf "|<%s>|<%s>" "${EXTRACTION_LITELLM_MODEL-unset}" "${JUDGE_LITELLM_MODEL-unset}" && printf "|<%s>|<%s>" "${ANALYZE_LITELLM_MODEL-unset}" "${CHECK_LITELLM_MODEL-unset}"';
 
   // A developer's real LLM settings in the env file must not leak into no-keys mode.
   const on = await createShellFixture({
@@ -369,7 +369,6 @@ test("DEV_NO_KEYS=true pins recorded LLM replies and ignores .env.dev's LLM sett
     EXTRACTION_LITELLM_MODEL: "openai/o3",
     JUDGE_LITELLM_MODEL: "openai/o3",
     ANALYZE_LITELLM_MODEL: "openai/o3",
-    CHAT_ANALYST_AGENT: "1",
     CHECK_LITELLM_MODEL: "openai/o3",
   });
   const onResult = await runBash(["MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh", printLlmEnv].join("\n"), on.root);
@@ -378,25 +377,13 @@ test("DEV_NO_KEYS=true pins recorded LLM replies and ignores .env.dev's LLM sett
   assert.equal(onResult.code, 0, onResult.stderr);
   assert.equal(
     onResult.stdout.trim(),
-    `fixture|recorded|fixture/recorded|${root}/services/chat/test/golden/llm-replies.json|false|<>|<>|false|<>|<>|<>|<>|<>`,
+    `fixture|recorded|fixture/recorded|${root}/services/chat/test/golden/llm-replies.json|false|<>|<>|false|<>|<>|<>|<>`,
   );
 
   const off = await createShellFixture();
   const offResult = await runBash(["MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh", 'printf "<%s>" "${LLM_REPLAY_FILE:-}"'].join("\n"), off.root);
   await rm(off.root, { recursive: true, force: true });
   assert.equal(offResult.stdout.trim(), "<>", "no replay unless asked");
-});
-
-test("DEV_NO_KEYS=traces replays the answer-lab traces' replies, on the same fixture channel", async () => {
-  const fixture = await createShellFixture({ DEV_NO_KEYS: "traces", LLM_CHANNELS: "openai" });
-  const result = await runBash(
-    ["MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh", 'printf "%s|%s|%s" "${LLM_CHANNELS:-}" "${LLM_REPLAY_FILE:-}" "$(seeds_frozen_data && echo frozen)"'].join("\n"),
-    fixture.root,
-  );
-  const root = await realpath(fixture.root);
-  await rm(fixture.root, { recursive: true, force: true });
-  assert.equal(result.code, 0, result.stderr);
-  assert.equal(result.stdout.trim(), `fixture|${root}/.dev/trace-replies.json|frozen`);
 });
 
 test("DEV_NO_KEYS from the command line wins over the env file", async () => {
@@ -442,7 +429,7 @@ test("under DEV_PROFILE=chat, turning on DEV_NO_KEYS restarts the app process", 
 });
 
 // Chat reads these only at start, so a change to one alone restarts the process that runs chat, and only that one.
-for (const [flag, on, off] of [["CHAT_ANALYST_AGENT", "1", "0"], ["CHECK_LITELLM_MODEL", "openai/o3", "openai/gpt-4.1"]] as const)
+for (const [flag, on, off] of [["CHECK_LITELLM_MODEL", "openai/o3", "openai/gpt-4.1"]] as const)
 for (const [profile, restarted] of [["full", ["chat"]], ["chat", ["app"]]] as const) {
   test(`under DEV_PROFILE=${profile}, changing only ${flag} restarts ${restarted.join(", ")}`, async () => {
     const { result, trace } = await traceUp({ DEV_PROFILE: profile, [flag]: on }, [

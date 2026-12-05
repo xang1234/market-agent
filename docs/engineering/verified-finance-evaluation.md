@@ -53,19 +53,12 @@ tampered with one change at a time, always keeping valid source and fact ids:
 everything fails the gate on the valid baseline. A verifier that accepts
 everything fails it on the mutants.
 
-### 1.3 Cross-surface parity through the real adapters
+### 1.3 A saved rule through the real adapter
 
-`services/financial-engine/test/cross-surface-parity.test.ts` sends
-equivalent requests through each surface's own adapter against one evidence
-database, and compares the ledger records each one certified.
-
-| Group | Surfaces | Must agree on | Allowed differences |
-|---|---|---|---|
-| As reported | Analyze `revenue_trend`, grid `latest_revenue` | Value payload, bound fact and period, basis, unit state, coverage | Ids and layout. |
-| As restated | Chat (model-planned turn), thesis condition, Discovery criterion ("annual revenue > 1") | Value and predicate payloads, basis, bound facts, coverage | Chat's cutoff is the turn's own time; saved rules pin theirs. Parent (thesis version vs campaign run) and threshold attribution. |
-
-The two groups differ only in basis: the as-restated group binds the restated
-disclosure for the same fiscal period, and the test asserts exactly that.
+`services/financial-engine/test/thesis-certified-cutoff.test.ts` assesses a
+saved thesis condition ("annual revenue > 1") through the thesis adapter, and
+checks from the ledger that its verdict was certified on the restated
+disclosure (`as_restated`) at the condition's pinned cutoff.
 
 ### 1.4 Plan fidelity on held-out questions
 
@@ -90,7 +83,7 @@ the stated intent, not correctness of that intent.
 
 ```bash
 node --experimental-strip-types --test scripts/verified-finance-fixture.test.ts scripts/verified-finance-eval.test.ts
-(cd services/financial-engine && node --experimental-strip-types --test test/cross-surface-parity.test.ts)
+(cd services/financial-engine && node --experimental-strip-types --test test/thesis-certified-cutoff.test.ts)
 node --experimental-strip-types scripts/verified-finance-eval.ts --out report.json          # deterministic
 node --experimental-strip-types scripts/verified-finance-eval.ts --live --out report.json   # budgeted, needs LLM env
 ```

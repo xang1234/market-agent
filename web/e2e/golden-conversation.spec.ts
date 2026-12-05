@@ -6,12 +6,8 @@ import { expect, test, type Locator, type Page } from '@playwright/test'
 // replay, and in the static demo build. The API-level golden test covers the data; this
 // proves the UI renders and links it.
 
-// Each answer is rendered from its recorded reply's assertions, so neither the
-// placeholder nor the fallback sentence passes.
-const NVDA_NARRATIVE = "NVDA's revenue rose in every period from Q1 FY2025"
-const NVDA_REVENUE = 'NVIDIA Corporation: Revenue'
-const COMPARE_NARRATIVE = "Of NVDA and AMD, NVDA's price return was highest"
-// The cause AMD filed, quoted with a numbered citation chip.
+const NVDA_NARRATIVE = 'NVIDIA is growing fast at very high margins'
+const COMPARE_NARRATIVE = 'NVDA has outperformed AMD this year'
 const EXPLAIN_NARRATIVE = 'export control on our AMD Instinct MI308'
 const AMD_RELEASE = 'AMD Reports Second Quarter 2025 Financial Results (Form 8-K, Exhibit 99.1)'
 const QUESTIONS = ['Analyze NVDA', 'Compare it with AMD YTD', 'Explain the differences and show the evidence']
@@ -134,10 +130,8 @@ test('golden conversation renders the verified answer, the year-to-date chart an
   expect(narrativeCounts.length).toBeGreaterThan(0)
   expect(narrativeCounts.filter((count) => count !== 1)).toEqual([])
   await expect(page.getByRole('status').filter({ hasText: 'Loading message history' })).toHaveCount(0)
-  // The engine's verified answer: its revenue over the quarters, drawn as bars.
-  await expect(answer(page, NVDA_NARRATIVE).getByText('Verified calculation')).toBeVisible()
-  await expect(page.getByText(NVDA_REVENUE)).toBeVisible()
-  await expectProportionalBars(page)
+  await expect(answer(page, NVDA_NARRATIVE).locator('button[data-inspection-kind="fact"]').first()).toBeVisible()
+  await expect(answer(page, NVDA_NARRATIVE).locator('[data-block-kind="perf_comparison"]')).toBeVisible()
   if (CAPTURE) {
     await openEveryEvidencePage(page, answer(page, NVDA_NARRATIVE))
     await loadThreadElsewhere(page, QUESTIONS.slice(0, 1))
@@ -179,7 +173,7 @@ test('golden conversation renders the verified answer, the year-to-date chart an
   }
   await scrollThreadTo(page, page.getByText(NVDA_NARRATIVE))
   await expect(page.getByText(NVDA_NARRATIVE)).toBeVisible()
-  await expect(page.getByText(NVDA_REVENUE)).toBeVisible()
+  await expect(answer(page, NVDA_NARRATIVE).locator('button[data-inspection-kind="fact"]').first()).toBeVisible()
   await scrollThreadTo(page, compareAnswer(page))
   await expectYtdChart(compareAnswer(page))
   await scrollThreadTo(page, answer(page, EXPLAIN_NARRATIVE))
@@ -264,19 +258,4 @@ async function openEveryEvidencePage(page: Page, message: Locator) {
   for (const figure of await message.locator('button[data-inspection-kind]').all()) {
     if (await inspect(figure)) await close()
   }
-}
-
-// The revenue series draws real bars (#187): the longest is a sizeable bar, and
-// each bar's width matches its share of the longest, as its inline percentage says.
-// The nearest figure only: the answer's own figure also holds the growth series' bars.
-async function expectProportionalBars(page: Page) {
-  const bars = page.getByText(NVDA_REVENUE).locator('xpath=ancestor::figure[1]').locator('[aria-hidden="true"] > div')
-  await expect(bars.first()).toBeVisible()
-  const measured = await bars.evaluateAll((nodes) =>
-    nodes.map((node) => ({ px: node.getBoundingClientRect().width, pct: parseFloat((node as HTMLElement).style.width) })))
-  expect(measured.length).toBeGreaterThan(1)
-  const longest = measured.reduce((a, b) => (b.px > a.px ? b : a))
-  expect(longest.px).toBeGreaterThan(40)
-  expect(measured.length).toBe(8)
-  for (const bar of measured) expect(bar.px / longest.px).toBeCloseTo(bar.pct / longest.pct, 1)
 }

@@ -8,10 +8,10 @@
 // then. A frozen data mode fetches nothing (ytd-hydration.ts), and SEC is
 // fetched only with a user agent.
 
+import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
-import { issuersWithoutFilings } from "./financial-runtime.ts";
 import { companyListings, listingsForComparison, listingTimeZones } from "./perf-block.ts";
 import { frozenDataMode, marketHydrationOrigin, ytdRequestRange, type HydrationListing } from "./ytd-hydration.ts";
 
@@ -212,4 +212,16 @@ async function listingsToPrice(
   const due = bare === null ? listed : listed.filter((listing) => bare.has(listing.id));
   const zones = await listingTimeZones(db, due);
   return due.map((listing) => ({ ...listing, timeZone: zones.get(listing.id) ?? "UTC" }));
+}
+
+export async function issuersWithoutFilings(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>): Promise<Set<string>> {
+  if (issuerIds.length === 0) return new Set();
+  const { rows } = await db.query<{ issuer_id: string }>(
+    `select issuer.id::text as issuer_id
+       from unnest($1::uuid[]) as issuer(id)
+      where not exists (select 1 from facts f join sources s on s.source_id = f.source_id
+                         where f.subject_kind = 'issuer' and f.subject_id = issuer.id and f.fiscal_year is not null and ${PUBLIC_SOURCE_SQL})`,
+    [issuerIds],
+  );
+  return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }

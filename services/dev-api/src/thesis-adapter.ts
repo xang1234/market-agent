@@ -3,7 +3,7 @@ import { getAgent, type QueryExecutor } from '../../agents/src/agent-repo.ts';
 import { normalizeUniverseToIssuers } from '../../agents/src/subject-normalization.ts';
 import { getCurrentThesis, loadThesisHistory, saveThesis } from '../../agents/src/thesis-repo.ts';
 import { draftThesisConditions, type ThesisLlm } from '../../agents/src/thesis-evaluator.ts';
-import { statesStance } from '../../chat/src/analyst-agent.ts';
+import { statesStance } from '../../agents/src/stance.ts';
 import { parseThesisConditions, parseThesisText, parseThesisExpectedVersion, type ThesisAssessment, type ThesisHistoryResponse, type ThesisMetricOption, ThesisConflictError, ThesisNotFoundError, ThesisValidationError } from '../../agents/src/thesis-types.ts';
 import { LlmRouterError } from '../../llm/src/router.ts';
 import { createLlmRouterFromEnv } from '../../llm/src/settings-loader.ts';

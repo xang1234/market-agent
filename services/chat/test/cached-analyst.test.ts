@@ -10,7 +10,7 @@ import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } fr
 import type { ControlledRouter, LlmChatRequest, LlmToolCall, LlmUsage } from "../../llm/src/router.ts";
 import { cachedAnalystRunner, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
 import { chartSeriesRefs } from "../src/citation-resolver.ts";
-import { createChatCoordinator, type ChatAnalystToolRuntimeResult, type ChatAnalystToolRuntimeToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
+import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import type { ChatSubjectPreResolution } from "../src/subjects.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -78,10 +78,10 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
   await seedNvdaRows(client);
   const pool = await connectedPool(t, databaseUrl);
 
-  const logged: ChatAnalystToolRuntimeToolCall[] = [];
+  const logged: ChatAnalystToolCall[] = [];
   const agentOf = (router: ControlledRouter, extra: Partial<CachedAnalystDeps> = {}) => cachedAnalystRunner({
     db: () => pool,
-    financial: { pool, resolveMention },
+    resolveMention,
     router: async () => router,
     asOf: () => GOLDEN_AS_OF,
     frozenPrices: true,
@@ -90,11 +90,12 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     },
     ...extra,
   });
+  const resolvedIn = async (question: string) => (await Promise.all(["NVDA", "AMD"].filter((ticker) => question.includes(ticker)).map(resolveMention))) as never;
   const ask = async (router: ControlledRouter, question: string) => {
     logged.length = 0;
     const events: Array<Record<string, unknown>> = [];
     const context: ChatTurnRunContext = {
-      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, bundleId: "analyst_agent",
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question),
       emit: (type, payload) => {
         events.push({ type, ...payload });
         return { type } as never;
@@ -102,7 +103,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     };
     const result = await agentOf(router)(context);
     assert.ok(result !== null && typeof result === "object", `the agent answered: ${String(result)}`);
-    return { result: result as ChatAnalystToolRuntimeResult, events };
+    return { result: result as ChatAnalystAnswer, events };
   };
 
   await t.test("a dossier that holds the answer is answered in one cached call, prose first, its figures and quote clickable", async () => {
@@ -239,7 +240,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.deepEqual(segmentsOf(after).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact"], "the figure stays");
   });
 
-  await t.test("a whole first turn through the coordinator seals in strict mode, reads no question, and reports its usage", async () => {
+  await t.test("a whole first turn through the coordinator resolves its company, seals in strict mode, and reports its usage", async () => {
     const previous = process.env.CHAT_DATABASE_URL;
     process.env.CHAT_DATABASE_URL = databaseUrl;
     const runtime = await import("../src/local-runtime.ts");
@@ -250,7 +251,6 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     });
     const threadId = randomUUID();
     await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Cached analyst')`, [threadId, USER_ID]);
-    let readings = 0;
     const router = scripted([(request) => {
       const prompt = system(request);
       const revenue = tagged(prompt, /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
@@ -260,20 +260,17 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       return { text: `**Verdict / Trade-off:** revenue was ${revenue.value} [${revenue.tag}] at ${evFcf.value} [${evFcf.tag}] FCF, and the stock is ${ytd.value} [${ytd.tag}] this year. Its 10-K says: [${competition}]` };
     }]);
     const coordinator = createChatCoordinator({
-      analystAgent: agentOf(router, { financial: { pool, resolveMention: runtime.resolveMention, researchScope: runtime.financialResearchScope }, logToolCalls: runtime.writeLocalToolCallLogs }),
+      analystAgent: agentOf(router, { researchScope: runtime.researchScope, logToolCalls: runtime.writeLocalToolCallLogs }),
       persistAssistantMessage: runtime.persistAssistantMessage,
-      readQuestion: async () => {
-        readings += 1;
-        return null;
-      },
-      runner: () => assert.fail("the agent takes the turn"),
+      preResolveSubject: runtime.preResolveSubject,
     });
     const turnId = randomUUID();
     const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "How does NVDA look on valuation?" });
     await handle.completed;
     const errors = handle.events.filter((event) => event.type === "turn.error");
     assert.deepEqual(errors, []);
-    assert.equal(readings, 0, "a first turn naming its company by ticker makes no reading call");
+    assert.deepEqual(handle.events.filter((event) => event.type === "turn.started").map((event) => event.bundle_id), ["analyst_agent"], "one turn.started, naming the analyst");
+    assert.deepEqual(handle.events.find((event) => event.type === "tool.completed")?.tool_name, "resolve_subjects", "the coordinator resolved NVDA before the agent read it");
     const sealed = handle.events.find((event) => event.type === "snapshot.sealed");
     assert.deepEqual((sealed?.verification as { ok?: boolean } | undefined)?.ok, true);
     const done = handle.events.find((event) => event.type === "turn.completed")!;
@@ -315,9 +312,9 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const started = Date.now();
     const outcome = await agentOf(dupRouter, {
       router: () => stalled,
-      deadlines: { readMs: 40, turnMs: 40 },
+      turnMs: 40,
     })({
-      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "How does NVDA look?", bundleId: "analyst_agent",
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "How does NVDA look?", subjectPreResolutions: await resolvedIn("NVDA"),
       emit: () => ({ type: "noop" } as never),
     });
     releaseStalled?.();

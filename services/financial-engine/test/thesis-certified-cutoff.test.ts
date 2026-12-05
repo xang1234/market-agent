@@ -4,7 +4,6 @@ import test from "node:test";
 import type { Client } from "pg";
 import { connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { assess, revenueCondition, saveVersion } from "../../agents/test/financial-thesis-fixtures.ts";
-import { chatHarness, completed, revenueModel } from "../../chat/test/financial-fixtures.ts";
 import { databaseUrl, engineDatabase, IDS } from "./db-fixtures.ts";
 
 const CUTOFF = "2024-03-01T00:00:00.000Z";
@@ -42,21 +41,9 @@ async function certified(db: Client, runId: string, outputId: string): Promise<C
   return { cutoff: row.cutoff, basis: row.basis, unit_state: row.unit_state, coverage: row.coverage, disposition: row.disposition, payload: row.payload, inputs };
 }
 
-async function runFor(db: Client, parentId: string): Promise<string> {
-  const rows = (await db.query(`select run_id::text from financial_runs where parent_id = $1`, [parentId])).rows;
-  assert.equal(rows.length, 1, `one financial run for parent ${parentId}`);
-  return rows[0].run_id;
-}
-
-test("cross-surface parity", { skip: !dockerAvailable(), timeout: 300_000 }, async (t) => {
-  const db = await engineDatabase(t, "cross-surface-parity");
+test("a saved thesis condition", { skip: !dockerAvailable(), timeout: 300_000 }, async (t) => {
+  const db = await engineDatabase(t, "thesis-certified-cutoff");
   const pool = await connectedPool(t, databaseUrl(db), { max: 8 });
-
-  // Chat: a model-planned turn for AAA's FY2023 revenue.
-  const threadId = randomUUID();
-  await db.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, IDS.owner]);
-  completed((await chatHarness(pool, { model: revenueModel(["AAA"]) }).run({ threadId, userId: IDS.owner, userIntent: "Revenue for AAA" })).events);
-  const chat = await certified(db, await runFor(db, threadId), "a_out");
 
   // Thesis: the saved condition "annual revenue > 1".
   const agentId = randomUUID();
@@ -70,13 +57,5 @@ test("cross-surface parity", { skip: !dockerAvailable(), timeout: 300_000 }, asy
   await t.test("a thesis condition certifies its verdict as restated at its pinned cutoff", async () => {
     const predicate = await certified(db, thesisRun, "predicate");
     assert.deepEqual([predicate.basis, predicate.cutoff, (predicate.payload as { outcome: boolean }).outcome], ["as_restated", CUTOFF, true]);
-  });
-
-  await t.test("chat certifies the same restated value and disclosure as a saved rule", async () => {
-    const saved = await certified(db, thesisRun, "value");
-    assert.deepEqual([chat.payload, chat.inputs, chat.basis], [saved.payload, saved.inputs, saved.basis]);
-    assert.deepEqual([chat.basis, chat.coverage, chat.inputs.map((input) => input.fact_id)], ["as_restated", "complete", [IDS.restated]]);
-    // Allowed difference: Chat answers at the turn's own time; a saved rule pins its cutoff.
-    assert.ok(chat.cutoff > saved.cutoff);
   });
 });

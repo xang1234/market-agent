@@ -4,7 +4,7 @@ import test from "node:test";
 
 import { bootstrapDatabase, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { loadEvidenceInspection, type EvidenceInspectionRef } from "../../evidence/src/inspector.ts";
-import { answerMessageId, financialMessageId, stableUuid } from "../src/chat-ids.ts";
+import { answerMessageId, stableUuid } from "../src/chat-ids.ts";
 import { createChatCoordinator } from "../src/coordinator.ts";
 import { createChatMessagePersistence } from "../src/messages.ts";
 import { startChatTestServer } from "./sse-helpers.ts";
@@ -117,7 +117,7 @@ test("an answer whose id a user message of its own thread holds fails its turn, 
     );
     const before = await rowsNow();
     const turn = createChatCoordinator({
-      analystToolRuntime: async () => ({
+      analystAgent: async () => ({
         snapshot_id: snapshotId,
         verification: { ok: true, failures: [] },
         tool_calls: [],
@@ -162,15 +162,12 @@ test("a message_id a POST carries claims no id, so no one can take a turn's answ
     [snapshotId],
   );
   const answerId = answerMessageId(ownerThreadId, runId, turnId);
-  const financialId = financialMessageId(ownerThreadId, turnId);
 
   const base = await startChatTestServer(t, { threadsDb: pool });
   const posted = [];
   for (const [threadId, userId, messageId] of [
     [strangerThreadId, strangerId, answerId],
     [ownerThreadId, ownerId, answerId],
-    [strangerThreadId, strangerId, financialId],
-    [ownerThreadId, ownerId, financialId],
   ]) {
     const response = await fetch(`${base}/v1/chat/threads/${threadId}/messages`, {
       method: "POST",
@@ -180,12 +177,12 @@ test("a message_id a POST carries claims no id, so no one can take a turn's answ
     const { message } = (await response.json()) as { message?: { message_id: string } };
     posted.push([response.status, message?.message_id === messageId]);
   }
-  assert.deepEqual(posted, [[201, false], [201, false], [201, false], [201, false]]);
-  const held = await pool.query(`select count(*)::int as n from chat_messages where message_id in ($1::uuid, $2::uuid)`, [answerId, financialId]);
+  assert.deepEqual(posted, [[201, false], [201, false]]);
+  const held = await pool.query(`select count(*)::int as n from chat_messages where message_id = $1::uuid`, [answerId]);
   assert.deepEqual(held.rows, [{ n: 0 }]);
 
   const turn = createChatCoordinator({
-    analystToolRuntime: async () => ({
+    analystAgent: async () => ({
       snapshot_id: snapshotId,
       verification: { ok: true, failures: [] },
       tool_calls: [],

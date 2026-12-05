@@ -3,7 +3,7 @@ import test from "node:test";
 
 import {
   createChatCoordinator,
-  type ChatAnalystToolRuntime,
+  type ChatAnalystAgent,
   type ChatCoordinatorOptions,
 } from "../src/coordinator.ts";
 import { ChatSnapshotSealError } from "../src/messages.ts";
@@ -20,11 +20,11 @@ const BLOCK = {
   bars: [{ label: "Q1", value_ref: "fact-1" }],
 };
 
-function runtime(verification: { ok: boolean; failures: unknown[] }): ChatAnalystToolRuntime {
+function runtime(verification: { ok: boolean; failures: unknown[] }): ChatAnalystAgent {
   return async (context) => ({
     snapshot_id: SNAPSHOT_ID,
     verification: verification as never,
-    tool_calls: [{ tool_call_id: "tool-1", tool_name: "get_quote", status: "ok", bundle_id: context.bundleId }],
+    tool_calls: [{ tool_call_id: "tool-1", tool_name: "get_quote", status: "ok", bundle_id: "analyst_agent" }],
     blocks: [BLOCK],
   });
 }
@@ -38,7 +38,7 @@ async function runTurn(options: ChatCoordinatorOptions) {
 }
 
 test("strict mode: a failed runtime verification is a turn.error with no blocks (default)", async () => {
-  const events = await runTurn({ analystToolRuntime: runtime(RUNTIME_FAILURE) });
+  const events = await runTurn({ analystAgent: runtime(RUNTIME_FAILURE) });
 
   assert.equal(events.at(-1)?.type, "turn.error");
   assert.equal(events.at(-1)?.error_code, "snapshot_verification_failed");
@@ -48,7 +48,7 @@ test("strict mode: a failed runtime verification is a turn.error with no blocks 
 test("display_unverified: a failed runtime verification still shows the blocks, unsaved, with reasons", async () => {
   let persisted = 0;
   const events = await runTurn({
-    analystToolRuntime: runtime(RUNTIME_FAILURE),
+    analystAgent: runtime(RUNTIME_FAILURE),
     verificationMode: "display_unverified",
     persistAssistantMessage: async () => {
       persisted += 1;
@@ -76,7 +76,7 @@ test("display_unverified: a failed runtime verification still shows the blocks, 
 test("display_unverified: a failed snapshot seal still shows the blocks, unsaved, with the seal's reasons", async () => {
   const sealFailures = [{ reason_code: "fact_binding_mismatch", details: { fact_id: "fact-1" } }];
   const events = await runTurn({
-    analystToolRuntime: runtime({ ok: true, failures: [] }),
+    analystAgent: runtime({ ok: true, failures: [] }),
     verificationMode: "display_unverified",
     persistAssistantMessage: async () => {
       throw new ChatSnapshotSealError(sealFailures);
@@ -89,7 +89,7 @@ test("display_unverified: a failed snapshot seal still shows the blocks, unsaved
 
 test("strict mode: a failed snapshot seal is still a turn.error", async () => {
   const events = await runTurn({
-    analystToolRuntime: runtime({ ok: true, failures: [] }),
+    analystAgent: runtime({ ok: true, failures: [] }),
     persistAssistantMessage: async () => {
       throw new ChatSnapshotSealError([{ reason_code: "fact_binding_mismatch", details: {} }]);
     },
@@ -101,7 +101,7 @@ test("strict mode: a failed snapshot seal is still a turn.error", async () => {
 
 test("display_unverified does not mask infrastructure errors from persistence", async () => {
   const events = await runTurn({
-    analystToolRuntime: runtime({ ok: true, failures: [] }),
+    analystAgent: runtime({ ok: true, failures: [] }),
     verificationMode: "display_unverified",
     persistAssistantMessage: async () => {
       throw new Error("connection terminated");

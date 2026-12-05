@@ -53,7 +53,6 @@ Each mode reuses the golden conversation's fixtures in `services/chat/test/golde
 |---|---|---|---|---|
 | UI | `DEV_PROFILE=chat DEV_MODE=ui ./scripts/dev-shell.sh up` | replayed | replayed | Block rendering and layout. No database, services, keys, or network. |
 | No keys | `DEV_PROFILE=chat DEV_NO_KEYS=true ./scripts/dev-shell.sh up` | recorded replies | frozen | Offline work and the browser smoke test |
-| Traces | `DEV_PROFILE=chat DEV_NO_KEYS=traces ./scripts/dev-shell.sh up` | recorded answer-lab replies | frozen | UI work on real answers, and the eval loop, with no model |
 | Analyst | `DEV_PROFILE=chat DEV_MODE=analyst ./scripts/dev-shell.sh up` | your live model | frozen | Tuning prompts, block rules, and reasoning |
 | Data | `DEV_MODE=data ./scripts/dev-shell.sh up` | your live model | live providers | Checking the golden conversation against live data |
 
@@ -84,17 +83,6 @@ It uses its own throwaway database, so your dev data is never touched. It starts
 ### No-keys mode
 
 The golden conversation works offline. Other questions have no recorded reply and fail. The LLM settings in `.env.dev` are ignored.
-
-### Traces mode
-
-Like no-keys mode, but the replies are the recorded answers to the eval's 12 questions (14 turns) in `services/chat/test/answer-lab/traces`. `up` writes them to `.dev/trace-replies.json`. Ask a traced question word for word, or run all of them in a few seconds:
-
-```bash
-EVAL_MODEL=fixture/recorded node --experimental-strip-types scripts/research-quality-eval.ts run
-cd web && node --experimental-strip-types scripts/inspect-threads.ts [--theme light|dark] <report.md>
-```
-
-The second command screenshots each thread. The replies are as recorded, so they predate later prompt changes.
 
 ### Analyst mode
 
