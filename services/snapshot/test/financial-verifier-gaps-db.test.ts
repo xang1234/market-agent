@@ -182,11 +182,10 @@ test("a missing_input gap a sum leaves out is proven at the seal", { timeout: 30
       if (source !== null) await db.query(`delete from sources where source_id = $1`, [source]);
     }
   };
-  // Every balance AAPL's FY2026 10-K does not report is a missing_input gap.
   const AAPL_REPORTS = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "commercial_paper", "long_term_debt_current", "long_term_debt_noncurrent"];
   const TOLERATED = [...CASH, ...DEBT].filter((key) => !AAPL_REPORTS.includes(key)).map((key) => `${key}:missing_input`).sort();
 
-  await t.test("AAPL's 10-K reports no short-term borrowings, investments or current debt securities: those gaps verify", async () => {
+  await t.test("AAPL's 10-K omits the remaining optional balance lines: those gaps verify", async () => {
     const { gaps, outcome } = await seal(createEvidenceFinancialPort);
     assert.deepEqual(gaps, TOLERATED);
     assert.ok(outcome.ok, JSON.stringify(!outcome.ok && outcome.failures));

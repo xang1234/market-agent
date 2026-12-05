@@ -133,7 +133,6 @@ const DEBT_SIDE = [
   "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings",
   "other_short_term_borrowings", "long_term_debt_and_lease_current", "long_term_debt_and_lease_noncurrent", "debt_current",
 ];
-// Each total a filing may report beside the lines inside it (ADR 0006, net_cash.v2 and total_debt.v2).
 const INSIDE: Readonly<Record<string, ReadonlyArray<string>>> = {
   marketable_securities: ["marketable_securities_current", "marketable_securities_noncurrent"],
   short_term_borrowings: ["other_short_term_borrowings"],
@@ -153,7 +152,7 @@ const CISCO_FY2026_BALANCES: Readonly<Record<string, string>> = {
 
 const AAPL_WITHOUT_NONCURRENT = Object.fromEntries(Object.entries(AAPL_FY2026_BALANCES).filter(([key]) => key !== "marketable_securities_noncurrent"));
 
-/** Cash and securities less debt (ADR 0006), from the balances reported; a key not given is unreported, and a line inside a reported total counts in the total. */
+/** Cash and securities less debt (ADR 0006), from the balances reported; a key not given is unreported. */
 function oracleNetCash(balances: Readonly<Record<string, string>>): { net_cash: Rational; total_debt: Rational } {
   const counted = (key: string) => key in balances && !Object.entries(INSIDE).some(([total, lines]) => total in balances && lines.includes(key));
   const sum = (keys: string[]) => keys.filter(counted).reduce((total, key) => addRational(total, rational(balances[key]!)), rational("0"));

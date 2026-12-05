@@ -260,8 +260,6 @@ test("Coca-Cola FY2025: debt lines last reported two and three years back block 
   });
 });
 
-// #809: each 10-K's own lines, values in USD, and the date it was filed. Earlier
-// lines are each one the #804 blast radius found blocking that year's figures.
 const KO_FY2025 = balanceSheet(2025, "2025-12-31", {
   cash_and_equivalents: "10270000000",
   marketable_securities: "1934000000",
@@ -278,7 +276,6 @@ test("Coca-Cola FY2025: the lines its earlier 10-Ks tagged moved to the totals t
     ...balanceSheet(2023, "2023-12-31", { long_term_debt_current: "1960000000", long_term_debt_noncurrent: "35547000000" }, { publishedLocalDate: "2024-02-20" }),
     ...KO_FY2025,
   ];
-  // Cash 10.270B and marketable securities 1.934B, less 1.495B + 0.056B + 1.822B + 42.119B of debt.
   assert.deepEqual(await figuresOf(["marketable_securities_current", "short_term_borrowings", "long_term_debt_current", "long_term_debt_noncurrent"], rows, 2025), {
     marketable_securities_current: "missing_input",
     short_term_borrowings: "missing_input",
@@ -300,7 +297,6 @@ test("Cisco FY2026: DebtCurrent counts its current long-term debt once and expla
       long_term_debt_noncurrent: "19372000000",
     }, { publishedLocalDate: "2026-09-02" }),
   ];
-  // 10.161B + 19.372B of debt, not 33.033B with the 3.500B inside DebtCurrent counted again.
   assert.deepEqual(await figuresOf(["commercial_paper", "debt_current", "long_term_debt_current"], rows), {
     commercial_paper: "missing_input", debt_current: "bound", long_term_debt_current: "bound", net_cash: "-13615000000", total_debt: "29533000000",
   });
@@ -318,7 +314,6 @@ test("Qualcomm FY2026: total debt forms with DebtCurrent; its zero noncurrent se
       long_term_debt_noncurrent: "12620000000",
     }, { publishedLocalDate: "2026-11-04" }),
   ];
-  // 2.492B + 12.620B, not 17.105B.
   assert.deepEqual(await figuresOf(["commercial_paper", "marketable_securities_noncurrent"], rows), {
     commercial_paper: "missing_input", marketable_securities_noncurrent: "absence_unverified", net_cash: BLOCKED, total_debt: "15112000000",
   });
@@ -346,7 +341,6 @@ test("Honeywell FY2025: its long-term debt with leases counts, but the commercia
     long_term_debt_and_lease_noncurrent: "27141000000",
   }, { publishedLocalDate: "2026-02-17" });
   assert.deepEqual(await figuresOf(["commercial_paper"], fy2025, 2025), { commercial_paper: "missing_input", net_cash: "-21650000000", total_debt: "34580000000" });
-  // Its ShortTermBorrowings may hold that commercial paper, but ADR 0006 does not read one inside the other (its named limitation).
   const paper = balanceSheet(2014, "2014-12-31", { commercial_paper: "1647000000" }, { publishedLocalDate: "2015-02-13" });
   assert.deepEqual(await figuresOf(["commercial_paper"], [...paper, ...fy2025], 2025), { commercial_paper: "absence_unverified", net_cash: BLOCKED, total_debt: BLOCKED });
 });

@@ -61,7 +61,6 @@ test("short-term investments or current debt securities beside current marketabl
   assert.equal(valueOf(distinct.net_cash), "65");
 });
 
-// #809: each 10-K's lines as it tags them (KO and HON FY2025, PEP FY2025, CSCO and QCOM FY2026), values in USD.
 const TENK_LINES: Record<string, Record<string, string>> = {
   KO: { cash_and_equivalents: "10270000000", marketable_securities: "1934000000", commercial_paper: "1495000000", other_short_term_borrowings: "56000000", long_term_debt_and_lease_current: "1822000000", long_term_debt_and_lease_noncurrent: "42119000000" },
   HON: { cash_and_equivalents: "12487000000", short_term_investments: "443000000", short_term_borrowings: "5893000000", long_term_debt_and_lease_current: "1546000000", long_term_debt_and_lease_noncurrent: "27141000000" },
@@ -75,23 +74,18 @@ test("the standard concepts KO, HON and PEP tag instead of the parts count as de
     const results = publish(aapl({}, TENK_LINES[ticker]));
     return [valueOf(results.net_cash), valueOf(results.total_debt)];
   };
-  // Commercial paper 1.495B and other short-term borrowings 0.056B are separate amounts; long-term debt with leases 1.822B + 42.119B.
   assert.deepEqual(figures("KO"), ["-33288000000", "45492000000"]);
   assert.deepEqual(figures("HON"), ["-21650000000", "34580000000"]);
   assert.deepEqual(figures("PEP"), ["-39652000000", "49182000000"]);
 });
 
 test("a part reported beside the total that includes it is counted once, in the total (#809)", () => {
-  // CSCO's 10.161B DebtCurrent includes its 3.500B current long-term debt: 29.533B of debt, not 33.033B.
   const csco = publish(aapl({}, TENK_LINES.CSCO));
   assert.deepEqual([valueOf(csco.net_cash), valueOf(csco.total_debt)], ["-13615000000", "29533000000"]);
-  // QCOM's 2.492B DebtCurrent includes its 1.993B: 15.112B, not 17.105B.
   const qcom = publish(aapl({}, TENK_LINES.QCOM));
   assert.deepEqual([valueOf(qcom.net_cash), valueOf(qcom.total_debt)], ["-7431000000", "15112000000"]);
-  // Nested twice: DebtCurrent includes the lease-inclusive current line, which includes current long-term debt.
   const nested = publish(aapl({}, { cash_and_equivalents: "100", debt_current: "50", long_term_debt_and_lease_current: "30", long_term_debt_current: "20", long_term_debt_and_lease_noncurrent: "70", long_term_debt_noncurrent: "60" }));
   assert.equal(valueOf(nested.total_debt), "120");
-  // Unclassified marketable securities include the current and noncurrent ones.
   const securities = publish(aapl({}, { cash_and_equivalents: "100", marketable_securities: "40", marketable_securities_current: "25", marketable_securities_noncurrent: "15", long_term_debt_noncurrent: "10" }));
   assert.equal(valueOf(securities.net_cash), "130");
 });

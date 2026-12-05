@@ -46,6 +46,7 @@ import {
   MARGIN_NUMERATORS,
   resolveMetricDefinition,
   resolveRatioDefinition,
+  selectBalanceComponents,
   type MetricDefinition,
   type MetricValueKind,
 } from "./definitions.ts";
@@ -383,17 +384,19 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
   if (first.operand.period.kind !== "instant" || first.operand.period.fiscal_period !== "FY") {
     return operationGap("unsupported_period", "Net cash and total debt v1 read a fiscal year-end balance sheet only.");
   }
-  if (present.some(({ component }) => component.excludes?.some((key) => reported.has(key)))) {
-    return operationGap("conflicting_evidence", "Two reported keys may be one balance-sheet line, so adding both could count it twice.");
-  }
   if (present.some(({ operand }) => rationalSign(operand.value) < 0)) {
     return operationGap("incompatible_definition", "A cash, securities or debt balance is never negative; a negative reported value is not one.");
   }
-  const totalsOf = (part: (typeof present)[number]) => present.filter(({ component }) => component.contains?.includes(part.component.metric_key));
-  if (present.some((part) => totalsOf(part).some((total) => compareRationals(part.operand.value, total.operand.value) > 0))) {
-    return operationGap("conflicting_evidence", "A reported line is larger than a reported total that would include it, so the two are not one nested line.");
+  const selection = selectBalanceComponents(present.map((entry) => ({ ...entry, value: entry.operand.value })));
+  if (!selection.ok) {
+    return operationGap(
+      "conflicting_evidence",
+      selection.reason === "overlapping"
+        ? "Two reported keys may be one balance-sheet line, so adding both could count it twice."
+        : "A reported line is larger than a reported total that would include it, so the two are not one nested line.",
+    );
   }
-  const total = present.filter((part) => totalsOf(part).length === 0).reduce<ExactRational | null>((sum, { component, operand }) => {
+  const total = selection.selected.reduce<ExactRational | null>((sum, { component, operand }) => {
     if (sum === null) return null;
     return sides[component.side] === "add" ? addRationals(sum, operand.value) : subtractRationals(sum, operand.value);
   }, ZERO);

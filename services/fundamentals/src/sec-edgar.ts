@@ -291,9 +291,6 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   LongTermDebtNoncurrent: "long_term_debt_noncurrent",
   CommercialPaper: "commercial_paper",
   ShortTermBorrowings: "short_term_borrowings",
-  // Standard concepts some filers tag instead of the parts above (#809): each is
-  // its own figure, and net cash and total debt count a part beside the total
-  // that includes it once (BALANCE_COMPONENTS).
   MarketableSecurities: "marketable_securities",
   OtherShortTermBorrowings: "other_short_term_borrowings",
   LongTermDebtAndCapitalLeaseObligationsCurrent: "long_term_debt_and_lease_current",

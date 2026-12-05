@@ -9,7 +9,7 @@
 import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
 import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS, figureLabel, mayBeOneLine, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, figureLabel, mayBeOneLine, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
@@ -743,19 +743,17 @@ function balanceSum(
 ): BalanceSumResult {
   if (balancePresence?.status === "read_failed") return { status: "unverified" };
   const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
-  const kept = sideComponents.filter((component) => balances.has(component.metric_key) && !component.excludes?.some((key) => balances.has(key)));
-  // A part beside a total that contains it is counted in the total; a larger part is not inside it (operations.ts balanceSum, #809).
-  const amountOf = (component: BalanceComponent) => rational(balances.get(component.metric_key)!.value);
-  const totalsOf = (part: BalanceComponent) => kept.filter((total) => total.contains?.includes(part.metric_key));
-  if (kept.some((part) => totalsOf(part).some((total) => {
-    const [partValue, totalValue] = [amountOf(part), amountOf(total)];
-    return partValue !== null && totalValue !== null && compareRationals(partValue, totalValue) > 0;
-  }))) return { status: "unverified" };
-  const present = new Map(kept.filter((part) => totalsOf(part).length === 0).map((component) => [component.metric_key, balances.get(component.metric_key)!]));
+  const selection = selectBalanceComponents(
+    sideComponents
+      .filter((component) => balances.has(component.metric_key))
+      .map((component) => {
+        const row = balances.get(component.metric_key)!;
+        return { component, row, value: rational(row.value) };
+      }),
+  );
+  if (!selection.ok) return { status: "unverified" };
+  const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
   if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
-  // Mirror bound-evaluation.ts unverifiedAbsences (Rule 12) and select-inputs.ts Rule 11:
-  // never treat a missing optional component as zero if the issuer reported it on or before this balance-sheet date
-  // or if an ineligible row exists for it on this date, unless a component on file may be the same line.
   const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
   for (const component of sideComponents) {
     if (component.required || balances.has(component.metric_key)) continue;

@@ -3,6 +3,7 @@
 
 import type { ConceptScopeV1, FactInferenceV1, FinancialUnit, MetricKey, VersionTag } from "./contracts.ts";
 import type { ShareBasis } from "./evidence-vocabulary.ts";
+import { compareRationals, type ExactRational } from "./rational.ts";
 
 export const FINANCIAL_CATALOG_VERSION = "catalog.v1";
 
@@ -85,18 +86,14 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("marketable_securities_noncurrent", "Marketable securities (noncurrent)", "balance", "currency"),
     metric("debt_securities_current", "Debt securities (current)", "balance", "currency"),
     metric("short_term_investments", "Short-term investments", "balance", "currency"),
-    // us-gaap MarketableSecurities, which names no current or noncurrent class (KO).
     metric("marketable_securities", "Marketable securities", "balance", "currency"),
     metric("long_term_debt_current", "Long-term debt (current portion)", "balance", "currency"),
     metric("long_term_debt_noncurrent", "Long-term debt (noncurrent)", "balance", "currency"),
     metric("commercial_paper", "Commercial paper", "balance", "currency"),
     metric("short_term_borrowings", "Short-term borrowings", "balance", "currency"),
     metric("other_short_term_borrowings", "Other short-term borrowings", "balance", "currency"),
-    // us-gaap LongTermDebtAndCapitalLeaseObligations and its current part (KO, HON):
-    // long-term debt with finance leases. Operating lease liabilities have their own concepts.
     metric("long_term_debt_and_lease_current", "Long-term debt and lease obligation (current)", "balance", "currency"),
     metric("long_term_debt_and_lease_noncurrent", "Long-term debt and lease obligation (noncurrent)", "balance", "currency"),
-    // us-gaap DebtCurrent: short-term debt with the current part of long-term debt (PEP, CSCO, QCOM).
     metric("debt_current", "Debt (current)", "balance", "currency"),
     metric("remaining_performance_obligations", "Remaining performance obligations", "balance", "currency"),
     metric("total_assets", "Total assets", "balance", "currency"),
@@ -202,10 +199,6 @@ export type BalanceComponent = Readonly<{
   contains?: ReadonlyArray<MetricKey>;
 }>;
 
-// Each `contains` lists every key nested anywhere under it. In SEC's bulk
-// companyfacts of 2026-11-24, a part a 10-K tags beside its total at one date is
-// no larger than it for 85% to 95% of such dates, by pair (#809); a larger part
-// is not inside it, so the sum is conflicting evidence.
 export const BALANCE_COMPONENTS = [
   { metric_key: "cash_and_equivalents", side: "cash", required: true },
   { metric_key: "marketable_securities_current", side: "cash", required: false },
@@ -226,14 +219,51 @@ export const BALANCE_COMPONENTS = [
   { metric_key: "long_term_debt_and_lease_noncurrent", side: "debt", required: false, contains: ["long_term_debt_noncurrent"] },
   {
     metric_key: "debt_current", side: "debt", required: false,
-    contains: ["long_term_debt_current", "commercial_paper", "short_term_borrowings", "other_short_term_borrowings", "long_term_debt_and_lease_current"],
+    contains: ["commercial_paper", "short_term_borrowings", "long_term_debt_and_lease_current"],
   },
 ] as const satisfies ReadonlyArray<BalanceComponent>;
 
+const COMPONENT_BY_KEY = new Map<MetricKey, BalanceComponent>(BALANCE_COMPONENTS.map((component) => [component.metric_key, component]));
+
+function transitiveContains(metricKey: MetricKey): ReadonlySet<MetricKey> {
+  const nested = new Set<MetricKey>();
+  const stack = [...(COMPONENT_BY_KEY.get(metricKey)?.contains ?? [])];
+  while (stack.length > 0) {
+    const key = stack.pop()!;
+    if (nested.has(key)) continue;
+    nested.add(key);
+    for (const child of COMPONENT_BY_KEY.get(key)?.contains ?? []) stack.push(child);
+  }
+  return nested;
+}
+
+const CONTAINED_BY = new Map<MetricKey, ReadonlySet<MetricKey>>(
+  BALANCE_COMPONENTS.map((component) => [component.metric_key, transitiveContains(component.metric_key)]),
+);
+
 /** Whether the definition may count two components as one line: either excludes or contains the other. */
 export function mayBeOneLine(a: BalanceComponent, b: BalanceComponent): boolean {
-  const covers = (x: BalanceComponent, y: BalanceComponent) => Boolean(x.excludes?.includes(y.metric_key) || x.contains?.includes(y.metric_key));
+  const covers = (x: BalanceComponent, y: BalanceComponent) => Boolean(x.excludes?.includes(y.metric_key) || CONTAINED_BY.get(x.metric_key)?.has(y.metric_key));
   return covers(a, b) || covers(b, a);
+}
+
+export type BalanceSelection<T> =
+  | Readonly<{ ok: true; selected: ReadonlyArray<T> }>
+  | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
+
+/** Resolves reported balance components for a sum, rejecting overlapping excludes and parts larger than a containing total. */
+export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent; value: ExactRational | null }>>(
+  reported: ReadonlyArray<T>,
+): BalanceSelection<T> {
+  const keys = new Set(reported.map(({ component }) => component.metric_key));
+  if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
+    return { ok: false, reason: "overlapping" };
+  }
+  const totalsOf = (part: T) => reported.filter(({ component }) => CONTAINED_BY.get(component.metric_key)?.has(part.component.metric_key));
+  if (reported.some((part) => totalsOf(part).some((total) => part.value !== null && total.value !== null && compareRationals(part.value, total.value) > 0))) {
+    return { ok: false, reason: "part_exceeds_total" };
+  }
+  return { ok: true, selected: reported.filter((part) => totalsOf(part).length === 0) };
 }
 
 export type BalanceSumKind = "net_cash" | "total_debt";

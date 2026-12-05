@@ -14,9 +14,7 @@ import { aaplIssuer } from "./fixtures.ts";
 import { secFetched } from "./fakes.ts";
 
 // Real data.sec.gov companyfacts, downloaded 2026-11-09 and trimmed to the
-// concepts a Call reads, for the fiscal years these tests use. KO, HON, PEP,
-// CSCO and QCOM are each one 10-K's balance and net income entries from SEC's
-// bulk companyfacts of 2026-11-24 (#809).
+// concepts a Call reads, for the fiscal years these tests use.
 const FIXTURE = parseFinancialJson(readFileSync(new URL("./sec-call-inputs.companyfacts.json", import.meta.url), "utf8")) as Record<string, unknown>;
 const CIK = { AAPL: 320193, NVDA: 1045810, COST: 909832, CAT: 18230, ADBE: 796343, KO: 21344, HON: 773840, PEP: 77476, CSCO: 858877, QCOM: 804328 } as const;
 type Ticker = keyof typeof CIK;
@@ -119,7 +117,6 @@ const CASES: ReadonlyArray<{ ticker: Ticker; family: StatementFamily; fy: number
     income_tax_expense: [968_000_000, "IncomeTaxExpenseBenefit"],
     stock_based_compensation_expense: [81_000_000, "AllocatedShareBasedCompensationExpense"],
   } },
-  // #809: standard concepts these 10-Ks tag instead of, or beside, the parts above.
   { ticker: "KO", family: "balance", fy: 2025, fp: "FY", accn: "0001628280-26-010047", start: null, end: "2025-12-31", lines: {
     marketable_securities: [1_934_000_000, "MarketableSecurities"],
     commercial_paper: [1_495_000_000, "CommercialPaper"],
@@ -137,7 +134,6 @@ const CASES: ReadonlyArray<{ ticker: Ticker; family: StatementFamily; fy: number
     debt_current: [6_861_000_000, "DebtCurrent"],
     long_term_debt_noncurrent: [42_321_000_000, "LongTermDebtNoncurrent"],
   } },
-  // Each stores DebtCurrent and the current long-term debt inside it under its own key.
   { ticker: "CSCO", family: "balance", fy: 2026, fp: "FY", accn: "0000858877-26-000132", start: null, end: "2026-07-25", lines: {
     debt_current: [10_161_000_000, "DebtCurrent"],
     long_term_debt_current: [3_500_000_000, "LongTermDebtCurrent"],

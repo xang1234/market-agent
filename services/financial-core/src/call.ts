@@ -318,9 +318,11 @@ export type CallCloses = Readonly<{
   closes: ReadonlyArray<Readonly<{ trade_date: IsoDate; close_text: DecimalString }>>;
 }>;
 
+const netCashBasis = (version: "v1" | "v2") => `net_cash.${version}: cash and securities less debt, from the same 10-K's balance sheet`;
+
 const FACTS: ReadonlyArray<Readonly<{ id: CallFactId; label: string; kind: CallInputKind; basis: string; source: (citation: CallSource) => string }>> = [
   { id: "free_cash_flow", label: "Free cash flow", kind: "deterministic_result", basis: "free_cash_flow.v1: operating cash flow less PP&E capex, as reported in the latest 10-K", source: tenK },
-  { id: "net_cash", label: "Net cash", kind: "deterministic_result", basis: "net_cash.v2: cash and securities less debt, from the same 10-K's balance sheet", source: tenK },
+  { id: "net_cash", label: "Net cash", kind: "deterministic_result", basis: netCashBasis("v2"), source: tenK },
   { id: "stock_based_compensation", label: "Stock-based compensation", kind: "reported_fact", basis: "Reported in the latest 10-K's cash flow statement", source: tenK },
   {
     id: "shares_outstanding", label: "Shares outstanding", kind: "reported_fact", basis: "The newest cover-page count, under the engine's age and split rules",
@@ -668,9 +670,8 @@ export function assembleCallV2(evidence: CallEvidenceV2): CallContentV2 {
   return {
     ...call,
     version: "call.v2",
-    // Every call.v2 and call.v1 predates net_cash.v2 (#809).
     facts: call.facts.filter((row) => row.id !== "revenue")
-      .map((row) => row.id === "net_cash" ? { ...row, basis: "net_cash.v1: cash and securities less debt, from the same 10-K's balance sheet" } : row),
+      .map((row) => row.id === "net_cash" ? { ...row, basis: netCashBasis("v1") } : row),
     assumptions: call.assumptions.filter((row) => row.id !== "base_case").map((row) => row.id !== "bear_case" ? row : {
       id: "bear_case", label: "Bear case", kind: "agent_assumption",
       basis: "None is assumed: rule 1 needs an anchored bear case before a bear value per share, a hurdle price or a stance is stated",

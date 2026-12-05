@@ -3,8 +3,7 @@
 // its fiscal year-end, a line the fixture does not hold left out, and a
 // balance only a 10-Q reports never read. The fixture holds no cash and
 // equivalents for the #594 filers, though CAT's and COST's 10-Ks report it, so
-// AAPL's comes from the hand audit (sec-call-inputs-fixture.ts). KO, HON, PEP,
-// CSCO and QCOM are one 10-K's balance sheet each, cash included (#809).
+// AAPL's comes from the hand audit (sec-call-inputs-fixture.ts).
 
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -151,7 +150,6 @@ test("net cash and total debt from each filer's latest 10-K balance sheet", { ti
         ["verified", "-33288000000"], ["verified", "45492000000"],
         ["verified", "-21650000000"], ["verified", "34580000000"],
         ["verified", "-39652000000"], ["verified", "49182000000"],
-        // 10.161B DebtCurrent and 19.372B, its 3.500B current long-term debt bound but counted inside DebtCurrent.
         ["verified", "-13615000000"], ["verified", "29533000000"],
         ["verified", "-7431000000"], ["verified", "15112000000"],
       ],
