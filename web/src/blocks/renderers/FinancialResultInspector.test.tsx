@@ -8,7 +8,7 @@ import { renderToStaticMarkup } from 'react-dom/server'
 
 import type { FinancialDerivation, FinancialInspectedInput, FinancialResultInspection, FinancialResultShown } from '../financialInspection.ts'
 import { financialHeading, INSPECTION_V2_SCHEMA_VERSION, payloadSummary, SUPPORTED_INSPECTION_SCHEMA_VERSION } from '../financialInspection.ts'
-import { installDomGlobals } from '../../analyst-grids/testDom.ts'
+import { installDomGlobals } from '../../test/testDom.ts'
 import { FinancialResultInspector } from './FinancialResultInspector.tsx'
 
 process.env.TZ = 'UTC'

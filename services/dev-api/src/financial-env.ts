@@ -1,4 +1,3 @@
-// No finance setting enables Discovery; DISCOVERY_ENABLED alone does, in its own worker.
 export type FinancialEnv = {
   FINANCIAL_WORKER_ENABLED?: string;
 };
@@ -8,9 +7,8 @@ export type FinancialConfig = Readonly<{
   worker: boolean;
 }>;
 
-/** What must be ready before this process starts: analyze and thesis (always on the engine), and the worker. */
 export function activeFinancialSurfaces(config: FinancialConfig): [string, ...string[]] {
-  return ["analyze", "thesis", ...(config.worker ? ["worker"] : [])];
+  return ["thesis", ...(config.worker ? ["worker"] : [])];
 }
 
 function financialWorkerEnabled(env: Pick<FinancialEnv, "FINANCIAL_WORKER_ENABLED">): boolean {

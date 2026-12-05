@@ -6,7 +6,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { renderToStaticMarkup } from 'react-dom/server'
 
-import { installDomGlobals } from '../analyst-grids/testDom.ts'
+import { installDomGlobals } from '../test/testDom.ts'
 import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from '../evidence/evidenceInspectorContext.ts'
 import { MetricsComparison } from './MetricsComparison.tsx'
 import { boundMetricsComparisonFixture, metricsComparisonFixture } from './fixtures.ts'

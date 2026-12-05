@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { installDomGlobals } from '../analyst-grids/testDom.ts'
+import { installDomGlobals } from '../test/testDom.ts'
 import type { GuidanceRecordEnvelope, GuidanceSource } from './guidanceRecord.ts'
 import { GuidanceRecordBody } from './GuidanceRecordView.tsx'
 

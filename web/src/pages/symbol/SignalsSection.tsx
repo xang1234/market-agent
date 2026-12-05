@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { useSubjectDetailContext } from '../../shell/subjectDetailOutletContext.ts'
 import { Card } from '../../symbol/Card.tsx'
 import { ISSUER_NOT_LINKED_MESSAGE } from '../../symbol/FetchStateView.tsx'
-import { Skeleton } from '../../ui/Skeleton.tsx'
 import { CARD_CLASS, SECTION_STACK_CLASS } from '../../symbol/surfaceStyles.ts'
 import { formatCompactNumber } from '../../symbol/format.ts'
 import { issuerIdFromSubject } from '../../symbol/profile.ts'
@@ -20,10 +19,6 @@ import {
   type SentimentTrendBlock,
 } from '../../symbol/signals.ts'
 import {
-  ThemeMembershipRationaleList,
-  type ThemeMembershipRationaleView,
-} from '../../symbol/ThemeMembershipRationaleList.tsx'
-import {
   NEGATIVE_CLASS,
   NEUTRAL_CLASS,
   POSITIVE_CLASS,
@@ -32,7 +27,6 @@ import {
 } from '../../symbol/signedColor.ts'
 import { Sparkline } from '../../symbol/Sparkline.tsx'
 import { VerticalBars } from '../../symbol/VerticalBars.tsx'
-import { fetchThemeMembershipRationales } from '../../symbol/themeRationale.ts'
 
 const PLACEHOLDER_CLASS = 'text-sm text-muted'
 
@@ -72,53 +66,6 @@ const SOURCE_KIND_DOT_CLASS: Readonly<Record<EvidenceSourceKind, string>> = {
   filing: 'bg-warning',
 }
 
-type ThemeRationaleState =
-  | { status: 'loading'; memberships: ReadonlyArray<ThemeMembershipRationaleView> }
-  | { status: 'loaded'; memberships: ReadonlyArray<ThemeMembershipRationaleView> }
-  | { status: 'error'; memberships: ReadonlyArray<ThemeMembershipRationaleView> }
-
-function ThemeRationaleLoader({ issuerId }: { issuerId: string }) {
-  const [themeRationaleState, setThemeRationaleState] = useState<ThemeRationaleState>({
-    status: 'loading',
-    memberships: [],
-  })
-
-  useEffect(() => {
-    const controller = new AbortController()
-    fetchThemeMembershipRationales(
-      { kind: 'issuer', id: issuerId },
-      { signal: controller.signal, limit: 8 },
-    )
-      .then((response) => {
-        setThemeRationaleState({ status: 'loaded', memberships: response.memberships })
-      })
-      .catch((error: unknown) => {
-        if (error instanceof DOMException && error.name === 'AbortError') return
-        setThemeRationaleState({ status: 'error', memberships: [] })
-      })
-
-    return () => controller.abort()
-  }, [issuerId])
-
-  return <ThemeRationaleBody state={themeRationaleState} />
-}
-
-function ThemeRationaleCard({ issuerId }: { issuerId: string | null }) {
-  return (
-    <Card
-      testId="signals-theme-rationale"
-      headingId="signals-theme-rationale-heading"
-      heading="Theme rationale"
-    >
-      {issuerId === null ? (
-        <p className={PLACEHOLDER_CLASS}>{ISSUER_NOT_LINKED_MESSAGE}</p>
-      ) : (
-        <ThemeRationaleLoader key={issuerId} issuerId={issuerId} />
-      )}
-    </Card>
-  )
-}
-
 export function SignalsSection() {
   const { subject } = useSubjectDetailContext()
   const issuerId = issuerIdFromSubject(subject)
@@ -151,30 +98,12 @@ export function SignalsSection() {
           <p className={PLACEHOLDER_CLASS}>{ISSUER_NOT_LINKED_MESSAGE}</p>
         )}
       </Card>
-      <ThemeRationaleCard issuerId={issuerId} />
       <p className={`${PLACEHOLDER_CLASS} px-1`} data-testid="signals-provenance-note">
         Static dev signals fixture as of {SIGNALS_FIXTURE_AS_OF}; these sentiment and claim blocks
         are not live market data.
       </p>
     </div>
   )
-}
-
-function ThemeRationaleBody({
-  state,
-}: {
-  state: ThemeRationaleState
-}) {
-  if (state.status === 'loading') {
-    return <Skeleton label="Loading theme rationale" className="h-16" />
-  }
-  if (state.status === 'error') {
-    return <p className={PLACEHOLDER_CLASS}>Theme rationale is unavailable.</p>
-  }
-  if (state.memberships.length === 0) {
-    return <p className={PLACEHOLDER_CLASS}>No theme rationale is available for this issuer.</p>
-  }
-  return <ThemeMembershipRationaleList memberships={state.memberships} />
 }
 
 function SentimentTrendBody({ block }: { block: SentimentTrendBlock }) {

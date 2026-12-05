@@ -45,7 +45,7 @@ test('thesis monitoring persists, deduplicates, reassesses changed facts and pro
   await assert.rejects(adapter.save({userId:USER,agentId:agent.agent_id,body:{expected_version:1,thesis:agent.thesis,conditions:[]}}),{status:400});
   const noModelAdapter=createThesisAdapter(db,async()=>null);
   await assert.rejects(noModelAdapter.draft({userId:USER,agentId:agent.agent_id,body:{thesis:agent.thesis}}),{status:503});
-  const services=createServiceDevApiAdapters({db:pool,async sealAnalyzeSnapshot(){throw new Error('not used');}});
+  const services=createServiceDevApiAdapters({db:pool});
   const renamed=await services.agents.update({userId:USER,agentId:agent.agent_id,body:{name:'Cash thesis monitor'}});
   assert.equal(renamed?.name,'Cash thesis monitor');
   await assert.rejects(services.agents.update({userId:USER,agentId:agent.agent_id,body:{thesis:'An unversioned replacement thesis.'}}),{status:409});
@@ -105,7 +105,7 @@ test('thesis monitoring persists, deduplicates, reassesses changed facts and pro
   const previousUrl=process.env.DATABASE_URL;
   process.env.DATABASE_URL=databaseUrl;
   registerLifoCleanup(t,async()=>{await closeLocalRuntimePoolForTests(); if(previousUrl===undefined) delete process.env.DATABASE_URL; else process.env.DATABASE_URL=previousUrl;});
-  const realAdapters=createServiceDevApiAdapters({db:pool,createAgentLoopStages,async sealAnalyzeSnapshot(){throw new Error('not used');}});
+  const realAdapters=createServiceDevApiAdapters({db:pool,createAgentLoopStages});
   await realAdapters.agents.update({userId:USER,agentId:agent.agent_id,body:{alert_rules:[{rule_id:'thesis-transition',severity_at_least:'medium',channels:['email']}]}});
   const server=createDevApiServer({}, {adapters:realAdapters});
   await new Promise<void>(resolve=>server.listen(0,'127.0.0.1',resolve));

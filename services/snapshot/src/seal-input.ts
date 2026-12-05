@@ -1,19 +1,9 @@
-// The shared seal-input core: builders that assemble a SnapshotSealInput from
-// the content backing a block. Fact-backed blocks (deterministic DB reads —
-// peer_table's metrics_comparison, revenue_bars, analyst-grid metric cells)
-// seal with a fact_binding per cited ref; claim-backed blocks (LLM-derived —
-// analyst-grid reader cells) seal with claim/document refs plus tool-call
-// provenance. Lives in services/snapshot because both the analyze and
-// analyst-grids services consume it and it speaks entirely in snapshot-layer
-// types. The caller seals the returned input inside its transaction.
-
 import {
   DETERMINISTIC_SNAPSHOT_MANIFEST,
   STAGED_SNAPSHOT_MANIFEST,
   type SnapshotManifestDraft,
   type SnapshotSubjectRef,
 } from "./manifest-staging.ts";
-import { compileDisclosurePolicy } from "./disclosure-policy.ts";
 import type { SnapshotSealInput } from "./snapshot-sealer.ts";
 import type {
   VerifierBlock,
@@ -27,8 +17,7 @@ import type { FinancialSealClaim } from "./financial-verifier-loader.ts";
 // required (the verifier binds every referenced fact to a source); the
 // unit/period fields feed the fact-binding check. freshness_class (inherited
 // from VerifierFact) is only set on rows that deliberately surface freshness
-// (market facts); lean rows (toSealFactRow) omit it, so withRequiredDisclosures
-// demands a pricing disclosure only for the facts that carry one.
+// (market facts); lean rows (toSealFactRow) omit it.
 export type FactRow = VerifierFact & { source_id: UUID };
 
 // Project a full fact row down to the fields that seal into a snapshot. This is
@@ -169,10 +158,6 @@ export type ClaimSealClaim = { claim_id: UUID; source_id: UUID };
 export type ClaimSealDocument = { document_id: UUID; source_id: UUID };
 export type SealToolCallRef = { tool_call_id: UUID; result_hash: string };
 
-// The claim-backed sibling of buildFactBackedSealInput, for LLM-derived blocks
-// (analyst-grid reader cells). The manifest is STAGED only — never
-// DETERMINISTIC — so the sealer's tool-call provenance audit applies: every
-// tool_call_id must exist in tool_call_logs with a matching result_hash.
 export function buildClaimBackedSealInput(input: {
   block: SealableBlock & {
     kind: string;
@@ -241,36 +226,6 @@ export function buildClaimBackedSealInput(input: {
     claims: input.claims.map((claim) => ({ ...claim })),
     documents: input.documents.map((doc) => ({ ...doc })),
     sources: sourceIds,
-  };
-}
-
-// Append the disclosure blocks the seal's facts require (delayed/eod pricing,
-// filing-time basis). compileDisclosurePolicy generates sealable disclosure
-// blocks from the facts' freshness; the verifier re-derives the same requirement
-// from the same facts, so coverage matches by construction. A no-op when no fact
-// surfaces freshness (lean rows / non-market facts), so it is safe to wrap any
-// seal. FactRow omits freshness_class (not a binding field), but materializers
-// that mint market facts leave it on the row at runtime — read it here.
-export function withRequiredDisclosures(seal: SnapshotSealInput): SnapshotSealInput {
-  const compiled = compileDisclosurePolicy({
-    snapshot_id: seal.snapshot_id,
-    manifest: {
-      subject_refs: seal.manifest.subject_refs,
-      source_ids: seal.manifest.source_ids,
-      as_of: seal.manifest.as_of,
-      basis: seal.manifest.basis,
-      normalization: seal.manifest.normalization,
-    },
-    facts: (seal.facts ?? []).map((fact) => ({
-      fact_id: fact.fact_id,
-      source_id: fact.source_id ?? null,
-      freshness_class: fact.freshness_class,
-    })),
-  });
-  if (compiled.required_disclosure_blocks.length === 0) return seal;
-  return {
-    ...seal,
-    blocks: [...seal.blocks, ...compiled.required_disclosure_blocks],
   };
 }
 

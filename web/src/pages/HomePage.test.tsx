@@ -30,9 +30,11 @@ function fakeFetchOk(body: unknown): typeof fetch {
     })
 }
 
-function fakeFetchFail(status: number): typeof fetch {
+const PARKED = '/v1/home is parked under DEV_PROFILE=chat; use DEV_PROFILE=full'
+
+function fakeFetchFail(status: number, error = 'boom'): typeof fetch {
   return async () =>
-    new Response(JSON.stringify({ error: 'boom' }), {
+    new Response(JSON.stringify({ error }), {
       status,
       headers: { 'content-type': 'application/json' },
     })
@@ -195,7 +197,7 @@ test('UserHomeContent fetches the summary on mount and renders ready state', asy
   }
 })
 
-test('UserHomeContent renders the error state when fetch returns non-200', async () => {
+test("UserHomeContent shows the server's error when fetch returns non-200", async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
   const document = dom.window.document
   const container = document.getElementById('root')!
@@ -203,9 +205,9 @@ test('UserHomeContent renders the error state when fetch returns non-200', async
   try {
     const root = createRoot(container)
     await act(async () => {
-      root.render(<MemoryRouter><UserHomeContent userId={USER_ID_A} fetchImpl={fakeFetchFail(500)} /></MemoryRouter>)
+      root.render(<MemoryRouter><UserHomeContent userId={USER_ID_A} fetchImpl={fakeFetchFail(503, PARKED)} /></MemoryRouter>)
     })
-    assert.equal(container.textContent, "Couldn't load Home.RetryDetailsfetch home summary failed with HTTP 500")
+    assert.equal(container.textContent, `Couldn't load Home.RetryDetails${PARKED}`)
     await act(async () => root.unmount())
   } finally {
     restoreGlobals()
@@ -226,7 +228,7 @@ test('UserHomeContent Retry shows loading and then the summary', async () => {
     await act(async () => {
       root.render(<MemoryRouter><UserHomeContent userId={USER_ID_A} fetchImpl={fetchImpl} /></MemoryRouter>)
     })
-    assert.equal(container.textContent, "Couldn't load Home.RetryDetailsfetch home summary failed with HTTP 503")
+    assert.equal(container.textContent, "Couldn't load Home.RetryDetailsboom")
 
     await act(async () => container.querySelector('button')!.click())
     assert.equal(container.textContent, 'Loading Home')

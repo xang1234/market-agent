@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readWebDevFlags } from "./devFlags.ts";
+import { landingPath, pageAvailable, readWebDevFlags } from "./devFlags.ts";
 
 test("readWebDevFlags uses safe defaults when Vite env is unset", () => {
   const flags = readWebDevFlags({});
@@ -11,6 +11,7 @@ test("readWebDevFlags uses safe defaults when Vite env is unset", () => {
     showDevBanner: false,
     demo: false,
     devAutoLogin: false,
+    chatProfile: false,
   });
 });
 
@@ -29,6 +30,7 @@ test("readWebDevFlags parses Vite-prefixed boolean-like env values", () => {
     showDevBanner: true,
     demo: false,
     devAutoLogin: true,
+    chatProfile: false,
   });
 });
 
@@ -49,4 +51,21 @@ test("readWebDevFlags starts the demo build signed in, since it has no backend t
   const production = readWebDevFlags({ VITE_MA_FLAG_DEV_AUTO_LOGIN: "true", MODE: "production", DEV: false, PROD: true });
   assert.equal(production.demo, false);
   assert.equal(production.devAutoLogin, false);
+});
+
+test("DEV_PROFILE=chat lands on Chat and drops the pages whose services it parks", () => {
+  const chat = readWebDevFlags({ VITE_MA_DEV_PROFILE: "chat" });
+  assert.equal(chat.chatProfile, true);
+  assert.equal(landingPath(chat), "/chat");
+  assert.deepEqual(
+    ["/home", "/agents", "/review", "/chat", "/screener", "/settings"].filter((path) => pageAvailable(chat, path)),
+    ["/agents", "/chat", "/settings"],
+  );
+
+  const full = readWebDevFlags({ VITE_MA_DEV_PROFILE: "full" });
+  assert.equal(full.chatProfile, false);
+  assert.equal(landingPath(full), "/home");
+  assert.ok(pageAvailable(full, "/home") && pageAvailable(full, "/screener"));
+
+  assert.equal(landingPath(readWebDevFlags({ MODE: "demo" })), "/chat");
 });

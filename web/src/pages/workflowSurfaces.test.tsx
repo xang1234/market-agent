@@ -10,9 +10,7 @@ import { createMemoryRouter, MemoryRouter, Route, RouterProvider, Routes } from 
 import { AgentPayloadValidationError, buildAgentPayload } from '../agents/agentPayload.ts'
 import { persistUserChatTurn } from '../chat/persistUserChatTurn.ts'
 import { AgentsPage } from './AgentsPage.tsx'
-import { AnalyzePage } from './AnalyzePage.tsx'
 import { ChatLayout } from './ChatPage.tsx'
-import { shareAnalyzeRunToChat } from '../analyze/shareToChat.ts'
 import { BlockRegistryProvider, createDefaultBlockRegistry, type Block } from '../blocks'
 import { openChatTurnStream } from '../chat/openChatTurnStream.ts'
 import { CHAT_SSE_EVENT_TYPES, type ChatSseEvent } from '../chat/sseEventTypes.ts'
@@ -55,11 +53,11 @@ function renderWithAuth(element: React.ReactElement): string {
   return renderToString(wrapWithAuth(element))
 }
 
-test('Analyze playbooks and inspectable evidence controls are present in workflow surfaces', () => {
+test('the workspace shell frames a workflow surface with its skip link and main landmark', () => {
   const router = createMemoryRouter([
     {
       element: <WorkspaceShell />,
-      children: [{ index: true, element: <AnalyzePage /> }],
+      children: [{ index: true, element: <AgentsPage /> }],
     },
   ])
   const html = renderWithAuth(
@@ -398,72 +396,6 @@ test('Chat stream delivers a server-signaled turn error as an event, closes, and
   assert.equal(errors, 0)
   assert.equal(events.at(-1)?.type, 'turn.error')
   assert.equal(eventSources[0].closed, true)
-})
-
-test('Analyze surface renders template controls, source controls, memo canvas, and Add to chat action', () => {
-  const html = renderWithAuth(
-    <MemoryRouter initialEntries={['/analyze']}>
-      <Routes>
-        <Route path="/analyze" element={<AnalyzePage />} />
-      </Routes>
-    </MemoryRouter>,
-  )
-
-  assert.match(html, /Playbook/)
-  assert.match(html, /Template/)
-  assert.match(html, /Sections/)
-  assert.match(html, /Instructions/)
-  assert.match(html, /Source controls/)
-  assert.match(html, /issuer_ir/)
-  assert.match(html, /Memo canvas/)
-  assert.match(html, /Generate memo/)
-  assert.match(html, /Add to chat/)
-  assert.doesNotMatch(html, /ships with P4\.2/i)
-})
-
-test('Analyze Add-to-chat shares run blocks through the durable artifact endpoint', async () => {
-  const originalFetch = globalThis.fetch
-  const calls: Array<{ input: string; init?: RequestInit }> = []
-  try {
-    globalThis.fetch = async (input, init) => {
-      calls.push({ input: String(input), init })
-      return new Response(JSON.stringify({
-        thread: {
-          thread_id: 'thread-123',
-          title: 'Earnings quality - Research memo',
-          updated_at: '2026-05-06T00:00:00.000Z',
-        },
-      }), { status: 201, headers: { 'content-type': 'application/json' } })
-    }
-
-    const result = await shareAnalyzeRunToChat({
-      userId: USER_ID,
-      sourceKind: 'memo',
-      title: 'Earnings quality - Research memo',
-      primarySubjectRef: null,
-      run: {
-        run_id: 'run-123',
-        template_id: 'earnings-quality',
-        template_version: 1,
-        snapshot_id: SNAPSHOT_ID,
-        blocks: [IMPORTED_MEMO_BLOCK],
-        created_at: '2026-05-06T00:00:00.000Z',
-      },
-    })
-
-    assert.equal(result.thread.thread_id, 'thread-123')
-    assert.equal(calls.length, 1)
-    assert.equal(calls[0].input, '/v1/analyze/runs/run-123/share-to-chat')
-    assert.equal(calls[0].init?.method, 'POST')
-    assert.equal((calls[0].init?.headers as Record<string, string>)['x-user-id'], USER_ID)
-    assert.deepEqual(JSON.parse(String(calls[0].init?.body)), {
-      source_kind: 'memo',
-      title: 'Earnings quality - Research memo',
-      primary_subject_ref: null,
-    })
-  } finally {
-    globalThis.fetch = originalFetch
-  }
 })
 
 test('Agents surface renders CRUD controls and activity status, and holds the per-agent panels until an agent is selected', () => {

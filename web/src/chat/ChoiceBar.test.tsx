@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { installDomGlobals } from '../analyst-grids/testDom.ts'
+import { installDomGlobals } from '../test/testDom.ts'
 import type { Block } from '../blocks/types.ts'
 import { ChoiceBar } from './ChoiceBar.tsx'
 import { offeredChoices } from './offeredChoices.ts'

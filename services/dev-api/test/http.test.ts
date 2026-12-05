@@ -1,5 +1,4 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import test, { type TestContext } from "node:test";
 import {
@@ -7,15 +6,12 @@ import {
   createFixtureDevApiAdapters,
   createServiceDevApiAdapters,
 } from "../src/http.ts";
-import { ANALYZE_BASE_BUNDLE_ID } from "../../analyze/src/index.ts";
 import { EvidenceInspectionError } from "../../evidence/src/inspector.ts";
 import type { AgentLoopStages } from "../../agents/src/agent-loop.ts";
 import type { FindingRow } from "../../agents/src/finding-generator.ts";
 import type { JsonValue } from "../../shared/src/json.ts";
 import { signTrustedUserId } from "../../shared/src/request-auth.ts";
-import { fakePgQuery, sealedSnapshot } from "./fakes.ts";
-
-const EARNINGS_TEMPLATE_ID = "11111111-1111-4111-8111-111111111111";
+import { fakePgQuery } from "./fakes.ts";
 
 async function startServer(
   t: TestContext,
@@ -52,245 +48,6 @@ test("placeholder route returns 503 when placeholder API is disabled", async (t)
 
   assert.equal(response.status, 503);
   assert.equal(body.error, "placeholder api disabled");
-});
-
-test("GET /v1/analyze/templates returns session-scoped template options", async (t) => {
-  const base = await startServer(t);
-
-  const response = await fetch(`${base}/v1/analyze/templates`, {
-    headers: { "x-user-id": "00000000-0000-4000-8000-000000000001" },
-  });
-  const body = await response.json() as Record<string, unknown>;
-
-  assert.equal(response.status, 200);
-  assert.ok(Array.isArray(body.templates));
-  assert.match(JSON.stringify(body.templates), /Earnings template/);
-});
-
-test("GET /v1/analyze/playbooks returns built-in playbooks", async (t) => {
-  const base = await startServer(t);
-
-  const response = await fetch(`${base}/v1/analyze/playbooks`, {
-    headers: { "x-user-id": "00000000-0000-4000-8000-000000000001" },
-  });
-
-  assert.equal(response.status, 200);
-  const body = await response.json() as { playbooks?: Array<{ playbook_id: string }> };
-  assert.ok(body.playbooks?.some((playbook) => playbook.playbook_id === "earnings_quality"));
-});
-
-test("POST /v1/analyze/runs returns a generated Block[] memo", async (t) => {
-  const base = await startServer(t);
-
-  const response = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": "00000000-0000-4000-8000-000000000001",
-    },
-    body: JSON.stringify({
-      template_id: EARNINGS_TEMPLATE_ID,
-      instructions: "Review margin quality",
-      source_categories: ["filings", "news"],
-    }),
-  });
-  const body = await response.json() as { blocks?: Array<Record<string, unknown>> };
-
-  assert.equal(response.status, 201);
-  assert.ok(Array.isArray(body.blocks));
-  assert.equal(body.blocks[0].kind, "rich_text");
-  assert.match(JSON.stringify(body.blocks), /Review margin quality/);
-});
-
-test("POST /v1/analyze/runs and its rerun tell the Generate when the client leaves, and not when it is answered", { timeout: 10_000 }, async (t) => {
-  const fixture = createFixtureDevApiAdapters();
-  const signals: AbortSignal[] = [];
-  let started = () => {};
-  const leave = (input: { signal?: AbortSignal }) => new Promise<never>((_resolve, reject) => {
-    signals.push(input.signal!);
-    started();
-    input.signal!.addEventListener("abort", () => reject(new Error("the client left")));
-  });
-  const base = await startServer(t, {}, { adapters: { ...fixture, analyze: { ...fixture.analyze, createRun: leave, rerun: leave } } as never });
-  const headers = { "content-type": "application/json", "x-user-id": "00000000-0000-4000-8000-000000000001" };
-  for (const path of ["/v1/analyze/runs", `/v1/analyze/runs/${randomUUID()}/rerun`]) {
-    const client = new AbortController();
-    const began = new Promise<void>((resolve) => { started = resolve; });
-    const request = fetch(`${base}${path}`, { method: "POST", headers, body: "{}", signal: client.signal }).catch(() => "left");
-    await began;
-    client.abort();
-    assert.equal(await request, "left");
-    await new Promise<void>((resolve) => signals.at(-1)!.aborted ? resolve() : signals.at(-1)!.addEventListener("abort", () => resolve()));
-  }
-
-  const answered = await startServer(t, {}, { adapters: { ...fixture, analyze: { ...fixture.analyze, createRun: async (input: { signal?: AbortSignal }) => {
-    signals.push(input.signal!);
-    return fixture.analyze.createRun(input as never);
-  } } } as never });
-  const response = await fetch(`${answered}/v1/analyze/runs`, { method: "POST", headers, body: JSON.stringify({ template_id: EARNINGS_TEMPLATE_ID }) });
-  assert.equal(response.status, 201);
-  await response.json();
-  await new Promise((resolve) => setTimeout(resolve, 50));
-  assert.equal(signals.at(-1)!.aborted, false);
-});
-
-test("POST /v1/analyze/runs accepts playbook_id and records it on the run", async (t) => {
-  const base = await startServer(t);
-
-  const response = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": "00000000-0000-4000-8000-000000000001",
-    },
-    body: JSON.stringify({
-      template_id: EARNINGS_TEMPLATE_ID,
-      playbook_id: "earnings_quality",
-      instructions: "Focus on cash conversion.",
-      source_categories: ["filings"],
-    }),
-  });
-
-  assert.equal(response.status, 201);
-  const body = await response.json() as {
-    template_id?: string;
-    template_name?: string;
-    playbook_id?: string;
-    playbook_name?: string | null;
-    playbook_version?: number;
-    display_title?: string;
-    can_rerun?: boolean;
-    rerun_unavailable_reason?: string | null;
-    run_metadata?: { schema_version?: number };
-    blocks?: Array<{ title?: string; data_ref?: { params?: { playbook_section_id?: string } } }>;
-  };
-  assert.equal(body.template_id, EARNINGS_TEMPLATE_ID);
-  assert.equal(body.template_name, "Earnings template");
-  assert.equal(body.playbook_id, "earnings_quality");
-  assert.equal(body.playbook_name, "Earnings quality");
-  assert.equal(body.playbook_version, 1);
-  assert.equal(body.display_title, "Earnings quality");
-  assert.equal(body.can_rerun, true);
-  assert.equal(body.rerun_unavailable_reason, null);
-  assert.equal(body.run_metadata?.schema_version, 1);
-  assert.equal(body.blocks?.[0]?.title, "Earnings quality");
-  assert.equal(body.blocks?.[0]?.data_ref?.params?.playbook_section_id, "summary");
-});
-
-test("POST /v1/analyze/runs/:id/rerun uses stored run metadata", async (t) => {
-  const base = await startServer(t);
-  const createdResponse = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": "00000000-0000-4000-8000-000000000001",
-    },
-    body: JSON.stringify({
-      template_id: EARNINGS_TEMPLATE_ID,
-      playbook_id: "earnings_quality",
-      instructions: "Focus on cash conversion.",
-      source_categories: ["filings"],
-    }),
-  });
-  const created = await createdResponse.json() as { run_id: string };
-
-  const rerunResponse = await fetch(`${base}/v1/analyze/runs/${created.run_id}/rerun`, {
-    method: "POST",
-    headers: { "x-user-id": "00000000-0000-4000-8000-000000000001" },
-  });
-
-  assert.equal(rerunResponse.status, 201);
-  const rerun = await rerunResponse.json() as {
-    run_id?: string;
-    display_title?: string;
-    can_rerun?: boolean;
-    rerun_unavailable_reason?: string | null;
-    run_metadata?: { schema_version?: number; rerun_of_run_id?: string };
-  };
-  assert.notEqual(rerun.run_id, created.run_id);
-  assert.equal(rerun.display_title, "Earnings quality");
-  assert.equal(rerun.can_rerun, true);
-  assert.equal(rerun.rerun_unavailable_reason, null);
-  assert.equal(rerun.run_metadata?.schema_version, 1);
-  assert.equal(rerun.run_metadata?.rerun_of_run_id, created.run_id);
-});
-
-test("GET /v1/analyze/runs paginates user run history with an opaque cursor", async (t) => {
-  const base = await startServer(t);
-  const headers = {
-    "content-type": "application/json",
-    "x-user-id": "00000000-0000-4000-8000-000000000001",
-  };
-  for (const instructions of ["First run", "Second run"]) {
-    const response = await fetch(`${base}/v1/analyze/runs`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        template_id: EARNINGS_TEMPLATE_ID,
-        playbook_id: "earnings_quality",
-        instructions,
-        source_categories: ["filings"],
-      }),
-    });
-    assert.equal(response.status, 201);
-  }
-
-  const firstPageResponse = await fetch(`${base}/v1/analyze/runs?limit=1`, {
-    headers: { "x-user-id": headers["x-user-id"] },
-  });
-  assert.equal(firstPageResponse.status, 200);
-  const firstPage = await firstPageResponse.json() as {
-    runs?: Array<{ run_id: string; display_title?: string }>;
-    next_cursor?: string | null;
-  };
-  assert.equal(firstPage.runs?.length, 1);
-  assert.equal("blocks" in (firstPage.runs?.[0] ?? {}), false);
-  assert.equal("run_metadata" in (firstPage.runs?.[0] ?? {}), false);
-  assert.equal(firstPage.runs?.[0]?.display_title, "Earnings quality");
-  assert.equal(typeof firstPage.next_cursor, "string");
-
-  const secondPageResponse = await fetch(
-    `${base}/v1/analyze/runs?limit=1&cursor=${encodeURIComponent(firstPage.next_cursor ?? "")}`,
-    { headers: { "x-user-id": headers["x-user-id"] } },
-  );
-  assert.equal(secondPageResponse.status, 200);
-  const secondPage = await secondPageResponse.json() as { runs?: Array<{ run_id: string }>; next_cursor?: string | null };
-  assert.equal(secondPage.runs?.length, 1);
-  assert.notEqual(secondPage.runs?.[0]?.run_id, firstPage.runs?.[0]?.run_id);
-});
-
-test("GET /v1/analyze/runs/:id returns full run detail with blocks", async (t) => {
-  const base = await startServer(t);
-  const createdResponse = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": "00000000-0000-4000-8000-000000000001",
-    },
-    body: JSON.stringify({
-      template_id: EARNINGS_TEMPLATE_ID,
-      playbook_id: "earnings_quality",
-      instructions: "Focus on cash conversion.",
-      source_categories: ["filings"],
-    }),
-  });
-  const created = await createdResponse.json() as { run_id: string };
-
-  const detailResponse = await fetch(`${base}/v1/analyze/runs/${created.run_id}`, {
-    headers: { "x-user-id": "00000000-0000-4000-8000-000000000001" },
-  });
-
-  assert.equal(detailResponse.status, 200);
-  const detail = await detailResponse.json() as {
-    run_id?: string;
-    display_title?: string;
-    run_metadata?: { schema_version?: number };
-    blocks?: Array<{ title?: string }>;
-  };
-  assert.equal(detail.run_id, created.run_id);
-  assert.equal(detail.display_title, "Earnings quality");
-  assert.equal(detail.run_metadata?.schema_version, 1);
-  assert.equal(detail.blocks?.[0]?.title, "Earnings quality");
 });
 
 test("POST /v1/evidence/inspect requires x-user-id", async (t) => {
@@ -430,123 +187,6 @@ test("GET /v1/agents and POST /v1/agents/:id/runs expose agent workflow data", a
   assert.equal(run.status, 201);
   assert.equal(runBody.agent_id, listBody.agents[0].agent_id);
   assert.equal(runBody.status, "completed");
-});
-
-test("GET /v1/themes/membership-rationales hydrates service-backed theme rationale", async (t) => {
-  const subjectId = "33333333-3333-4333-8333-333333333333";
-  const calls: unknown[] = [];
-  const adapters = {
-    ...createFixtureDevApiAdapters(),
-    themes: {
-      async listMembershipRationales(input: unknown) {
-        calls.push(input);
-        return {
-          memberships: [
-            {
-              theme_id: "11111111-1111-4111-8111-111111111111",
-              theme_name: "AI infrastructure",
-              theme_description: "Source-backed AI buildout claims",
-              membership_mode: "rule_based",
-              score: 0.75,
-              rationale_supported: true,
-              rationale_claim_ids: ["44444444-4444-4444-8444-444444444444"],
-            },
-          ],
-          truncated: false,
-        };
-      },
-    },
-  };
-  const base = await startServer(t, {}, { adapters: adapters as never });
-
-  const response = await fetch(
-    `${base}/v1/themes/membership-rationales?subject_kind=issuer&subject_id=${subjectId}&limit=8`,
-  );
-  const body = await response.json() as {
-    memberships?: Array<{ theme_name?: string; rationale_claim_ids?: string[] }>;
-    truncated?: boolean;
-  };
-
-  assert.equal(response.status, 200);
-  assert.equal(body.memberships?.[0]?.theme_name, "AI infrastructure");
-  assert.deepEqual(body.memberships?.[0]?.rationale_claim_ids, [
-    "44444444-4444-4444-8444-444444444444",
-  ]);
-  assert.equal(body.truncated, false);
-  assert.deepEqual(calls, [
-    {
-      subjectRef: { kind: "issuer", id: subjectId },
-      asOf: undefined,
-      limit: 8,
-    },
-  ]);
-});
-
-test("GET /v1/themes/membership-rationales validates subject and limit query params", async (t) => {
-  const base = await startServer(t);
-
-  const missing = await fetch(`${base}/v1/themes/membership-rationales`);
-  const badSubjectId = await fetch(
-    `${base}/v1/themes/membership-rationales?subject_kind=issuer&subject_id=AAPL`,
-  );
-  const badLimit = await fetch(
-    `${base}/v1/themes/membership-rationales?subject_kind=issuer&subject_id=33333333-3333-4333-8333-333333333333&limit=0`,
-  );
-  const badAsOf = await fetch(
-    `${base}/v1/themes/membership-rationales?subject_kind=issuer&subject_id=33333333-3333-4333-8333-333333333333&as_of=not-a-date`,
-  );
-  const dateOnlyAsOf = await fetch(
-    `${base}/v1/themes/membership-rationales?subject_kind=issuer&subject_id=33333333-3333-4333-8333-333333333333&as_of=2026-05-08`,
-  );
-
-  assert.equal(missing.status, 400);
-  assert.equal(badSubjectId.status, 400);
-  assert.equal(badLimit.status, 400);
-  assert.equal(badAsOf.status, 400);
-  assert.equal(dateOnlyAsOf.status, 400);
-});
-
-test("service Themes adapter lists membership rationale through the read model", async () => {
-  const subjectId = "33333333-3333-4333-8333-333333333333";
-  const db = {
-    async query(text: string, values?: unknown[]) {
-      assert.match(text, /from theme_memberships tm/i);
-      assert.deepEqual(values, ["issuer", subjectId, "2026-05-08T00:00:00.000Z", 9]);
-      return {
-        rows: [
-          {
-            theme_membership_id: "22222222-2222-4222-8222-222222222222",
-            theme_id: "11111111-1111-4111-8111-111111111111",
-            theme_name: "Quality compounders",
-            theme_description: null,
-            membership_mode: "inferred",
-            membership_spec: null,
-            subject_kind: "issuer",
-            subject_id: subjectId,
-            score: "2",
-            rationale_claim_ids: ["44444444-4444-4444-8444-444444444444"],
-            effective_at: "2026-05-07T00:00:00.000Z",
-            expires_at: null,
-          },
-        ],
-      };
-    },
-  };
-  const adapters = createServiceDevApiAdapters({
-    db: db as never,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used");
-    },
-  });
-
-  const result = await adapters.themes.listMembershipRationales({
-    subjectRef: { kind: "issuer", id: subjectId },
-    asOf: "2026-05-08T00:00:00.000Z",
-    limit: 8,
-  });
-
-  assert.equal(result.memberships[0]?.theme_name, "Quality compounders");
-  assert.equal(result.memberships[0]?.rationale_supported, true);
 });
 
 test("POST /v1/agents accepts a watchlist universe", async (t) => {
@@ -701,7 +341,7 @@ test("agent routes are scoped to the authenticated user", async (t) => {
   assert.equal(deleteB.status, 404);
 });
 
-test("Analyze and Agents BFF routes use durable adapters instead of server-local state", async (t) => {
+test("Agents BFF routes use durable adapters instead of server-local state", async (t) => {
   const adapters = createFixtureDevApiAdapters();
   const userId = "00000000-0000-4000-8000-000000000001";
   const headers = {
@@ -724,17 +364,6 @@ test("Analyze and Agents BFF routes use durable adapters instead of server-local
   });
   assert.equal(run.status, 201);
 
-  const analyzeRun = await fetch(`${firstBase}/v1/analyze/runs`, {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      template_id: EARNINGS_TEMPLATE_ID,
-      instructions: "Persist this memo",
-      source_categories: ["filings"],
-    }),
-  });
-  assert.equal(analyzeRun.status, 201);
-
   const secondBase = await startServer(t, {}, { adapters });
   const persistedAgents = await fetch(`${secondBase}/v1/agents`, {
     headers: { "x-user-id": userId },
@@ -746,123 +375,6 @@ test("Analyze and Agents BFF routes use durable adapters instead of server-local
   assert.equal(persistedAgents.status, 200);
   assert.ok(persistedAgentsBody.agents?.some((persisted) => persisted.agent_id === agent.agent_id));
   assert.ok(persistedAgentsBody.runs?.some((persisted) => persisted.agent_id === agent.agent_id));
-
-  const persistedTemplates = await fetch(`${secondBase}/v1/analyze/templates`, {
-    headers: { "x-user-id": userId },
-  });
-  const persistedTemplatesBody = await persistedTemplates.json() as { runs?: Array<{ template_id: string }> };
-  assert.equal(persistedTemplates.status, 200);
-  assert.ok(persistedTemplatesBody.runs?.some((persisted) => persisted.template_id === EARNINGS_TEMPLATE_ID));
-});
-
-test("service Analyze adapter writes blocks with the sealed snapshot id", async () => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const primarySubject = { kind: "listing", id: "22222222-2222-4222-8222-222222222222" } as const;
-  const addedSubject = { kind: "issuer", id: "33333333-3333-4333-8333-333333333333" } as const;
-  const insertedBlocks: unknown[] = [];
-  const workflowInputs: Array<Parameters<NonNullable<Parameters<typeof createServiceDevApiAdapters>[0]["runAnalyzeWorkflow"]>>[0]> = [];
-  const db = fakeAnalyzeDb({
-    userId,
-    templateId,
-    addedSubjectRefs: [addedSubject],
-    insertedBlocks,
-  });
-  const adapters = createServiceDevApiAdapters({
-    db,
-    async runAnalyzeWorkflow(input) {
-      workflowInputs.push(input);
-      return {
-        blocks: [
-          {
-            id: "44444444-4444-4444-8444-444444444444",
-            kind: "rich_text",
-            snapshot_id: input.snapshotId,
-            data_ref: {
-              kind: "analyze_run",
-              id: input.template.template_id,
-              params: {
-                bundle_ids: input.bundleIds,
-                subject_refs: input.subjectRefs,
-              },
-            },
-            source_refs: [],
-            as_of: "2026-05-06T00:00:00.000Z",
-            segments: [{ type: "text", text: "Workflow-rendered memo" }],
-          },
-        ],
-      };
-    },
-    async sealAnalyzeSnapshot(input) {
-      assert.equal(input.snapshotId, (input.blocks[0] as { snapshot_id?: string }).snapshot_id);
-      return {
-        ok: true,
-        snapshot: sealedSnapshot(input.snapshotId),
-        verification: { ok: true, failures: [] },
-      };
-    },
-  });
-
-  const run = await adapters.analyze.createRun({
-    userId,
-    body: {
-      template_id: templateId,
-      instructions: "Use sealed snapshot",
-      source_categories: ["filings", "news"],
-      subject_ref: primarySubject,
-    },
-  });
-
-  const [workflowInput] = workflowInputs;
-  assert.ok(workflowInput);
-  assert.deepEqual(workflowInput.sourceCategories, ["filings", "news"]);
-  assert.deepEqual(workflowInput.subjectRefs, [primarySubject, addedSubject]);
-  assert.equal(workflowInput.playbook?.playbook_id, "earnings_quality");
-  assert.ok(workflowInput.bundleIds.includes("analyze_template_run"));
-  assert.ok(workflowInput.bundleIds.includes("filing_research"));
-  assert.ok(workflowInput.bundleIds.includes("document_research"));
-  assert.notEqual(run.snapshot_id, "pending");
-  assert.equal((run.blocks[0] as { snapshot_id?: string }).snapshot_id, run.snapshot_id);
-  assert.equal(JSON.stringify(run.blocks).includes("Use sealed snapshot"), false);
-  assert.deepEqual(insertedBlocks, run.blocks);
-});
-
-test("service Analyze adapter marks soft-deleted template runs as not rerunnable in list and detail", async () => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const runId = "22222222-2222-4222-8222-222222222222";
-  const runMetadata = {
-    schema_version: 1,
-    template_id: templateId,
-    template_version: 3,
-    playbook_id: "earnings_quality",
-    playbook_version: 1,
-    instructions: "Review earnings quality.",
-    source_categories: ["filings"],
-    subject_refs: [],
-  };
-  const db = fakeAnalyzeRunHistoryDb({
-    userId,
-    templateId,
-    runId,
-    runMetadata,
-    activeTemplate: false,
-  });
-  const adapters = createServiceDevApiAdapters({
-    db,
-    async sealAnalyzeSnapshot() {
-      throw new Error("list/detail should not seal snapshots");
-    },
-  });
-
-  const list = await adapters.analyze.listRuns({ userId, limit: 1, cursor: null });
-  assert.equal(list.runs[0]?.can_rerun, false);
-  assert.equal(list.runs[0]?.rerun_unavailable_reason, "The template used by this run is no longer runnable.");
-
-  const detail = await adapters.analyze.getRun({ userId, runId });
-  assert.equal(detail.can_rerun, false);
-  assert.equal(detail.rerun_unavailable_reason, "The template used by this run is no longer runnable.");
-  assert.deepEqual(detail.blocks, [{ id: "block-1", kind: "rich_text" }]);
 });
 
 test("service Agent adapter runs the durable loop and writes activity before completion", async () => {
@@ -872,9 +384,6 @@ test("service Agent adapter runs the durable loop and writes activity before com
   const adapters = createServiceDevApiAdapters({
     db,
     createAgentLoopStages: createActivityAgentLoopStages,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by agent runs");
-    },
   });
 
   const run = await adapters.agents.run({ userId, agentId });
@@ -916,9 +425,6 @@ test("service Agent adapter reloads watermarks after claiming the run", async ()
         nextWatermarks: async () => ({ cursor: "next" }),
         applySideEffects: async () => ({ findings: 0 }),
       };
-    },
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by agent runs");
     },
   });
 
@@ -982,9 +488,6 @@ test("service Agent adapter lets durable loop stages create findings and evaluat
       };
       return stages;
     },
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by agent runs");
-    },
   });
 
   const run = await adapters.agents.run({ userId, agentId });
@@ -1010,15 +513,6 @@ test("GET /v1/agents/:id/findings and /activity expose the adapter-backed produc
   const agentId = "11111111-1111-4111-8111-111111111111";
   const calls: string[] = [];
   const adapters = {
-    analyze: {
-      listTemplates: async () => ({ templates: [] }),
-      createRun: async () => {
-        throw new Error("not used");
-      },
-      shareRunToChat: async () => {
-        throw new Error("not used");
-      },
-    },
     agents: {
       list: async () => ({ agents: [], runs: [] }),
       create: async () => {
@@ -1090,9 +584,6 @@ test("service Agent adapter lists owned durable findings and activity", async ()
   const adapters = createServiceDevApiAdapters({
     db,
     createAgentLoopStages: createActivityAgentLoopStages,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used");
-    },
   });
 
   const findings = await adapters.agents.listFindings({ userId, agentId });
@@ -1113,9 +604,6 @@ test("POST /v1/agents/:id/runs rejects durable adapter without loop stages", asy
   const db = fakeAgentLoopDb({ userId, agentId });
   const adapters = createServiceDevApiAdapters({
     db,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by agent runs");
-    },
   });
   const base = await startServer(t, {}, { adapters });
 
@@ -1128,221 +616,6 @@ test("POST /v1/agents/:id/runs rejects durable adapter without loop stages", asy
   assert.equal(response.status, 503);
   assert.equal(body.error, "durable agent loop stages are not configured");
   assert.equal(db.queries.some((query) => query.text.includes("insert into agent_run_logs")), false);
-});
-
-test("service Analyze adapter rejects unknown source categories before persistence", async () => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const insertedBlocks: unknown[] = [];
-  let workflowCalls = 0;
-  const adapters = createServiceDevApiAdapters({
-    db: fakeAnalyzeDb({ userId, templateId, insertedBlocks }),
-    runAnalyzeWorkflow() {
-      workflowCalls += 1;
-      return { blocks: [] };
-    },
-    async sealAnalyzeSnapshot() {
-      throw new Error("invalid source categories should not seal a snapshot");
-    },
-  });
-
-  await assert.rejects(
-    adapters.analyze.createRun({
-      userId,
-      body: { template_id: templateId, source_categories: ["filings", "unknown-feed"] },
-    }),
-    /unknown source category/,
-  );
-  assert.equal(workflowCalls, 0);
-  assert.deepEqual(insertedBlocks, []);
-});
-
-test("POST /v1/analyze/runs rejects unknown playbooks before workflow execution", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const insertedBlocks: unknown[] = [];
-  let workflowCalls = 0;
-  const adapters = createServiceDevApiAdapters({
-    db: fakeAnalyzeDb({ userId, templateId, insertedBlocks }),
-    runAnalyzeWorkflow() {
-      workflowCalls += 1;
-      return { blocks: [] };
-    },
-    async sealAnalyzeSnapshot() {
-      throw new Error("unknown playbooks should not seal a snapshot");
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({
-      template_id: templateId,
-      playbook_id: "unknown-playbook",
-      source_categories: ["filings"],
-    }),
-  });
-  const body = await response.json() as { error?: string };
-
-  assert.equal(response.status, 400);
-  assert.match(body.error ?? "", /playbook_id is unknown/);
-  assert.equal(workflowCalls, 0);
-  assert.deepEqual(insertedBlocks, []);
-});
-
-test("service Analyze adapter honors explicit empty source categories as base bundle only", async () => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const insertedBlocks: unknown[] = [];
-  const workflowInputs: Array<Parameters<NonNullable<Parameters<typeof createServiceDevApiAdapters>[0]["runAnalyzeWorkflow"]>>[0]> = [];
-  const adapters = createServiceDevApiAdapters({
-    db: fakeAnalyzeDb({ userId, templateId, insertedBlocks }),
-    runAnalyzeWorkflow(input) {
-      workflowInputs.push(input);
-      return {
-        blocks: [
-          {
-            id: "44444444-4444-4444-8444-444444444444",
-            kind: "rich_text",
-            snapshot_id: input.snapshotId,
-            source_refs: [],
-            as_of: "2026-05-06T00:00:00.000Z",
-            segments: [],
-          },
-        ],
-      };
-    },
-    async sealAnalyzeSnapshot(input) {
-      return {
-        ok: true,
-        snapshot: sealedSnapshot(input.snapshotId),
-        verification: { ok: true, failures: [] },
-      };
-    },
-  });
-
-  await adapters.analyze.createRun({
-    userId,
-    body: { template_id: templateId, source_categories: [] },
-  });
-
-  const [workflowInput] = workflowInputs;
-  assert.ok(workflowInput);
-  assert.deepEqual(workflowInput.sourceCategories, []);
-  assert.deepEqual(workflowInput.bundleIds, [ANALYZE_BASE_BUNDLE_ID]);
-  assert.equal(workflowInput.playbook?.sections[0]?.section_id, "summary");
-});
-
-test("POST /v1/analyze/runs rejects verifier failures before persistence", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const insertedBlocks: unknown[] = [];
-  const adapters = createServiceDevApiAdapters({
-    db: fakeAnalyzeDb({ userId, templateId, insertedBlocks }),
-    runAnalyzeWorkflow(input) {
-      return {
-        blocks: [
-          {
-            id: "44444444-4444-4444-8444-444444444444",
-            kind: "rich_text",
-            snapshot_id: input.snapshotId,
-            source_refs: [],
-            as_of: "2026-05-06T00:00:00.000Z",
-            segments: [],
-          },
-        ],
-      };
-    },
-    async sealAnalyzeSnapshot() {
-      return {
-        ok: false,
-        verification: {
-          ok: false,
-          failures: [
-            {
-              reason_code: "missing_claim_ref",
-              details: { ref: "claim:missing" },
-            },
-          ],
-        },
-      };
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({ template_id: templateId }),
-  });
-  const body = await response.json() as { error?: string };
-
-  assert.equal(response.status, 422);
-  assert.equal(body.error, "snapshot seal failed");
-  assert.deepEqual(insertedBlocks, []);
-});
-
-test("POST /v1/analyze/runs maps unknown source categories to 400", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const adapters = createServiceDevApiAdapters({
-    db: fakeAnalyzeDb({ userId, templateId, insertedBlocks: [] }),
-    async sealAnalyzeSnapshot() {
-      throw new Error("invalid source categories should not seal a snapshot");
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({
-      template_id: templateId,
-      source_categories: ["unknown-feed"],
-    }),
-  });
-  const body = await response.json() as { error?: string };
-
-  assert.equal(response.status, 400);
-  assert.match(body.error ?? "", /unknown source category/);
-});
-
-test("POST /v1/analyze/runs rejects durable adapter without workflow renderer", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const templateId = "11111111-1111-4111-8111-111111111111";
-  const adapters = createServiceDevApiAdapters({
-    db: fakeAnalyzeDb({ userId, templateId, insertedBlocks: [] }),
-    async sealAnalyzeSnapshot() {
-      throw new Error("missing workflow should not seal a snapshot");
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({
-      template_id: templateId,
-      source_categories: ["filings"],
-    }),
-  });
-  const body = await response.json() as { error?: string };
-
-  assert.equal(response.status, 503);
-  assert.equal(body.error, "durable analyze workflow is not configured");
 });
 
 test("service Agent adapter marks the run failed when the durable loop fails", async () => {
@@ -1363,9 +636,6 @@ test("service Agent adapter marks the run failed when the durable loop fails", a
         applySideEffects: async () => ({}),
       };
     },
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by agent runs");
-    },
   });
 
   const run = await adapters.agents.run({ userId, agentId });
@@ -1374,143 +644,6 @@ test("service Agent adapter marks the run failed when the durable loop fails", a
   assert.equal(run?.error, "evidence reader unavailable");
   assert.ok(db.queries.some((query) => query.text.includes("status = 'failed'")));
   assert.equal(db.queries.some((query) => query.text.includes("insert into run_activities")), false);
-});
-
-test("POST /v1/analyze/runs/:id/share-to-chat loads stored Analyze blocks and creates a durable chat message", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const threadId = "11111111-1111-4111-8111-111111111111";
-  const snapshotId = "22222222-2222-4222-8222-222222222222";
-  const runId = "44444444-4444-4444-8444-444444444444";
-  const block = {
-    id: "33333333-3333-4333-8333-333333333333",
-    kind: "rich_text",
-    snapshot_id: snapshotId,
-    data_ref: { kind: "analyze_run", id: runId },
-    source_refs: [],
-    as_of: "2026-05-06T00:00:00.000Z",
-    segments: [{ type: "text", text: "Durable imported memo" }],
-  };
-  const db = fakeArtifactShareDb({ userId, threadId, runId, snapshotId, blocks: [block] });
-  const adapters = createServiceDevApiAdapters({
-    db,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by artifact share");
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs/${runId}/share-to-chat`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({
-      title: "Server-owned memo",
-      origin_snapshot_id: "99999999-9999-4999-8999-999999999999",
-      blocks: [
-        {
-          id: "client-forged",
-          kind: "rich_text",
-          snapshot_id: "99999999-9999-4999-8999-999999999999",
-        },
-      ],
-    }),
-  });
-  const body = await response.json() as {
-    thread?: { thread_id?: string; title?: string | null };
-    message?: { snapshot_id?: string; blocks?: unknown[] };
-    origin_snapshot_ids?: string[];
-  };
-
-  assert.equal(response.status, 201);
-  assert.equal(body.thread?.thread_id, threadId);
-  assert.equal(body.thread?.title, "Server-owned memo");
-  assert.equal(body.message?.snapshot_id, snapshotId);
-  assert.equal((body.message?.blocks?.[0] as { id?: string }).id, block.id);
-  assert.equal(((body.message?.blocks?.[0] as { data_ref?: { params?: Record<string, unknown> } }).data_ref?.params?.analyze_run_id), runId);
-  assert.equal(JSON.stringify(body.message?.blocks).includes("client-forged"), false);
-  assert.deepEqual(body.origin_snapshot_ids, [snapshotId]);
-  assert.equal(db.queries.some((query) => query.text.includes("update chat_threads")), false);
-  assert.ok(db.queries.some((query) => query.text.includes("insert into chat_threads")));
-});
-
-test("POST /v1/analyze/runs/:id/share-to-chat rejects stored blocks outside the origin snapshot with details", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const runId = "44444444-4444-4444-8444-444444444444";
-  const db = fakeArtifactShareDb({
-    userId,
-    threadId: "11111111-1111-4111-8111-111111111111",
-    runId,
-    snapshotId: "22222222-2222-4222-8222-222222222222",
-    blocks: [
-      {
-        id: "33333333-3333-4333-8333-333333333333",
-        kind: "rich_text",
-        snapshot_id: "55555555-5555-4555-8555-555555555555",
-      },
-    ],
-  });
-  const adapters = createServiceDevApiAdapters({
-    db,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by artifact share");
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs/${runId}/share-to-chat`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({ title: "Rejected memo" }),
-  });
-  const body = await response.json() as { error?: string; details?: Array<{ reason?: string }> };
-
-  assert.equal(response.status, 422);
-  assert.equal(body.error, "artifact share rejected");
-  assert.equal(body.details?.[0]?.reason, "origin_snapshot_mismatch");
-  assert.equal(db.queries.some((query) => query.text.includes("insert into chat_messages")), false);
-  assert.equal(db.queries.some((query) => query.text.includes("insert into chat_threads")), false);
-});
-
-test("POST /v1/analyze/runs/:id/share-to-chat rejects runs owned by another user", async (t) => {
-  const userId = "00000000-0000-4000-8000-000000000001";
-  const runId = "44444444-4444-4444-8444-444444444444";
-  const db = fakeArtifactShareDb({
-    userId: "00000000-0000-4000-8000-000000000002",
-    threadId: "11111111-1111-4111-8111-111111111111",
-    runId,
-    snapshotId: "22222222-2222-4222-8222-222222222222",
-    blocks: [
-      {
-        id: "33333333-3333-4333-8333-333333333333",
-        kind: "rich_text",
-        snapshot_id: "22222222-2222-4222-8222-222222222222",
-      },
-    ],
-  });
-  const adapters = createServiceDevApiAdapters({
-    db,
-    async sealAnalyzeSnapshot() {
-      throw new Error("analyze seal is not used by artifact share");
-    },
-  });
-  const base = await startServer(t, {}, { adapters });
-
-  const response = await fetch(`${base}/v1/analyze/runs/${runId}/share-to-chat`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-user-id": userId,
-    },
-    body: JSON.stringify({ title: "Wrong owner" }),
-  });
-
-  assert.equal(response.status, 404);
-  assert.equal(db.queries.some((query) => query.text.includes("insert into chat_threads")), false);
 });
 
 test("GET /v1/agents requires an authenticated user", async (t) => {
@@ -1526,13 +659,6 @@ test("GET /v1/agents requires an authenticated user", async (t) => {
 const USER_SCOPED_ROUTES: Array<[string, string]> = [
   ["GET", "/v1/agents/11111111-1111-4111-8111-111111111111/thesis"],
   ["POST", "/v1/evidence/inspect"],
-  ["GET", "/v1/analyze/playbooks"],
-  ["GET", "/v1/analyze/templates"],
-  ["POST", "/v1/analyze/runs"],
-  ["GET", "/v1/analyze/runs"],
-  ["GET", "/v1/analyze/runs/11111111-1111-4111-8111-111111111111"],
-  ["POST", "/v1/analyze/runs/11111111-1111-4111-8111-111111111111/rerun"],
-  ["POST", "/v1/analyze/runs/11111111-1111-4111-8111-111111111111/share-to-chat"],
   ["GET", "/v1/agents"],
   ["POST", "/v1/agents"],
   ["PATCH", "/v1/agents/11111111-1111-4111-8111-111111111111"],
@@ -1618,129 +744,8 @@ test("GET /v1/dev/services documents local BFF routing and intentional exclusion
 
   assert.equal(response.status, 200);
   assert.ok(body.services?.some((service) => service.name === "chat" && service.status === "vite_proxy"));
-  assert.ok(body.services?.some((service) => service.name === "artifact" && service.status === "bff_durable_adapter"));
+  assert.ok(body.services?.some((service) => service.name === "agents" && service.status === "bff_durable_adapter"));
 });
-
-function fakeAnalyzeDb(input: {
-  userId: string;
-  templateId: string;
-  addedSubjectRefs?: unknown[];
-  insertedBlocks: unknown[];
-}) {
-  const client = {
-    query: fakePgQuery(async (text: string, values?: unknown[]) => {
-      if (text === "begin" || text === "commit" || text === "rollback") {
-        return { rows: [], rowCount: null };
-      }
-      if (text.includes("from analyze_templates")) {
-        return {
-          rows: [
-            {
-              template_id: input.templateId,
-              user_id: input.userId,
-              name: "Earnings quality",
-              prompt_template: "Review earnings quality",
-              source_categories: ["filings"],
-              added_subject_refs: input.addedSubjectRefs ?? [],
-              block_layout_hint: null,
-              peer_policy: null,
-              disclosure_policy: null,
-              version: 3,
-              created_at: "2026-05-06T00:00:00.000Z",
-              updated_at: "2026-05-06T00:00:00.000Z",
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      if (text.includes("insert into analyze_template_runs")) {
-        const runMetadata = JSON.parse(String(values?.[3]));
-        const blocks = JSON.parse(String(values?.[5]));
-        input.insertedBlocks.splice(0, input.insertedBlocks.length, ...blocks);
-        return {
-          rows: [
-            {
-              run_id: "22222222-2222-4222-8222-222222222222",
-              template_id: values?.[0],
-              template_version: values?.[1],
-              playbook_id: values?.[2],
-              run_metadata: runMetadata,
-              snapshot_id: values?.[4],
-              blocks,
-              created_at: "2026-05-06T00:00:00.000Z",
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      throw new Error(`unexpected query: ${text}`);
-    }),
-    release() {
-      // No-op test pool client.
-    },
-  };
-  return {
-    async connect() {
-      return client;
-    },
-    query: client.query,
-  };
-}
-
-function fakeAnalyzeRunHistoryDb(input: {
-  userId: string;
-  templateId: string;
-  runId: string;
-  runMetadata: unknown;
-  activeTemplate: boolean;
-}) {
-  const runRow = {
-    run_id: input.runId,
-    template_id: input.templateId,
-    template_name: "Earnings quality",
-    template_version: 3,
-    playbook_id: "earnings_quality",
-    run_metadata: input.runMetadata,
-    snapshot_id: "33333333-3333-4333-8333-333333333333",
-    blocks: [{ id: "block-1", kind: "rich_text" }],
-    created_at: "2026-05-06T00:00:00.000Z",
-  };
-  const templateRow = {
-    template_id: input.templateId,
-    user_id: input.userId,
-    name: "Earnings quality",
-    prompt_template: "Review earnings quality",
-    source_categories: ["filings"],
-    added_subject_refs: [],
-    block_layout_hint: null,
-    peer_policy: null,
-    disclosure_policy: null,
-    version: 3,
-    created_at: "2026-05-06T00:00:00.000Z",
-    updated_at: "2026-05-06T00:00:00.000Z",
-  };
-  return {
-    async connect() {
-      throw new Error("history read tests must not acquire a write client");
-    },
-    query: fakePgQuery(async (text: string, values?: unknown[]) => {
-      if (text.includes("from analyze_template_runs r") && text.includes("order by r.created_at")) {
-        assert.equal(values?.[0], input.userId);
-        return { rows: [runRow], rowCount: 1 };
-      }
-      if (text.includes("from analyze_template_runs r") && text.includes("r.run_id")) {
-        assert.equal(values?.[0], input.userId);
-        assert.equal(values?.[1], input.runId);
-        return { rows: [runRow], rowCount: 1 };
-      }
-      if (text.includes("from analyze_templates") && text.includes("where template_id")) {
-        assert.equal(values?.[0], input.templateId);
-        return { rows: input.activeTemplate ? [templateRow] : [], rowCount: input.activeTemplate ? 1 : 0 };
-      }
-      throw new Error(`unexpected query: ${text}`);
-    }),
-  };
-}
 
 function fakeAgentLoopDb(input: {
   userId: string;
@@ -1998,121 +1003,4 @@ function createActivityAgentLoopStages() {
       return { findings: 0, activities: 1 };
     },
   };
-}
-
-function fakeArtifactShareDb(input: {
-  userId: string;
-  threadId: string;
-  runId: string;
-  snapshotId: string;
-  blocks: unknown[];
-}) {
-  const queries: Array<{ text: string; values?: unknown[] }> = [];
-  const db = {
-    queries,
-    async connect() {
-      return db;
-    },
-    release() {
-      // No-op test pool client.
-    },
-    query: fakePgQuery(async (text: string, values?: unknown[]) => {
-      queries.push({ text, values });
-      if (text === "begin" || text === "commit" || text === "rollback") {
-        return { rows: [], rowCount: null };
-      }
-      if (text.includes("from analyze_template_runs")) {
-        return {
-          rows: values?.[0] === input.userId && values?.[1] === input.runId
-            ? [
-                {
-                  run_id: input.runId,
-                  template_id: "77777777-7777-4777-8777-777777777777",
-                  template_name: "Earnings quality",
-                  template_version: 3,
-                  playbook_id: "earnings_quality",
-                  run_metadata: {
-                    schema_version: 1,
-                    template_id: "77777777-7777-4777-8777-777777777777",
-                    template_version: 3,
-                    playbook_id: "earnings_quality",
-                    playbook_version: 1,
-                    instructions: "Review earnings quality.",
-                    source_categories: ["filings"],
-                    subject_refs: [],
-                  },
-                  snapshot_id: input.snapshotId,
-                  blocks: input.blocks,
-                  created_at: "2026-05-06T00:00:00.000Z",
-                },
-              ]
-            : [],
-          rowCount: null,
-        };
-      }
-      if (text.includes("from analyze_templates")) {
-        return {
-          rows: [
-            {
-              template_id: "77777777-7777-4777-8777-777777777777",
-              user_id: input.userId,
-              name: "Earnings quality",
-              prompt_template: "Review earnings quality",
-              source_categories: ["filings"],
-              added_subject_refs: [],
-              block_layout_hint: null,
-              peer_policy: null,
-              disclosure_policy: null,
-              version: 3,
-              created_at: "2026-05-06T00:00:00.000Z",
-              updated_at: "2026-05-06T00:00:00.000Z",
-            },
-          ],
-          rowCount: null,
-        };
-      }
-      if (text.includes("insert into chat_threads")) {
-        return {
-          rows: [
-            {
-              thread_id: input.threadId,
-              user_id: values?.[0],
-              primary_subject_kind: values?.[1],
-              primary_subject_id: values?.[2],
-              title: values?.[3],
-              latest_snapshot_id: null,
-              archived_at: null,
-              created_at: "2026-05-06T00:00:00.000Z",
-              updated_at: "2026-05-06T00:00:00.000Z",
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      if (text.includes("from chat_threads")) {
-        return {
-          rows: values?.[0] === input.threadId && values?.[1] === input.userId ? [{ owned: true }] : [],
-          rowCount: null,
-        };
-      }
-      if (text.includes("insert into chat_messages")) {
-        return {
-          rows: [
-            {
-              message_id: "66666666-6666-4666-8666-666666666666",
-              thread_id: values?.[0],
-              role: values?.[1],
-              snapshot_id: values?.[2],
-              blocks: JSON.parse(String(values?.[3])),
-              content_hash: values?.[4],
-              created_at: "2026-05-06T00:00:00.000Z",
-            },
-          ],
-          rowCount: 1,
-        };
-      }
-      throw new Error(`unexpected query: ${text}`);
-    }),
-  };
-  return db;
 }

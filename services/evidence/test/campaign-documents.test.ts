@@ -1,11 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createCampaignDocumentService, createIssuerIrPrimaryDocumentCandidateFinder, createPinnedIssuerIrPrimaryDocumentCandidateFinder, createPostgresCampaignDocumentRepository, createSecPrimaryDocumentCandidateFinder } from "../src/campaign-documents.ts";
+import { createCampaignDocumentService, createIssuerIrPrimaryDocumentCandidateFinder, createPinnedIssuerIrPrimaryDocumentCandidateFinder, createPostgresCampaignDocumentRepository, createSecPrimaryDocumentCandidateFinder, type DocumentOperationRunner } from "../src/campaign-documents.ts";
 import { MemoryObjectStore } from "../src/object-store.ts";
 import type { QueryExecutor } from "../src/types.ts";
-import { fakeOperations } from "../../discovery/test/fake-operations.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
+
+function fakeOperations() {
+  const ledger = new Map<string, unknown>();
+  const operations: DocumentOperationRunner = {
+    async run(input) {
+      const result = await input.execute({ signal: new AbortController().signal, attempt_number: 1 });
+      ledger.set(input.key, result);
+      return result;
+    },
+  };
+  return { operations, ledger };
+}
 
 const USER = "11111111-1111-4111-a111-111111111111";
 const ISSUER = "22222222-2222-4222-a222-222222222222";

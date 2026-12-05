@@ -3,16 +3,12 @@ import {
   Bot,
   ClipboardCheck,
   Home,
-  LineChart,
   MessageSquare,
-  Search,
   Settings,
   SlidersHorizontal,
-  Table2,
   type LucideIcon,
 } from 'lucide-react'
-import { ANALYZE_PATH } from '../analyze/analyzeEntry'
-import { webDevFlags } from '../devFlags'
+import { pageAvailable, webDevFlags } from '../devFlags'
 import { NAV_HOTKEYS } from './navHotkeys'
 
 // Path → single-key hint, sourced from the same table the global keydown
@@ -29,13 +25,10 @@ const PRIMARY_WORKSPACES: ReadonlyArray<{ to: string; label: string; icon: Lucid
   { to: '/review', label: 'Review', icon: ClipboardCheck },
   { to: '/chat', label: 'Chat', icon: MessageSquare },
   { to: '/screener', label: 'Screener', icon: SlidersHorizontal },
-  { to: ANALYZE_PATH, label: 'Analyze', icon: LineChart },
-  { to: '/analyst-grids', label: 'Grids', icon: Table2 },
-  { to: '/discovery', label: 'Discover', icon: Search },
   ...(webDevFlags.llmSettingsEnabled
     ? [{ to: '/settings', label: 'Settings', icon: Settings }]
     : []),
-]
+].filter(({ to }) => pageAvailable(webDevFlags, to))
 
 export function SidebarNav({ compact = false }: { compact?: boolean }) {
   return (

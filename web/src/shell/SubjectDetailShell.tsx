@@ -1,6 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { analyzeEntryFromSubject } from '../analyze/analyzeEntry'
 import { issuerIdFromSubject } from '../symbol/profile.ts'
 import { QuoteSnapshot } from '../symbol/QuoteSnapshot'
 import { useResource } from '../fetch/resource.ts'
@@ -228,7 +227,6 @@ export function SubjectDetailShell() {
           {canonicalSubject !== null ? (
             <div className="flex shrink-0 items-center gap-2">
               <SaveToWatchlistButton subject={canonicalSubject} />
-              <AnalyzeThisSubjectButton subject={canonicalSubject} />
             </div>
           ) : null}
         </div>
@@ -410,26 +408,5 @@ function SaveToWatchlistButton({ subject }: { subject: ResolvedSubject }) {
       <span aria-hidden="true">+</span>
       Save to watchlist
     </button>
-  )
-}
-
-// Top-level workspace transition: Analyze stays a primary workspace and
-// must NOT become a nested symbol-detail tab (spec §3.4.4). A real `<Link>`
-// (not navigate-on-click) preserves middle-click / cmd-click / right-click
-// semantics; the carried router state lets AnalyzePage render context
-// without re-resolving from raw text.
-function AnalyzeThisSubjectButton({ subject }: { subject: ResolvedSubject }) {
-  const entry = analyzeEntryFromSubject(subject)
-  const displayName = subjectDisplayName(subject)
-  return (
-    <Link
-      data-testid="analyze-this-subject"
-      to={entry.to}
-      state={entry.state}
-      aria-label={`Analyze ${displayName ?? 'this symbol'}`}
-      className={HEADER_ACTION_CLASS}
-    >
-      Analyze
-    </Link>
   )
 }

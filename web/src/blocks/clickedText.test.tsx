@@ -5,7 +5,7 @@ import { JSDOM } from 'jsdom'
 import { act, type ReactElement } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { installDomGlobals } from '../analyst-grids/testDom.ts'
+import { installDomGlobals } from '../test/testDom.ts'
 import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from '../evidence/evidenceInspectorContext.ts'
 import { MetricRow } from './MetricRow.tsx'
 import { RevenueBars } from './RevenueBars.tsx'

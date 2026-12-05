@@ -156,7 +156,3 @@ node --experimental-strip-types --test scripts/open-datasource-coverage.test.ts
 ```
 
 It covers a paid reference miss that falls through to Nasdaq, OpenFIGI, and GLEIF enrichment, then a paid market-bars miss that falls through to Stooq.
-
-## Discovery campaigns
-
-Discovery is off (`DISCOVERY_ENABLED=false`) until its release review passes. See [Discovery campaigns: safe rollout and operations](discovery-campaigns-operations.md).

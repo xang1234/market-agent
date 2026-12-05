@@ -163,14 +163,14 @@ test("assert_port_available fails before startup when an unrelated process owns 
 });
 
 test("up rolls back already-started services when a later readiness check fails", async () => {
-  const fixture = await createShellFixture();
+  const fixture = await createShellFixture({ DEV_PROFILE: "full" });
   const traceFile = join(fixture.root, "trace.log");
 
   const result = await runBash(
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "assert_port_available(){ :; }",
@@ -192,9 +192,7 @@ test("up rolls back already-started services when a later readiness check fails"
   assert.match(trace, /compose:up -d/);
   assert.match(trace, /fail:resolver/);
   assert.match(trace, /compose:down/);
-  // Every HTTP service must be registered in up(); a missing entry means the
-  // web proxy 502s for that surface (this caught analyst-grids being absent).
-  assert.match(trace, /start:analyst-grids/);
+  assert.match(trace, /start:evidence/);
 
   const pidDirEntries = await readdir(join(fixture.root, ".dev", "pids"));
   assert.deepEqual(pidDirEntries, []);
@@ -211,7 +209,7 @@ test("up rolls back when postgres never accepts TCP, even if its socket is ready
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "assert_port_available(){ :; }",
@@ -271,7 +269,7 @@ test("runtime module env vars default to in-repo durable local stack wiring", as
   const result = await runBash(
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
-      'printf "%s\\n%s\\n%s\\n%s\\n%s\\n<%s>" "$DEV_API_ANALYZE_SEAL_MODULE" "$DEV_API_RUNTIME_MODULE" "$LLM_SETTINGS_ENV_FILE" "$MA_FLAG_LLM_SETTINGS" "$VITE_MA_FLAG_LLM_SETTINGS" "${CHAT_LOCAL_TOOL_EXECUTOR:-}"',
+      'printf "%s\\n%s\\n%s\\n%s\\n<%s>" "$DEV_API_RUNTIME_MODULE" "$LLM_SETTINGS_ENV_FILE" "$MA_FLAG_LLM_SETTINGS" "$VITE_MA_FLAG_LLM_SETTINGS" "${CHAT_LOCAL_TOOL_EXECUTOR:-}"',
     ].join("\n"),
     fixture.root,
   );
@@ -279,7 +277,6 @@ test("runtime module env vars default to in-repo durable local stack wiring", as
   assert.equal(result.code, 0);
   const root = await realpath(fixture.root);
   assert.deepEqual(result.stdout.trim().split("\n"), [
-    `${root}/services/dev-api/src/local-runtime.ts`,
     `${root}/services/dev-api/src/local-runtime.ts`,
     `${root}/.env.dev`,
     "true",
@@ -309,8 +306,26 @@ test("the web app signs in with the dev mock session by default, unless opted ou
   assert.equal(offResult.stdout.trim(), "false");
 });
 
+test("the web app learns DEV_PROFILE, so the default chat profile lands on Chat and full keeps Home", async () => {
+  for (const [profile, expected] of [[undefined, "chat"], ["full", "full"]] as const) {
+    const fixture = await createShellFixture();
+    const result = await runBash(
+      [
+        ...(profile ? [`export DEV_PROFILE=${profile}`] : ["unset DEV_PROFILE"]),
+        "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
+        "export_web_flags",
+        'printf "%s" "$VITE_MA_DEV_PROFILE"',
+      ].join("\n"),
+      fixture.root,
+    );
+    await rm(fixture.root, { recursive: true, force: true });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim(), expected);
+  }
+});
+
 test("up restarts a running web process when its VITE_* settings changed, and only then", async () => {
-  const { result, trace } = await traceUp({}, [
+  const { result, trace } = await traceUp({ DEV_PROFILE: "full" }, [
     'stop_process(){ printf "stop:%s\\n" "$1" >> "$TRACE_FILE"; kill "$(cat "$PID_DIR/$1.pid")" 2>/dev/null; rm -f "$PID_DIR/$1.pid"; }',
     "port_listening(){ return 1; }",
     "up",
@@ -397,7 +412,7 @@ test("DEV_NO_KEYS from the command line wins over the env file", async () => {
 
 test("turning on DEV_NO_KEYS restarts the running processes that own the LLM runtime, and only those", async () => {
   // .env.dev already hides the Settings UI, so the VITE_* stamp alone would not change.
-  const { result, trace } = await traceUp({ VITE_MA_FLAG_LLM_SETTINGS: "false" }, [
+  const { result, trace } = await traceUp({ DEV_PROFILE: "full", VITE_MA_FLAG_LLM_SETTINGS: "false" }, [
     'stop_process(){ printf "stop:%s\\n" "$1" >> "$TRACE_FILE"; kill "$(cat "$PID_DIR/$1.pid")" 2>/dev/null; rm -f "$PID_DIR/$1.pid"; }',
     "port_listening(){ return 1; }",
     'mkdir -p "$ROOT/services/chat"',
@@ -572,7 +587,7 @@ test("DEV_MODE=ui runs only the app, replaying a fixture: no containers, migrati
 });
 
 test("DEV_MODE=ui needs the one-process chat profile", async () => {
-  const { result, trace } = await traceUp({ DEV_MODE: "ui" });
+  const { result, trace } = await traceUp({ DEV_PROFILE: "full", DEV_MODE: "ui" });
   assert.notEqual(result.code, 0);
   assert.match(result.stderr, /DEV_MODE=ui.*DEV_PROFILE=chat/);
   assert.equal(trace, "");
@@ -671,45 +686,6 @@ test("unofficial dev providers are opt-in and set a local sidecar origin", async
   await rm(enabled.root, { recursive: true, force: true });
 });
 
-test("discovery is feature-off by default and its worker joins dev-shell cleanup only when enabled", async () => {
-  const disabled = await createShellFixture();
-  const disabledResult = await runBash(
-    ["MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh", 'printf "%s" "$DISCOVERY_ENABLED"'].join("\n"),
-    disabled.root,
-  );
-  assert.equal(disabledResult.code, 0);
-  assert.equal(disabledResult.stdout.trim(), "false");
-  await rm(disabled.root, { recursive: true, force: true });
-
-  const fixture = await createShellFixture({ DISCOVERY_ENABLED: "true" });
-  const traceFile = join(fixture.root, "trace.log");
-  const result = await runBash(
-    [
-      "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
-      `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/analyst-grids" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm" "$ROOT/services/discovery"',
-      "ensure_command(){ :; }",
-      'ensure_install(){ printf "install:%s\\n" "$1" >> "$TRACE_FILE"; }',
-      "assert_port_available(){ :; }",
-      "npm(){ :; }",
-      "export -f npm",
-      "compose(){ :; }",
-      "wait_for_postgres(){ :; }",
-      'start_process(){ local name="$1"; printf "start:%s:%s\\n" "$name" "$3" >> "$TRACE_FILE"; sleep 60 >/dev/null 2>&1 & echo $! > "$PID_DIR/$name.pid"; }',
-      'wait_for_service(){ :; }',
-      "status(){ :; }",
-      "up",
-    ].join("\n"),
-    fixture.root,
-  );
-  assert.equal(result.code, 0, result.stderr);
-  const trace = await readFile(traceFile, "utf8");
-  assert.match(trace, /install:.*services\/discovery/);
-  assert.match(trace, /start:discovery-worker:npm run worker/);
-  await killTrackedPids(fixture.root).catch(() => {});
-  await rm(fixture.root, { recursive: true, force: true });
-});
-
 test("up starts the unofficial dev provider sidecar only when explicitly enabled", async () => {
   const fixture = await createShellFixture({ ENABLE_UNOFFICIAL_DEV_PROVIDERS: "true" });
   const traceFile = join(fixture.root, "trace.log");
@@ -718,7 +694,7 @@ test("up starts the unofficial dev provider sidecar only when explicitly enabled
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/dev-providers" "$ROOT/services/agents" "$ROOT/services/analyze" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/themes" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/dev-providers" "$ROOT/services/agents" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "ensure_python_service_install(){ printf \"python-install:%s\\n\" \"$1\" >> \"$TRACE_FILE\"; }",
@@ -872,14 +848,14 @@ async function traceUp(envOverrides: Record<string, string> = {}, preamble: stri
 
 const FULL_SERVICES = [
   "web", "chat", "resolver", "dev-api", "watchlists", "market", "fundamentals",
-  "screener", "portfolio", "home", "evidence", "analyst-grids",
+  "screener", "portfolio", "home", "evidence",
 ];
 // DEV_PROFILE=chat runs one process (services/app) serving web, chat, resolver,
 // dev-api, watchlists, market and fundamentals on the web port (#122).
 const CHAT_SERVICES = ["app"];
 
-test("DEV_PROFILE defaults to full: every service is checked, started and awaited, with all containers", async () => {
-  const { result, lines } = await traceUp();
+test("DEV_PROFILE=full: every service is checked, started and awaited, with all containers", async () => {
+  const { result, lines } = await traceUp({ DEV_PROFILE: "full" });
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(lines("port:"), FULL_SERVICES);
   assert.deepEqual(lines("start:"), FULL_SERVICES);
@@ -887,11 +863,11 @@ test("DEV_PROFILE defaults to full: every service is checked, started and awaite
   assert.deepEqual(lines("compose:"), ["up -d"]);
 });
 
-test("DEV_PROFILE=chat starts only the golden-chat services and only the Postgres container", async () => {
-  const { result, lines } = await traceUp({ DEV_PROFILE: "chat", DISCOVERY_ENABLED: "true" });
+test("DEV_PROFILE defaults to chat: only the golden-chat services and only the Postgres container start", async () => {
+  const { result, lines } = await traceUp();
   assert.equal(result.code, 0, result.stderr);
   assert.deepEqual(lines("port:"), CHAT_SERVICES);
-  assert.deepEqual(lines("start:"), CHAT_SERVICES, "parked services (and the discovery worker) are not started");
+  assert.deepEqual(lines("start:"), CHAT_SERVICES, "parked services are not started");
   assert.deepEqual(lines("ready:"), CHAT_SERVICES);
   assert.deepEqual(lines("compose:"), ["stop minio", "up -d postgres"]);
   // chat imports financial-core sources, which resolve ajv/decimal.js from its own node_modules.
@@ -899,21 +875,20 @@ test("DEV_PROFILE=chat starts only the golden-chat services and only the Postgre
 });
 
 test("switching a running full stack to DEV_PROFILE=chat stops the separate processes and parked containers", async () => {
-  // A full stack is already up: web, chat, watchlists and the discovery worker are tracked.
   const { result, lines } = await traceUp({ DEV_PROFILE: "chat" }, [
     'stop_process(){ printf "stop:%s\\n" "$1" >> "$TRACE_FILE"; kill "$(cat "$PID_DIR/$1.pid")" 2>/dev/null; rm -f "$PID_DIR/$1.pid"; }',
-    'for name in web chat watchlists discovery-worker; do sleep 60 >/dev/null 2>&1 & echo $! > "$PID_DIR/$name.pid"; done',
+    'for name in web chat watchlists; do sleep 60 >/dev/null 2>&1 & echo $! > "$PID_DIR/$name.pid"; done',
   ]);
   assert.equal(result.code, 0, result.stderr);
   // web and chat now run inside app; their standalone processes would hold its ports.
-  assert.deepEqual(lines("stop:"), ["chat", "discovery-worker", "watchlists", "web"]);
+  assert.deepEqual(lines("stop:"), ["chat", "watchlists", "web"]);
   assert.deepEqual(lines("compose:"), ["stop minio", "up -d postgres"]);
   assert.deepEqual(lines("start:"), ["app"]);
 });
 
 test("a failed full up takes down the containers when it started minio beside a running Postgres", async () => {
   // The chat profile left Postgres up and parked minio.
-  const { result, lines } = await traceUp({}, [
+  const { result, lines } = await traceUp({ DEV_PROFILE: "full" }, [
     'container_status(){ [[ "$1" == postgres ]] && printf running || printf stopped; }',
     "wait_for_postgres(){ return 1; }",
   ]);
@@ -922,7 +897,7 @@ test("a failed full up takes down the containers when it started minio beside a 
 });
 
 test("a failed full up leaves the containers alone when they were all already running", async () => {
-  const { result, lines } = await traceUp({}, [
+  const { result, lines } = await traceUp({ DEV_PROFILE: "full" }, [
     "container_status(){ printf running; }",
     "wait_for_postgres(){ return 1; }",
   ]);
@@ -940,7 +915,7 @@ const S3_ENV = {
 
 test("a full up creates the evidence bucket, retrying until MinIO answers, and takes an existing one as done", async () => {
   // curl runs in a command substitution, so the stub counts its calls in the trace file.
-  const { result, lines } = await traceUp(S3_ENV, [
+  const { result, lines } = await traceUp({ ...S3_ENV, DEV_PROFILE: "full" }, [
     "sleep(){ :; }",
     'curl(){ printf "curl:%s\\n" "$*" >> "$TRACE_FILE"; if [[ "$(grep -c "^curl:" "$TRACE_FILE")" -ge 2 ]]; then printf 409; else printf 000; fi; }',
   ]);
@@ -953,7 +928,7 @@ test("a full up creates the evidence bucket, retrying until MinIO answers, and t
 });
 
 test("a full up rolls back at once when MinIO refuses the evidence bucket", async () => {
-  const { result, lines } = await traceUp(S3_ENV, [
+  const { result, lines } = await traceUp({ ...S3_ENV, DEV_PROFILE: "full" }, [
     "sleep(){ :; }",
     'curl(){ printf "curl:\\n" >> "$TRACE_FILE"; printf 403; }',
   ]);
@@ -1002,7 +977,7 @@ test("a service that never binds still fails, after a bounded wait", async () =>
 });
 
 test("a full up rolls back at once on any other 4xx from MinIO", async () => {
-  const { result, lines } = await traceUp(S3_ENV, [
+  const { result, lines } = await traceUp({ ...S3_ENV, DEV_PROFILE: "full" }, [
     "sleep(){ :; }",
     'curl(){ printf "curl:\\n" >> "$TRACE_FILE"; printf 400; }',
   ]);
@@ -1014,7 +989,7 @@ test("a full up rolls back at once on any other 4xx from MinIO", async () => {
 
 test("the bucket step survives set -u when .env.dev sets no S3 region or keys", async () => {
   const { result, lines } = await traceUp(
-    { S3_ENDPOINT: "http://127.0.0.1:9000", S3_BUCKET: "evidence-blobs" },
+    { S3_ENDPOINT: "http://127.0.0.1:9000", S3_BUCKET: "evidence-blobs", DEV_PROFILE: "full" },
     ['curl(){ printf "curl:%s\\n" "$*" >> "$TRACE_FILE"; printf 200; }'],
   );
   assert.equal(result.code, 0, result.stderr);
@@ -1033,7 +1008,7 @@ test("DEV_PROFILE=chat parks minio, so up creates no bucket", async () => {
 });
 
 test("switching chat to full waits for the stopped app to free the shared web port before checking it", async () => {
-  const { result, trace } = await traceUp({}, [
+  const { result, trace } = await traceUp({ DEV_PROFILE: "full" }, [
     'stop_process(){ printf "stop:%s\\n" "$1" >> "$TRACE_FILE"; kill "$(cat "$PID_DIR/$1.pid")" 2>/dev/null; rm -f "$PID_DIR/$1.pid"; }',
     'port_listening(){ printf "listening?:%s\\n" "$1" >> "$TRACE_FILE"; return 1; }',
     'sleep 60 >/dev/null 2>&1 & echo $! > "$PID_DIR/app.pid"',
@@ -1103,7 +1078,7 @@ test("status shows the one app process, the services it hosts, and parked servic
   for (const hosted of ["web", "chat", "resolver", "dev-api", "watchlists", "market", "fundamentals"]) {
     assert.match(result.stdout, new RegExp(`^${hosted}\\s+in app`, "m"), hosted);
   }
-  for (const parked of ["screener", "portfolio", "home", "evidence", "analyst-grids", "discovery"]) {
+  for (const parked of ["screener", "portfolio", "home", "evidence"]) {
     assert.match(result.stdout, new RegExp(`^${parked}\\s+parked`, "m"), parked);
   }
 });

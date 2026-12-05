@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { createDiscoveryRepository } from "../../services/discovery/src/repository.ts";
-import { createOperationRunner } from "../../services/discovery/src/operations.ts";
 import {
   bootstrapDatabase,
   connectedPool,
@@ -80,52 +78,6 @@ test("migration 0042 fences legacy reservations and preserves charged cached att
     [legacy.runId],
   );
   assert.deepEqual(runState.rows, [{ lease_owner: null, lease_epoch: "8", expired: true, usage: { search: 0, document: 0, identity: 0, financial: 0, model: 2 } }]);
-
-  const repo = createDiscoveryRepository(db, { clock: () => new Date() });
-  const oldLease = { run_id: legacy.runId, user_id: legacy.userId, worker_id: "legacy-worker", epoch: 7, expires_at: new Date().toISOString() };
-  await assert.rejects(repo.finishAttempt(oldLease, { attempt_id: legacy.reservedAttemptId, outcome: "success", result: { text: "old worker" }, tool_call_id: null }), { code: "lease_lost" });
-  const reclaimed = await repo.claimNextRun("recovery-worker");
-  assert.ok(reclaimed);
-  const operations = createOperationRunner(repo, reclaimed, new AbortController().signal);
-  let cacheDispatches = 0;
-  const cached = await operations.providerAttempt({
-    key: legacy.analystKey,
-    request_hash: legacy.analystHash,
-    index: 0,
-    resource: "model",
-    phase: "research",
-    candidate_id: legacy.candidateId,
-    model_initial: true,
-    model_role: "analyst",
-    execute: async () => {
-      cacheDispatches += 1;
-      return { text: "should not dispatch" };
-    },
-  });
-  assert.deepEqual(cached, { text: "legacy cached analyst" });
-  assert.equal(cacheDispatches, 0);
-  let recoveredDispatches = 0;
-  const recovered = await operations.providerAttempt({
-    key: legacy.skepticKey,
-    request_hash: legacy.skepticHash,
-    index: 0,
-    resource: "model",
-    phase: "research",
-    candidate_id: legacy.candidateId,
-    execute: async () => {
-      recoveredDispatches += 1;
-      return { text: "recovered skeptic" };
-    },
-  });
-  assert.deepEqual(recovered, { text: "recovered skeptic" });
-  assert.equal(recoveredDispatches, 1);
-  const recoveredAttempts = await db.query<{ attempt_number: number; outcome: string }>(
-    "select attempt_number,outcome from discovery_attempts where run_id=$1::uuid and operation_key=$2 order by attempt_number",
-    [legacy.runId, legacy.skepticKey],
-  );
-  assert.deepEqual(recoveredAttempts.rows, [{ attempt_number: 1, outcome: "unknown" }, { attempt_number: 2, outcome: "success" }]);
-  const chargedUsage = await db.query<{ usage: { model: number } }>("select usage from discovery_runs where run_id=$1::uuid", [legacy.runId]);
-  assert.equal(chargedUsage.rows[0]?.usage.model, 3);
 });
 
 async function assertDiscoverySchema(db: { query: <T extends Record<string, unknown>>(sql: string, values?: unknown[]) => Promise<{ rows: T[] }> }) {

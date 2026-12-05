@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { getAgent, type QueryExecutor } from '../../agents/src/agent-repo.ts';
-import { normalizeUniverseToIssuers } from '../../analyst-grids/src/subject-normalization.ts';
+import { normalizeUniverseToIssuers } from '../../agents/src/subject-normalization.ts';
 import { getCurrentThesis, loadThesisHistory, saveThesis } from '../../agents/src/thesis-repo.ts';
 import { draftThesisConditions, type ThesisLlm } from '../../agents/src/thesis-evaluator.ts';
 import { statesStance } from '../../chat/src/analyst-agent.ts';

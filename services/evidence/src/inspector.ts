@@ -3,7 +3,7 @@ import {
   sourceDisclosure,
   storagePolicyForDocument,
 } from "./source-disclosure.ts";
-import { formatCompactCurrency, formatCurrency, formatPercent } from "../../analyze/src/block-format.ts";
+import { formatCompactCurrency, formatCurrency, formatPercent } from "../../shared/src/block-format.ts";
 import { closeLabel } from "../../market/src/perf-points.ts";
 import { isPricePeriod, PERIOD_WORDS } from "../../market/src/ytd-window.ts";
 import { inferenceNote } from "../../financial-core/src/contracts.ts";

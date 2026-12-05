@@ -2,7 +2,6 @@ import { createThesisAdapter, assertLegacyThesisEditAllowed, type ThesisAdapter 
 import { withTransaction } from "../../evidence/src/transaction.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
-import { ANALYZE_PLAYBOOKS } from "../../analyze/src/index.ts";
 import {
   claimAgentRun,
   createAgent,
@@ -19,7 +18,7 @@ import {
   type QueryExecutor,
 } from "../../agents/src/index.ts";
 import type { JsonObject, JsonValue } from "../../observability/src/types.ts";
-import { isSubjectRef, isUuid, type SubjectRef } from "../../shared/src/subject-ref.ts";
+import { isSubjectRef, isUuid } from "../../shared/src/subject-ref.ts";
 import { readDevFlags } from "../../shared/src/devFlags.ts";
 import {
   authenticatedUserRequiredMessage,
@@ -34,27 +33,9 @@ import {
   stableUuid,
 } from "./dev-api-shared.ts";
 import {
-  createServiceAnalyzeAdapter,
-  readAnalyzeRunPagination,
-  type AnalyzeServiceDeps,
-  type DevApiAnalyzeAdapter,
-} from "./analyze-adapter.ts";
-import { createFixtureAnalyzeAdapter } from "./analyze-fixture.ts";
-import type { DevApiDiscoveryAdapter } from "./discovery-http.ts";
-import { createDiscoveryDevApiAdapter } from "./discovery-http.ts";
-import {
   createFinancialDevApiAdapter,
   type DevApiFinancialAdapter,
 } from "./financial-wiring.ts";
-import type { DiscoveryService } from "../../discovery/src/ports.ts";
-export type {
-  DevApiAnalyzeWorkflowInput,
-  DevApiAnalyzeWorkflowResult,
-} from "./analyze-adapter.ts";
-import {
-  listThemeMembershipRationalesBySubject,
-  type ThemeMembershipRationaleRow,
-} from "../../themes/src/index.ts";
 import {
   EVIDENCE_INSPECTION_REF_KINDS,
   EvidenceInspectionError,
@@ -112,16 +93,6 @@ type DevAgentActivity = {
   ts: string;
 };
 
-type DevThemeMembershipRationale = {
-  theme_id: string;
-  theme_name: string;
-  theme_description: string | null;
-  membership_mode: ThemeMembershipRationaleRow["membership_mode"];
-  score: number | null;
-  rationale_supported: boolean;
-  rationale_claim_ids: ReadonlyArray<string>;
-};
-
 export type DevApiAgentsAdapter = {
   list(input: { userId: string }): Promise<{
     agents: DevAgent[];
@@ -146,17 +117,6 @@ export type DevApiAgentsAdapter = {
   } | null>;
 };
 
-export type DevApiThemesAdapter = {
-  listMembershipRationales(input: {
-    subjectRef: SubjectRef;
-    asOf?: string;
-    limit?: number;
-  }): Promise<{
-    memberships: DevThemeMembershipRationale[];
-    truncated: boolean;
-  }>;
-};
-
 export type DevApiEvidenceAdapter = {
   inspect(input: {
     userId: string;
@@ -167,11 +127,8 @@ export type DevApiEvidenceAdapter = {
 
 export type DevApiAdapters = {
   theses?: ThesisAdapter;
-  discovery?: DevApiDiscoveryAdapter;
   financial?: DevApiFinancialAdapter;
-  analyze: DevApiAnalyzeAdapter;
   agents: DevApiAgentsAdapter;
-  themes: DevApiThemesAdapter;
   evidence: DevApiEvidenceAdapter;
 };
 
@@ -214,14 +171,13 @@ export function createDevApiServer(
       }
 
       respondJson(res, 200, {
-        placeholders: ["home-feed", "agents-feed", "analyze-run"],
+        placeholders: ["home-feed", "agents-feed"],
       });
       return;
     }
 
     const url = new URL(req.url ?? "/", "http://localhost");
 
-    if (adapters?.discovery && await adapters.discovery.handle(req, res, auth)) return;
     if (adapters?.financial && await adapters.financial.handle(req, res, auth)) return;
 
     const thesisMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/thesis(\/draft)?$/);
@@ -255,19 +211,6 @@ export function createDevApiServer(
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/v1/themes/membership-rationales") {
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable themes adapter is not configured" });
-        return;
-      }
-      respondJson(res, 200, await adapters.themes.listMembershipRationales({
-        subjectRef: readSubjectRefFromQuery(url),
-        asOf: readOptionalIsoTimestamp(url.searchParams.get("as_of"), "as_of"),
-        limit: readOptionalPositiveInteger(url.searchParams.get("limit"), "limit"),
-      }));
-      return;
-    }
-
     if (req.method === "POST" && url.pathname === "/v1/evidence/inspect") {
       res.setHeader("cache-control", "no-store");
       const userId = requireUserId(req, res, auth);
@@ -294,103 +237,6 @@ export function createDevApiServer(
         }
         throw error;
       }
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/v1/analyze/playbooks") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      respondJson(res, 200, { playbooks: ANALYZE_PLAYBOOKS });
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/v1/analyze/templates") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable analyze adapter is not configured" });
-        return;
-      }
-      respondJson(res, 200, await adapters.analyze.listTemplates({ userId }));
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/v1/analyze/runs") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable analyze adapter is not configured" });
-        return;
-      }
-      const body = await readJson(req).catch(() => BAD_JSON);
-      if (body === BAD_JSON) {
-        respondJson(res, 400, { error: "request body must be valid JSON" });
-        return;
-      }
-      const input = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
-      respondJson(res, 201, await adapters.analyze.createRun({ userId, body: input, signal: clientLeft(res) }));
-      return;
-    }
-
-    if (req.method === "GET" && url.pathname === "/v1/analyze/runs") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable analyze adapter is not configured" });
-        return;
-      }
-      respondJson(res, 200, await adapters.analyze.listRuns({
-        userId,
-        ...readAnalyzeRunPagination(url.searchParams),
-      }));
-      return;
-    }
-
-    const analyzeRunDetailMatch = url.pathname.match(/^\/v1\/analyze\/runs\/([^/]+)$/);
-    if (req.method === "GET" && analyzeRunDetailMatch) {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable analyze adapter is not configured" });
-        return;
-      }
-      const runId = readRequiredUuidValue(decodeURIComponent(analyzeRunDetailMatch[1]), "run_id");
-      respondJson(res, 200, await adapters.analyze.getRun({ userId, runId }));
-      return;
-    }
-
-    const analyzeRerunMatch = url.pathname.match(/^\/v1\/analyze\/runs\/([^/]+)\/rerun$/);
-    if (req.method === "POST" && analyzeRerunMatch) {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable analyze adapter is not configured" });
-        return;
-      }
-      const runId = readRequiredUuidValue(decodeURIComponent(analyzeRerunMatch[1]), "run_id");
-      respondJson(res, 201, await adapters.analyze.rerun({ userId, runId, signal: clientLeft(res) }));
-      return;
-    }
-
-    const analyzeShareMatch = url.pathname.match(/^\/v1\/analyze\/runs\/([^/]+)\/share-to-chat$/);
-    if (req.method === "POST" && analyzeShareMatch) {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const body = await readJson(req).catch(() => BAD_JSON);
-      if (body === BAD_JSON) {
-        respondJson(res, 400, { error: "request body must be valid JSON" });
-        return;
-      }
-      const input = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable artifact adapter is not configured" });
-        return;
-      }
-      respondJson(res, 201, await adapters.analyze.shareRunToChat({
-        userId,
-        runId: decodeURIComponent(analyzeShareMatch[1]),
-        body: input,
-      }));
       return;
     }
 
@@ -560,7 +406,6 @@ export function createFixtureDevApiAdapters(): DevApiAdapters {
   agents.set(seedAgent.agent_id, seedAgent);
 
   return {
-    analyze: createFixtureAnalyzeAdapter(),
     agents: {
       async list({ userId }) {
         const visibleAgentIds = new Set(
@@ -635,11 +480,6 @@ export function createFixtureDevApiAdapters(): DevApiAdapters {
         return { activity: [] };
       },
     },
-    themes: {
-      async listMembershipRationales() {
-        return { memberships: [], truncated: false };
-      },
-    },
     evidence: {
       async inspect({ snapshotId, ref }) {
         return {
@@ -658,10 +498,9 @@ export function createFixtureDevApiAdapters(): DevApiAdapters {
   };
 }
 
-export type DevApiServiceAdapterDeps = AnalyzeServiceDeps & {
+export type DevApiServiceAdapterDeps = {
   // The agent loop takes the same pool for its watermark transaction.
-  db: AgentWatermarkClientPool;
-  discovery?: DiscoveryService;
+  db: QueryExecutor & AgentWatermarkClientPool;
   createAgentLoopStages?: DevApiAgentLoopStageFactory;
   inspectEvidence?(input: {
     userId: string;
@@ -672,9 +511,7 @@ export type DevApiServiceAdapterDeps = AnalyzeServiceDeps & {
 
 export function createServiceDevApiAdapters(deps: DevApiServiceAdapterDeps): DevApiAdapters {
   return {
-    ...(deps.discovery === undefined ? {} : { discovery: createDiscoveryDevApiAdapter(deps.discovery) }),
     financial: createFinancialDevApiAdapter({ db: deps.db }),
-    analyze: createServiceAnalyzeAdapter(deps),
     theses: createThesisAdapter(deps.db),
     agents: {
       async list({ userId }) {
@@ -783,18 +620,6 @@ export function createServiceDevApiAdapters(deps: DevApiServiceAdapterDeps): Dev
         return toDevAgentRun(finished.run);
       },
     },
-    themes: {
-      async listMembershipRationales({ subjectRef, asOf, limit }) {
-        const page = await listThemeMembershipRationalesBySubject(deps.db, subjectRef, {
-          asOf,
-          limit,
-        });
-        return {
-          memberships: page.rows.map(toDevThemeMembershipRationale),
-          truncated: page.truncated,
-        };
-      },
-    },
     evidence: {
       async inspect(input) {
         if (!deps.inspectEvidence) {
@@ -829,39 +654,6 @@ function readEvidenceInspectionRefValue(value: unknown): EvidenceInspectionRef {
   }
   return { kind: kind as EvidenceInspectionRefKind, id };
 }
-
-function readSubjectRefFromQuery(url: URL): SubjectRef {
-  const kind = nonEmptyString(url.searchParams.get("subject_kind"));
-  const id = nonEmptyString(url.searchParams.get("subject_id"));
-  if (kind === null || id === null) {
-    throw new DevApiHttpError(400, "subject_kind and subject_id are required");
-  }
-  const subjectRef = { kind, id };
-  if (!isSubjectRef(subjectRef)) {
-    throw new DevApiHttpError(400, "subject_ref is invalid");
-  }
-  return subjectRef;
-}
-
-function readOptionalPositiveInteger(value: string | null, label: string): number | undefined {
-  if (value === null || value.trim() === "") return undefined;
-  const numberValue = Number(value);
-  if (!Number.isInteger(numberValue) || numberValue <= 0) {
-    throw new DevApiHttpError(400, `${label} must be a positive integer`);
-  }
-  return numberValue;
-}
-
-function readOptionalIsoTimestamp(value: string | null, label: string): string | undefined {
-  const text = nonEmptyString(value);
-  if (text === null) return undefined;
-  if (!ISO_TIMESTAMP_RE.test(text) || Number.isNaN(Date.parse(text))) {
-    throw new DevApiHttpError(400, `${label} must be a valid ISO timestamp`);
-  }
-  return text;
-}
-
-const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/;
 
 function readUniverse(value: unknown): AgentUniverse {
   if (value === undefined || value === null) return { mode: "static", subject_refs: [] };
@@ -1049,18 +841,6 @@ function toDevAgentRun(row: AgentRunRow): DevAgentRun {
   };
 }
 
-function toDevThemeMembershipRationale(row: ThemeMembershipRationaleRow): DevThemeMembershipRationale {
-  return {
-    theme_id: row.theme_id,
-    theme_name: row.theme_name,
-    theme_description: row.theme_description,
-    membership_mode: row.membership_mode,
-    score: row.score,
-    rationale_supported: row.rationale_supported,
-    rationale_claim_ids: [...row.rationale_claim_ids],
-  };
-}
-
 const BAD_JSON = Symbol("BAD_JSON");
 
 async function readJson(req: AsyncIterable<Uint8Array | string>): Promise<unknown> {
@@ -1071,14 +851,6 @@ async function readJson(req: AsyncIterable<Uint8Array | string>): Promise<unknow
   const text = Buffer.concat(chunks).toString("utf8");
   if (text.trim() === "") return null;
   return JSON.parse(text);
-}
-
-function clientLeft(res: ServerResponse): AbortSignal {
-  const left = new AbortController();
-  res.on("close", () => {
-    if (!res.writableEnded) left.abort();
-  });
-  return left.signal;
 }
 
 function requireUserId(req: IncomingMessage, res: ServerResponse, auth: RequestAuthConfig): string | null {
@@ -1099,13 +871,10 @@ function serviceCatalog(env: Record<string, string | undefined>, hasAdapters: bo
     { name: "portfolio", status: "vite_proxy", origin: env.PORTFOLIO_ORIGIN ?? "http://127.0.0.1:4333" },
     { name: "home", status: "vite_proxy", origin: env.HOME_ORIGIN ?? "http://127.0.0.1:4334" },
     { name: "evidence", status: "vite_proxy", origin: env.EVIDENCE_ORIGIN ?? "http://127.0.0.1:4335" },
-    { name: "analyze", status: bffStatus, origin: env.DEV_API_ORIGIN ?? "http://127.0.0.1:4312" },
     { name: "agents", status: bffStatus, origin: env.DEV_API_ORIGIN ?? "http://127.0.0.1:4312" },
-    { name: "artifact", status: bffStatus, origin: env.DEV_API_ORIGIN ?? "http://127.0.0.1:4312", note: "share-to-chat is exposed through dev-api; no standalone dev HTTP server" },
-    { name: "snapshot", status: "library", note: "used by chat/analyze persistence paths; no standalone dev HTTP server" },
+    { name: "snapshot", status: "library", note: "used by chat persistence paths; no standalone dev HTTP server" },
     { name: "tools", status: "library", note: "analyst tool registry package; no standalone dev HTTP server" },
     { name: "observability", status: "library", note: "run activity primitives exposed through chat/home routes" },
-    { name: "themes", status: bffStatus, origin: env.DEV_API_ORIGIN ?? "http://127.0.0.1:4312", note: "theme membership rationale is exposed through dev-api; no standalone dev HTTP server" },
     { name: "summary", status: "library", note: "summary package; no standalone dev HTTP server" },
   ];
 }

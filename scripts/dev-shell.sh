@@ -41,24 +41,21 @@ done
 : "${HOME_PORT:=4334}"
 : "${EVIDENCE_PORT:=4335}"
 : "${DEV_PROVIDERS_PORT:=4336}"
-: "${ANALYST_GRIDS_PORT:=8093}"
 : "${HOME_PULSE_TICKERS:=AAPL,MSFT,GOOGL}"
 : "${ENABLE_UNOFFICIAL_DEV_PROVIDERS:=false}"
-: "${DISCOVERY_ENABLED:=false}"
-: "${DISCOVERY_WORKER_POLL_MS:=1000}"
-: "${DEV_PROFILE:=full}"
+: "${DEV_PROFILE:=chat}"
 # No API keys needed: recorded LLM replies + the golden frozen dataset (#122).
 : "${DEV_NO_KEYS:=false}"
 # Development mode (#123): analyst (frozen data + live LLM) or data (live providers).
 : "${DEV_MODE:=}"
 # The one-process chat-profile app serves the web UI, so it takes the web port.
 : "${APP_PORT:=${WEB_PORT:-5173}}"
-export HOME_PORT EVIDENCE_PORT DEV_PROVIDERS_PORT ANALYST_GRIDS_PORT HOME_PULSE_TICKERS ENABLE_UNOFFICIAL_DEV_PROVIDERS DISCOVERY_ENABLED DISCOVERY_WORKER_POLL_MS DEV_PROFILE DEV_NO_KEYS DEV_MODE APP_PORT
+export HOME_PORT EVIDENCE_PORT DEV_PROVIDERS_PORT HOME_PULSE_TICKERS ENABLE_UNOFFICIAL_DEV_PROVIDERS DEV_PROFILE DEV_NO_KEYS DEV_MODE APP_PORT
 
 # HTTP dev services, in start order. DEV_PROFILE=chat runs only what the golden chat
 # conversation needs (#117), as one process: services/app hosts APP_SERVES (#122).
 # The rest are parked (not started), never deleted.
-FULL_SERVICES="web chat resolver dev-api watchlists market fundamentals screener portfolio home evidence analyst-grids"
+FULL_SERVICES="web chat resolver dev-api watchlists market fundamentals screener portfolio home evidence"
 CHAT_SERVICES="app"
 APP_SERVES="web chat resolver dev-api watchlists market fundamentals"
 
@@ -106,14 +103,11 @@ install_node_packages() {
   ensure_install "$ROOT/services/portfolio"
   ensure_install "$ROOT/services/home"
   ensure_install "$ROOT/services/evidence"
-  ensure_install "$ROOT/services/analyst-grids"
   ensure_install "$ROOT/services/agents"
-  ensure_install "$ROOT/services/analyze"
   ensure_install "$ROOT/services/artifact"
   ensure_install "$ROOT/services/observability"
   ensure_install "$ROOT/services/snapshot"
   ensure_install "$ROOT/services/summary"
-  ensure_install "$ROOT/services/themes"
   ensure_install "$ROOT/services/tools"
   ensure_install "$ROOT/services/llm"
   # Imported as sources by chat and others; resolves ajv/decimal.js from its own node_modules.
@@ -123,7 +117,6 @@ install_node_packages() {
   ensure_install "$ROOT/services/financial-engine"
   ensure_install "$ROOT/services/screener-artifacts"
   ensure_install "$ROOT/services/shared"
-  ensure_install "$ROOT/services/discovery"
 }
 
 ensure_python_service_install() {
@@ -381,10 +374,8 @@ no_keys() {
 configure_runtime_env() {
   export DATABASE_URL
   DATABASE_URL="$(build_database_url)"
-  export DEV_API_ANALYZE_SEAL_MODULE
-  DEV_API_ANALYZE_SEAL_MODULE="${DEV_API_ANALYZE_SEAL_MODULE:-$ROOT/services/dev-api/src/local-runtime.ts}"
   export DEV_API_RUNTIME_MODULE
-  DEV_API_RUNTIME_MODULE="${DEV_API_RUNTIME_MODULE:-$DEV_API_ANALYZE_SEAL_MODULE}"
+  DEV_API_RUNTIME_MODULE="${DEV_API_RUNTIME_MODULE:-$ROOT/services/dev-api/src/local-runtime.ts}"
   export LLM_SETTINGS_ENV_FILE
   LLM_SETTINGS_ENV_FILE="${LLM_SETTINGS_ENV_FILE:-$ROOT/.env.dev}"
   export MA_FLAG_LLM_SETTINGS
@@ -532,7 +523,6 @@ active_services() {
 service_port() {
   local var
   var="$(printf '%s' "$1" | tr 'a-z-' 'A-Z_')_PORT"
-  # Empty for portless processes (discovery-worker).
   printf '%s' "${!var:-}"
 }
 
@@ -551,11 +541,6 @@ service_command() {
   esac
 }
 
-# The discovery worker has no port; the chat profile parks it even when enabled.
-discovery_active() {
-  [[ "$DISCOVERY_ENABLED" == "true" && "$DEV_PROFILE" == "full" ]]
-}
-
 # Stop tracked processes the active profile doesn't run, so switching a running full
 # stack to DEV_PROFILE=chat actually parks them (status would otherwise mislabel them).
 stop_parked_processes() {
@@ -564,9 +549,6 @@ stop_parked_processes() {
     [[ -e "$pid_file" ]] || continue
     name="$(basename "$pid_file" .pid)"
     if [[ " $services " == *" $name "* ]]; then
-      continue
-    fi
-    if [[ "$name" == "discovery-worker" ]] && discovery_active; then
       continue
     fi
     stop_process "$name"
@@ -645,6 +627,8 @@ start_and_track_process() {
 export_web_flags() {
   export VITE_MA_FLAG_PLACEHOLDER_API="$MA_FLAG_PLACEHOLDER_API"
   export VITE_MA_FLAG_SHOW_DEV_BANNER="$MA_FLAG_SHOW_DEV_BANNER"
+  # The web app hides and skips the pages whose services the chat profile parks.
+  export VITE_MA_DEV_PROFILE="$DEV_PROFILE"
 }
 
 # UI mode (#123): only the one-process app, replaying a recorded fixture, so there are
@@ -785,16 +769,12 @@ up() {
   export PORTFOLIO_ORIGIN="${PORTFOLIO_ORIGIN:-http://127.0.0.1:$PORTFOLIO_PORT}"
   export HOME_ORIGIN="${HOME_ORIGIN:-http://127.0.0.1:$HOME_PORT}"
   export EVIDENCE_ORIGIN="${EVIDENCE_ORIGIN:-http://127.0.0.1:$EVIDENCE_PORT}"
-  export ANALYST_GRIDS_ORIGIN="${ANALYST_GRIDS_ORIGIN:-http://127.0.0.1:$ANALYST_GRIDS_PORT}"
 
   # shellcheck disable=SC2086
   restart_if_launch_env_changed $services
   for name in $services; do
     start_and_track_process "$name" "$(service_dir "$name")" "$(service_command "$name")"
   done
-  if discovery_active; then
-    start_and_track_process discovery-worker "$ROOT/services/discovery" "npm run worker"
-  fi
 
   for name in $services; do
     if ! wait_for_service "$name" "$(service_port "$name")"; then
@@ -840,20 +820,11 @@ status() {
       printf "%-13s %-8s DEV_PROFILE=%s\n" "$name" "parked" "$DEV_PROFILE"
     fi
   done
-  if [[ "$DEV_PROFILE" != "full" ]]; then
-    printf "%-13s %-8s DEV_PROFILE=%s\n" "discovery" "parked" "$DEV_PROFILE"
-  elif discovery_active; then
-    printf "discovery %-4s worker log=%s\n" "$(process_running "$PID_DIR/discovery-worker.pid" && printf running || printf stopped)" "$LOG_DIR/discovery-worker.log"
-  else
-    printf "discovery %-4s feature disabled\n" "off"
-  fi
-  printf "analyze   %-8s %s\n" "bff" "/v1/analyze via dev-api"
   printf "agents    %-8s %s\n" "bff" "/v1/agents via dev-api"
   printf "artifact  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "snapshot  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "tools     %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "observability %-3s %s\n" "library" "run-activity primitives exposed via chat/home"
-  printf "themes    %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "summary   %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
 }
 

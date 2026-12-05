@@ -5,7 +5,7 @@ import type { Pool, QueryResult } from "pg";
 
 import { createAgent, type AgentUniverse } from "../../agents/src/agent-repo.ts";
 import type { AgentLoopStages } from "../../agents/src/agent-loop.ts";
-import type { UniverseResolverDeps } from "../../analyst-grids/src/universe.ts";
+import type { UniverseResolverDeps } from "../../agents/src/universe.ts";
 import { bootstrapDatabase, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { startAgentScheduler, startAgentSchedulerFromEnv } from "../src/agent-scheduler.ts";
 import { createServiceDevApiAdapters } from "../src/http.ts";
@@ -36,7 +36,6 @@ const resolvers: UniverseResolverDeps = {
   resolveScreen: async (userId, id) => (userId === USER_ID && id === SCREEN_ID ? [ISSUER_A, ISSUER_B] : []),
   resolveWatchlist: async (userId, id) => (userId === USER_ID && id === WATCHLIST_ID ? [ISSUER_B] : []),
   resolvePortfolio: async (userId, id) => (userId === USER_ID && id === PORTFOLIO_ID ? [ISSUER_C] : []),
-  resolvePeers: async () => assert.fail("agent universes have no peers source"),
 };
 
 async function seededPool(t: TestContext, prefix: string): Promise<Pool> {

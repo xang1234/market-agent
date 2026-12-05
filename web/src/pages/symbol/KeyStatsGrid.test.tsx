@@ -4,7 +4,7 @@ import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 
-import { installDomGlobals } from '../../analyst-grids/testDom.ts'
+import { installDomGlobals } from '../../test/testDom.ts'
 import { KeyStatsGrid } from './KeyStatsGrid.tsx'
 
 test('a blank key stat with a known reason names it to keyboard and pointer users', async () => {
