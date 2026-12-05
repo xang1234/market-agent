@@ -387,7 +387,7 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
   if (present.some(({ operand }) => rationalSign(operand.value) < 0)) {
     return operationGap("incompatible_definition", "A cash, securities or debt balance is never negative; a negative reported value is not one.");
   }
-  const selection = selectBalanceComponents(present.map((entry) => ({ ...entry, value: entry.operand.value })));
+  const selection = selectBalanceComponents(present, (part, total) => compareRationals(part.operand.value, total.operand.value) > 0);
   if (!selection.ok) {
     return operationGap(
       "conflicting_evidence",

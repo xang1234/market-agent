@@ -3,7 +3,6 @@
 
 import type { ConceptScopeV1, FactInferenceV1, FinancialUnit, MetricKey, VersionTag } from "./contracts.ts";
 import type { ShareBasis } from "./evidence-vocabulary.ts";
-import { compareRationals, type ExactRational } from "./rational.ts";
 
 export const FINANCIAL_CATALOG_VERSION = "catalog.v1";
 
@@ -252,15 +251,16 @@ export type BalanceSelection<T> =
   | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
 
 /** Resolves reported balance components for a sum, rejecting overlapping excludes and parts larger than a containing total. */
-export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent; value: ExactRational | null }>>(
+export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent }>>(
   reported: ReadonlyArray<T>,
+  isLarger: (part: T, total: T) => boolean,
 ): BalanceSelection<T> {
   const keys = new Set(reported.map(({ component }) => component.metric_key));
   if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
     return { ok: false, reason: "overlapping" };
   }
   const totalsOf = (part: T) => reported.filter(({ component }) => CONTAINED_BY.get(component.metric_key)?.has(part.component.metric_key));
-  if (reported.some((part) => totalsOf(part).some((total) => part.value !== null && total.value !== null && compareRationals(part.value, total.value) > 0))) {
+  if (reported.some((part) => totalsOf(part).some((total) => isLarger(part, total)))) {
     return { ok: false, reason: "part_exceeds_total" };
   }
   return { ok: true, selected: reported.filter((part) => totalsOf(part).length === 0) };

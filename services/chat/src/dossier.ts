@@ -750,6 +750,7 @@ function balanceSum(
         const row = balances.get(component.metric_key)!;
         return { component, row, value: rational(row.value) };
       }),
+    (part, total) => part.value !== null && total.value !== null && compareRationals(part.value, total.value) > 0,
   );
   if (!selection.ok) return { status: "unverified" };
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
