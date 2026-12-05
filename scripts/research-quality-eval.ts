@@ -338,7 +338,7 @@ export function renderReport(
   provenance?: RunProvenance,
   record?: Pick<RunRecord, "planned" | "complete" | "suite">,
 ): string {
-  const suite = getEvalSuite(record?.suite);
+  const suite = runSuite({ suite: record?.suite });
   const metrics = computeRunMetrics(answered, model);
   const tree = provenance?.dirty === undefined ? "" : provenance.dirty ? " with uncommitted changes" : ", clean";
   const asked = new Set(answered.map(({ question }) => question.id));
@@ -491,7 +491,8 @@ export const MODEL_PRICING_PER_M: Readonly<Record<string, Rates>> = {
   "gpt-5-mini": { input: 0.25, output: 2, cacheRead: 0.025, cacheWrite: 0.25 },
 };
 
-const baseModelId = (label: string) => label.split(" (")[0]!.split("/").at(-1)!.trim().replace(/-\d{8}$/u, "");
+// A dated snapshot (Anthropic's -20250929, OpenAI's -2025-08-07) is priced as its model.
+const baseModelId = (label: string) => label.split(" (")[0]!.split("/").at(-1)!.trim().replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/u, "");
 
 export function modelRates(label: string | null | undefined): { id: string; rates: Rates } | null {
   if (!label) return null;
@@ -551,14 +552,15 @@ export type RunMetrics = Readonly<{
     cacheHitRate: number | null;
     meanCallsPerTurn: number | null;
   }>;
-  // Over the turns whose model has rates; null when none has.
+  // Over the turns whose model has rates; null when none has. billableTurns: the completed
+  // turns and any other that reported usage, which a full-run cost would cover.
   costUsd: Readonly<{
     totalWithoutCacheReads: number;
     meanWithoutCacheReads: number;
     totalCacheAdjusted: number;
     meanCacheAdjusted: number;
     pricedTurns: number;
-    totalUsageTurns: number;
+    billableTurns: number;
     rateLabel: string;
   }> | null;
 }>;
@@ -610,7 +612,7 @@ export function computeRunMetrics(answered: ReadonlyArray<Pick<AnsweredQuestion,
       totalCacheAdjusted: costs.adjusted,
       meanCacheAdjusted: costs.adjusted / priced.length,
       pricedTurns: priced.length,
-      totalUsageTurns: used.length,
+      billableTurns: turns.filter((turn) => turn.outcome === "completed" || turn.usage).length,
       rateLabel,
     },
   };
@@ -620,10 +622,15 @@ export const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
 export const usd = (value: number) => `$${value.toFixed(4)}`;
 export const percent = (rate: number) => `${(rate * 100).toFixed(1)}%`;
 
+// A mean over the priced turns only, so a partly priced run says how many it covers.
+export const costPerTurn = (cost: NonNullable<RunMetrics["costUsd"]>, mean: number) =>
+  `${usd(mean)}${cost.pricedTurns < cost.billableTurns ? ` (${cost.pricedTurns}/${cost.billableTurns} priced)` : ""}`;
+
 export function latencySummary({ latencyMs, failedTurns }: RunMetrics): string {
   const { n, p50, p90, mean } = latencyMs;
-  if (p50 === null || p90 === null || mean === null) return "not recorded";
-  return `p50 ${seconds(p50)}, p90 ${seconds(p90)}, mean ${seconds(mean)} over ${n} completed turn${n === 1 ? "" : "s"}${failedTurns > 0 ? `; ${failedTurns} failed` : ""}`;
+  const failed = failedTurns > 0 ? `; ${failedTurns} failed` : "";
+  if (p50 === null || p90 === null || mean === null) return `not recorded${failed}`;
+  return `p50 ${seconds(p50)}, p90 ${seconds(p90)}, mean ${seconds(mean)} over ${n} completed turn${n === 1 ? "" : "s"}${failed}`;
 }
 
 export function cacheCostSummary({ usage, costUsd }: RunMetrics): string {
@@ -633,7 +640,7 @@ export function cacheCostSummary({ usage, costUsd }: RunMetrics): string {
     usage.meanCallsPerTurn === null ? "LLM calls not reported" : `${usage.meanCallsPerTurn.toFixed(1)} LLM calls per turn`,
     costUsd === null
       ? "no turn priced (no rates for its model)"
-      : `${usd(costUsd.meanCacheAdjusted)} per turn cache-adjusted, ${usd(costUsd.meanWithoutCacheReads)} with no cache reads, ${costUsd.pricedTurns} of ${costUsd.totalUsageTurns} turns priced at ${costUsd.rateLabel}`,
+      : `${usd(costUsd.meanCacheAdjusted)} per turn cache-adjusted, ${usd(costUsd.meanWithoutCacheReads)} with no cache reads, ${costUsd.pricedTurns} of ${costUsd.billableTurns} turns priced at ${costUsd.rateLabel}`,
   ].join("; ");
 }
 
@@ -741,7 +748,7 @@ function summarizeSuite({ id, label, rubric, questions, regressionCriterionId }:
       ...perCriterion.map((c, i) => (scoredOn.has(rubric[i]!.id) ? `${c.total}/${c.max}` : "not scored")),
       String(unscored),
       p50 === null ? "—" : seconds(p50),
-      cost === null ? "—" : usd(cost.meanCacheAdjusted),
+      cost === null ? "—" : costPerTurn(cost, cost.meanCacheAdjusted),
     ].join(" | "));
   }
   for (const [criterionId, runs] of notScored) {

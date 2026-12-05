@@ -87,7 +87,8 @@ is judged only on scope and integrity.
   TTL). A turn is priced by the model that answered it, else by the run's model, matched after the last `/`, with a
   dated snapshot priced as its model. When a multi-step tool loop falls back across different models, `answer_usage.by_model`
   records each model's tokens so every step is priced at its own rate, and any unpriced model leaves the turn unpriced. A model not in the table has no cost, never an estimate, and the report says
-  how many turns were priced.
+  how many turns were priced. Cost per turn averages the priced turns only, so when some completed turns (or other
+  turns that reported usage) went unpriced, the summary, report and reveal show `(k/N priced)` beside it.
 
 The first scored run is the baseline. Each run records the primary model from the LLM settings, since a model change
 alone can move scores. If the settings can't be read, the run stops before sending anything; set
@@ -146,7 +147,8 @@ on the same frozen data, then pair the two run records:
    counts, and each question's labels and notes. A pairing made before a criterion joined the rubric (its key records
    the question set every committed pairing ran, `4593f805…`, and no cell has the criterion) reveals with it `not scored` and says so above the
    totals. Only a criterion marked `addedLater` in its rubric can read that way; any other missing cell is unscored. Only pairs both arms answered are compared. A compared pair is
-   confounded when a turn names a different model in each arm, or an arm's record lacks the field: its deltas are shown
+   confounded when a turn ran on different models in each arm (every step's model from `answer_usage.by_model` when
+   recorded, so a tool loop that fell back and recovered counts, else `answered_by`), or an arm's record lacks the field: its deltas are shown
    apart and left out of the attributed delta. A turn no model wrote (chat omits `answered_by` for an engine answer
    without commentary or a fixed reply) confounds nothing, since a model against no model is the change measured. There is no single overall score. Notes show on their question's line. Before
    writing `reveal.md`, every reveal, `--incomplete` included, copies both runs' reports and run.json into the pairs

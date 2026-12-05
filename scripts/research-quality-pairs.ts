@@ -18,6 +18,7 @@ import {
   Refusal,
   answeredByShown,
   computeRunMetrics,
+  costPerTurn,
   questionSetDigest,
   criteriaIn,
   percent,
@@ -29,7 +30,6 @@ import {
   runSuite,
   seconds,
   short,
-  usd,
   type AnsweredQuestion,
   type AnsweredTurn,
   type Block,
@@ -92,13 +92,20 @@ export function parseSeed(text: string | undefined): number {
 // Only an arm whose every turn completed gave an answer to score.
 const gaveAnswer = (turns: ReadonlyArray<TurnFacts>) => turns.length > 0 && turns.every((turn) => turn.outcome === "completed");
 
-// A pair both arms answered is confounded when a turn names two different models, or an
-// older record lacks the field: its delta can't be put down to the change alone. Null is
-// "no model wrote it" (chat omits answered_by then), so a model against null is the change.
-export function confounded(baseline: ReadonlyArray<TurnFacts>, candidate: ReadonlyArray<TurnFacts>): boolean {
+// The models a turn ran on: every step's deployment when usage records them (a tool loop
+// that fell back and recovered still answers as its primary), else the one that answered.
+const turnModels = ({ answeredBy, usage }: TurnFacts & Pick<AnsweredTurn, "usage">) => {
+  const steps = Object.keys(usage?.by_model ?? {});
+  return steps.length > 0 ? steps.sort((a, b) => a.localeCompare(b)).join("\0") : answeredBy;
+};
+
+// A pair both arms answered is confounded when a turn ran on different models in each arm,
+// or an older record lacks the field: its delta can't be put down to the change alone. Null
+// is "no model wrote it" (chat omits answered_by then), so a model against null is the change.
+export function confounded(baseline: ReadonlyArray<TurnFacts & Pick<AnsweredTurn, "usage">>, candidate: ReadonlyArray<TurnFacts & Pick<AnsweredTurn, "usage">>): boolean {
   if (!gaveAnswer(baseline) || !gaveAnswer(candidate)) return false;
   return baseline.some((turn, i) => {
-    const [a, b] = [turn.answeredBy, candidate[i]?.answeredBy];
+    const [a, b] = [turnModels(turn), candidate[i] && turnModels(candidate[i])];
     return a === undefined || b === undefined || (a !== null && b !== null && a !== b);
   });
 }
@@ -360,8 +367,8 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     "## Totals by criterion",
     "",
     "Each arm's total covers that arm's own scored cells, including questions the other arm didn't answer. Deltas are",
-    "candidate minus baseline over the pairs both arms answered and scored: confounded over pairs where a turn names a",
-    "different model in each arm or an arm's model wasn't recorded, attributed over the rest.",
+    "candidate minus baseline over the pairs both arms answered and scored: confounded over pairs where a turn ran on",
+    "different models in each arm or an arm's model wasn't recorded, attributed over the rest.",
     "",
     ...(notScored.length > 0 ? [`Not scored, because this pairing's packet predates ${notScored.length === 1 ? "it" : "them"}: ${notScored.join(", ")}.`, ""] : []),
     "| criterion | baseline (own scored cells) | candidate (own scored cells) | attributed delta | confounded delta |",
@@ -423,7 +430,7 @@ function metricsTable(armMetrics: PairKey["armMetrics"]): string[] {
     "|---|---|---|---|---|---|---|---|---|",
     ...ARMS.map((arm) => {
       const { completedTurns, totalTurns, latencyMs, usage, costUsd } = armMetrics[arm];
-      return `| ${arm} | ${completedTurns} of ${totalTurns} | ${or(latencyMs.p50, seconds)} | ${or(latencyMs.p90, seconds)} | ${or(latencyMs.mean, seconds)} | ${or(usage.cacheHitRate, percent)} | ${or(usage.meanCallsPerTurn, (n) => n.toFixed(1))} | ${or(costUsd, (c) => usd(c.meanCacheAdjusted))} | ${or(costUsd, (c) => usd(c.meanWithoutCacheReads))} |`;
+      return `| ${arm} | ${completedTurns} of ${totalTurns} | ${or(latencyMs.p50, seconds)} | ${or(latencyMs.p90, seconds)} | ${or(latencyMs.mean, seconds)} | ${or(usage.cacheHitRate, percent)} | ${or(usage.meanCallsPerTurn, (n) => n.toFixed(1))} | ${or(costUsd, (c) => costPerTurn(c, c.meanCacheAdjusted))} | ${or(costUsd, (c) => costPerTurn(c, c.meanWithoutCacheReads))} |`;
     }),
     "",
     `Rates: ${rates.join("; ")}.`,
@@ -457,11 +464,19 @@ const isArmRun = (value: unknown) => isObject(value) && typeof value.run === "st
   && (["revision", "runnerRevision", "questionSetDigest", "datasetRevision"] as const).every((field) => typeof (value.provenance as Record<string, unknown>)[field] === "string");
 const isTurnFacts = (value: unknown) => isObject(value) && typeof value.outcome === "string" && (value.answeredBy === undefined || value.answeredBy === null || typeof value.answeredBy === "string");
 const isArrayOf = (value: unknown, valid: (item: unknown) => boolean) => Array.isArray(value) && value.every(valid);
+const isNumber = (value: unknown) => typeof value === "number";
+const isNumberOrNull = (value: unknown) => value === null || isNumber(value);
+// What metricsTable reads of an arm's metrics.
+const isRunMetrics = (value: unknown) => isObject(value) && isNumber(value.completedTurns) && isNumber(value.totalTurns)
+  && isObject(value.latencyMs) && [value.latencyMs.p50, value.latencyMs.p90, value.latencyMs.mean].every(isNumberOrNull)
+  && isObject(value.usage) && [value.usage.cacheHitRate, value.usage.meanCallsPerTurn].every(isNumberOrNull)
+  && (value.costUsd === null || (isObject(value.costUsd) && typeof value.costUsd.rateLabel === "string"
+    && [value.costUsd.meanCacheAdjusted, value.costUsd.meanWithoutCacheReads, value.costUsd.pricedTurns, value.costUsd.billableTurns].every(isNumber)));
 
 export const readKey = (path: string) => readJson(path, "a pairing key", (key) =>
   typeof key.pairing === "string" && typeof key.seed === "number" && ARMS.every((arm) => isArmRun(key[arm]))
   && (key.suite === undefined || isEvalSuiteId(key.suite))
-  && (key.armMetrics === undefined || (isObject(key.armMetrics) && ARMS.every((arm) => isObject((key.armMetrics as Record<string, unknown>)[arm]))))
+  && (key.armMetrics === undefined || (isObject(key.armMetrics) && ARMS.every((arm) => isRunMetrics((key.armMetrics as Record<string, unknown>)[arm]))))
   && isObject(key.missing) && Object.values(key.missing).every((arms) => Array.isArray(arms) && arms.length >= 1 && arms.every(isArm) && new Set(arms).size === arms.length)
   && isObject(key.pairs) && Object.values(key.pairs).every((pair) => isObject(pair) && isArm(pair.A) && isArm(pair.B) && pair.A !== pair.B
     && typeof pair.confounded === "boolean" && isArrayOf(pair.notApplicable, (id) => typeof id === "string")

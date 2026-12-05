@@ -151,9 +151,14 @@ test("cost prices input_tokens once: cache reads and writes are part of it, neve
   const priced = (model: string | undefined, answeredBy?: string) => computeRunMetrics([{ turns: [turn(1000, "completed", { usage: plain, ...(answeredBy ? { answeredBy } : {}) })] }], model).costUsd?.totalCacheAdjusted ?? null;
   assert.equal(priced("anthropic/claude-sonnet-5-5 (fallbacks: opencode-go/kimi-k2.7-code)"), sonnet55.input);
   assert.equal(priced(undefined, "anthropic/claude-sonnet-4-5-20250929"), sonnet45.input);
-  for (const model of ["opencode-go/qwen3.8-max", "anthropic/claude-sonnet-5", "openai/gpt-5-nano", undefined]) assert.equal(priced(model), null, String(model));
+  assert.equal(priced(undefined, "openai/gpt-5-2025-08-07"), gpt5.input);
+  assert.equal(priced(undefined, "openai/gpt-5-mini-2025-08-07"), MODEL_PRICING_PER_M["gpt-5-mini"]!.input);
+  for (const model of ["opencode-go/qwen3.8-max", "anthropic/claude-sonnet-5", "openai/gpt-5-nano", "openai/gpt-5-nano-2025-08-07", "openai/gpt-5-2025-08", undefined]) assert.equal(priced(model), null, String(model));
   const mixed = computeRunMetrics([{ turns: [turn(1, "completed", { usage: plain, answeredBy: "openai/gpt-5" }), turn(1, "completed", { usage: plain, answeredBy: "opencode-go/qwen3.8-max" })] }]);
-  assert.deepEqual([mixed.costUsd!.pricedTurns, mixed.costUsd!.totalUsageTurns, mixed.costUsd!.totalCacheAdjusted], [1, 2, gpt5.input]);
+  assert.deepEqual([mixed.costUsd!.pricedTurns, mixed.costUsd!.billableTurns, mixed.costUsd!.totalCacheAdjusted], [1, 2, gpt5.input]);
+  // A completed turn with no usage (a run before answer_usage) is billable but unpriced; a skipped one is neither.
+  const legacy = computeRunMetrics([{ turns: [turn(1, "completed", { usage: plain, answeredBy: "openai/gpt-5" }), turn(1), turn(null, "skipped")] }]);
+  assert.deepEqual([legacy.costUsd!.pricedTurns, legacy.costUsd!.billableTurns], [1, 2]);
 
   const opus55 = MODEL_PRICING_PER_M["claude-opus-5-5"]!;
   const mixedTurn = computeRunMetrics([{

@@ -231,6 +231,15 @@ test("a pair both arms answered is confounded when a turn names two different mo
   // A failed arm is not compared, so it is never confounded.
   assert.equal(confounded([said("x", "a/m")], [failed("provider_error")]), false);
   assert.equal(confounded([said("x", "a/m"), said("x2", "a/m")], [said("y", "b/m"), failed("timeout")]), false);
+
+  // A tool loop that fell back mid-turn and recovered answers as its primary; its usage still names both models.
+  const recovered = (models: string[]): AnsweredTurn =>
+    ({ ...said("z", "a/m"), usage: { input_tokens: 2, output_tokens: 2, by_model: Object.fromEntries(models.map((model) => [model, { input_tokens: 1, output_tokens: 1 }])) } });
+  assert.equal(confounded([said("x", "a/m")], [recovered(["b/m", "a/m"])]), true);
+  assert.equal(confounded([recovered(["a/m", "b/m"])], [recovered(["b/m", "a/m"])]), false);
+  assert.equal(confounded([recovered(["a/m", "b/m"])], [said("y", null)]), false);
+  const candidate = { ...candidateRun, questions: candidateRun.questions.map((q) => (q.question.id === "single-latest-quarter" ? { ...q, turns: [recovered(["fallback/other", "a/m"])] } : q)) };
+  assert.equal(paired(7, "2026-10-03T000000", baselineRun, candidate).key.pairs["single-latest-quarter"]!.confounded, true);
 });
 
 function scoreArm(scores: PairScores, key: PairKey, id: string, arm: Arm, values: number[]): void {
@@ -525,6 +534,10 @@ test("a key missing what the reveal reads is refused in one line (#222)", async 
     { ...key, missing: { "peer-two": "baseline" } },
     { ...key, missing: { "peer-two": [] } },
     { ...key, missing: { "peer-two": ["baseline", "baseline"] } },
+    { ...key, armMetrics: { ...key.armMetrics!, baseline: { ...key.armMetrics!.baseline, latencyMs: undefined } } },
+    { ...key, armMetrics: { ...key.armMetrics!, baseline: { ...key.armMetrics!.baseline, completedTurns: "2" } } },
+    { ...key, armMetrics: { ...key.armMetrics!, candidate: { ...key.armMetrics!.candidate, usage: {} } } },
+    { ...key, armMetrics: { ...key.armMetrics!, candidate: { ...key.armMetrics!.candidate, costUsd: { rateLabel: "r" } } } },
   ];
   for (const value of broken) {
     await writeFile(keyFile, JSON.stringify(value));
@@ -654,6 +667,20 @@ test("an investor-v1 pairing scores on its own rubric and labels, and only the r
   ].join("\n")), report);
   assert.match(report, /\| fact_and_gap_integrity \| 4\/4 \| 4\/4 \| 0 over 2 pairs \| — \(no pairs\) \|/u);
   assert.match(report, /\| missing_base_rate \| [01] \| [01] \|/u);
+});
+
+test("the reveal's cost per turn says how many of an arm's turns it covers when some went unpriced", async () => {
+  const candidate = investorRun("2026-12-05T000001", "candrev1111111111bbbb", [4_000, 6_000], 0);
+  candidate.questions[1]!.turns[0]!.answeredBy = "opencode-go/qwen3.8-max";
+  const { scores, key } = buildPair(investorRun("2026-12-05T000000", "baserev0000000000aaaa", [10_000, 20_000], 0), candidate, 7, "2026-12-05T000002", FILES);
+  scoreAll(scores);
+  const keyFile = join(await mkdtemp(join(tmpdir(), "eval-key-")), "key.json");
+  await writeFile(keyFile, JSON.stringify(key));
+  const sonnet = MODEL_PRICING_PER_M["claude-sonnet-5-5"]!;
+  const cost = usd((100_000 * sonnet.input + 1_000 * sonnet.output) / 1e6);
+  const { report } = reveal(readKey(keyFile), scores);
+  assert.ok(report.includes(`| baseline | 2 of 2 | 15.0s | 20.0s | 15.0s | 0.0% | 2.0 | ${cost} | ${cost} |`), report);
+  assert.ok(report.includes(`| candidate | 2 of 2 | 5.0s | 6.0s | 5.0s | 0.0% | 2.0 | ${cost} (1/2 priced) | ${cost} (1/2 priced) |`), report);
 });
 
 test("a key made before suites reveals on legacy-v0 and says it has no latency or cost", async () => {

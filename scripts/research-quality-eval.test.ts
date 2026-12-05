@@ -12,9 +12,11 @@ import {
   RUNS_DIR,
   Refusal,
   blankScores,
+  cacheCostSummary,
   computeRunMetrics,
   datasetRevision,
   formatChecks,
+  latencySummary,
   questionSetDigest,
   readRunRecord,
   runProvenance,
@@ -174,16 +176,19 @@ test("the report shows every turn, its expectation, and a failed turn as failed"
   const question = QUESTIONS.find((q) => q.id === "thesis-kill-switches")!;
   const report = renderReport("2026-10-01T1000", "gpt-x", "http://app", [
     { question, threadId: "t1", turns: [{ message: question.turns[0]!.message, outcome: "timeout" as const, blocks: [] }] },
-  ]);
+  ], undefined, { planned: [question.id], complete: true, suite: "investor-v1" });
   assert.match(report, /## thesis-kill-switches/);
   assert.match(report, /Thread: http:\/\/app\/chat\/t1/);
   assert.match(report, /### Q: I own this for steady growth and margins\. What numbers would tell me I'm wrong\? \(opened from the AAPL page\)/);
   assert.match(report, /\*\*Turn ended with timeout\.\*\*/);
   assert.match(report, /Suite: `investor-v1` \(Investor decisions\)\./);
   for (const criterion of RUBRIC) assert.match(report, new RegExp(`- \\*\\*${criterion.id}\\*\\*`));
-  const legacy = renderReport("r", "m", "http://app", [], undefined, { planned: [], complete: true, suite: "legacy-v0" });
-  for (const criterion of LEGACY_RUBRIC) assert.match(legacy, new RegExp(`- \\*\\*${criterion.id}\\*\\*`));
-  assert.doesNotMatch(legacy, /verdict_and_tradeoff/);
+  // A record without a suite predates suites, so it ran legacy-v0.
+  for (const legacy of [renderReport("r", "m", "http://app", [], undefined, { planned: [], complete: true }), renderReport("r", "m", "http://app", [])]) {
+    assert.match(legacy, /Suite: `legacy-v0` /u);
+    for (const criterion of LEGACY_RUBRIC) assert.match(legacy, new RegExp(`- \\*\\*${criterion.id}\\*\\*`));
+    assert.doesNotMatch(legacy, /verdict_and_tradeoff/);
+  }
 });
 
 test("blank scores name their suite, mark not-applicable criteria n/a and leave the rest for the owner", () => {
@@ -253,6 +258,25 @@ test("an investor-v1 run totals on its own rubric, in its own table, with its ru
   assert.match(investorTable!, /^investor-v1: Investor decisions\n\nrun \| model \| total \| verdict_and_tradeoff \| valuation_and_base_rates \| earnings_and_capital_quality \| falsifiers_and_risks \| period_and_scope_accuracy \| fact_and_gap_integrity \| unscored \| p50 \| cost\/turn\n/u);
   assert.equal(rowsOf(investorTable!)[0]!.join(" | "), `2026-12-05T000000 | anthropic/claude-sonnet-5-5 | 2/4 | 0/0 | 0/0 | 0/0 | 0/0 | 2/2 | 0/2 | 50 | 4.0s | ${usd(sonnet.input)}`);
   assert.match(investorTable!, /0 on fact_and_gap_integrity \(each needs a regression test\):\n {2}2026-12-05T000000 missing-data-fcf$/u);
+});
+
+test("cost per turn says how many turns it covers when some went unpriced", () => {
+  const sonnet = MODEL_PRICING_PER_M["claude-sonnet-5-5"]!;
+  const plain = { input_tokens: 1_000_000, output_tokens: 0 };
+  const metrics = computeRunMetrics([{ turns: [
+    { message: "q", outcome: "completed", blocks: [], answeredBy: "anthropic/claude-sonnet-5-5", usage: plain },
+    { message: "q", outcome: "completed", blocks: [], answeredBy: "opencode-go/qwen3.8-max", usage: plain },
+    { message: "q", outcome: "completed", blocks: [] },
+  ] }]);
+  const scored = blankScores("2026-12-05T000000", "anthropic/claude-sonnet-5-5");
+  assert.equal(rowsOf(summarize([scored], new Map([[scored.run, metrics]])))[0]!.at(-1), `${usd(sonnet.input)} (1/3 priced)`);
+  assert.match(cacheCostSummary(metrics), /, 1 of 3 turns priced at /u);
+});
+
+test("latency with no completed turn still counts the failed ones", () => {
+  const failed = computeRunMetrics([{ turns: [{ message: "q", outcome: "timeout", blocks: [], elapsedMs: 180_000 }, { message: "q", outcome: "skipped", blocks: [] }] }]);
+  assert.equal(latencySummary(failed), "not recorded; 1 failed");
+  assert.equal(latencySummary(computeRunMetrics([])), "not recorded");
 });
 
 test("summary reads each run's metrics from the run.json beside its scores", async () => {
