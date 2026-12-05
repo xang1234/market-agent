@@ -1013,7 +1013,7 @@ async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarterEnds
       claim_id: claim.claim_id, source_id: claim.source_id,
       ...(docSources.has(claim.document_id) ? { document_source_id: docSources.get(claim.document_id)! } : {}),
       document_id: claim.document_id, predicate: claim.predicate, text: claim.text_canonical,
-      published_at: claim.published_at, period: `quarter ended ${end}`,
+      published_at: claim.published_at, period: `earnings release, quarter ended ${end}`,
     })));
   }
   return [...filed, ...explained];

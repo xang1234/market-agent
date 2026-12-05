@@ -71,7 +71,7 @@ test("sections not on file fold into one quiet line, and a failed read says noth
   const markdown = renderDossierMarkdown(dossier);
   const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
   assert.equal(missing.length, 1);
-  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K and management claims, analyst consensus.");
+  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus.");
   assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
   assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
   assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");
@@ -522,4 +522,60 @@ test("a stale cached bar declines valuation in live mode, while frozen-data mode
   assert.equal(conflictedVal.data.inputs, null);
   assert.equal(conflictedVal.data.reverse_dcf.kind, "declined");
   assert.equal(conflictedVal.data.reverse_dcf.reason_code, "conflicting_evidence");
+});
+
+const peerRead = (name: string, scale: bigint) => companyRead(
+  [...QUARTERS, ...YEARS].map((row) => ({
+    ...row,
+    fact_id: stableUuid(`${name}:${row.fact_id}`),
+    value: row.metric_key === "operating_income" ? String((BigInt(row.value) * scale) / 100n) : row.value,
+  })),
+  { issuer_id: stableUuid(`dossier-test:${name}`), company: name, price: PRICE, splits: SPLITS_NONE },
+);
+
+test("a comparison mints each pair's spreads once, larger minus smaller, keeps their ids when a company is added, and shows only for two to five companies", () => {
+  const two = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }), peerRead("PEER", 50n)] });
+  assert.equal(two.comparison?.spreads.length, 1);
+  const spreads = two.comparison!.spreads[0]!.ids.map((id) => derived(two, id));
+  const margin = spreads.find((spread) => spread.label === "Operating margin spread (ACME minus PEER, latest FY)")!;
+  assert.equal(margin.numeric_value, "30", "60% against 30% on FY2026's $120B and $60B of operating income over $200B of revenue");
+  assert.equal(margin.unit, "percentage_points");
+  assert.equal(margin.value_text, "30.00 pp");
+  assert.equal(margin.operand_fact_ids.length, 4);
+  assert.ok(spreads.some((spread) => spread.label === "EV/EBIT spread (PEER minus ACME)" && Number(spread.numeric_value) > 0), "the cheaper company is subtracted, so the value is never negative");
+  assert.ok(!spreads.some((spread) => spread.label.startsWith("Gross margin spread") && spread.numeric_value !== "0"), "equal gross margins spread to zero");
+
+  const three = extendTurnDossier(two, { companies: [peerRead("THIRD", 75n)] }).dossier;
+  for (const [id, held] of two.entries) assert.deepEqual(three.entries.get(id), held, `${id} is unchanged`);
+  assert.deepEqual(three.comparison!.spreads[0], two.comparison!.spreads[0], "the first pair keeps its spreads");
+  const lastHeld = Math.max(...[...two.entries.keys()].filter((id) => id.startsWith("D")).map((id) => Number(id.slice(1))));
+  assert.ok(three.comparison!.spreads[1]!.ids.every((id) => Number(id.slice(1)) > lastHeld));
+
+  const markdown = renderDossierMarkdown(three);
+  assert.ok(markdown.indexOf("## Side-by-side comparison") > markdown.indexOf("## THIRD"), "the comparison follows every company's section");
+  assert.match(markdown, /\n\| Metric \| ACME \| PEER \| THIRD \|\n/u);
+  assert.match(markdown, /\n\| Latest FY operating margin \| 60\.00% \[D\d+\] \| 30\.00% \[D\d+\] \| 45\.00% \[D\d+\] \|\n/u);
+  assert.match(markdown, /\n- Operating margin spread \(ACME minus PEER, latest FY\): 30\.00 pp \[D\d+\]\n/u);
+  assert.match(markdown, /\n\| Latest FY total debt \| \$8\.00B \[F\d+\] \|/u);
+  assert.doesNotMatch(markdown, /\| (YTD return|1Y return) \|/u, "a metric no company has on file takes no row");
+  assert.doesNotMatch(markdown, /Fiscal calendars differ/u, "one calendar, no warning");
+  assert.doesNotMatch(renderDossierMarkdown({ ...three, companies: [three.companies[2]!] }), /Side-by-side/u, "a one-company snippet shows no comparison");
+
+  const six = ["B", "C", "D", "E", "F"].reduce((dossier, name) => extendTurnDossier(dossier, { companies: [peerRead(name, 50n)] }).dossier, buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] }));
+  assert.equal(six.companies.length, 6);
+  assert.equal(six.comparison, undefined);
+  assert.doesNotMatch(renderDossierMarkdown(six), /Side-by-side/u);
+});
+
+test("10-K claims and earnings-release commentary are listed apart, each line naming its source", () => {
+  const claim = (key: string, predicate: string, period: string, text: string) => ({ claim_id: stableUuid(`dossier-test:${key}`), source_id: SOURCE, document_id: stableUuid(`dossier-test:doc:${key}`), predicate, text, published_at: null, period });
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(QUARTERS, { filing_claims: ok([
+      claim("risk", "risk.factor", "10-K filed 2026-02-25", "We depend on foundries."),
+      claim("why", "management.explanation.revenue", "earnings release, quarter ended 2026-07-26", "Data Center revenue grew on Blackwell demand."),
+    ]) })],
+  });
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /\n### 10-K claims\n- 10-K filed 2026-02-25: "We depend on foundries\." \[C1\]\n\n### Earnings-release commentary \(8-K Item 2\.02 exhibits, not the 10-K\)\n- earnings release, quarter ended 2026-07-26: "Data Center revenue grew on Blackwell demand\." \[C2\]\n/u);
 });

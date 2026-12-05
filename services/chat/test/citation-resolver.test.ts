@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { buildDossierRichTextBlock, chartSeriesRefs, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
-import type { DossierEntry, TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
+import { AS_OF, companyRead, ok, PRICE_SOURCE as PERF_SOURCE, quarter, SOURCE as FILED_SOURCE } from "./dossier-fixtures.ts";
 
 const FACT_ID = "a1111111-1111-4111-8111-111111111111";
 const OTHER_FACT = "a2222222-2222-4222-8222-222222222222";
@@ -235,4 +236,63 @@ test("tight precision rejects near-miss numbers, corrects wrong clause figures b
   // A kept claim whose document has its own source_id seals both source_ids.
   const bothSources = resolveDossierCitations("Risk: [C10]", custom);
   assert.deepEqual(bothSources.source_refs, [CLAIM_SRC, docSource]);
+});
+
+test("Step 1.3's garbled readings: a tag run backs one figure, a sentence saying a figure is absent gets none, and figures an entry's own label states are kept", () => {
+  const seriesRef = "e2222222-2222-4222-8222-222222222222";
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([
+      ...quarter("2026-06-27", 2026, "Q3", { revenue: "97100000000", gross_profit: "45700000000" }),
+      ...quarter("2026-03-28", 2026, "Q2", { revenue: "98700000000", gross_profit: "46600000000" }),
+      ...quarter("2025-12-27", 2026, "Q1", { revenue: "128000000000", gross_profit: "60200000000" }),
+    ], {
+      insiders: ok([{ insider_name: "Jensen Huang", insider_role: "President and CEO", transaction_date: "2026-06-15", transaction_type: "sell", shares: "100000", price: "180", value: "18000000", source_id: FILED_SOURCE }]),
+      holders: ok([
+        { filer_name: "Vanguard Group", shares: "2100000000", value_usd: "378000000000", filing_period: "2026-06-30", filing_date: "2026-08-14", source_id: FILED_SOURCE },
+        { filer_name: "BlackRock", shares: "1800000000", value_usd: "324000000000", filing_period: "2026-06-30", filing_date: "2026-08-14", source_id: FILED_SOURCE },
+      ]),
+      perf: ok({
+        chart_blocks: [],
+        figures: [
+          { metric: "Price return", period: "the year to date", value: "5.81%", quantity: { kind: "fraction", value: 0.0581 }, series_ref: seriesRef, source_ids: [PERF_SOURCE] },
+          { metric: "Last close", period: "the Aug 31, 2026 session", value: "$178.40", quantity: { kind: "amount", value: 178.4 }, series_ref: seriesRef, source_ids: [PERF_SOURCE] },
+        ],
+        gap: null,
+        one_year: null,
+      }),
+    })],
+  });
+  const id = (label: string, period?: string) => [...dossier.entries.values()].find((entry) => entry.kind !== "claim" && entry.label === label && (period === undefined || entry.period === period))!.id;
+  const [q3, q2, q1] = ["Q3 FY2026", "Q2 FY2026", "Q1 FY2026"].map((period) => id("Gross margin", period));
+  const close = id("Last close");
+  const trade = id("Jensen Huang (President and CEO) sold 100,000 shares at $180");
+  const vanguard = id("Vanguard Group: 2.10B shares");
+  const blackrock = id("BlackRock: 1.80B shares");
+  const read = (markdown: string) => {
+    const resolved = resolveDossierCitations(markdown, dossier);
+    return [plain(resolved.segments), resolved.warnings.map((warning) => [warning.kind, warning.id])] as const;
+  };
+
+  assert.deepEqual(read(`Gross margin has held at about 47% [${q3}][${q2}][${q1}].`), ["Gross margin has held at about 47%.", []], "was: about 47%47.21%47.03%");
+  assert.equal(resolveDossierCitations(`about 47% [${q3}][${q2}][${q1}]`, dossier).provenance_fact_refs.length, 6, "all three quarters' operands seal");
+  assert.deepEqual(read(`Gross margin has held at about 47% [${q3}] [${q2}].`), ["Gross margin has held at about 47%.", []]);
+  assert.deepEqual(read(`Gross margin has held at about 45% [${q3}][${q2}]`)[1], [["corrected", q3]], "a run's figure is still checked");
+
+  const absent = `The dossier has no share count for NVDA. Market cap, enterprise value and the reverse DCF are therefore not shown [${close}].`;
+  assert.deepEqual(read(absent), ["The dossier has no share count for NVDA. Market cap, enterprise value and the reverse DCF are therefore not shown.", []], "was: not shown $178.40");
+  assert.deepEqual(resolveDossierCitations(absent, dossier).source_refs, [PERF_SOURCE]);
+  assert.deepEqual(read(`The stock last closed at [${close}].`), ["The stock last closed at $178.40.", []], "a tag standing for its figure still shows it");
+
+  assert.deepEqual(read(`Jensen Huang sold 100,000 shares at $180 [${trade}], worth $18.0M.`), ["Jensen Huang sold 100,000 shares at $180, worth $18.0M.", []], "was: at $18.00M, worth $18.0M");
+  assert.deepEqual(read(`CEO Jensen Huang sold 100,000 shares at $180 for $18.00M [${trade}] on 2026-06-15.`), ["CEO Jensen Huang sold 100,000 shares at $180 for $18.00M on 2026-06-15.", []]);
+  assert.deepEqual(read(`He sold 100,000 shares for $25M [${trade}].`), ["He sold 100,000 shares for $18.00M.", [["corrected", trade]]], "a wrong value is still corrected");
+
+  assert.deepEqual(read(`Vanguard holds 2.10B shares ($378.00B) [${vanguard}]. BlackRock holds 1.80B ($324.00B) [${blackrock}].`),
+    ["Vanguard holds 2.10B shares ($378.00B). BlackRock holds 1.80B ($324.00B).", []], "was: 2.10B shares $378.00B");
+  assert.deepEqual(read(`- Holders: Vanguard holds 2.10B shares [${vanguard}] and BlackRock 1.80B [${blackrock}].`),
+    ["- Holders: Vanguard holds 2.10B shares and BlackRock 1.80B.", []], "was: Vanguard holds $378.00B shares and BlackRock $324.00B");
+  assert.deepEqual(read(`Vanguard holds ($400.00B) [${vanguard}].`)[1], [["corrected", vanguard]], "a parenthesized figure is still checked");
+  const loss = resolveDossierCitations("An operating loss of ($134M) [D3].", DOSSIER);
+  assert.deepEqual([plain(loss.segments), loss.warnings], ["An operating loss of ($134M).", []], "accounting parentheses still state a loss");
 });

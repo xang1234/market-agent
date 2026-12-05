@@ -68,6 +68,31 @@ test("NVDA's and AAPL's fiscal 2025 share a label but end eight months apart, an
   assert.ok(expect.includes(`NVDA FY2025 ended ${ends.NVDA}`) && expect.includes(`AAPL FY2025 ended ${ends.AAPL}`), expect);
 });
 
+test("NVDA vs AMD: the comparison follows both sections, so NVDA's prompt prefix is unchanged, opens with the five-month quarter offset, and its spreads seal both sides' facts", () => {
+  const alone = renderDossierMarkdown(buildTurnDossier({ as_of: GOLDEN_AS_OF, companies: [goldenRead("NVDA")] }));
+  const pair = buildTurnDossier({ as_of: GOLDEN_AS_OF, companies: [goldenRead("NVDA"), goldenRead("AMD")] });
+  const markdown = renderDossierMarkdown(pair);
+  assert.ok(markdown.startsWith(alone), "the NVDA-only dossier is a byte prefix of the NVDA and AMD dossier");
+  assert.equal(renderDossierMarkdown(extendTurnDossier(buildTurnDossier({ as_of: GOLDEN_AS_OF, companies: [goldenRead("NVDA")] }), { companies: [goldenRead("AMD")] }).dossier), markdown, "AMD added mid-turn gives the same dossier");
+
+  const comparison = markdown.slice(markdown.indexOf("\n## Side-by-side comparison\n"));
+  assert.ok(markdown.indexOf("\n## AMD\n") < markdown.indexOf("\n## Side-by-side comparison\n"));
+  assert.equal(comparison.split("\n")[2], "- Fiscal calendars differ: NVDA latest fiscal year ended 2026-01-25, latest quarter ended 2026-01-25; AMD latest fiscal year ended 2025-12-27, latest quarter ended 2026-06-27. The latest quarters end about 5 months apart, so compare periods by end date, never by label.");
+  assert.match(comparison, /\n\| Latest quarter \| Q4 FY2026 \(2026-01-25\) \| Q2 FY2026 \(2026-06-27\) \|\n/u);
+  assert.match(comparison, /\n\| Latest FY operating margin \| 60\.21% \[D\d+\] \| 9\.78% \[D\d+\] \|\n/u);
+  assert.doesNotMatch(comparison, /\| Market cap \|/u, "no price is on file for either, so no valuation rows");
+
+  const spread = entry(pair, (e) => e.kind === "derived" && e.label === "Operating margin spread (NVDA minus AMD, latest FY)") as Extract<DossierEntry, { kind: "derived" }>;
+  assert.equal(spread.numeric_value, "50.4263227456", "60.2102795947 − 9.7839568491, the two recorded margins, exactly");
+  assert.equal(spread.period, "NVDA FY2026 (ended 2026-01-25) vs AMD FY2025 (ended 2025-12-27)");
+  assert.match(comparison, new RegExp(`\\n- Operating margin spread \\(NVDA minus AMD, latest FY\\): 50\\.43 pp \\[${spread.id}\\]\\n`, "u"));
+  const operands = ["NVDA.2026.FY.operating_income", "NVDA.2026.FY.revenue", "AMD.2025.FY.operating_income", "AMD.2025.FY.revenue"].map((key) => stableUuid(`investor-eval:${key}`));
+  assert.deepEqual(new Set(spread.bindings.map((binding) => binding.fact_id)), new Set(operands));
+  const { block, warnings } = buildDossierRichTextBlock({ snapshot_id: "snapshot", as_of: GOLDEN_AS_OF, markdown: `NVDA's operating margin is 50.4 pp [${spread.id}] above AMD's.`, dossier: pair });
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(new Set(block.provenance_fact_refs as string[]), new Set(operands));
+});
+
 test("a writer's tags resolve deterministically: facts and claims link, a series links only beside its chart, derived values check to half their last place, and unknown or wrong tags never keep a link", () => {
   const amd = company("AMD");
   const claimId = stableUuid("investor-eval:claim");
