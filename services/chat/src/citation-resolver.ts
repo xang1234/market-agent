@@ -61,7 +61,7 @@ const BRACKET = /\[[^\]]*\]/gu;
 const SHARE_WORD = /^\s*(?:shares?|sh)\b/iu;
 const HOLDING_VERB = /\b(?:holds?|holding|held|owns?|owned|owning)\s+$/iu;
 const PER_SHARE_WORD = /^\s*(?:\/\s*sh(?:are)?|per\s+share|a\s+share)\b/iu;
-const PRICE_AT = /\b(?:sold|bought|purchased|acquired|disposed|exercised|priced|traded)\b(?:[^,;:.]|(?<=\d),(?=\d))*(?<!\b(?:valued|worth|totaling|totalling)\s+)\bat\s+$/iu;
+const PRICE_AT = /\b(?:sold|bought|purchased|acquired|disposed|exercised|priced|traded)(?:\s+[\d,.]+[KMBT]?\s*(?:shares?|sh))?\s+at\s+$/iu;
 const ATTRIBUTION = /^\s*(?:per|according\s+to|from|in|as\s+of|as\s+reported|based\s+on)\b/iu;
 const LABEL_CONTEXT: Readonly<Partial<Record<DossierUnit, (lead: string, rest: string) => boolean>>> = {
   shares: (lead, rest) => SHARE_WORD.test(rest) || HOLDING_VERB.test(lead),
@@ -130,6 +130,12 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
   const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
   const clause = before.slice(clauseStart);
   const dateSpans = [...clause.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [clauseStart + span.index, clauseStart + span.index + span[0].length] as const);
+  const comma = [...clause.matchAll(/,/gu)]
+    .map((hit) => hit.index)
+    .filter((index) => !dateSpans.some(([spanStart, spanEnd]) => clauseStart + index >= spanStart && clauseStart + index < spanEnd))
+    .at(-1) ?? -1;
+  const phrase = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? clause : clause.slice(comma + 1);
+  if (ABSENCE.test(phrase)) return { matched: null, unmatched: null, labelled: false, absent: true };
   let matched: (ClauseHit & { entry: Numeric }) | null = null;
   let unmatched: ClauseHit | null = null;
   let labelled = false;
@@ -147,12 +153,7 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
       unmatched = { start, end, written };
     }
   }
-  const comma = [...clause.matchAll(/,/gu)]
-    .map((hit) => hit.index)
-    .filter((index) => !dateSpans.some(([spanStart, spanEnd]) => clauseStart + index >= spanStart && clauseStart + index < spanEnd))
-    .at(-1) ?? -1;
-  const phrase = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? clause : clause.slice(comma + 1);
-  return { matched, unmatched, labelled, absent: ABSENCE.test(phrase) };
+  return { matched, unmatched, labelled, absent: false };
 }
 
 function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: string, rest: string): boolean {
