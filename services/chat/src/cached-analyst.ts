@@ -180,9 +180,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       }),
       request: {
         messages: [
-          { role: "system", content: systemPrompt(initial, notes) },
+          { role: "system", content: systemPrompt(initial) },
           ...history(earlier, question),
-          { role: "user", content: question },
+          { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
         ],
         tools: TOOLS,
         reasoning: "low",
@@ -327,8 +327,8 @@ const INSTRUCTIONS = [
   "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
-function systemPrompt(dossier: TurnDossier, notes: ReadonlyArray<string>): string {
-  return [INSTRUCTIONS, ...(notes.length > 0 ? ["", `Note for this turn: ${notes.join(" ")}`] : []), "", renderDossierMarkdown(dossier)].join("\n");
+function systemPrompt(dossier: TurnDossier): string {
+  return [INSTRUCTIONS, "", renderDossierMarkdown(dossier)].join("\n");
 }
 
 const UNFINISHED = "The answer could not be finished within the turn's steps. Ask again, more narrowly, in a moment.";

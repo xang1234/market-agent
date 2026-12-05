@@ -1235,7 +1235,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     const entry = dossier.entries.get(id)!;
     return entry.kind === "claim" ? tagged(id)! : `${entry.label}, ${entry.period}: ${tagged(id)}`;
   };
-  const out = [`# Company dossier, as of ${dossier.as_of}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; quote a claim by its tag alone, as `[C1]`."];
+  const out = [`# Company dossier, as of ${dossier.as_of.slice(0, 10)}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; quote a claim by its tag alone, as `[C1]`."];
   for (const company of dossier.companies) {
     out.push("", `## ${company.company}`);
     const sections = company as unknown as Record<string, SectionStatus<unknown>>;

@@ -141,6 +141,34 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     ]);
   });
 
+  await t.test("a follow-up 30 seconds later with a note of its own sends the first turn's system prompt and tools byte for byte", async () => {
+    const answer = (request: LlmChatRequest): Reply => {
+      const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      return { text: `Revenue was ${revenue.value} [${revenue.tag}].` };
+    };
+    const [first, second] = [scripted([answer]), scripted([answer])];
+    const [opening, followUp] = ["How does NVDA look on valuation?", "And NVDA versus ZZZQ?"];
+    const threadId = randomUUID();
+    const turn = async (question: string): Promise<ChatTurnRunContext> => ({
+      threadId, runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question),
+      emit: () => ({ type: "noop" } as never),
+    });
+    const at = (ms: number) => () => new Date(Date.parse(GOLDEN_AS_OF) + ms).toISOString();
+    await agentOf(first, { asOf: at(0) })(await turn(opening));
+    const earlier = [{ role: "user", text: opening }, { role: "assistant", text: "Revenue was up." }, { role: "user", text: followUp }];
+    await agentOf(second, { asOf: at(30_000), conversation: async () => earlier })({ ...await turn(followUp), unresolvedMentions: ["ZZZQ"] });
+
+    const [one, two] = [first.sent[0]!, second.sent[0]!];
+    assert.equal(system(two), system(one), "the same system prompt, so the provider's cache holds");
+    assert.deepEqual(two.tools, one.tools);
+    assert.equal(two.cacheRetention, "short");
+    assert.deepEqual(two.messages.slice(1), [
+      { role: "user", content: opening },
+      { role: "assistant", content: "Revenue was up." },
+      { role: "user", content: `${followUp}\n\nNote for this turn: No company matched ZZZQ.` },
+    ], "the turn's note rides on its own question, which is sent once");
+  });
+
   await t.test("tools add a peer, a valuation and a chart over several cached steps, the same prefix each time, ids never reused", async () => {
     const router = scripted([
       () => ({ toolCalls: [call("compute_valuation", { tickers_or_issuers: ["NVDA"], exit_multiples: [15, 20], required_return: 0.12 }), call("get_company_dossier", { company: "AMD" })] }),
