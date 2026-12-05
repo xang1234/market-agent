@@ -262,6 +262,7 @@ test("Coca-Cola FY2025: debt lines last reported two and three years back block 
 
 const KO_FY2025 = balanceSheet(2025, "2025-12-31", {
   cash_and_equivalents: "10270000000",
+  other_short_term_investments: "3602000000",
   marketable_securities: "1934000000",
   commercial_paper: "1495000000",
   other_short_term_borrowings: "56000000",
@@ -269,21 +270,53 @@ const KO_FY2025 = balanceSheet(2025, "2025-12-31", {
   long_term_debt_and_lease_noncurrent: "42119000000",
 }, { publishedLocalDate: "2026-02-20" });
 
-test("Coca-Cola FY2025: the lines its earlier 10-Ks tagged moved to the totals this one tags, so both figures form (#809)", async () => {
+test("Coca-Cola FY2025: the totals it tags explain the parts its earlier 10-Ks tagged, so both figures form (#809)", async () => {
   const rows = [
     ...balanceSheet(2020, "2020-12-31", { marketable_securities_current: "2348000000" }, { publishedLocalDate: "2021-02-25" }),
-    ...balanceSheet(2022, "2022-12-31", { short_term_borrowings: "2373000000" }, { publishedLocalDate: "2023-02-21" }),
     ...balanceSheet(2023, "2023-12-31", { long_term_debt_current: "1960000000", long_term_debt_noncurrent: "35547000000" }, { publishedLocalDate: "2024-02-20" }),
     ...KO_FY2025,
   ];
-  assert.deepEqual(await figuresOf(["marketable_securities_current", "short_term_borrowings", "long_term_debt_current", "long_term_debt_noncurrent"], rows, 2025), {
+  assert.deepEqual(await figuresOf(["marketable_securities_current", "long_term_debt_current", "long_term_debt_noncurrent"], rows, 2025), {
     marketable_securities_current: "missing_input",
-    short_term_borrowings: "missing_input",
     long_term_debt_current: "missing_input",
     long_term_debt_noncurrent: "missing_input",
-    net_cash: "-33288000000",
+    net_cash: "-29686000000",
     total_debt: "45492000000",
   });
+});
+
+test("Coca-Cola FY2025: its other short-term borrowings never explain the ShortTermBorrowings total of FY2022, which blocks both figures (#809)", async () => {
+  const rows = [...balanceSheet(2022, "2022-12-31", { short_term_borrowings: "2373000000" }, { publishedLocalDate: "2023-02-21" }), ...KO_FY2025];
+  assert.deepEqual(await figuresOf(["short_term_borrowings", "other_short_term_borrowings"], rows, 2025), {
+    short_term_borrowings: "absence_unverified", other_short_term_borrowings: "bound", net_cash: BLOCKED, total_debt: BLOCKED,
+  });
+});
+
+test("a DebtCurrent an earlier 10-K reported blocks both figures beside a bound LongTermDebtCurrent, and a bound DebtCurrent explains a missing LongTermDebtCurrent (#809)", async () => {
+  const cash = { cash_and_equivalents: "7218000000", long_term_debt_noncurrent: "19372000000" };
+  const partOnly = [
+    ...balanceSheet(2025, "2025-07-26", { debt_current: "5232000000" }, { publishedLocalDate: "2025-09-04" }),
+    ...balanceSheet(2026, "2026-07-25", { ...cash, long_term_debt_current: "3500000000" }, { publishedLocalDate: "2026-09-02" }),
+  ];
+  assert.deepEqual(await figuresOf(["debt_current", "long_term_debt_current"], partOnly), {
+    debt_current: "absence_unverified", long_term_debt_current: "bound", net_cash: BLOCKED, total_debt: BLOCKED,
+  });
+  const totalOnly = [
+    ...balanceSheet(2025, "2025-07-26", { long_term_debt_current: "1750000000" }, { publishedLocalDate: "2025-09-04" }),
+    ...balanceSheet(2026, "2026-07-25", { ...cash, debt_current: "10161000000" }, { publishedLocalDate: "2026-09-02" }),
+  ];
+  assert.deepEqual(await figuresOf(["debt_current", "long_term_debt_current"], totalOnly), {
+    debt_current: "bound", long_term_debt_current: "missing_input", net_cash: "-22315000000", total_debt: "29533000000",
+  });
+});
+
+test("current debt lines that add up to more than the DebtCurrent beside them are conflicting evidence; up to it, they count once in it (#809)", async () => {
+  const sheet = (debtCurrent: string) => balanceSheet(2026, "2026-07-25", {
+    cash_and_equivalents: "7218000000", debt_current: debtCurrent, long_term_debt_current: "3500000000", short_term_borrowings: "6661000000", long_term_debt_noncurrent: "19372000000",
+  }, { publishedLocalDate: "2026-09-02" });
+  assert.deepEqual(await figuresOf([], sheet("10161000000")), { net_cash: "-22315000000", total_debt: "29533000000" });
+  const conflicting = ["incompatible", "conflicting_evidence"];
+  assert.deepEqual(await figuresOf([], sheet("10000000000")), { net_cash: conflicting, total_debt: conflicting });
 });
 
 test("Cisco FY2026: DebtCurrent counts its current long-term debt once and explains the commercial paper it now holds (#809)", async () => {

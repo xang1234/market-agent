@@ -50,7 +50,15 @@ export const STANCE_WORDS = /\b(?:clears your hurdle|near your hurdle|falls shor
 export const ANCHOR_FISCAL_YEARS = 10;
 
 type PlanNode = Readonly<Record<string, unknown> & { node_id: LocalId }>;
-const BALANCES = balanceComponents("net_cash").map((component) => component.metric_key);
+export type NetCashVersion = "net_cash.v1" | "net_cash.v2";
+export const NET_CASH_BALANCES: Readonly<Record<NetCashVersion, ReadonlyArray<string>>> = {
+  "net_cash.v1": [
+    "cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current",
+    "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings",
+  ],
+  "net_cash.v2": balanceComponents("net_cash").map((component) => component.metric_key),
+};
+const BALANCES = NET_CASH_BALANCES["net_cash.v2"];
 
 // The node a fiscal year's input is read from, `offset` years before the latest: the latest year's are the Call's own nodes.
 function yearNode(offset: number, node: string): LocalId {
@@ -74,15 +82,15 @@ export function callHistoryNodes(offset: number): Readonly<{
 }
 
 // One fiscal year's free cash flow and net cash, `offset` years before the latest.
-function yearOperations(slot: LocalId, offset: number): PlanNode[] {
+function yearOperations(slot: LocalId, offset: number, netCash: NetCashVersion): PlanNode[] {
   const node = (name: string) => yearNode(offset, name);
   const read = (metric: string) => ({ node_id: node(metric), operation: "reported_metric", subject_slot: slot, metric_key: metric, period: { kind: "latest", period_type: "annual", offset } });
   return [
     read("operating_cash_flow"),
     read("capex"),
     { node_id: node("free_cash_flow"), operation: "free_cash_flow", operating_cash_flow: node("operating_cash_flow"), capex: node("capex") },
-    ...BALANCES.map(read),
-    { node_id: node("net_cash"), operation: "net_cash", ...Object.fromEntries(BALANCES.map((metric) => [metric, node(metric)])) },
+    ...NET_CASH_BALANCES[netCash].map(read),
+    { node_id: node("net_cash"), operation: "net_cash", ...Object.fromEntries(NET_CASH_BALANCES[netCash].map((metric) => [metric, node(metric)])) },
   ];
 }
 
@@ -92,9 +100,9 @@ function yearOperations(slot: LocalId, offset: number): PlanNode[] {
  * compensation, and the share count and price a market cap reads
  * (valuation-plan.ts's market cap nodes).
  */
-export function callModelOperations(slot: LocalId): ReadonlyArray<PlanNode> {
+export function callModelOperations(slot: LocalId, netCash: NetCashVersion = "net_cash.v2"): ReadonlyArray<PlanNode> {
   return [
-    ...yearOperations(slot, 0),
+    ...yearOperations(slot, 0, netCash),
     { node_id: "stock_based_compensation", operation: "reported_metric", subject_slot: slot, metric_key: "stock_based_compensation", period: { kind: "latest", period_type: "annual", offset: 0 } },
     { node_id: "market_cap_px", operation: "reported_metric", subject_slot: slot, metric_key: "share_price", period: { kind: "at_cutoff" } },
     { node_id: "market_cap_shares", operation: "reported_metric", subject_slot: slot, metric_key: "shares_outstanding", period: { kind: "latest", period_type: "quarterly", offset: 0 } },
@@ -111,15 +119,15 @@ export function callModelOperations(slot: LocalId): ReadonlyArray<PlanNode> {
  * its 10-K's diluted count. The seal regenerates a Call only from a run whose
  * plan has exactly these, or exactly those of an earlier version.
  */
-export function callInputOperations(slot: LocalId): ReadonlyArray<PlanNode> {
+export function callInputOperations(slot: LocalId, netCash: NetCashVersion = "net_cash.v2"): ReadonlyArray<PlanNode> {
   const shares = (offset: number) => ({
     node_id: callHistoryNodes(offset).shares, operation: "reported_metric", subject_slot: slot, metric_key: "weighted_average_diluted_shares",
     period: { kind: "latest", period_type: "annual", offset },
   });
   return [
-    ...callModelOperations(slot),
+    ...callModelOperations(slot, netCash),
     shares(0),
-    ...Array.from({ length: ANCHOR_FISCAL_YEARS - 1 }, (_, index) => [...yearOperations(slot, index + 1), shares(index + 1)]).flat(),
+    ...Array.from({ length: ANCHOR_FISCAL_YEARS - 1 }, (_, index) => [...yearOperations(slot, index + 1, netCash), shares(index + 1)]).flat(),
     { node_id: "revenue", operation: "reported_metric", subject_slot: slot, metric_key: "revenue", period: { kind: "latest", period_type: "annual", offset: 0 } },
   ];
 }
@@ -276,6 +284,7 @@ export type CallEvidence = Readonly<{
   subject: CallContent["subject"];
   settings: CallSettings;
   inputs: CallInputsRef;
+  net_cash_version: NetCashVersion;
   figures: Readonly<Record<CallFactId | "market_cap", CallEngineFigure>>;
   citations: Readonly<Record<CallFactId, ReadonlyArray<CallSource>>>;
   /** The fiscal year end free cash flow is for. */
@@ -318,11 +327,9 @@ export type CallCloses = Readonly<{
   closes: ReadonlyArray<Readonly<{ trade_date: IsoDate; close_text: DecimalString }>>;
 }>;
 
-const netCashBasis = (version: "v1" | "v2") => `net_cash.${version}: cash and securities less debt, from the same 10-K's balance sheet`;
-
 const FACTS: ReadonlyArray<Readonly<{ id: CallFactId; label: string; kind: CallInputKind; basis: string; source: (citation: CallSource) => string }>> = [
   { id: "free_cash_flow", label: "Free cash flow", kind: "deterministic_result", basis: "free_cash_flow.v1: operating cash flow less PP&E capex, as reported in the latest 10-K", source: tenK },
-  { id: "net_cash", label: "Net cash", kind: "deterministic_result", basis: netCashBasis("v2"), source: tenK },
+  { id: "net_cash", label: "Net cash", kind: "deterministic_result", basis: "cash and securities less debt, from the same 10-K's balance sheet", source: tenK },
   { id: "stock_based_compensation", label: "Stock-based compensation", kind: "reported_fact", basis: "Reported in the latest 10-K's cash flow statement", source: tenK },
   {
     id: "shares_outstanding", label: "Shares outstanding", kind: "reported_fact", basis: "The newest cover-page count, under the engine's age and split rules",
@@ -366,7 +373,8 @@ export function assembleCall(evidence: CallEvidence): CallContent {
     id: fact.id,
     label: fact.label,
     kind: fact.kind,
-    basis: fact.id === "free_cash_flow" ? freeCashFlowBasis(evidence) ?? fact.basis : fact.basis,
+    basis: fact.id === "free_cash_flow" ? freeCashFlowBasis(evidence) ?? fact.basis
+      : fact.id === "net_cash" ? `${evidence.net_cash_version}: ${fact.basis}` : fact.basis,
     figure: engine[fact.id],
     citations: evidence.citations[fact.id].map((citation) => ({ ...citation, text: fact.source(citation) })),
     from: [],
@@ -670,8 +678,7 @@ export function assembleCallV2(evidence: CallEvidenceV2): CallContentV2 {
   return {
     ...call,
     version: "call.v2",
-    facts: call.facts.filter((row) => row.id !== "revenue")
-      .map((row) => row.id === "net_cash" ? { ...row, basis: netCashBasis("v1") } : row),
+    facts: call.facts.filter((row) => row.id !== "revenue"),
     assumptions: call.assumptions.filter((row) => row.id !== "base_case").map((row) => row.id !== "bear_case" ? row : {
       id: "bear_case", label: "Bear case", kind: "agent_assumption",
       basis: "None is assumed: rule 1 needs an anchored bear case before a bear value per share, a hurdle price or a stance is stated",

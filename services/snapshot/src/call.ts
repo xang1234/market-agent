@@ -24,6 +24,7 @@ import {
   canonicalDecimalString,
   hashCanonical,
   localDateOf,
+  NET_CASH_BALANCES,
   parseCallSettings,
   parseFinancialDecimal,
   parseGrowthBaseRates,
@@ -39,6 +40,7 @@ import {
   type CallSource,
   type FinancialPlan,
   type GrowthBaseRates,
+  type NetCashVersion,
   type UUID,
 } from "../../financial-core/src/index.ts";
 import { loadSubjectSplitHistory } from "../../market/src/split-history.ts";
@@ -122,9 +124,12 @@ export async function generateCall(db: QueryExecutor, request: CallRequest, base
   const [{ run_id, unit_id, result_ids, plan }] = certificates as [typeof certificates[number]];
   const [member] = plan.subjects.members;
   if (plan.subjects.members.length !== 1 || member?.subject_ref.kind !== "issuer") return null;
-  const current = isPlan(plan, callInputOperations(member.slot_id));
-  const anchored = current || isPlan(plan, callInputOperations(member.slot_id).filter((node) => node.node_id !== "revenue"));
-  if (!anchored && !isPlan(plan, callModelOperations(member.slot_id))) return null;
+  const planned = plan.operations.find((node) => node.node_id === "net_cash")?.operation_version;
+  const netCash = Object.keys(NET_CASH_BALANCES).find((version): version is NetCashVersion => version === planned);
+  if (netCash === undefined) return null;
+  const current = isPlan(plan, callInputOperations(member.slot_id, netCash));
+  const anchored = current || isPlan(plan, callInputOperations(member.slot_id, netCash).filter((node) => node.node_id !== "revenue"));
+  if (!anchored && !isPlan(plan, callModelOperations(member.slot_id, netCash))) return null;
   const issuer = member.subject_ref.id;
   const listing = await subjectListing(db, issuer, plan.time.knowledge_cutoff);
   // The Call and its price are dated on the listing's calendar (#614), in the plan's own zone when the issuer's listings share none.
@@ -181,6 +186,7 @@ export async function generateCall(db: QueryExecutor, request: CallRequest, base
     subject: { issuer_id: issuer, label: listing.label },
     settings: request.settings,
     inputs: { snapshot_id: request.inputs_snapshot_id.toLowerCase(), run_id, unit_id, fingerprint: hashCanonical("call_inputs", bindingsHashed) },
+    net_cash_version: netCash,
     figures: figures as CallEvidence["figures"],
     citations,
     fiscal_year_end: period("operating_cash_flow"),

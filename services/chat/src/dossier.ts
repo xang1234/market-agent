@@ -9,7 +9,7 @@
 import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
 import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS, figureLabel, mayBeOneLine, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, figureLabel, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
@@ -750,7 +750,10 @@ function balanceSum(
         const row = balances.get(component.metric_key)!;
         return { component, row, value: rational(row.value) };
       }),
-    (part, total) => part.value !== null && total.value !== null && compareRationals(part.value, total.value) > 0,
+    (parts, total) => {
+      const sum = parts.reduce<ExactRational | null>((acc, part) => add(acc, part.value), rational("0"));
+      return sum !== null && total.value !== null && compareRationals(sum, total.value) > 0;
+    },
   );
   if (!selection.ok) return { status: "unverified" };
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
@@ -758,7 +761,7 @@ function balanceSum(
   const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
   for (const component of sideComponents) {
     if (component.required || balances.has(component.metric_key)) continue;
-    if (sideComponents.some((other) => balances.has(other.metric_key) && mayBeOneLine(component, other))) continue;
+    if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
     if (record?.ineligible_ends.includes(end)) return { status: "unverified" };
     if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {

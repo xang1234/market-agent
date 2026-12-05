@@ -62,7 +62,7 @@ test("short-term investments or current debt securities beside current marketabl
 });
 
 const TENK_LINES: Record<string, Record<string, string>> = {
-  KO: { cash_and_equivalents: "10270000000", marketable_securities: "1934000000", commercial_paper: "1495000000", other_short_term_borrowings: "56000000", long_term_debt_and_lease_current: "1822000000", long_term_debt_and_lease_noncurrent: "42119000000" },
+  KO: { cash_and_equivalents: "10270000000", other_short_term_investments: "3602000000", marketable_securities: "1934000000", commercial_paper: "1495000000", other_short_term_borrowings: "56000000", long_term_debt_and_lease_current: "1822000000", long_term_debt_and_lease_noncurrent: "42119000000" },
   HON: { cash_and_equivalents: "12487000000", short_term_investments: "443000000", short_term_borrowings: "5893000000", long_term_debt_and_lease_current: "1546000000", long_term_debt_and_lease_noncurrent: "27141000000" },
   PEP: { cash_and_equivalents: "9159000000", short_term_investments: "371000000", debt_current: "6861000000", long_term_debt_noncurrent: "42321000000" },
   CSCO: { cash_and_equivalents: "7218000000", short_term_investments: "8700000000", debt_current: "10161000000", long_term_debt_current: "3500000000", long_term_debt_noncurrent: "19372000000" },
@@ -74,7 +74,7 @@ test("the standard concepts KO, HON and PEP tag instead of the parts count as de
     const results = publish(aapl({}, TENK_LINES[ticker]));
     return [valueOf(results.net_cash), valueOf(results.total_debt)];
   };
-  assert.deepEqual(figures("KO"), ["-33288000000", "45492000000"]);
+  assert.deepEqual(figures("KO"), ["-29686000000", "45492000000"]);
   assert.deepEqual(figures("HON"), ["-21650000000", "34580000000"]);
   assert.deepEqual(figures("PEP"), ["-39652000000", "49182000000"]);
 });
@@ -88,6 +88,20 @@ test("a part reported beside the total that includes it is counted once, in the 
   assert.equal(valueOf(nested.total_debt), "120");
   const securities = publish(aapl({}, { cash_and_equivalents: "100", marketable_securities: "40", marketable_securities_current: "25", marketable_securities_noncurrent: "15", long_term_debt_noncurrent: "10" }));
   assert.equal(valueOf(securities.net_cash), "130");
+  const investments = publish(aapl({}, { cash_and_equivalents: "100", short_term_investments: "50", other_short_term_investments: "30", long_term_debt_noncurrent: "10" }));
+  assert.equal(valueOf(investments.net_cash), "140");
+});
+
+test("the parts reported inside a total count once, in the total, while together they are at most it; past it they are conflicting evidence (#809)", () => {
+  const debt = (lines: Record<string, string>) => {
+    const results = publish(aapl({}, { cash_and_equivalents: "100", ...lines }));
+    return [results.net_cash, results.total_debt].map((result) => result?.payload.kind === "value" ? valueOf(result) : gapOf(result));
+  };
+  assert.deepEqual(debt({ debt_current: "70", long_term_debt_current: "40", short_term_borrowings: "30" }), ["30", "70"]);
+  assert.deepEqual(debt({ debt_current: "70", long_term_debt_and_lease_current: "40", long_term_debt_current: "35", short_term_borrowings: "30" }), ["30", "70"]);
+  const conflicting = ["incompatible", "conflicting_evidence"];
+  assert.deepEqual(debt({ debt_current: "60", long_term_debt_current: "40", short_term_borrowings: "30" }), [conflicting, conflicting]);
+  assert.deepEqual(debt({ debt_current: "60", long_term_debt_and_lease_current: "40", long_term_debt_current: "35", short_term_borrowings: "30" }), [conflicting, conflicting]);
 });
 
 test("a part larger than the total that would include it, or unclassified securities beside short-term investments, is conflicting evidence (#809)", () => {

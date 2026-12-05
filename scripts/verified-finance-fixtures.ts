@@ -128,13 +128,14 @@ function fcfCase(id: string, category: GoldenCategory, rule: string, ocf: string
   };
 }
 
-const CASH_SIDE = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current", "marketable_securities"];
+const CASH_SIDE = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current", "marketable_securities", "other_short_term_investments"];
 const DEBT_SIDE = [
   "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings",
   "other_short_term_borrowings", "long_term_debt_and_lease_current", "long_term_debt_and_lease_noncurrent", "debt_current",
 ];
 const INSIDE: Readonly<Record<string, ReadonlyArray<string>>> = {
   marketable_securities: ["marketable_securities_current", "marketable_securities_noncurrent"],
+  short_term_investments: ["other_short_term_investments"],
   short_term_borrowings: ["other_short_term_borrowings"],
   long_term_debt_and_lease_current: ["long_term_debt_current"],
   long_term_debt_and_lease_noncurrent: ["long_term_debt_noncurrent"],

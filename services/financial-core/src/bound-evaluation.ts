@@ -22,7 +22,7 @@ import type {
 } from "./contracts.ts";
 import { balanceComponentNodes, BOUND_PRICE_INPUT_SCHEMA_VERSION, ExecutionIntegrityError, operationDependencies, scenarioAssumption } from "./contracts.ts";
 import { coverageState, evaluatePlan, type GraphEvaluation, type NodeState } from "./coverage.ts";
-import { balanceComponents, mayBeOneLine } from "./definitions.ts";
+import { balanceComponents, explainsAbsence } from "./definitions.ts";
 import { dependencyClosure, topologicalOrder } from "./graph.ts";
 import { NUMERIC_POLICY } from "./numeric-policy.ts";
 import { OPERATION_REGISTRY } from "./operation-registry.ts";
@@ -75,7 +75,7 @@ export function unverifiedAbsences(
       const slot = slots[index]!;
       const binding = bindings.get(slot);
       if (component.required || binding?.status !== "gap" || binding.reason_code !== "missing_input") continue;
-      if (components.some((other) => bound.has(other.metric_key) && mayBeOneLine(component, other))) continue;
+      if (components.some((other) => bound.has(other.metric_key) && explainsAbsence(other, component))) continue;
       if (stored.get(slot)?.some((balance) => balance.context !== null && balance.period.end <= end &&
         balance.publication.some(({ timing }) => publicAtCutoff(timing, plan.time.knowledge_cutoff) === "eligible"))) {
         unverified.add(slot);

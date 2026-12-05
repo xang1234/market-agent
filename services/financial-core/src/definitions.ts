@@ -86,6 +86,7 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("debt_securities_current", "Debt securities (current)", "balance", "currency"),
     metric("short_term_investments", "Short-term investments", "balance", "currency"),
     metric("marketable_securities", "Marketable securities", "balance", "currency"),
+    metric("other_short_term_investments", "Other short-term investments", "balance", "currency"),
     metric("long_term_debt_current", "Long-term debt (current portion)", "balance", "currency"),
     metric("long_term_debt_noncurrent", "Long-term debt (noncurrent)", "balance", "currency"),
     metric("commercial_paper", "Commercial paper", "balance", "currency"),
@@ -202,13 +203,17 @@ export const BALANCE_COMPONENTS = [
   { metric_key: "cash_and_equivalents", side: "cash", required: true },
   { metric_key: "marketable_securities_current", side: "cash", required: false },
   { metric_key: "marketable_securities_noncurrent", side: "cash", required: false },
-  { metric_key: "short_term_investments", side: "cash", required: false, excludes: ["marketable_securities_current"] },
+  {
+    metric_key: "short_term_investments", side: "cash", required: false,
+    excludes: ["marketable_securities_current"], contains: ["other_short_term_investments"],
+  },
   { metric_key: "debt_securities_current", side: "cash", required: false, excludes: ["marketable_securities_current"] },
   {
     metric_key: "marketable_securities", side: "cash", required: false,
     contains: ["marketable_securities_current", "marketable_securities_noncurrent"],
     excludes: ["short_term_investments", "debt_securities_current"],
   },
+  { metric_key: "other_short_term_investments", side: "cash", required: false },
   { metric_key: "long_term_debt_current", side: "debt", required: false },
   { metric_key: "long_term_debt_noncurrent", side: "debt", required: false },
   { metric_key: "commercial_paper", side: "debt", required: false },
@@ -240,30 +245,34 @@ const CONTAINED_BY = new Map<MetricKey, ReadonlySet<MetricKey>>(
   BALANCE_COMPONENTS.map((component) => [component.metric_key, transitiveContains(component.metric_key)]),
 );
 
-/** Whether the definition may count two components as one line: either excludes or contains the other. */
-export function mayBeOneLine(a: BalanceComponent, b: BalanceComponent): boolean {
-  const covers = (x: BalanceComponent, y: BalanceComponent) => Boolean(x.excludes?.includes(y.metric_key) || CONTAINED_BY.get(x.metric_key)?.has(y.metric_key));
-  return covers(a, b) || covers(b, a);
+export function explainsAbsence(present: BalanceComponent, absent: BalanceComponent): boolean {
+  return Boolean(
+    present.excludes?.includes(absent.metric_key) || absent.excludes?.includes(present.metric_key) ||
+    CONTAINED_BY.get(present.metric_key)?.has(absent.metric_key),
+  );
 }
 
 export type BalanceSelection<T> =
   | Readonly<{ ok: true; selected: ReadonlyArray<T> }>
   | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
 
-/** Resolves reported balance components for a sum, rejecting overlapping excludes and parts larger than a containing total. */
 export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent }>>(
   reported: ReadonlyArray<T>,
-  isLarger: (part: T, total: T) => boolean,
+  exceeds: (parts: ReadonlyArray<T>, total: T) => boolean,
 ): BalanceSelection<T> {
   const keys = new Set(reported.map(({ component }) => component.metric_key));
   if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
     return { ok: false, reason: "overlapping" };
   }
-  const totalsOf = (part: T) => reported.filter(({ component }) => CONTAINED_BY.get(component.metric_key)?.has(part.component.metric_key));
-  if (reported.some((part) => totalsOf(part).some((total) => isLarger(part, total)))) {
+  const contains = (total: T, part: T) => CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false;
+  const outermost = (lines: ReadonlyArray<T>) => lines.filter((part) => !lines.some((total) => contains(total, part)));
+  if (reported.some((total) => {
+    const parts = outermost(reported.filter((part) => contains(total, part)));
+    return parts.length > 0 && exceeds(parts, total);
+  })) {
     return { ok: false, reason: "part_exceeds_total" };
   }
-  return { ok: true, selected: reported.filter((part) => totalsOf(part).length === 0) };
+  return { ok: true, selected: outermost(reported) };
 }
 
 export type BalanceSumKind = "net_cash" | "total_debt";

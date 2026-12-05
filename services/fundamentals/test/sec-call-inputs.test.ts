@@ -51,6 +51,7 @@ const CALL_INPUT_KEYS = [
   "debt_securities_current",
   "short_term_investments",
   "marketable_securities",
+  "other_short_term_investments",
   "other_short_term_borrowings",
   "long_term_debt_and_lease_current",
   "long_term_debt_and_lease_noncurrent",
@@ -119,6 +120,7 @@ const CASES: ReadonlyArray<{ ticker: Ticker; family: StatementFamily; fy: number
   } },
   { ticker: "KO", family: "balance", fy: 2025, fp: "FY", accn: "0001628280-26-010047", start: null, end: "2025-12-31", lines: {
     marketable_securities: [1_934_000_000, "MarketableSecurities"],
+    other_short_term_investments: [3_602_000_000, "OtherShortTermInvestments"],
     commercial_paper: [1_495_000_000, "CommercialPaper"],
     other_short_term_borrowings: [56_000_000, "OtherShortTermBorrowings"],
     long_term_debt_and_lease_current: [1_822_000_000, "LongTermDebtAndCapitalLeaseObligationsCurrent"],
@@ -236,6 +238,7 @@ test("every metric key SEC ingestion maps to is listed here, so a new key is add
     "commercial_paper",
     "short_term_borrowings",
     "marketable_securities",
+    "other_short_term_investments",
     "other_short_term_borrowings",
     "long_term_debt_and_lease_current",
     "long_term_debt_and_lease_noncurrent",

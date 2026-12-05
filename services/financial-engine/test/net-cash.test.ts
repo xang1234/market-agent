@@ -138,6 +138,7 @@ test("net cash and total debt from each filer's latest 10-K balance sheet", { ti
       ["nvda_marketable_securities_current", "missing_input"],
       ["nvda_marketable_securities_noncurrent", "missing_input"],
       ["nvda_other_short_term_borrowings", "missing_input"],
+      ["nvda_other_short_term_investments", "missing_input"],
       ["nvda_short_term_borrowings", "missing_input"],
       ["nvda_short_term_investments", "missing_input"],
     ]);
@@ -147,7 +148,7 @@ test("net cash and total debt from each filer's latest 10-K balance sheet", { ti
     assert.deepEqual(
       await Promise.all(["ko", "hon", "pep", "csco", "qcom"].flatMap((slot) => [outcome(`${slot}_net_cash`), outcome(`${slot}_total_debt`)])),
       [
-        ["verified", "-33288000000"], ["verified", "45492000000"],
+        ["verified", "-29686000000"], ["verified", "45492000000"],
         ["verified", "-21650000000"], ["verified", "34580000000"],
         ["verified", "-39652000000"], ["verified", "49182000000"],
         ["verified", "-13615000000"], ["verified", "29533000000"],

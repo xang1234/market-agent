@@ -287,6 +287,26 @@ test("a debt line beside the total that includes it is counted once, as the engi
   const overlapping = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("marketable_securities", "1934000000"), fy("short_term_investments", "500000000")])] });
   assert.equal(overlapping.companies[0]!.annual_financials.status === "ok" && overlapping.companies[0]!.annual_financials.data[0]!.values.cash, undefined);
   assert.equal(overlapping.companies[0]!.annual_financials.status === "ok" && overlapping.companies[0]!.annual_financials.data[0]!.values.net_cash, undefined);
+
+  const summed = (debtCurrent: string) => {
+    const read = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("debt_current", debtCurrent), fy("long_term_debt_current", "3500000000"), fy("short_term_borrowings", "6661000000")])] });
+    const values = read.companies[0]!.annual_financials.status === "ok" ? read.companies[0]!.annual_financials.data[0]!.values : {};
+    return values.total_debt === undefined ? undefined : entry(read, values.total_debt).numeric_value;
+  };
+  assert.equal(summed("10161000000"), "18161000000");
+  assert.equal(summed("10000000000"), undefined);
+});
+
+test("a bound DebtCurrent explains a missing LongTermDebtCurrent, but a bound LongTermDebtCurrent never explains a missing DebtCurrent (#809)", () => {
+  const fy = (metric: string, value: string) => fact(metric, "point", "2026-01-25", value, { fiscal_year: 2026, fiscal_period: "FY" });
+  const prior = (metric: string, value: string) => fact(metric, "point", "2025-01-26", value, { fiscal_year: 2025, fiscal_period: "FY" });
+  const totalDebt = (rows: ReturnType<typeof fact>[]) => {
+    const read = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...rows])] });
+    const values = read.companies[0]!.annual_financials.status === "ok" ? read.companies[0]!.annual_financials.data[0]!.values : {};
+    return values.total_debt === undefined ? undefined : entry(read, values.total_debt).numeric_value;
+  };
+  assert.equal(totalDebt([prior("long_term_debt_current", "1750000000"), fy("debt_current", "10161000000")]), "18161000000");
+  assert.equal(totalDebt([prior("debt_current", "5232000000"), fy("long_term_debt_current", "3500000000")]), undefined);
 });
 
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {

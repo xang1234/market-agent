@@ -387,13 +387,16 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
   if (present.some(({ operand }) => rationalSign(operand.value) < 0)) {
     return operationGap("incompatible_definition", "A cash, securities or debt balance is never negative; a negative reported value is not one.");
   }
-  const selection = selectBalanceComponents(present, (part, total) => compareRationals(part.operand.value, total.operand.value) > 0);
+  const selection = selectBalanceComponents(present, (parts, total) => {
+    const sum = parts.reduce<ExactRational | null>((acc, part) => acc && addRationals(acc, part.operand.value), ZERO);
+    return sum === null || compareRationals(sum, total.operand.value) > 0;
+  });
   if (!selection.ok) {
     return operationGap(
       "conflicting_evidence",
       selection.reason === "overlapping"
         ? "Two reported keys may be one balance-sheet line, so adding both could count it twice."
-        : "A reported line is larger than a reported total that would include it, so the two are not one nested line.",
+        : "The reported lines inside a reported total add up to more than it, so they are not its parts.",
     );
   }
   const total = selection.selected.reduce<ExactRational | null>((sum, { component, operand }) => {

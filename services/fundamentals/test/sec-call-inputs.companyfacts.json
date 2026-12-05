@@ -4183,6 +4183,33 @@
       ]
      }
     },
+    "OtherShortTermInvestments": {
+     "label": "Other Short-term Investments",
+     "description": "Amount of short-term investments classified as other.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 2020000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 3602000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       }
+      ]
+     }
+    },
     "CommercialPaper": {
      "label": "Commercial Paper",
      "description": "Carrying value as of the balance sheet date of short-term borrowings using unsecured obligations issued by banks, corporations and other borrowers to investors. The maturities of these money market securities generally do not exceed 270 days.",
