@@ -180,11 +180,9 @@ test('block.delta on a non-rich-text block is a no-op', () => {
 test('block.delta with a malformed segment payload is a no-op', () => {
   let state: StreamState = INITIAL_STREAM_STATE
   state = applyChatStreamEvent(state, event('block.began', 1, { block_id: 'b1', kind: 'rich_text' }))
-  const after_bad = applyChatStreamEvent(
-    state,
-    event('block.delta', 2, { block_id: 'b1', delta: { segment: { type: 'unknown' } } }),
-  )
-  assert.equal(after_bad, state)
+  for (const segment of [{ type: 'unknown' }, { type: 'constructor', text: 'x' }, { type: 'ref', ref_kind: 'toString', ref_id: 'r' }, { type: 'figure', text: '$1B' }]) {
+    assert.equal(applyChatStreamEvent(state, event('block.delta', 2, { block_id: 'b1', delta: { segment } })), state, JSON.stringify(segment))
+  }
 })
 
 test('block.completed flips status to completed', () => {
@@ -304,21 +302,78 @@ test('a completion without a valid sealed message is unsealed and keeps the stre
   })
 })
 
-test('turn.error mid-stream preserves partial blocks for the inline error notice', () => {
-  // The view surfaces the error inline alongside whatever blocks streamed so
-  // the user sees what arrived before the failure, not a blank slate.
+test('turn.error after the seal keeps the sealed blocks that streamed for the inline error notice', () => {
   let state: StreamState = INITIAL_STREAM_STATE
-  state = applyChatStreamEvent(state, event('block.began', 1, { block_id: 'b1', kind: 'rich_text' }))
-  state = applyChatStreamEvent(state, event('block.delta', 2, {
+  state = applyChatStreamEvent(state, event('snapshot.sealed', 1, { snapshot_id: 'snap-1' }))
+  state = applyChatStreamEvent(state, event('block.began', 2, { block_id: 'b1', kind: 'rich_text' }))
+  state = applyChatStreamEvent(state, event('block.delta', 3, {
     block_id: 'b1',
     delta: { segment: { type: 'text', text: 'partial' } },
   }))
-  state = applyChatStreamEvent(state, event('turn.error', 3, { error: 'upstream_500' }))
+  state = applyChatStreamEvent(state, event('turn.error', 4, { error: 'upstream_500' }))
 
   assert.equal(state.turn_status, 'error')
   assert.equal(state.error, 'upstream_500')
   assert.equal(state.blocks_by_id.size, 1)
   assert.deepEqual(state.block_order, ['b1'])
+})
+
+test('turn.error before any seal drops the prose that streamed, since nothing verified it', () => {
+  let state: StreamState = applyChatStreamEvent(INITIAL_STREAM_STATE, event('turn.started', 1))
+  state = applyChatStreamEvent(state, event('block.began', 2, { block_id: 'b1', kind: 'rich_text' }))
+  state = applyChatStreamEvent(state, event('block.delta', 3, { block_id: 'b1', delta: { segment: { type: 'text', text: 'Revenue was $62.1B.' } } }))
+  state = applyChatStreamEvent(state, event('snapshot.staged', 4, { snapshot_id: 'snap-1', status: 'staged' }))
+  state = applyChatStreamEvent(state, event('turn.error', 5, { error_code: 'snapshot_verification_failed', message: 'snapshot verification failed' }))
+
+  assert.equal(state.turn_status, 'error')
+  assert.equal(state.error, 'snapshot verification failed')
+  assert.equal(state.blocks_by_id.size, 0)
+  assert.deepEqual(state.block_order, [])
+})
+
+const SEALED_SEGMENTS = [
+  { type: 'text', text: 'Revenue was ' },
+  { type: 'ref', ref_kind: 'fact', ref_id: 'f-1', format: '$62.1B', source_label: '10-Q' },
+  { type: 'text', text: ', up ', tone: 'positive' },
+  { type: 'figure', text: '12%', sources: [{ ref_kind: 'fact', ref_id: 'f-2' }], derivation: 'growth' },
+  { type: 'text', text: '; margin ' },
+  { type: 'struck', text: '80%', reason: 'the filing gives 74.4%' },
+  { type: 'bogus', text: 'dropped' },
+]
+
+test('live prose streams before the seal, a reset clears a tool preamble in place, and block.completed swaps the draft for the sealed segments', () => {
+  let state: StreamState = applyChatStreamEvent(INITIAL_STREAM_STATE, event('turn.started', 1))
+  state = applyChatStreamEvent(state, event('block.began', 2, { block_id: 'b1', kind: 'rich_text' }))
+  state = applyChatStreamEvent(state, event('block.delta', 3, { block_id: 'b1', delta: { segment: { type: 'text', text: 'Let me check AMD.' } } }))
+  state = applyChatStreamEvent(state, event('block.delta', 4, { block_id: 'b1', delta: { reset: true } }))
+  const cleared = state.blocks_by_id.get('b1') as StreamingRichTextBlock
+  assert.deepEqual([cleared.status, cleared.segments, state.block_order], ['pending', [], ['b1']])
+
+  state = applyChatStreamEvent(state, event('tool.started', 5, { tool_call_id: 'peer', tool_name: 'get_company_dossier' }))
+  state = applyChatStreamEvent(state, event('tool.completed', 6, { tool_call_id: 'peer', tool_name: 'get_company_dossier', status: 'ok' }))
+  for (const [seq, text] of [[7, 'Revenue was '], [8, '$62.1B.']] as const) {
+    state = applyChatStreamEvent(state, event('block.delta', seq, { block_id: 'b1', delta: { segment: { type: 'text', text } } }))
+  }
+  const draft = state.blocks_by_id.get('b1') as StreamingRichTextBlock
+  assert.equal(draft.status, 'streaming')
+  assert.equal(draft.segments.map((segment) => (segment.type === 'text' ? segment.text : '')).join(''), 'Revenue was $62.1B.')
+  assert.equal(state.snapshot_id, null)
+
+  state = applyChatStreamEvent(state, event('snapshot.staged', 9, { snapshot_id: 'snap-1' }))
+  state = applyChatStreamEvent(state, event('snapshot.sealed', 10, { snapshot_id: 'snap-1' }))
+  state = applyChatStreamEvent(state, event('block.completed', 11, { block_id: 'b1', content_hash: 'h1', segments: SEALED_SEGMENTS }))
+
+  const sealed = state.blocks_by_id.get('b1') as StreamingRichTextBlock
+  assert.equal(sealed.status, 'completed')
+  assert.deepEqual(sealed.segments, SEALED_SEGMENTS.slice(0, -1))
+  assert.deepEqual(state.block_order, ['b1'])
+  assert.deepEqual(state.plan_steps.map((step) => [step.step_id, step.status]), [
+    ['planner', 'done'],
+    ['composer', 'done'],
+    ['tool:peer', 'done'],
+    ['snapshot', 'done'],
+  ])
+  assert.equal(applyChatStreamEvent(state, event('block.delta', 12, { block_id: 'b1', delta: { reset: true } })), state, 'a sealed block stays sealed')
 })
 
 test('turn.error accepts backend message payloads and marks running plan steps failed', () => {

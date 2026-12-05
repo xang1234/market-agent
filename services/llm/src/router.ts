@@ -98,6 +98,7 @@ export type LlmCompletion = {
 
 export type LlmClientExecutionOptions = {
   signal?: AbortSignal;
+  onTextDelta?: (delta: string) => void;
 };
 
 export type LlmChatClient = (
@@ -116,6 +117,8 @@ export type LlmExecutionControls = {
     attempt: { index: number; channel: string; model: string },
     dispatch: (signal?: AbortSignal) => Promise<LlmChatResult>,
   ) => Promise<LlmChatResult>;
+  onTextDelta?: (delta: string) => void;
+  onTextReset?: () => void;
 };
 
 export type LlmProviderErrorCode =
@@ -211,6 +214,8 @@ export function createLlmRouter(input: CreateLlmRouterInput): ControlledRouter {
   return Object.freeze({
     async complete(request, given = {}) {
       const controls: LlmExecutionControls = { ...given, signal: combineSignals(given.signal, callerSignal.getStore()) };
+      const onTextDelta = guarded(controls.onTextDelta);
+      const onTextReset = guarded(controls.onTextReset);
       const selectedDeployments = selectDeployments(deployments, controls.deploymentOrder);
       if (selectedDeployments.length === 0) {
         throw new LlmRouterError("no_deployments", "no enabled LLM deployments configured", []);
@@ -229,6 +234,13 @@ export function createLlmRouter(input: CreateLlmRouterInput): ControlledRouter {
           channel: deployment.channel,
           model: deployment.model,
         });
+        let streamed = false;
+        let open = true;
+        const attemptText = onTextDelta && ((delta: string) => {
+          if (!open || delta === "") return;
+          streamed = true;
+          onTextDelta(delta);
+        });
         try {
           const dispatch = async (attemptSignal?: AbortSignal): Promise<LlmChatResult> => {
             const signal = combineSignals(controls.signal, attemptSignal);
@@ -236,7 +248,7 @@ export function createLlmRouter(input: CreateLlmRouterInput): ControlledRouter {
             try {
               // Ends at the signal even when the client ignores it: a provider that
               // accepts the request and never answers must not hold the turn (#184).
-              const result = await untilAborted(Promise.resolve(input.client(deployment, request, { signal })), signal);
+              const result = await untilAborted(Promise.resolve(input.client(deployment, request, { signal, ...(attemptText ? { onTextDelta: attemptText } : {}) })), signal);
               if (controls.signal?.aborted) throw abortReason(controls.signal);
               if (signal?.aborted) throw new LlmProviderError("timeout", "LLM provider attempt timed out");
               return result;
@@ -251,6 +263,7 @@ export function createLlmRouter(input: CreateLlmRouterInput): ControlledRouter {
           const result = controls.executeAttempt === undefined
             ? await dispatch()
             : await controls.executeAttempt(attempt, dispatch);
+          open = false;
           report({
             deployment: attemptDeployment,
             latencyMs: Math.round(performance.now() - startedAt),
@@ -262,6 +275,8 @@ export function createLlmRouter(input: CreateLlmRouterInput): ControlledRouter {
             deployment: attemptDeployment,
           });
         } catch (error) {
+          open = false;
+          if (streamed) onTextReset?.();
           if (!(error instanceof ProviderDispatchError)) throw error;
           const providerAttempt = attemptFromError(deployment, error.cause);
           report({
@@ -280,6 +295,20 @@ export function createLlmRouter(input: CreateLlmRouterInput): ControlledRouter {
       throw new LlmRouterError("all_deployments_failed", "all LLM deployments failed", attempts);
     },
   });
+}
+
+function guarded<A extends unknown[]>(hook: ((...args: A) => void) | undefined): ((...args: A) => void) | undefined {
+  if (hook === undefined) return undefined;
+  let failed = false;
+  return (...args) => {
+    if (failed) return;
+    try {
+      hook(...args);
+    } catch (error) {
+      failed = true;
+      console.warn("[llm] a streaming hook failed, so it is not called again for this request", error);
+    }
+  };
 }
 
 function selectDeployments(deployments: readonly LlmDeployment[], requested: ReadonlyArray<LlmModelRef> | undefined): readonly LlmDeployment[] {

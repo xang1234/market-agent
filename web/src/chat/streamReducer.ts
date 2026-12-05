@@ -1,4 +1,4 @@
-import { REF_SEGMENT_KINDS, type Block, type RefSegment, type RefSegmentKind, type RichTextSegment } from '../blocks/types.ts'
+import { REF_SEGMENT_KINDS, type Block, type RichTextSegment } from '../blocks/types.ts'
 import { parseSealedMessage, parseShownAnswer, type SealedChatMessage, type ShownAnswer } from './messageTypes.ts'
 import type { ChatSseEvent } from './sseEventTypes.ts'
 import {
@@ -48,7 +48,6 @@ export type StreamState = {
   blocks_by_id: ReadonlyMap<string, StreamingBlock>
   block_order: ReadonlyArray<string>
   plan_steps: ReadonlyArray<StreamPlanStep>
-  // From snapshot.sealed, which the server sends before the first block.
   snapshot_id: string | null
   // Captured from turn.error.
   error: string | null
@@ -128,6 +127,7 @@ export function applyChatStreamEvent(state: StreamState, event: ChatSseEvent): S
     case 'turn.error':
       return {
         ...state,
+        ...(isSnapshotSealed(state) ? {} : completedBlocks(state)),
         shown: null,
         turn_status: 'error',
         plan_steps: markRunningPlanStepsError(state.plan_steps),
@@ -207,16 +207,25 @@ function applyBlockDelta(state: StreamState, event: ChatSseEvent): StreamState {
   // ignore. Out-of-order delivery is a wire-level concern, not a render one.
   if (existing.status === 'completed') return state
 
-  const segment = readSegment(event.delta)
+  const delta = typeof event.delta === 'object' && event.delta !== null ? event.delta as { reset?: unknown; segment?: unknown } : {}
+  if (delta.reset === true) return withBlock(state, { ...existing, status: 'pending', segments: [] })
+  const segment = readSegment(delta.segment)
   if (segment === null) return state
+  return withBlock(state, { ...existing, status: 'streaming', segments: [...existing.segments, segment] })
+}
 
+function isSnapshotSealed(state: StreamState): boolean {
+  return state.snapshot_id !== null
+}
+
+function completedBlocks(state: StreamState): Pick<StreamState, 'blocks_by_id' | 'block_order'> {
+  const block_order = state.block_order.filter((id) => state.blocks_by_id.get(id)?.status === 'completed')
+  return { block_order, blocks_by_id: new Map(block_order.map((id) => [id, state.blocks_by_id.get(id)!])) }
+}
+
+function withBlock(state: StreamState, block: StreamingBlock): StreamState {
   const blocks_by_id = new Map(state.blocks_by_id)
-  const updated: StreamingRichTextBlock = {
-    ...existing,
-    status: 'streaming',
-    segments: [...existing.segments, segment],
-  }
-  blocks_by_id.set(block_id, updated)
+  blocks_by_id.set(block.block_id, block)
   return { ...state, blocks_by_id }
 }
 
@@ -228,7 +237,10 @@ function applyBlockCompleted(state: StreamState, event: ChatSseEvent): StreamSta
   if (existing.status === 'completed') return state
 
   const blocks_by_id = new Map(state.blocks_by_id)
-  blocks_by_id.set(block_id, { ...existing, status: 'completed' })
+  const sealed = isStreamingRichText(existing) && Array.isArray(event.segments)
+    ? { segments: event.segments.flatMap((segment) => readSegment(segment) ?? []) }
+    : {}
+  blocks_by_id.set(block_id, { ...existing, ...sealed, status: 'completed' })
   const allKnownBlocksCompleted = [...blocks_by_id.values()].every((block) => block.status === 'completed')
   const canCompleteComposer = state.turn_status !== 'error' && allKnownBlocksCompleted
   return {
@@ -253,31 +265,19 @@ function readString(value: unknown): string | null {
   return trimmed.length > 0 ? trimmed : null
 }
 
-function readSegment(deltaPayload: unknown): RichTextSegment | null {
-  if (typeof deltaPayload !== 'object' || deltaPayload === null) return null
-  const segment = (deltaPayload as { segment?: unknown }).segment
-  if (typeof segment !== 'object' || segment === null) return null
-  const candidate = segment as Record<string, unknown>
-  if (candidate.type === 'text' && typeof candidate.text === 'string') {
-    return { type: 'text', text: candidate.text }
+function readSegment(value: unknown): RichTextSegment | null {
+  if (typeof value !== 'object' || value === null) return null
+  const segment = value as Record<string, unknown>
+  switch (segment.type) {
+    case 'text':
+      return typeof segment.text === 'string' ? value as RichTextSegment : null
+    case 'ref':
+      return typeof segment.ref_id === 'string' && (REF_SEGMENT_KINDS as ReadonlyArray<unknown>).includes(segment.ref_kind) ? value as RichTextSegment : null
+    case 'figure':
+      return typeof segment.text === 'string' && Array.isArray(segment.sources) ? value as RichTextSegment : null
+    case 'struck':
+      return typeof segment.text === 'string' && typeof segment.reason === 'string' ? value as RichTextSegment : null
+    default:
+      return null
   }
-  if (
-    candidate.type === 'ref' &&
-    typeof candidate.ref_kind === 'string' &&
-    (REF_SEGMENT_KINDS as readonly string[]).includes(candidate.ref_kind) &&
-    typeof candidate.ref_id === 'string'
-  ) {
-    // ref_kind is runtime-validated against REF_SEGMENT_KINDS above; TS can't
-    // narrow from an `includes` check on a typed-as-readonly-string array.
-    const ref: RefSegment = {
-      type: 'ref',
-      ref_kind: candidate.ref_kind as RefSegmentKind,
-      ref_id: candidate.ref_id,
-    }
-    if (typeof candidate.format === 'string') {
-      return { ...ref, format: candidate.format }
-    }
-    return ref
-  }
-  return null
 }

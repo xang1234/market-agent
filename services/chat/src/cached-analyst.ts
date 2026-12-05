@@ -20,7 +20,7 @@ import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
 import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
 import { isUuid } from "./chat-ids.ts";
-import { buildDossierRichTextBlock, chartSeriesRefs } from "./citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId } from "./citation-resolver.ts";
 import {
   labelList,
   MAX_TURN_SUBJECTS,
@@ -44,6 +44,7 @@ import {
   searchIssuerDocuments,
   type IssuerRead,
 } from "./dossier-loaders.ts";
+import { liveProse } from "./live-prose.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures, requestedListingsOf } from "./perf-block.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
@@ -167,12 +168,16 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
 
   checkSignal(signal);
   const turn = turnTools(deps, db, { dossier: initial, read, notes }, signal);
+  const answerBlockId = dossierAnswerBlockId(snapshotId);
+  const prose = liveProse(context.emit, answerBlockId);
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
       router,
       policy: localReads(LOCAL_READS),
       maxSteps: MAX_STEPS,
+      onTextDelta: prose.onTextDelta,
+      onTextReset: prose.onTextReset,
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
         checkSignal(signal);
         const answer = await raceSignal(signal, turn.run(call));
@@ -229,6 +234,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     tool_calls: toolCalls,
     blocks: blocksOf(),
     without: (dropped) => ({ blocks: blocksOf(dropped) }),
+    ...(prose.began() ? { streamed_block_id: answerBlockId } : {}),
     ...(last ? { answered_by: `${last.channel}/${last.model}` } : {}),
     answer_usage: answerUsage(loop),
     // A peer the model read is carried as an auto-selected one, with no label (research-scope.ts).

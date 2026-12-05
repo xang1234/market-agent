@@ -192,3 +192,75 @@ test("maxSteps must be a positive integer", async () => {
     RangeError,
   );
 });
+
+function streamingRouter(replies: ReadonlyArray<Partial<LlmRouterResult> & { failedFirst?: string }>) {
+  let step = 0;
+  const router: ControlledRouter = {
+    async complete(_request, controls) {
+      const reply = replies[step++];
+      assert.ok(reply, `no scripted reply for step ${step}`);
+      if (reply.failedFirst) {
+        controls?.onTextDelta?.(reply.failedFirst);
+        controls?.onTextReset?.();
+      }
+      if (reply.text) controls?.onTextDelta?.(reply.text);
+      return { text: "", deployment: DEPLOYMENT, ...reply };
+    },
+  };
+  return router;
+}
+
+const loggingStream = (events: string[]) => ({
+  onTextDelta: (delta: string) => events.push(`delta:${delta}`),
+  onTextReset: () => events.push("reset"),
+});
+
+test("the final answer streams as it is written, and a tool step's preamble is reset before its tools run", async () => {
+  const events: string[] = [];
+  const router = streamingRouter([
+    { text: "Let me check the filings.", toolCalls: [call("t1", ["NVDA"])] },
+    { toolCalls: [call("t2", ["MU"])] },
+    { failedFirst: "A provider that fell over", text: "NVDA revenue was $96.2B [F1]." },
+  ]);
+
+  const result = await runToolLoop({
+    router,
+    request: ask,
+    execute: async (c) => (events.push(`tool:${c.id}`), { content: "F1 NVDA revenue $96.2B" }),
+    policy: highBudgetPolicy(5),
+    maxSteps: 5,
+    ...loggingStream(events),
+  });
+
+  assert.equal(result.stop, "final");
+  assert.deepEqual(events, [
+    "delta:Let me check the filings.",
+    "reset",
+    "tool:t1",
+    "tool:t2",
+    "delta:A provider that fell over",
+    "reset",
+    "delta:NVDA revenue was $96.2B [F1].",
+  ]);
+});
+
+test("a loop stopped at its step cap leaves none of its steps' text standing", async () => {
+  const events: string[] = [];
+  let n = 0;
+  const router = streamingRouter(Array.from({ length: 2 }, () => ({ text: "Checking one more thing.", toolCalls: [call(`t${++n}`, ["NVDA"])] })));
+
+  const result = await runToolLoop({ router, request: ask, execute: packet, policy: highBudgetPolicy(10), maxSteps: 2, ...loggingStream(events) });
+
+  assert.equal(result.stop, "step_cap");
+  assert.deepEqual(events, ["delta:Checking one more thing.", "reset", "delta:Checking one more thing.", "reset"]);
+});
+
+test("a reply cut off at maxTokens keeps the text it streamed, since it is the answer shown", async () => {
+  const events: string[] = [];
+  const router = streamingRouter([{ truncated: true, text: "NVDA revenue was", toolCalls: [call("t1", ["NV"])] }]);
+
+  const result = await runToolLoop({ router, request: ask, execute: packet, policy: highBudgetPolicy(5), maxSteps: 5, ...loggingStream(events) });
+
+  assert.equal(result.stop, "truncated");
+  assert.deepEqual(events, ["delta:NVDA revenue was"]);
+});

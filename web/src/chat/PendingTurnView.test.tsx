@@ -323,3 +323,52 @@ test("a retry's new run starts its own clock, not the failed attempt's", async (
 
   await act(async () => root.unmount())
 })
+
+test('a live answer shows its draft prose before the seal, never a cleared preamble, and the sealed chips once its block completes; a failure before the seal shows none of it', () => {
+  const ids = { thread_id: 'thread-1', run_id: RUN.runId, turn_id: RUN.turnId }
+  const live: ChatSseEvent[] = [
+    { ...ids, type: 'turn.started', seq: 1 },
+    { ...ids, type: 'block.began', seq: 2, block_id: 'b1', kind: 'rich_text' },
+    { ...ids, type: 'block.delta', seq: 3, block_id: 'b1', delta: { segment: { type: 'text', text: 'Let me check AMD first.' } } },
+    { ...ids, type: 'block.delta', seq: 4, block_id: 'b1', delta: { reset: true } },
+  ]
+  const render = (stream: StreamState, phase: 'streaming' | 'failed' = 'streaming') => renderToStaticMarkup(
+    <AuthContext.Provider value={{ session: { userId: '00000000-0000-4000-8000-000000000001', displayName: 'Mock User' }, signIn: noop, signOut: noop }}>
+      <EvidenceInspectorProvider>
+        <PendingTurnView
+          turn={phase === 'streaming'
+            ? { phase, run: RUN, origin: OWN, stream, link: LINK, stop: 'none' }
+            : { phase, run: RUN, origin: OWN, stream, error: 'The answer failed verification.', recovery: 'retry_run' }}
+          {...handlers}
+        />
+      </EvidenceInspectorProvider>
+    </AuthContext.Provider>,
+  )
+
+  const cleared = live.reduce(applyChatStreamEvent, INITIAL_STREAM_STATE)
+  assert.doesNotMatch(render(cleared), /Let me check AMD/)
+
+  const drafting = [...live, { ...ids, type: 'block.delta', seq: 5, block_id: 'b1', delta: { segment: { type: 'text', text: 'Revenue was $62.1B.' } } } as ChatSseEvent]
+    .reduce(applyChatStreamEvent, INITIAL_STREAM_STATE)
+  const draft = render(drafting)
+  assert.match(draft, /Revenue was \$62\.1B\./)
+  assert.doesNotMatch(draft, /data-inspection-kind="fact"/)
+
+  const sealed = [
+    { ...ids, type: 'snapshot.staged', seq: 6, snapshot_id: 'snap-1' },
+    { ...ids, type: 'snapshot.sealed', seq: 7, snapshot_id: 'snap-1' },
+    { ...ids, type: 'block.completed', seq: 8, block_id: 'b1', content_hash: 'h1', segments: [{ type: 'text', text: 'Revenue was ' }, { type: 'ref', ref_kind: 'fact', ref_id: 'f-1', format: '$62.1B' }, { type: 'text', text: '.' }] },
+  ] as ChatSseEvent[]
+  const html = render(sealed.reduce(applyChatStreamEvent, drafting))
+  assert.match(html, /data-inspection-kind="fact"/)
+  assert.match(html, /\$62\.1B/)
+  assert.equal(html.match(/Revenue was/g)?.length, 1, 'the sealed segments replace the draft, never sit beside it')
+
+  const failed = applyChatStreamEvent(
+    applyChatStreamEvent(drafting, { ...ids, type: 'snapshot.staged', seq: 6, snapshot_id: 'snap-1' }),
+    { ...ids, type: 'turn.error', seq: 7, error_code: 'snapshot_verification_failed', message: 'snapshot verification failed' },
+  )
+  const failure = render(failed, 'failed')
+  assert.match(failure, /The answer failed verification\./)
+  assert.doesNotMatch(failure, /Revenue was/)
+})
