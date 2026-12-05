@@ -466,6 +466,13 @@ test('a run the load reports failed, or saved but not yet read, after its stream
   const offline = reduceChatSession(drafting, { type: 'history.failed', threadId: 'T1', gen: 2, message: 'offline' })
   assert.deepEqual([linkOf(offline)?.kind, streamedText(offline.turn), linkOf(offline)?.seenSeq], ['offline', '', 0])
 
+  const exhausted = run(drafting, [
+    read(2, [U1], [IN_FLIGHT]), drop,
+    read(3, [U1], [IN_FLIGHT]), drop,
+    read(4, [U1], [IN_FLIGHT]), drop,
+  ])
+  assert.deepEqual([linkOf(exhausted)?.kind, streamedText(exhausted.turn), linkOf(exhausted)?.seenSeq], ['offline', '', 0])
+
   const sealedBeforeBlockCompleted = run(INITIAL_CHAT_SESSION, [
     { type: 'thread.opened', threadId: 'T1' },
     loaded(1, []),

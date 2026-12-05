@@ -385,4 +385,15 @@ test("replay matches a live_prose=1 request against a capture recorded before li
   const matched = replay({ method: "GET", path: `/v1/chat/threads/${THREAD}/stream`, query: liveQuery, body: "" });
   assert.equal(matched?.status, 200);
   assert.match(matched?.body ?? "", new RegExp(`"turn_id":"${myMsg}"`));
+
+  const attachLegacyQuery = new URLSearchParams({ run_id: RUN, turn_id: USER_MSG, user_id: USER, attach: "1" }).toString();
+  const attachFixture: ReplayFixture = {
+    version: 1,
+    exchanges: FIXTURE.exchanges.map((e) => (e.path.endsWith("/stream") ? { ...e, query: attachLegacyQuery } : e)),
+  };
+  const attachReplay = createReplay(attachFixture);
+  attachReplay({ method: "POST", path: "/v1/chat/threads", query: "", body: json({ title: "" }) });
+  const resumedQuery = new URLSearchParams({ run_id: myRun, turn_id: myMsg, user_id: USER, attach: "1", last_event_id: "4" }).toString();
+  const resumed = attachReplay({ method: "GET", path: `/v1/chat/threads/${THREAD}/stream`, query: resumedQuery, body: "" });
+  assert.equal(resumed?.status, 200);
 });

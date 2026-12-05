@@ -316,7 +316,7 @@ function reduceTurn(s: ChatSessionState, a: ChatSessionAction): ChatSessionState
       const { link } = turn
       if (link.kind !== 'open') return s
       const drops = link.drops + 1
-      if (drops > MAX_REOPENS) return { ...s, turn: { ...turn, link: { ...link, kind: 'offline', drops } } }
+      if (drops > MAX_REOPENS) return { ...s, turn: offlineTurn(turn, drops) }
       // The run may never have reached the server: the same request starts it, or finds it.
       if (!link.attach && !link.reached) return { ...s, turn: { ...turn, link: { ...link, attempt: link.attempt + 1, drops } } }
       // It did: only the server's status says whether it goes on.
@@ -498,12 +498,14 @@ function adopt(s: ChatSessionState, activeRun: RunRef | null): ChatSessionState 
   return { ...s, turn: following(activeRun, { kind: 'adopted' }, ATTACHED_LINK) }
 }
 
+function offlineTurn(turn: Extract<TurnState, { phase: 'streaming' }>, drops = turn.link.drops): TurnState {
+  const stream = withoutDrafts(turn.stream)
+  const seenSeq = stream === turn.stream ? turn.link.seenSeq : 0
+  return { ...turn, stream, link: { ...turn.link, kind: 'offline', drops, seenSeq } }
+}
+
 function failedLoad(turn: TurnState): TurnState {
-  if (turn.phase === 'streaming' && turn.link.kind === 'reconnecting') {
-    const stream = withoutDrafts(turn.stream)
-    const seenSeq = stream === turn.stream ? turn.link.seenSeq : 0
-    return { ...turn, stream, link: { ...turn.link, kind: 'offline', seenSeq } }
-  }
+  if (turn.phase === 'streaming' && turn.link.kind === 'reconnecting') return offlineTurn(turn)
   if (turn.phase === 'failed' && turn.recovery === 'reload_thread') return { ...turn, error: RELOAD_FAILED }
   return turn
 }
