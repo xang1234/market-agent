@@ -271,6 +271,24 @@ test("a previously reported or ineligible balance component cannot be treated as
   assert.equal(explained.companies[0]!.annual_financials.status === "ok" && entry(explained, explained.companies[0]!.annual_financials.data[0]!.values.cash).numeric_value, "45000000000");
 });
 
+test("a debt line beside the total that includes it is counted once, as the engine counts it (#809)", () => {
+  const fy = (metric: string, value: string) => fact(metric, "point", "2026-01-25", value, { fiscal_year: 2026, fiscal_period: "FY" });
+  const lines = [fy("debt_current", "10161000000"), fy("long_term_debt_current", "3500000000")];
+  const priorPaper = fact("commercial_paper", "point", "2025-01-26", "0", { fiscal_year: 2025, fiscal_period: "FY" });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...lines, priorPaper])] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.equal(entry(dossier, annual.data[0]!.values.total_debt).numeric_value, "18161000000");
+  assert.equal(entry(dossier, annual.data[0]!.values.net_cash).numeric_value, "21839000000");
+
+  const larger = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("debt_current", "1000000000"), fy("long_term_debt_current", "3500000000")])] });
+  assert.equal(larger.companies[0]!.annual_financials.status === "ok" && larger.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
+
+  const overlapping = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("marketable_securities", "1934000000"), fy("short_term_investments", "500000000")])] });
+  assert.equal(overlapping.companies[0]!.annual_financials.status === "ok" && overlapping.companies[0]!.annual_financials.data[0]!.values.cash, undefined);
+  assert.equal(overlapping.companies[0]!.annual_financials.status === "ok" && overlapping.companies[0]!.annual_financials.data[0]!.values.net_cash, undefined);
+});
+
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
   // With noncontrolling interest ($125B consolidated vs $100B parent), $80B FCF converts at 64.00%, not 80.00%.
   const withNci = [...QUARTERS, ...YEARS].map((row) =>

@@ -16,7 +16,7 @@ import { secFetched } from "./fakes.ts";
 // Real data.sec.gov companyfacts, downloaded 2026-11-09 and trimmed to the
 // concepts a Call reads, for the fiscal years these tests use.
 const FIXTURE = parseFinancialJson(readFileSync(new URL("./sec-call-inputs.companyfacts.json", import.meta.url), "utf8")) as Record<string, unknown>;
-const CIK = { AAPL: 320193, NVDA: 1045810, COST: 909832, CAT: 18230, ADBE: 796343 } as const;
+const CIK = { AAPL: 320193, NVDA: 1045810, COST: 909832, CAT: 18230, ADBE: 796343, KO: 21344, HON: 773840, PEP: 77476, CSCO: 858877, QCOM: 804328 } as const;
 type Ticker = keyof typeof CIK;
 
 async function companyFacts(ticker: Ticker): Promise<SecCompanyFacts> {
@@ -50,6 +50,11 @@ const CALL_INPUT_KEYS = [
   "marketable_securities_noncurrent",
   "debt_securities_current",
   "short_term_investments",
+  "marketable_securities",
+  "other_short_term_borrowings",
+  "long_term_debt_and_lease_current",
+  "long_term_debt_and_lease_noncurrent",
+  "debt_current",
   "remaining_performance_obligations",
 ];
 
@@ -111,6 +116,33 @@ const CASES: ReadonlyArray<{ ticker: Ticker; family: StatementFamily; fy: number
     pretax_income_before_equity_method: [4_220_000_000, "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"],
     income_tax_expense: [968_000_000, "IncomeTaxExpenseBenefit"],
     stock_based_compensation_expense: [81_000_000, "AllocatedShareBasedCompensationExpense"],
+  } },
+  { ticker: "KO", family: "balance", fy: 2025, fp: "FY", accn: "0001628280-26-010047", start: null, end: "2025-12-31", lines: {
+    marketable_securities: [1_934_000_000, "MarketableSecurities"],
+    commercial_paper: [1_495_000_000, "CommercialPaper"],
+    other_short_term_borrowings: [56_000_000, "OtherShortTermBorrowings"],
+    long_term_debt_and_lease_current: [1_822_000_000, "LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    long_term_debt_and_lease_noncurrent: [42_119_000_000, "LongTermDebtAndCapitalLeaseObligations"],
+  } },
+  { ticker: "HON", family: "balance", fy: 2025, fp: "FY", accn: "0000773840-26-000013", start: null, end: "2025-12-31", lines: {
+    short_term_investments: [443_000_000, "ShortTermInvestments"],
+    short_term_borrowings: [5_893_000_000, "ShortTermBorrowings"],
+    long_term_debt_and_lease_current: [1_546_000_000, "LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    long_term_debt_and_lease_noncurrent: [27_141_000_000, "LongTermDebtAndCapitalLeaseObligations"],
+  } },
+  { ticker: "PEP", family: "balance", fy: 2025, fp: "FY", accn: "0000077476-26-000007", start: null, end: "2025-12-27", lines: {
+    debt_current: [6_861_000_000, "DebtCurrent"],
+    long_term_debt_noncurrent: [42_321_000_000, "LongTermDebtNoncurrent"],
+  } },
+  { ticker: "CSCO", family: "balance", fy: 2026, fp: "FY", accn: "0000858877-26-000132", start: null, end: "2026-07-25", lines: {
+    debt_current: [10_161_000_000, "DebtCurrent"],
+    long_term_debt_current: [3_500_000_000, "LongTermDebtCurrent"],
+    long_term_debt_noncurrent: [19_372_000_000, "LongTermDebtNoncurrent"],
+  } },
+  { ticker: "QCOM", family: "balance", fy: 2026, fp: "FY", accn: "0000804328-26-000128", start: null, end: "2026-09-27", lines: {
+    marketable_securities_current: [3_045_000_000, "MarketableSecuritiesCurrent"],
+    debt_current: [2_492_000_000, "DebtCurrent"],
+    long_term_debt_current: [1_993_000_000, "LongTermDebtCurrent"],
   } },
   { ticker: "ADBE", family: "balance", fy: 2026, fp: "Q3", accn: "0000796343-26-000156", start: null, end: "2026-08-28", lines: {
     short_term_investments: [1_280_000_000, "ShortTermInvestments"],
@@ -203,6 +235,11 @@ test("every metric key SEC ingestion maps to is listed here, so a new key is add
     "long_term_debt_noncurrent",
     "commercial_paper",
     "short_term_borrowings",
+    "marketable_securities",
+    "other_short_term_borrowings",
+    "long_term_debt_and_lease_current",
+    "long_term_debt_and_lease_noncurrent",
+    "debt_current",
     "remaining_performance_obligations",
     "net_income_consolidated",
   ]));

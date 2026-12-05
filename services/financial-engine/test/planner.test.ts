@@ -14,6 +14,7 @@ import {
   type PlanningModel,
   type RequestedSubject,
 } from "../src/planner.ts";
+import { CASH, DEBT } from "../../financial-core/test/balance-fixtures.ts";
 
 const IDS = ["51111111-1111-4111-8111-111111111111", "52222222-2222-4222-8222-222222222222", "53333333-3333-4333-8333-333333333333", "54444444-4444-4444-8444-444444444444"];
 const NAMES = ["Apple", "Microsoft", "Alphabet", "Amazon"];
@@ -350,8 +351,7 @@ test("OCF published in another unit is still published beside free cash flow in 
 
 test("net cash and total debt always publish every balance they read, each once, before the results (#602)", () => {
   const period = { kind: "latest", period_type: "annual", offset: 0 };
-  const cash = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-  const debt = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
+  const [cash, debt] = [CASH, DEBT];
   const wired = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, key]));
   const draft = {
     subjects: [{ slot_id: "a", mention: "Apple" }],

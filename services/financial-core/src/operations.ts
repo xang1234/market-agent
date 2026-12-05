@@ -46,6 +46,7 @@ import {
   MARGIN_NUMERATORS,
   resolveMetricDefinition,
   resolveRatioDefinition,
+  selectBalanceComponents,
   type MetricDefinition,
   type MetricValueKind,
 } from "./definitions.ts";
@@ -355,7 +356,8 @@ export function freeCashFlow(node: FreeCashFlowNode, operatingCashFlow: Financia
  * at one fiscal year-end, added or subtracted as the definition says. A
  * component the filing does not report arrives as null and is left out, never
  * read as zero; without a required one, or any balance on a side, there is no
- * figure.
+ * figure. A part reported beside a total that contains it is counted in that
+ * total (#809).
  */
 export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<FinancialOperand | null>): OperandOutcome {
   const sides = BALANCE_SUM_SIDES[node.operation];
@@ -372,7 +374,7 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
     Object.keys(sides).some((side) => !present.some(({ component }) => component.side === side));
   const [first] = present;
   if (unmet || first === undefined) {
-    return operationGap("missing_input", "The 10-K reports no cash and equivalents, or none of the four mapped debt lines; a line it does not report is never read as zero.");
+    return operationGap("missing_input", "The 10-K reports no cash and equivalents, or none of the mapped debt lines; a line it does not report is never read as zero.");
   }
   for (const { operand } of present.slice(1)) {
     const incompatible = subjectMismatch(first.operand, operand) ?? measurementMismatch(first.operand, operand) ?? periodMismatch(first.operand, operand) ??
@@ -382,13 +384,19 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
   if (first.operand.period.kind !== "instant" || first.operand.period.fiscal_period !== "FY") {
     return operationGap("unsupported_period", "Net cash and total debt v1 read a fiscal year-end balance sheet only.");
   }
-  if (present.some(({ component }) => component.excludes?.some((key) => reported.has(key)))) {
-    return operationGap("conflicting_evidence", "Two reported keys may be one balance-sheet line, so adding both could count it twice.");
-  }
   if (present.some(({ operand }) => rationalSign(operand.value) < 0)) {
     return operationGap("incompatible_definition", "A cash, securities or debt balance is never negative; a negative reported value is not one.");
   }
-  const total = present.reduce<ExactRational | null>((sum, { component, operand }) => {
+  const selection = selectBalanceComponents(present.map((entry) => ({ ...entry, value: entry.operand.value })));
+  if (!selection.ok) {
+    return operationGap(
+      "conflicting_evidence",
+      selection.reason === "overlapping"
+        ? "Two reported keys may be one balance-sheet line, so adding both could count it twice."
+        : "A reported line is larger than a reported total that would include it, so the two are not one nested line.",
+    );
+  }
+  const total = selection.selected.reduce<ExactRational | null>((sum, { component, operand }) => {
     if (sum === null) return null;
     return sides[component.side] === "add" ? addRationals(sum, operand.value) : subtractRationals(sum, operand.value);
   }, ZERO);

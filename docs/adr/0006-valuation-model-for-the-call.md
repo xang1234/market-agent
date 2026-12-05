@@ -71,6 +71,8 @@ Base, bear and bull cases are three assumption sets (`g`, `d`, `X`) on the same 
 
 `total_debt.v1` is the debt half on its own. Both definitions become engine definitions and also resolve the net-debt half of #598.
 
+**`net_cash.v2` and `total_debt.v2` (#809, 2026-12-05).** Five standard concepts that some 10-Ks tag instead of the parts above are components too: `marketable_securities` (`MarketableSecurities`, with no current or noncurrent class), `other_short_term_borrowings`, `long_term_debt_and_lease_current` and `long_term_debt_and_lease_noncurrent` (`LongTermDebtAndCapitalLeaseObligations` and its current part, which is long-term debt with finance leases), and `debt_current` (`DebtCurrent`). Each total names the parts it includes (`contains` in `BALANCE_COMPONENTS`). When a 10-K reports a part beside its total for one date, the part is counted in the total, so Cisco's FY2026 total debt is 10.161B of `DebtCurrent` plus 19.372B, not 3.500B more. A part larger than its total is `conflicting_evidence`, and so is `marketable_securities` beside `short_term_investments` or `debt_securities_current`, under the overlap rule. A total and its parts explain each other's absence (#792). Commercial paper inside `ShortTermBorrowings` stays the named limitation above. A run saved under v1 is unavailable for replay, as with any retired version.
+
 ### What the reverse solve solves for
 
 **Required growth** is the `g` that makes `V(g) = P`, with `d`, `X` and `r` fixed. A Call shows it twice:

@@ -9,7 +9,7 @@
 import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
 import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS, figureLabel, type MetricValueKind } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, figureLabel, mayBeOneLine, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
@@ -742,27 +742,22 @@ function balanceSum(
   balancePresence?: SectionStatus<BalanceComponentPresence>,
 ): BalanceSumResult {
   if (balancePresence?.status === "read_failed") return { status: "unverified" };
-  const sideComponents = BALANCE_COMPONENTS.filter((component) => component.side === side);
-  const present = new Map<string, FactRow>();
-  for (const component of sideComponents) {
-    if (!balances.has(component.metric_key)) continue;
-    if ("excludes" in component && component.excludes.some((key) => balances.has(key))) continue;
-    present.set(component.metric_key, balances.get(component.metric_key)!);
-  }
+  const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
+  const selection = selectBalanceComponents(
+    sideComponents
+      .filter((component) => balances.has(component.metric_key))
+      .map((component) => {
+        const row = balances.get(component.metric_key)!;
+        return { component, row, value: rational(row.value) };
+      }),
+  );
+  if (!selection.ok) return { status: "unverified" };
+  const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
   if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
-  // Mirror bound-evaluation.ts unverifiedAbsences (Rule 12) and select-inputs.ts Rule 11:
-  // never treat a missing optional component as zero if the issuer reported it on or before this balance-sheet date
-  // or if an ineligible row exists for it on this date, unless an equivalent bound component excludes it.
   const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
   for (const component of sideComponents) {
-    if (component.required || present.has(component.metric_key)) continue;
-    const explainedByOther = sideComponents.some((other) => {
-      if (!present.has(other.metric_key)) return false;
-      const otherExcludes = "excludes" in other && (other.excludes as ReadonlyArray<string>).includes(component.metric_key);
-      const selfExcludes = "excludes" in component && (component.excludes as ReadonlyArray<string>).includes(other.metric_key);
-      return otherExcludes || selfExcludes;
-    });
-    if (explainedByOther) continue;
+    if (component.required || balances.has(component.metric_key)) continue;
+    if (sideComponents.some((other) => balances.has(other.metric_key) && mayBeOneLine(component, other))) continue;
     const record = presence?.[component.metric_key];
     if (record?.ineligible_ends.includes(end)) return { status: "unverified" };
     if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {

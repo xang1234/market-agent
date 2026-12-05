@@ -41,6 +41,11 @@ insert into metrics (metric_key, display_name, unit_class, aggregation, interpre
   ('long_term_debt_noncurrent',        'Long-Term Debt (Noncurrent)',        'currency', 'point_in_time', 'lower_is_better',  'gaap', 1, 'Long-term debt, excluding its current portion, at period end.'),
   ('commercial_paper',                 'Commercial Paper',                   'currency', 'point_in_time', 'lower_is_better',  'gaap', 1, 'Commercial paper outstanding at period end.'),
   ('short_term_borrowings',            'Short-Term Borrowings',              'currency', 'point_in_time', 'lower_is_better',  'gaap', 1, 'Short-term borrowings at period end.'),
+  ('marketable_securities',            'Marketable Securities',              'currency', 'point_in_time', 'higher_is_better', 'gaap', 1, 'Marketable securities at period end, not classified as current or noncurrent (us-gaap MarketableSecurities).'),
+  ('other_short_term_borrowings',      'Other Short-Term Borrowings',        'currency', 'point_in_time', 'lower_is_better',  'gaap', 1, 'Short-term borrowings classified as other at period end (us-gaap OtherShortTermBorrowings).'),
+  ('long_term_debt_and_lease_current', 'Long-Term Debt and Lease Obligation (Current)', 'currency', 'point_in_time', 'lower_is_better', 'gaap', 1, 'Long-term debt and finance lease obligation classified as current at period end (us-gaap LongTermDebtAndCapitalLeaseObligationsCurrent).'),
+  ('long_term_debt_and_lease_noncurrent', 'Long-Term Debt and Lease Obligation (Noncurrent)', 'currency', 'point_in_time', 'lower_is_better', 'gaap', 1, 'Long-term debt and finance lease obligation classified as noncurrent at period end (us-gaap LongTermDebtAndCapitalLeaseObligations).'),
+  ('debt_current',                     'Debt (Current)',                     'currency', 'point_in_time', 'lower_is_better',  'gaap', 1, 'Short-term debt plus the current portion of long-term debt at period end (us-gaap DebtCurrent).'),
   ('remaining_performance_obligations', 'Remaining Performance Obligations', 'currency', 'point_in_time', 'higher_is_better', 'gaap', 1, 'Contracted revenue not yet recognized at period end.'),
   ('total_debt',            'Total Debt',                 'currency', 'point_in_time', 'lower_is_better', 'gaap',    1, 'Short-term plus long-term interest-bearing debt.'),
 
