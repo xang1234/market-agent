@@ -46,7 +46,7 @@ const NUMERIC_TAG = String.raw`\[\s*[FDP]\d+(?:\s*,\s*[FDP]\d+)*\s*\]`;
 const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
 const TAG_ID = /[FDCP]\d+/gu;
 const ABSENCE = /\b(?:not\s+(?:shown|on\s+file|available|reported|provided|computed|disclosed|derived|known|applicable)|no\s+[\w\s-]{1,32}\bon\s+file|unavailable|missing|absent|omitted|n\/a)\b/iu;
-const EXPECTS_VALUE = /\b(?:of|at|was|is|were|are|to|by|from|versus|vs\.?|against|near|around|about|above|below|under|over|exceeded|reached)\s*$/iu;
+const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|vs\.?|against|near|around|about|above|below|under|over|exceeded|reached)))\s*$/iu;
 // A number as a writer states one, right before its tag: -$1,234.5M, +5.81%, ($134.5M), **$62.1B**, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
@@ -61,7 +61,7 @@ const BRACKET = /\[[^\]]*\]/gu;
 const SHARE_WORD = /^\s*(?:shares?|sh)\b/iu;
 const HOLDING_VERB = /\b(?:holds?|holding|held|owns?|owned|owning)\s+$/iu;
 const PER_SHARE_WORD = /^\s*(?:\/\s*sh(?:are)?|per\s+share|a\s+share)\b/iu;
-const PRICE_AT = /\b(?:sold|bought|purchased|acquired|disposed|exercised|priced|traded)\b(?:[^,;:.]|(?<=\d),(?=\d))*\bat\s+$/iu;
+const PRICE_AT = /\b(?:sold|bought|purchased|acquired|disposed|exercised|priced|traded)\b(?:[^,;:.]|(?<=\d),(?=\d))*(?<!\b(?:valued|worth|totaling|totalling)\s+)\bat\s+$/iu;
 const ATTRIBUTION = /^\s*(?:per|according\s+to|from|in|as\s+of|as\s+reported|based\s+on)\b/iu;
 const LABEL_CONTEXT: Readonly<Partial<Record<DossierUnit, (lead: string, rest: string) => boolean>>> = {
   shares: (lead, rest) => SHARE_WORD.test(rest) || HOLDING_VERB.test(lead),
@@ -125,7 +125,8 @@ export function writtenNumber(before: string): Written | null {
 type ClauseHit = Readonly<{ start: number; end: number; written: Written }>;
 
 function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null; labelled: boolean; absent: boolean } {
-  const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(":"), before.lastIndexOf(". "));
+  if (EXPECTS_VALUE.test(before)) return { matched: null, unmatched: null, labelled: false, absent: false };
+  const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(". "));
   const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
   const clause = before.slice(clauseStart);
   const dateSpans = [...clause.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [clauseStart + span.index, clauseStart + span.index + span[0].length] as const);
@@ -146,9 +147,12 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
       unmatched = { start, end, written };
     }
   }
-  const comma = clause.lastIndexOf(",");
+  const comma = [...clause.matchAll(/,/gu)]
+    .map((hit) => hit.index)
+    .filter((index) => !dateSpans.some(([spanStart, spanEnd]) => clauseStart + index >= spanStart && clauseStart + index < spanEnd))
+    .at(-1) ?? -1;
   const phrase = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? clause : clause.slice(comma + 1);
-  return { matched, unmatched, labelled, absent: ABSENCE.test(phrase) && !EXPECTS_VALUE.test(phrase) };
+  return { matched, unmatched, labelled, absent: ABSENCE.test(phrase) };
 }
 
 function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: string, rest: string): boolean {
@@ -156,10 +160,14 @@ function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: st
     writtenMatches(written, figure) && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true));
 }
 
-function labelReplacement(entry: Numeric, lead: string, rest: string): string | null {
+function labelReplacement(entry: Numeric, written: Written, lead: string, rest: string): string | null {
   if (entry.kind !== "derived") return null;
-  const hit = (entry.label_figures ?? []).find((figure) => figure.value_text !== undefined && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true);
-  return hit?.value_text ?? null;
+  const hit = (entry.label_figures ?? []).find((figure) =>
+    figure.value_text !== undefined &&
+    !(figure.unit === "shares" && written.dollar) &&
+    LABEL_CONTEXT[figure.unit]?.(lead, rest) === true);
+  if (!hit?.value_text) return null;
+  return hit.unit === "shares" && SHARE_WORD.test(rest) ? hit.value_text.replace(/\s+shares$/iu, "") : hit.value_text;
 }
 
 function leadOf(before: string, written: Written): string {
@@ -331,7 +339,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         const owner = numeric[0]!;
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
-        const expected = labelReplacement(owner, prefix, tail) ?? owner.value_text;
+        const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
         warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
         before = prefix;
@@ -363,10 +371,11 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
         const holds = matchesAtTag(owner);
         if (written) before = leadOf(before, written);
+        const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
-          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         }
-        out.push(numericSegment(owner, holds ? written!.token.trim() : owner.value_text));
+        out.push(numericSegment(owner, holds ? written!.token.trim() : expected));
         if (written && written.trail !== "") out.push({ type: "text", text: written.trail });
         // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
         numeric.filter((entry) => entry !== owner).forEach(provenance);

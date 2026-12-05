@@ -332,14 +332,21 @@ test("a label figure counts only beside its unit's words, an aside qualifies onl
   assert.deepEqual(read(`He sold at $180 per share [${trade}].`), ["He sold at $180 per share.", []]);
   assert.deepEqual(read(`The trade was worth $180 [${trade}].`), ["The trade was worth $18.00M.", [["corrected", trade]]], "a price needs per-share words beside it");
   assert.deepEqual(read(`The transaction was valued at $180 [${trade}].`), ["The transaction was valued at $18.00M.", [["corrected", trade]]], "valued at is a transaction total, not a per-share price");
+  assert.deepEqual(read(`Sold 100,000 shares valued at $180 [${trade}].`), ["Sold 100,000 shares valued at $18.00M.", [["corrected", trade]]], "valued at after a trade verb is still a transaction total");
+  assert.deepEqual(read(`Sold 100,000 shares at $200 [${trade}].`), ["Sold 100,000 shares at $180.00.", [["corrected", trade]]], "wrong direct per-share price corrects to the per-share figure");
   assert.deepEqual(read(`He sold at $200 per share [${trade}].`), ["He sold at $180.00 per share.", [["corrected", trade]]], "wrong per-share price corrects to the per-share figure, not the transaction total");
+  assert.deepEqual(read(`Vanguard holds 1.80B shares [${vanguard}].`), ["Vanguard holds 2.09B shares.", [["corrected", vanguard]]], "share-count correction does not duplicate shares");
 
   assert.deepEqual(read(`Vanguard reported 2.09B shares, but position value was ($378.00B) [${vanguard}].`),
     ["Vanguard reported 2.09B shares, but position value was $378.00B.", [["corrected", vanguard]]], "was: ($378.00B), unchecked");
 
   assert.deepEqual(read(`With forecasts unavailable, the last close: [${close}].`), ["With forecasts unavailable, the last close: $178.40.", []], "was: the last close:.");
   assert.deepEqual(read(`FCF is unavailable, per the filing [${close}].`), ["FCF is unavailable, per the filing.", []], "an attribution after a comma does not cancel an absence phrase");
+  assert.deepEqual(read(`FCF is unavailable, per the August 31, 2026 filing [${close}].`), ["FCF is unavailable, per the August 31, 2026 filing.", []], "a comma inside a date does not hide an absence phrase");
   assert.deepEqual(read(`whose FCF grew at least 7.99% a year: [${close}].`), ["whose FCF grew at least 7.99% a year: $178.40.", []], "a bare tag after a colon does not overwrite an earlier hurdle");
+
+  const colonAttr = resolveDossierCitations("Revenue was $71.4B (source: FY2026 filing) [F1].", DOSSIER);
+  assert.deepEqual([plain(colonAttr.segments), colonAttr.warnings.map((w) => [w.kind, w.id])], ["Revenue was {$62.10B} (source: FY2026 filing).", [["corrected", "F1"]]]);
 
   const bare = resolveDossierCitations("Revenue and gross profit: [F1] [F2].", DOSSIER);
   assert.deepEqual([plain(bare.segments), bare.warnings], ["Revenue and gross profit: {$62.10B} {$46.20B}.", []], "was: {$62.10B}.");
