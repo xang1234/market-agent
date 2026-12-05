@@ -1104,29 +1104,33 @@ const bounded = (value: number | undefined, range: Readonly<{ min: number; max: 
 const catalystPeriod = (kind: string, title: string | null, published: string | null) =>
   `${kind === "filing" ? `${title ?? "filing"} filed` : `${kind.replaceAll("_", " ")} published`} ${published?.slice(0, 10) ?? "undated"}`;
 
-const catalystFiledSql = (issuer: string, cutoff: string) => `filed as (
-       select x.source_id::uuid as source_id, min(e.occurred_at) as filed_at
+const catalystFiledJoin = (issuer: string, cutoff: string) => `left join lateral (
+       select min(e.occurred_at) as filed_at
          from events e
          join event_subjects es on es.event_id = e.event_id
-        cross join jsonb_array_elements_text(e.source_ids) as x(source_id)
-        where es.subject_kind = 'issuer' and current_issuer_id(es.subject_id) = current_issuer_id(${issuer})
+        where d.kind = 'filing' and d.published_at is null
+          and es.subject_kind = 'issuer' and current_issuer_id(es.subject_id) = current_issuer_id(${issuer})
+          and e.source_ids ? d.source_id::text
+          and e.status <> 'canceled'
+          and e.payload_json->>'form' = d.title
+          and (e.payload_json->>'accession' is null or e.payload_json->>'accession' = d.provider_doc_id)
+          and e.occurred_at <= ${cutoff}
           and e.created_at <= ${cutoff} and es.created_at <= ${cutoff}
-        group by x.source_id)`;
-const CATALYST_FILED_JOIN = "left join filed f on d.kind = 'filing' and f.source_id = d.source_id";
-const CATALYST_DATED = "coalesce(d.published_at, f.filed_at, d.created_at)";
+       ) f on true`;
+const CATALYST_DATED = "case when d.kind = 'filing' then coalesce(d.published_at, f.filed_at) else coalesce(d.published_at, d.created_at) end";
 
 async function catalystClaims(db: QueryExecutor, read: IssuerRead, filter: string, params: ReadonlyArray<unknown>, limit: number): Promise<CatalystClaimRow[]> {
   const { rows } = await db.query<CatalystClaimDbRow>(
-    `with ${catalystFiledSql("$4::uuid", "$1::timestamptz")}
-     select c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, d.source_id::text as document_source_id, c.document_id::text as document_id,
+    `select c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, d.source_id::text as document_source_id, c.document_id::text as document_id,
             c.predicate, c.text_canonical as text, coalesce(d.published_at, f.filed_at) as published_at, d.kind::text as document_kind, d.title as document_title,
             s.provider, s.license_class, s.canonical_url as url
        from claims c
        join documents d on d.document_id = c.document_id
        join sources s on s.source_id = c.reported_by_source_id
-       ${CATALYST_FILED_JOIN}
+       ${catalystFiledJoin("$4::uuid", "$1::timestamptz")}
       where ${citableClaimSql("$2::uuid", "$1::timestamptz")}
         and d.created_at <= $1::timestamptz
+        and (${CATALYST_DATED} is null or ${CATALYST_DATED} <= $1::timestamptz)
         and ${filter}
       order by ${CATALYST_DATED} desc, c.claim_id
       limit $3::int`,
@@ -1144,6 +1148,7 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
   const recentClaims = () => catalystClaims(db, read,
     `exists (select 1 from claim_arguments ca where ca.claim_id = c.claim_id and ca.role = 'subject' and ca.subject_kind = 'issuer'
                and current_issuer_id(ca.subject_id) = current_issuer_id($4::uuid) and ca.created_at <= $1::timestamptz)
+        and ${CATALYST_DATED} <= $1::timestamptz
         and ${CATALYST_DATED} > $1::timestamptz - make_interval(days => $5::int)
         and c.predicate not like 'business.%' and c.predicate <> 'risk.factor'
         and (c.predicate like any($6::text[]) or d.kind::text = any($7::text[]) or (d.kind = 'filing' and d.title = any($8::text[])))`,
@@ -1170,12 +1175,11 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
     [read.issuer_id, read.as_of, read.user_id, CATALYST_EVENT_TYPES, lookbackDays, limit],
   )).rows;
   const recentDocuments = async () => (await db.query<Omit<CatalystDocumentRow, "published_at" | "source_disclosure"> & { published_at: Date | null; license_class: string }>(
-    `with ${catalystFiledSql("$1::uuid", "$2::timestamptz")}
-     select d.document_id::text as document_id, d.source_id::text as source_id, d.kind::text as kind, d.title, coalesce(d.published_at, f.filed_at) as published_at,
+    `select d.document_id::text as document_id, d.source_id::text as source_id, d.kind::text as kind, d.title, coalesce(d.published_at, f.filed_at) as published_at,
             d.provider_doc_id as accession, s.canonical_url as url, s.provider, s.license_class
        from documents d
        join sources s on s.source_id = d.source_id
-       ${CATALYST_FILED_JOIN}
+       ${catalystFiledJoin("$1::uuid", "$2::timestamptz")}
       where exists (select 1 from mentions m where m.document_id = d.document_id and m.subject_kind = 'issuer' and m.prominence in ('headline', 'lead')
                       and current_issuer_id(m.subject_id) = current_issuer_id($1::uuid) and m.created_at <= $2::timestamptz)
         and d.deleted_at is null and d.parse_status <> 'superseded'

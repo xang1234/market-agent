@@ -361,4 +361,28 @@ test("recent catalysts read at the cutoff", { skip: !dockerAvailable(), timeout:
     assert.deepEqual(lateLink(await loadRecentCatalysts(client, read)), [false, false, false]);
     assert.deepEqual(lateLink(await loadRecentCatalysts(client, { ...read, as_of: "2026-09-10T00:00:00.000Z" })), [true, true, true]);
   });
+
+  await t.test("undated 10-Qs and canceled, unrelated or post-cutoff filing events do not fabricate recent catalysts", async () => {
+    const db = client as unknown as Db;
+    const ingested = "2026-08-31T00:00:00Z";
+    const undatedTenQSource = await source(db, "https://www.sec.gov/nvda-undated-10q", { kind: "filing", provider: "sec_edgar" });
+    const undatedTenQDoc = await document(db, { sourceId: undatedTenQSource, kind: "filing", title: "10-Q", publishedAt: null, createdAt: ingested });
+    const undatedTenQClaim = await claim(db, { documentId: undatedTenQDoc, sourceId: undatedTenQSource, predicate: "management.explanation.revenue", text: "UNDATED 10-Q revenue commentary.", createdAt: ingested });
+
+    const invalidEventSource = await source(db, "https://www.sec.gov/nvda-invalid-event-8k", { kind: "filing", provider: "sec_edgar" });
+    const invalidEventDoc = await document(db, { sourceId: invalidEventSource, kind: "filing", title: "8-K", publishedAt: null, createdAt: ingested });
+    const invalidEventClaim = await claim(db, { documentId: invalidEventDoc, sourceId: invalidEventSource, predicate: "material_event.officer_change", text: "INVALID EVENT 8-K claim.", createdAt: ingested });
+    await event(db, { type: "officer_change", occurredAt: "2026-08-30T00:00:00Z", createdAt: ingested, sourceIds: [invalidEventSource], status: "canceled", payload: { form: "8-K", item_code: "5.02" } });
+    await event(db, { type: "product_launch", occurredAt: "2026-08-30T00:00:00Z", createdAt: ingested, sourceIds: [invalidEventSource], payload: {} });
+    await event(db, { type: "officer_change", occurredAt: "2026-09-05T00:00:00Z", createdAt: ingested, sourceIds: [invalidEventSource], claimIds: [invalidEventClaim], payload: { form: "8-K", item_code: "5.02" } });
+
+    for (const lookbackDays of [7, 180, 365]) {
+      const recent = await loadRecentCatalysts(client, { ...read, lookback_days: lookbackDays });
+      assert.ok(!recent.documents.some((row) => row.document_id === undatedTenQDoc || row.document_id === invalidEventDoc));
+      assert.ok(!recent.claims.some((row) => row.claim_id === undatedTenQClaim || row.claim_id === invalidEventClaim));
+    }
+    const afterFuture = await loadRecentCatalysts(client, { ...read, as_of: "2026-09-06T00:00:00.000Z", lookback_days: 7 });
+    assert.ok(afterFuture.documents.some((row) => row.document_id === invalidEventDoc && day(row.published_at) === "2026-09-05"));
+    assert.ok(afterFuture.claims.some((row) => row.claim_id === invalidEventClaim && day(row.published_at) === "2026-09-05"));
+  });
 });

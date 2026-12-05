@@ -126,7 +126,7 @@ export async function backfillIssuerFilings(
           {
             source: { source_id: source.source_id, license_class: source.license_class },
             bytes: fetched.bytes,
-            document: { kind: "filing", provider_doc_id: candidate.accession, title: candidate.form },
+            document: { kind: "filing", provider_doc_id: candidate.accession, title: candidate.form, published_at: `${candidate.filedDate}T00:00:00Z` },
           },
         );
         return document.document_id;

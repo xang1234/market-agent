@@ -56,7 +56,7 @@ export async function persist8kFiling(
   const { document } = await ingestDocumentInTransaction(deps, {
     source: { source_id: source.source_id, license_class: source.license_class },
     bytes: fetched.bytes,
-    document: { kind: "filing", provider_doc_id: entry.accession, title: entry.form },
+    document: { kind: "filing", provider_doc_id: entry.accession, title: entry.form, published_at: occurredAt },
   });
   // The 8-K IS the issuer's own document — full-confidence headline mention, the
   // linkage the reader's document-selection queries on.
