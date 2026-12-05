@@ -85,7 +85,8 @@ export function recordedQuestions(fixture: ReplayFixture): string[] {
 const UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi;
 const shape = (text: string) => text.replace(UUID, ":id");
 const isRead = (e: RecordedExchange) => e.method === "GET" && !e.contentType.startsWith("text/event-stream");
-const signature = (path: string, query: string, body: string) => `${path}?${query}\n${body}`;
+const stripLiveProse = (query: string) => query.split("&").filter((part) => part !== "live_prose=1").join("&");
+const signature = (path: string, query: string, body: string) => `${path}?${stripLiveProse(query)}\n${body}`;
 // ponytail: evidence inspection is the only side-effect-free POST the chat flow makes;
 // list others here if the UI grows more.
 const isLookup = (e: RecordedExchange) => e.method === "POST" && e.path.startsWith("/v1/evidence/");

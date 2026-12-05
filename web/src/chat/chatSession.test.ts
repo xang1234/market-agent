@@ -463,6 +463,22 @@ test('a run the load reports failed, or saved but not yet read, after its stream
     const settled = reduceChatSession(drafting, read(2, [U1], [status]))
     assert.deepEqual([settled.turn.phase, streamedText(settled.turn)], ['failed', ''], status.status)
   }
+  const offline = reduceChatSession(drafting, { type: 'history.failed', threadId: 'T1', gen: 2, message: 'offline' })
+  assert.deepEqual([linkOf(offline)?.kind, streamedText(offline.turn), linkOf(offline)?.seenSeq], ['offline', '', 0])
+
+  const sealedBeforeBlockCompleted = run(INITIAL_CHAT_SESSION, [
+    { type: 'thread.opened', threadId: 'T1' },
+    loaded(1, []),
+    { type: 'ask.started', turn: TURN },
+    { type: 'message.persisted', threadId: 'T1', message: U1 },
+    streamEvent(sse('turn.started', 1)),
+    streamEvent(sse('block.began', 2, { block_id: 'b1', kind: 'rich_text' })),
+    streamEvent(sse('block.delta', 3, { block_id: 'b1', delta: { segment: { type: 'text', text: 'Unverified draft' } } })),
+    streamEvent(sse('snapshot.sealed', 4, { snapshot_id: 'snap-1' })),
+    drop,
+  ])
+  const uncompleted = reduceChatSession(sealedBeforeBlockCompleted, read(2, [U1], [{ run: R1, status: 'completed', messageId: 'a1' }]))
+  assert.deepEqual([uncompleted.turn.phase, streamedText(uncompleted.turn)], ['failed', ''])
 })
 
 test('a dropped adopted stream asks the server again: reattach while the run is in flight, settle when it is gone', () => {

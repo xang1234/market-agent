@@ -369,3 +369,20 @@ test("capture records each exchange, request body and streamed response included
   assert.equal(fixture.exchanges[0]!.body, json({ got: json({ hello: "world" }) }));
   assert.equal(fixture.exchanges[1]!.body, "event: a\ndata: 1\n\nevent: b\ndata: 2\n\n");
 });
+
+test("replay matches a live_prose=1 request against a capture recorded before live_prose existed", () => {
+  const legacyQuery = new URLSearchParams({ run_id: RUN, turn_id: USER_MSG, user_intent: intent, user_id: USER }).toString();
+  const legacyFixture: ReplayFixture = {
+    version: 1,
+    exchanges: FIXTURE.exchanges.map((e) => (e.path.endsWith("/stream") ? { ...e, query: legacyQuery } : e)),
+  };
+  const replay = createReplay(legacyFixture);
+  replay({ method: "POST", path: "/v1/chat/threads", query: "", body: json({ title: "" }) });
+  const myMsg = randomUUID();
+  const myRun = randomUUID();
+  replay({ method: "POST", path: `/v1/chat/threads/${THREAD}/messages`, query: "", body: json({ message_id: myMsg, content: intent }) });
+  const liveQuery = new URLSearchParams({ run_id: myRun, turn_id: myMsg, user_intent: intent, user_id: USER, live_prose: "1" }).toString();
+  const matched = replay({ method: "GET", path: `/v1/chat/threads/${THREAD}/stream`, query: liveQuery, body: "" });
+  assert.equal(matched?.status, 200);
+  assert.match(matched?.body ?? "", new RegExp(`"turn_id":"${myMsg}"`));
+});

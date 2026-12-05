@@ -20,12 +20,14 @@ export type StreamingRichTextBlock = {
   kind: 'rich_text'
   status: StreamingBlockStatus
   segments: ReadonlyArray<RichTextSegment>
+  draft?: true
 }
 
 export type StreamingOpaqueBlock = {
   block_id: string
   kind: string
   status: StreamingBlockStatus
+  draft?: true
 }
 
 export type StreamingBlock = StreamingRichTextBlock | StreamingOpaqueBlock
@@ -178,10 +180,11 @@ function applyBlockBegan(state: StreamState, event: ChatSseEvent): StreamState {
   if (state.blocks_by_id.has(block_id)) return state
 
   const kind = readString(event.kind) ?? 'unknown'
+  const draft = state.snapshot_id === null ? ({ draft: true as const }) : {}
   const block: StreamingBlock =
     kind === 'rich_text'
-      ? { block_id, kind: 'rich_text', status: 'pending', segments: [] }
-      : { block_id, kind, status: 'pending' }
+      ? { block_id, kind: 'rich_text', status: 'pending', segments: [], ...draft }
+      : { block_id, kind, status: 'pending', ...draft }
 
   const blocks_by_id = new Map(state.blocks_by_id)
   blocks_by_id.set(block_id, block)
@@ -214,8 +217,8 @@ function applyBlockDelta(state: StreamState, event: ChatSseEvent): StreamState {
 }
 
 export function withoutDrafts(state: StreamState): StreamState {
-  if (state.snapshot_id !== null) return state
-  const block_order = state.block_order.filter((id) => state.blocks_by_id.get(id)?.status === 'completed')
+  const block_order = state.block_order.filter((id) => !state.blocks_by_id.get(id)?.draft)
+  if (block_order.length === state.block_order.length) return state
   return { ...state, block_order, blocks_by_id: new Map(block_order.map((id) => [id, state.blocks_by_id.get(id)!])) }
 }
 
@@ -233,10 +236,17 @@ function applyBlockCompleted(state: StreamState, event: ChatSseEvent): StreamSta
   if (existing.status === 'completed') return state
 
   const blocks_by_id = new Map(state.blocks_by_id)
-  const sealed = isStreamingRichText(existing) && Array.isArray(event.segments)
-    ? { segments: event.segments.flatMap((segment) => readSegment(segment) ?? []) }
-    : {}
-  blocks_by_id.set(block_id, { ...existing, ...sealed, status: 'completed' })
+  const completed: StreamingBlock = isStreamingRichText(existing)
+    ? {
+        block_id: existing.block_id,
+        kind: 'rich_text',
+        status: 'completed',
+        segments: Array.isArray(event.segments)
+          ? event.segments.flatMap((segment) => readSegment(segment) ?? [])
+          : existing.segments,
+      }
+    : { block_id: existing.block_id, kind: existing.kind, status: 'completed' }
+  blocks_by_id.set(block_id, completed)
   const allKnownBlocksCompleted = [...blocks_by_id.values()].every((block) => block.status === 'completed')
   const canCompleteComposer = state.turn_status !== 'error' && allKnownBlocksCompleted
   return {

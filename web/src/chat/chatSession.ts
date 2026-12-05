@@ -499,7 +499,11 @@ function adopt(s: ChatSessionState, activeRun: RunRef | null): ChatSessionState 
 }
 
 function failedLoad(turn: TurnState): TurnState {
-  if (turn.phase === 'streaming' && turn.link.kind === 'reconnecting') return { ...turn, link: { ...turn.link, kind: 'offline' } }
+  if (turn.phase === 'streaming' && turn.link.kind === 'reconnecting') {
+    const stream = withoutDrafts(turn.stream)
+    const seenSeq = stream === turn.stream ? turn.link.seenSeq : 0
+    return { ...turn, stream, link: { ...turn.link, kind: 'offline', seenSeq } }
+  }
   if (turn.phase === 'failed' && turn.recovery === 'reload_thread') return { ...turn, error: RELOAD_FAILED }
   return turn
 }
