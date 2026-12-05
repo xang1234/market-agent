@@ -127,7 +127,7 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
     if (ENDS_WITH_DATE_OR_PERIOD.test(before.slice(0, end))) continue;
     const written = match.groups ? parseWrittenGroups(match.groups) : null;
     if (!written || isUnmatchedCalendarYear(written, numeric)) continue;
-    const entry = numeric.find((candidate) => writtenMatches(written, candidate));
+    const entry = numeric.find((candidate) => writtenMatches(written, candidate, isParentheticalAside(before.slice(0, end), written, candidate)));
     if (entry) matched = { start, end, written, entry };
     else if (labelStates(written, numeric)) labelled = true;
     else if (written.kind !== "plain" || written.token.includes(".") || written.token.includes(",") || numeric.some((candidate) => candidate.unit === "number")) {
@@ -139,6 +139,19 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
 
 function labelStates(written: Written, numeric: ReadonlyArray<Numeric>): boolean {
   return numeric.some((entry) => entry.kind === "derived" && (entry.label_figures ?? []).some((figure) => writtenMatches(written, figure)));
+}
+
+function isParentheticalAside(before: string, written: Written, entry: Numeric): boolean {
+  if (!written.paren || entry.kind !== "derived" || !entry.label_figures?.length) return false;
+  const trimmedEnd = before.length - before.trimEnd().length;
+  const prefix = before.slice(0, Math.max(0, before.length - written.token.length - written.trail.length - trimmedEnd));
+  const boundary = Math.max(prefix.lastIndexOf("\n"), prefix.lastIndexOf("|"), prefix.lastIndexOf(";"), prefix.lastIndexOf(". "));
+  const clause = prefix.slice(Math.max(boundary === -1 ? 0 : boundary + 1, prefix.length - 80));
+  for (const match of clause.matchAll(NUMBER_ANY)) {
+    const earlier = match.groups ? parseWrittenGroups(match.groups) : null;
+    if (earlier && entry.label_figures.some((figure) => writtenMatches(earlier, figure))) return true;
+  }
+  return false;
 }
 
 const MONTH_INDEX: Readonly<Record<string, string>> = {
@@ -180,10 +193,10 @@ const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> 
 };
 
 /** Whether a written number states the dossier's value: same sign and unit, within half its own last written place. */
-export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>): boolean {
+export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>, aside = false): boolean {
   const actual = exact(entry.numeric_value);
   if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind)) return false;
-  const value = written.paren && rationalSign(actual) > 0 ? abs(written.value) : written.value;
+  const value = aside && written.paren && rationalSign(actual) > 0 ? abs(written.value) : written.value;
   if (rationalSign(value) !== rationalSign(actual)) return false;
   if (compareRationals(abs(subtractRationals(value, actual)!), written.halfUnit) <= 0) return true;
   if (entry.value_text) {
@@ -273,9 +286,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       const written = calendarYear ? null : rawWritten;
       const clause = written === null ? scanClause(before, numeric) : null;
       const inline = clause?.matched ?? null;
+      const matchesAtTag = (entry: Numeric) => written !== null && writtenMatches(written, entry, isParentheticalAside(before, written, entry));
       const labelled = clause !== null
         ? clause.labelled
-        : written !== null && !numeric.some((entry) => writtenMatches(written, entry)) && labelStates(written, numeric);
+        : written !== null && !numeric.some(matchesAtTag) && labelStates(written, numeric);
       if (inline !== null) {
         const prefix = before.slice(0, inline.start);
         const tail = before.slice(inline.end);
@@ -316,9 +330,9 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
       } else {
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
-        const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
+        const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
+        const holds = matchesAtTag(owner);
         if (written) before = before.slice(0, before.length - written.token.length - written.trail.length - (before.length - before.trimEnd().length));
-        const holds = written !== null && writtenMatches(written, owner);
         if (written && !holds) {
           warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
         }

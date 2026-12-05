@@ -1368,6 +1368,16 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
 ];
 
+export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
+  if (!dossier.comparison || dossier.companies.length < 2 || dossier.companies.length > MAX_COMPARED) return null;
+  const tagged = (id: string | undefined) => {
+    if (id === undefined) return null;
+    const entry = dossier.entries.get(id)!;
+    return entry.kind === "claim" ? `"${entry.text}" [${id}]` : `${entry.value_text} [${id}]`;
+  };
+  return `${comparisonMarkdown(dossier.companies, dossier.comparison, dossier.entries, tagged).join("\n")}\n`;
+}
+
 /** The dossier as a writer reads it: every value and claim tagged with its entry id; sections not on file folded into one line per company. */
 export function renderDossierMarkdown(dossier: TurnDossier): string {
   const tagged = (id: string | undefined) => {
@@ -1458,8 +1468,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     if (missing.length > 0) out.push("", `Not on file: ${missing.join(", ")}.`);
     if (failed.length > 0) out.push(`Could not be read just now, so nothing is said about them: ${failed.join(", ")}.`);
   }
-  if (dossier.comparison && dossier.companies.length >= 2 && dossier.companies.length <= MAX_COMPARED) {
-    out.push("", ...comparisonMarkdown(dossier.companies, dossier.comparison, dossier.entries, tagged));
-  }
+  const comparison = renderComparisonMarkdown(dossier);
+  if (comparison !== null) out.push("", comparison.trimEnd());
   return `${out.join("\n")}\n`;
 }

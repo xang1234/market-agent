@@ -293,6 +293,8 @@ test("Step 1.3's garbled readings: a tag run backs one figure, a sentence saying
   assert.deepEqual(read(`- Holders: Vanguard holds 2.10B shares [${vanguard}] and BlackRock 1.80B [${blackrock}].`),
     ["- Holders: Vanguard holds 2.10B shares and BlackRock 1.80B.", []], "was: Vanguard holds $378.00B shares and BlackRock $324.00B");
   assert.deepEqual(read(`Vanguard holds ($400.00B) [${vanguard}].`)[1], [["corrected", vanguard]], "a parenthesized figure is still checked");
+  assert.deepEqual(read(`Operating margin was (47.06%) [${q3}].`), ["Operating margin was 47.06%.", [["corrected", q3]]], "accounting parentheses on a positive non-aside entry are corrected");
+  assert.deepEqual(read(`Vanguard holds ($378.00B) [${vanguard}].`), ["Vanguard holds $378.00B.", [["corrected", vanguard]]], "parentheses without a preceding label figure are corrected");
   const loss = resolveDossierCitations("An operating loss of ($134M) [D3].", DOSSIER);
   assert.deepEqual([plain(loss.segments), loss.warnings], ["An operating loss of ($134M).", []], "accounting parentheses still state a loss");
 });

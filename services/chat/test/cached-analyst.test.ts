@@ -175,9 +175,15 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const initial = system(router.sent[0]!);
     const amdSection = toolResult(router.sent[2]!, "get_company_dossier");
     assert.match(amdSection, /## AMD/u);
+    assert.match(amdSection, /## Side-by-side comparison/u);
+    assert.match(amdSection, /Fiscal calendars differ:/u);
     // Past the header, whose citation example is [F1].
-    const amdFacts = [...amdSection.slice(amdSection.indexOf("## AMD")).matchAll(/\[(F\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
+    const amdOnly = amdSection.slice(amdSection.indexOf("## AMD"), amdSection.indexOf("## Side-by-side comparison"));
+    const amdFacts = [...amdOnly.matchAll(/\[(F\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
     assert.ok(amdFacts.length > 0 && amdFacts.every((id) => id > maxId(initial, "F")), "the peer's ids follow every id the model was shown");
+    const comparisonPart = amdSection.slice(amdSection.indexOf("## Side-by-side comparison"));
+    const spreadIds = [...comparisonPart.matchAll(/spread \([^)]+\): [^\n]+\[(D\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
+    assert.ok(spreadIds.length > 0 && spreadIds.every((id) => id > maxId(initial, "D")), "newly minted comparison spreads follow every earlier derived id");
 
     assert.deepEqual(logged.map((entry) => entry.tool_name), [
       "load_company_dossier", "compute_valuation", "get_company_dossier",

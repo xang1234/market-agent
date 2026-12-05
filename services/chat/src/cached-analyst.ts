@@ -31,7 +31,7 @@ import {
   type ChatTurnRunContext,
   type DroppedClaims,
 } from "./coordinator.ts";
-import { extendTurnDossier, numericOf, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
+import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
 import {
   loadCompanyReads,
   loadIssuerEvents,
@@ -458,7 +458,9 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     if (held) return { status: "ok", content: section(live, held) };
     if (live.companies.length >= MAX_DOSSIER_COMPANIES) return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
     live = extendTurnDossier(live, { companies: reads }).dossier;
-    return { status: "ok", content: section(live, live.companies.at(-1)!) };
+    const added = section(live, live.companies.at(-1)!);
+    const compared = renderComparisonMarkdown(live);
+    return { status: "ok", content: compared ? `${added}\n${compared}` : added };
   };
 
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
