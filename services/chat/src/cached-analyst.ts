@@ -413,6 +413,7 @@ type TurnState = Readonly<{ dossier: TurnDossier; read: Readonly<{ as_of: string
 
 const json = (status: string, body: JsonObject = {}): ToolAnswer => ({ status, content: JSON.stringify({ status, ...body }) });
 const invalid = (reason: string) => json("invalid_arguments", { reason });
+const isOptionalInteger = (value: unknown): value is number | undefined => value === undefined || Number.isInteger(value);
 
 // A dossier company by ticker, label, legal name or issuer id.
 function companyIn(dossier: TurnDossier, name: unknown): CompanyDossier | undefined {
@@ -521,11 +522,9 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     get_institutional_holders: forCompany(async (found) => rows(found, await loadIssuerHolders(db, issuerRead(found.issuer_id)), "holders")),
     get_material_events: forCompany(async (found) => rows(found, quotable(found, await loadIssuerEvents(db, issuerRead(found.issuer_id)), () => "event"), "events")),
     get_recent_catalysts: forCompany(async (found, args) => {
-      const recent = await loadRecentCatalysts(db, {
-        ...issuerRead(found.issuer_id),
-        ...(typeof args.lookback_days === "number" ? { lookback_days: args.lookback_days } : {}),
-        ...(typeof args.limit === "number" ? { limit: args.limit } : {}),
-      });
+      const { lookback_days: lookbackDays, limit } = args;
+      if (!isOptionalInteger(lookbackDays) || !isOptionalInteger(limit)) return invalid("lookback_days and limit are whole numbers when given");
+      const recent = await loadRecentCatalysts(db, { ...issuerRead(found.issuer_id), lookback_days: lookbackDays, limit });
       const header = { company: found.label, lookback_days: recent.lookback_days, as_of: state.read.as_of };
       if (recent.claims.length + recent.events.length + recent.documents.length === 0) return json("not_on_file", header);
       const claims = [...new Map([...recent.claims, ...recent.events.flatMap((event) => event.claims)].map((row) => [row.claim_id, row])).values()];
@@ -535,7 +534,11 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       return json("ok", {
         ...header,
         claims: claims.map((row, index) => ({ ...quoted[index]!, predicate: row.predicate, title: row.document_title, url: row.url, ...disclosed(row.source_disclosure) })),
-        events: recent.events.map((event) => ({ event_type: event.event_type, occurred_at: event.occurred_at, form: event.form, item_code: event.item_code, tags: event.claims.map((row) => tagOf.get(row.claim_id)!) })),
+        events: recent.events.map((event) => ({
+          event_type: event.event_type, occurred_at: event.occurred_at, form: event.form, item_code: event.item_code,
+          sources: event.sources.map((source) => ({ url: source.url, ...disclosed(source.source_disclosure) })),
+          tags: event.claims.map((row) => tagOf.get(row.claim_id)!),
+        })),
         documents: recent.documents.map((doc) => ({ title: doc.title, kind: doc.kind, published_at: doc.published_at, provider: doc.provider, accession: doc.accession, url: doc.url, ...disclosed(doc.source_disclosure) })),
       });
     }),

@@ -8,7 +8,7 @@ import type { ControlledRouter, LlmChatRequest, LlmToolCall } from "../../llm/sr
 import { cachedAnalystRunner } from "../src/cached-analyst.ts";
 import { createChatCoordinator } from "../src/coordinator.ts";
 import { loadRecentCatalysts } from "../src/dossier-loaders.ts";
-import type { ChatSubjectPreResolution } from "../src/subjects.ts";
+import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "../src/subjects.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
@@ -23,17 +23,21 @@ async function source(db: Db, url: string, options: SourceOptions = {}): Promise
   return rows[0]!.id as string;
 }
 
-async function document(db: Db, input: { sourceId: string; kind: string; title: string; publishedAt: string; createdAt?: string; prominence?: string }): Promise<string> {
+async function document(db: Db, input: { sourceId: string; kind: string; title: string; publishedAt: string | null; createdAt?: string; linkedAt?: string; prominence?: string }): Promise<string> {
+  const createdAt = input.createdAt ?? input.publishedAt;
   const { rows } = await db.query(
     `insert into documents (source_id, kind, title, published_at, content_hash, raw_blob_id, parse_status, created_at, provider_doc_id)
      values ($1::uuid, $2::document_kind, $3, $4::timestamptz, $5, $6, 'parsed', $7::timestamptz, $8) returning document_id::text as id`,
-    [input.sourceId, input.kind, input.title, input.publishedAt, `sha256:${randomUUID().replaceAll("-", "").padEnd(64, "0")}`, `blob:${randomUUID()}`, input.createdAt ?? input.publishedAt, `catalyst-${randomUUID().slice(0, 8)}`],
+    [input.sourceId, input.kind, input.title, input.publishedAt, `sha256:${randomUUID().replaceAll("-", "").padEnd(64, "0")}`, `blob:${randomUUID()}`, createdAt, `catalyst-${randomUUID().slice(0, 8)}`],
   );
-  await db.query(`insert into mentions (document_id, subject_kind, subject_id, prominence, confidence) values ($1::uuid, 'issuer', $2::uuid, $3, 1)`, [rows[0]!.id, NVDA, input.prominence ?? "headline"]);
+  await db.query(
+    `insert into mentions (document_id, subject_kind, subject_id, prominence, confidence, created_at) values ($1::uuid, 'issuer', $2::uuid, $3, 1, $4::timestamptz)`,
+    [rows[0]!.id, NVDA, input.prominence ?? "headline", input.linkedAt ?? createdAt],
+  );
   return rows[0]!.id as string;
 }
 
-async function claim(db: Db, input: { documentId: string; sourceId: string; predicate: string; text: string; createdAt: string }): Promise<string> {
+async function claim(db: Db, input: { documentId: string; sourceId: string; predicate: string; text: string; createdAt: string; linkedAt?: string }): Promise<string> {
   const { rows } = await db.query(
     `insert into claims (document_id, predicate, text_canonical, polarity, modality, reported_by_source_id, attributed_to_type, attributed_to_id,
                          effective_time, confidence, status, created_at, updated_at)
@@ -41,17 +45,23 @@ async function claim(db: Db, input: { documentId: string; sourceId: string; pred
      returning claim_id::text as id`,
     [input.documentId, input.predicate, input.text, input.sourceId, NVDA, input.createdAt],
   );
-  await db.query(`insert into claim_arguments (claim_id, subject_kind, subject_id, role) values ($1::uuid, 'issuer', $2::uuid, 'subject')`, [rows[0]!.id, NVDA]);
+  await db.query(
+    `insert into claim_arguments (claim_id, subject_kind, subject_id, role, created_at) values ($1::uuid, 'issuer', $2::uuid, 'subject', $3::timestamptz)`,
+    [rows[0]!.id, NVDA, input.linkedAt ?? input.createdAt],
+  );
   return rows[0]!.id as string;
 }
 
-async function event(db: Db, input: { type: string; occurredAt: string; createdAt?: string; sourceIds: string[]; claimIds?: string[]; payload?: Record<string, unknown>; status?: string }): Promise<void> {
+async function event(db: Db, input: { type: string; occurredAt: string; createdAt?: string; linkedAt?: string; sourceIds: string[]; claimIds?: string[]; payload?: Record<string, unknown>; status?: string }): Promise<void> {
   const { rows } = await db.query(
     `insert into events (event_type, occurred_at, status, source_claim_ids, source_ids, payload_json, created_at)
      values ($1, $2::timestamptz, $3::event_status, $4::jsonb, $5::jsonb, $6::jsonb, $7::timestamptz) returning event_id::text as id`,
     [input.type, input.occurredAt, input.status ?? "reported", JSON.stringify(input.claimIds ?? []), JSON.stringify(input.sourceIds), JSON.stringify(input.payload ?? { extractor: "issuer_ir_rules_v1" }), input.createdAt ?? input.occurredAt],
   );
-  await db.query(`insert into event_subjects (event_id, subject_kind, subject_id, role) values ($1::uuid, 'issuer', $2::uuid, 'subject')`, [rows[0]!.id, NVDA]);
+  await db.query(
+    `insert into event_subjects (event_id, subject_kind, subject_id, role, created_at) values ($1::uuid, 'issuer', $2::uuid, 'subject', $3::timestamptz)`,
+    [rows[0]!.id, NVDA, input.linkedAt ?? input.createdAt ?? input.occurredAt],
+  );
 }
 
 async function seedCatalysts(db: Db) {
@@ -220,7 +230,7 @@ test("recent catalysts read at the cutoff", { skip: !dockerAvailable(), timeout:
     });
     const pool = await connectedPool(t, databaseUrl);
     const sent: LlmChatRequest[] = [];
-    let answer: { claims: Array<{ tag: string; predicate: string }>; events: Array<{ event_type: string; tags: string[] }> } | undefined;
+    let answer: { claims: Array<{ tag: string; predicate: string }>; events: Array<{ event_type: string; sources: Array<Record<string, string>>; tags: string[] }> } | undefined;
     const steps = [
       (): { toolCalls: LlmToolCall[] } => ({ toolCalls: [{ id: `call-${randomUUID()}`, name: "get_recent_catalysts", arguments: { company: "NVDA", lookback_days: 90 } }] }),
       (request: LlmChatRequest) => {
@@ -258,6 +268,8 @@ test("recent catalysts read at the cutoff", { skip: !dockerAvailable(), timeout:
     const tags = answer!.claims.map((row) => row.tag);
     assert.equal(new Set(tags).size, tags.length, "an event's claims already listed are registered once");
     assert.ok(answer!.events.find((row) => row.event_type === "material_agreement")!.tags.every((tag) => tags.includes(tag)));
+    assert.deepEqual(answer!.events.find((row) => row.event_type === "earnings_release")!.sources, [{ url: "https://investor.nvidia.com/news/q2-fy2027" }]);
+    assert.deepEqual(answer!.events.find((row) => row.event_type === "product_launch")!.sources, [{ url: "https://news.example.test/nvda-rubin", source_disclosure: GDELT_DISCOVERY_DISCLOSURE }]);
     const sealed = handle.events.find((entry) => entry.type === "snapshot.sealed");
     assert.equal((sealed?.verification as { ok?: boolean } | undefined)?.ok, true);
 
@@ -269,5 +281,84 @@ test("recent catalysts read at the cutoff", { skip: !dockerAvailable(), timeout:
     assert.equal(card.kind, "rich_text");
     assert.deepEqual(card.segments.filter((segment) => segment.type === "ref").map((segment) => [segment.ref_kind, segment.ref_id]), [["claim", seeded.guide], ["claim", seeded.detail]]);
     assert.deepEqual([...card.claim_refs!].sort(), [seeded.guide, seeded.detail].sort());
+  });
+
+  await t.test("a claimless event keeps its own source links when the document list leaves its source out", async () => {
+    const recent = await loadRecentCatalysts(client, { ...read, limit: 3 });
+    assert.ok(!recent.documents.some((row) => row.url === "https://news.example.test/nvda-rubin"));
+    const launch = recent.events.find((row) => row.event_type === "product_launch")!;
+    assert.deepEqual(launch.claims, []);
+    assert.deepEqual(launch.sources, [{ url: "https://news.example.test/nvda-rubin", source_disclosure: GDELT_DISCOVERY_DISCLOSURE }]);
+  });
+
+  await t.test("a lookback or limit that is not a whole number is refused, never read as the default", async () => {
+    const pool = await connectedPool(t, databaseUrl);
+    const nvda = async (mention: string) => ({
+      status: "resolved", input_text: mention, subject_ref: { kind: "issuer", id: NVDA }, display_label: "NVDA", handoff: { display_labels: { ticker: "NVDA" } },
+    }) as unknown as ChatResolvedSubjectPreResolution;
+    const asked: Array<LlmToolCall["arguments"]> = [{ lookback_days: "14" }, { limit: "5" }, { lookback_days: 14.5 }, { limit: Number.NaN }, { lookback_days: null }, { lookback_days: 1_000, limit: 1 }];
+    const calls: LlmToolCall[] = asked.map((args) => ({ id: `call-${randomUUID()}`, name: "get_recent_catalysts", arguments: { company: "NVDA", ...args } }));
+    let results: Array<{ status: string; reason?: string; lookback_days?: number }> = [];
+    const deployment = { channel: "anthropic", model: "claude-sonnet-5-5" };
+    const router: ControlledRouter = {
+      complete: async (request) => {
+        const answered = request.messages.flatMap((message) => (message.role === "toolResult" ? [message] : []));
+        if (answered.length === 0) return { text: "", toolCalls: calls, deployment };
+        results = calls.map((call) => JSON.parse(answered.find((message) => message.toolCallId === call.id)!.content));
+        return { text: "**Verdict / Trade-off:** Hold until the next release.", deployment };
+      },
+    };
+    const runner = cachedAnalystRunner({ db: () => pool, resolveMention: nvda, router: async () => router, asOf: () => GOLDEN_AS_OF, frozenPrices: true });
+    await runner({
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "What moved NVDA?",
+      subjectPreResolutions: [await nvda("NVDA")], emit: () => ({}) as never,
+    });
+    assert.deepEqual(results.map((result) => result.status), ["invalid_arguments", "invalid_arguments", "invalid_arguments", "invalid_arguments", "invalid_arguments", "ok"]);
+    assert.equal(results[0]!.reason, "lookback_days and limit are whole numbers when given");
+    assert.equal(results.at(-1)!.lookback_days, 365);
+  });
+
+  await t.test("an 8-K stored without a publish date reads by its filing date, not the day it was backfilled", async () => {
+    const db = client as unknown as Db;
+    const ingested = "2026-08-31T00:00:00Z";
+    const backfilled = await source(db, "https://www.sec.gov/nvda-backfilled-8k", { kind: "filing", provider: "sec_edgar" });
+    const backfilledDoc = await document(db, { sourceId: backfilled, kind: "filing", title: "8-K", publishedAt: null, createdAt: ingested });
+    const backfilledClaim = await claim(db, { documentId: backfilledDoc, sourceId: backfilled, predicate: "material_event.restatement", text: "BACKFILLED 8-K restatement.", createdAt: ingested });
+    await event(db, { type: "restatement", occurredAt: "2025-06-02T00:00:00Z", createdAt: ingested, sourceIds: [backfilled], claimIds: [backfilledClaim], payload: { form: "8-K", item_code: "4.02" } });
+    const filed = await source(db, "https://www.sec.gov/nvda-recent-8k", { kind: "filing", provider: "sec_edgar" });
+    const filedDoc = await document(db, { sourceId: filed, kind: "filing", title: "8-K", publishedAt: null, createdAt: ingested });
+    const filedClaim = await claim(db, { documentId: filedDoc, sourceId: filed, predicate: "material_event.officer_change", text: "Material event reported via 8-K: officer change (5.02).", createdAt: ingested });
+    await event(db, { type: "officer_change", occurredAt: "2026-08-26T00:00:00Z", createdAt: ingested, sourceIds: [filed], claimIds: [filedClaim], payload: { form: "8-K", item_code: "5.02" } });
+
+    const week = await loadRecentCatalysts(client, { ...read, lookback_days: 7 });
+    assert.deepEqual(week.documents.map((row) => [row.kind, row.title, day(row.published_at)]), [
+      ["transcript", "NVIDIA Q2 FY2027 earnings call", "2026-08-28"],
+      ["filing", "10-Q", "2026-08-27"],
+      ["press_release", "NVIDIA Announces Financial Results for Second Quarter Fiscal 2027", "2026-08-27"],
+      ["filing", "8-K", "2026-08-26"],
+    ]);
+    assert.ok(newestFirst(week.claims.map((row) => row.published_at)));
+    assert.deepEqual([week.claims.at(-1)!.claim_id, week.claims.at(-1)!.period], [filedClaim, "8-K filed 2026-08-26"]);
+    for (const lookbackDays of [7, 180, 365]) {
+      const recent = await loadRecentCatalysts(client, { ...read, lookback_days: lookbackDays });
+      assert.ok(!recent.claims.some((row) => row.claim_id === backfilledClaim), `a ${lookbackDays}-day read leaves the backfilled 8-K's claim out`);
+      assert.ok(!recent.documents.some((row) => row.document_id === backfilledDoc), `a ${lookbackDays}-day read leaves the backfilled 8-K out`);
+    }
+  });
+
+  await t.test("a release, claim or event linked to the issuer after the cutoff is not read at it", async () => {
+    const db = client as unknown as Db;
+    const linkedAt = "2026-09-03T00:00:00Z";
+    const gdelt = await source(db, "https://news.example.test/nvda-late-link", { kind: "article", provider: GDELT_ARTICLE_DISCOVERY_PROVIDER, license: GDELT_DISCOVERY_LICENSE_CLASS });
+    const article = await document(db, { sourceId: gdelt, kind: "article", title: "LATE LINK article", publishedAt: "2026-08-29T12:00:00Z", linkedAt, prominence: "lead" });
+    await claim(db, { documentId: article, sourceId: gdelt, predicate: "kpi.commentary", text: "LATE LINK kpi commentary.", createdAt: "2026-08-29T13:00:00Z", linkedAt });
+    await event(db, { type: "m_and_a", occurredAt: "2026-08-29T12:00:00Z", linkedAt, sourceIds: [gdelt] });
+    const lateLink = (recent: Awaited<ReturnType<typeof loadRecentCatalysts>>) => [
+      recent.documents.some((row) => row.document_id === article),
+      recent.claims.some((row) => row.text === "LATE LINK kpi commentary."),
+      recent.events.some((row) => row.event_type === "m_and_a" && day(row.occurred_at) === "2026-08-29"),
+    ];
+    assert.deepEqual(lateLink(await loadRecentCatalysts(client, read)), [false, false, false]);
+    assert.deepEqual(lateLink(await loadRecentCatalysts(client, { ...read, as_of: "2026-09-10T00:00:00.000Z" })), [true, true, true]);
   });
 });

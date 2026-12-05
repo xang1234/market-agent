@@ -50,7 +50,7 @@ async function document(db: Db, sourceId: string, title: string, publishedAt: st
      values ($1::uuid, 'filing', $2, $3::timestamptz, $4, $5, 'parsed', $3::timestamptz, $6::jsonb, $7) returning document_id::text as id`,
     [sourceId, title, publishedAt, `sha256:${randomUUID().replaceAll("-", "").padEnd(64, "0")}`, `blob:${randomUUID()}`, readState === null ? null : JSON.stringify(readState), `0001045810-26-${randomUUID().slice(0, 6)}`],
   );
-  await db.query(`insert into mentions (document_id, subject_kind, subject_id, prominence, confidence) values ($1::uuid, 'issuer', $2::uuid, 'headline', 1)`, [rows[0]!.id, NVDA]);
+  await db.query(`insert into mentions (document_id, subject_kind, subject_id, prominence, confidence, created_at) values ($1::uuid, 'issuer', $2::uuid, 'headline', 1, $3::timestamptz)`, [rows[0]!.id, NVDA, publishedAt]);
   return rows[0]!.id as string;
 }
 
@@ -62,7 +62,7 @@ async function claim(db: Db, input: { documentId: string; sourceId: string; pred
      returning claim_id::text as id`,
     [input.documentId, input.predicate, input.text, input.sourceId, NVDA, input.createdAt, input.period?.kind ?? null, input.period?.end ?? null, input.period ? input.createdAt : null],
   );
-  await db.query(`insert into claim_arguments (claim_id, subject_kind, subject_id, role) values ($1::uuid, 'issuer', $2::uuid, 'subject')`, [rows[0]!.id, NVDA]);
+  await db.query(`insert into claim_arguments (claim_id, subject_kind, subject_id, role, created_at) values ($1::uuid, 'issuer', $2::uuid, 'subject', $3::timestamptz)`, [rows[0]!.id, NVDA, input.createdAt]);
   return rows[0]!.id as string;
 }
 
@@ -182,7 +182,7 @@ export async function seedNvdaRows(db: Db) {
        values ('officer_change', $1::timestamptz, 'reported', $2::jsonb, $3::jsonb, '{"form": "8-K", "item_code": "5.02"}', $1::timestamptz) returning event_id::text as id`,
       [at, JSON.stringify([claimId]), JSON.stringify([sourceId])],
     );
-    await db.query(`insert into event_subjects (event_id, subject_kind, subject_id, role) values ($1::uuid, 'issuer', $2::uuid, 'subject')`, [rows[0]!.id, NVDA]);
+    await db.query(`insert into event_subjects (event_id, subject_kind, subject_id, role, created_at) values ($1::uuid, 'issuer', $2::uuid, 'subject', $3::timestamptz)`, [rows[0]!.id, NVDA, at]);
   }
 
   // The FY2026 10-K, both items read, and management's explanation of Q4.
