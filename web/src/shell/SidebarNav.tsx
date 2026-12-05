@@ -3,15 +3,11 @@ import {
   Bot,
   ClipboardCheck,
   Home,
-  LineChart,
   MessageSquare,
-  Search,
   Settings,
   SlidersHorizontal,
-  Table2,
   type LucideIcon,
 } from 'lucide-react'
-import { ANALYZE_PATH } from '../analyze/analyzeEntry'
 import { webDevFlags } from '../devFlags'
 import { NAV_HOTKEYS } from './navHotkeys'
 
@@ -29,9 +25,6 @@ const PRIMARY_WORKSPACES: ReadonlyArray<{ to: string; label: string; icon: Lucid
   { to: '/review', label: 'Review', icon: ClipboardCheck },
   { to: '/chat', label: 'Chat', icon: MessageSquare },
   { to: '/screener', label: 'Screener', icon: SlidersHorizontal },
-  { to: ANALYZE_PATH, label: 'Analyze', icon: LineChart },
-  { to: '/analyst-grids', label: 'Grids', icon: Table2 },
-  { to: '/discovery', label: 'Discover', icon: Search },
   ...(webDevFlags.llmSettingsEnabled
     ? [{ to: '/settings', label: 'Settings', icon: Settings }]
     : []),

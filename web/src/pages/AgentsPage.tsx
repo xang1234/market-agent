@@ -1,5 +1,4 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react'
-import { useLocation } from 'react-router-dom'
 import { PRIMARY_BUTTON_CLASS } from '../shell/buttonStyles.ts'
 
 import {
@@ -22,8 +21,7 @@ import { AgentRoster } from '../agents/AgentRoster.tsx'
 import { AgentDetailPanels } from '../agents/AgentDetailPanels.tsx'
 import { ThesisPanel } from '../agents/ThesisPanel.tsx'
 import { alertRuleLabel, dynamicUniverseIdFor, universeLabel } from '../agents/agentLabels.ts'
-import { readThesisHandoff } from '../analyze/thesisHandoff.ts'
-import { EMPTY_UNIVERSE_OPTIONS, fetchUniverseOptions, type UniverseOptions } from '../analyst-grids/universeOptions.ts'
+import { EMPTY_UNIVERSE_OPTIONS, fetchUniverseOptions, type UniverseOptions } from '../agents/universeOptions.ts'
 import type { SubjectKind } from '../subject/subjectRef.ts'
 import type { ThesisAssessment } from '../../../services/agents/src/thesis-types.ts'
 import { authenticatedFetch } from '../http/authFetch.ts'
@@ -41,9 +39,6 @@ import {
 
 export function AgentsPage() {
   const { session } = useAuth()
-  const location = useLocation()
-  const thesisHandoff = useMemo(() => readThesisHandoff(location.state), [location.state])
-  const discoveryHandoff = thesisHandoff?.kind === 'discovery' ? thesisHandoff : null
   const [agents, setAgents] = useState<ReadonlyArray<AgentRow>>([])
   const [rosterSettled, setRosterSettled] = useState(false)
   const [runs, setRuns] = useState<ReadonlyArray<AgentRunRow>>([])
@@ -56,19 +51,17 @@ export function AgentsPage() {
   const [detailsRefreshKey, setDetailsRefreshKey] = useState(0)
   const [thesisRefreshKey, setThesisRefreshKey] = useState(0)
   const [structuredAgentIds, setStructuredAgentIds] = useState<ReadonlySet<string>>(new Set())
-  const [name, setName] = useState(thesisHandoff?.name ?? '')
-  const [thesis, setThesis] = useState(thesisHandoff?.thesis ?? '')
+  const [name, setName] = useState('')
+  const [thesis, setThesis] = useState('')
   const [cadence, setCadence] = useState('daily')
   const [universeOptions, setUniverseOptions] = useState<UniverseOptions>(EMPTY_UNIVERSE_OPTIONS)
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
   const [editingAgent, setEditingAgent] = useState<AgentRow | null>(null)
   const [universeMode, setUniverseMode] = useState<AgentUniverse['mode']>('static')
-  const [staticSubjectRefsText, setStaticSubjectRefsText] = useState(
-    thesisHandoff ? `${thesisHandoff.subjectRef.kind}:${thesisHandoff.subjectRef.id}` : '',
-  )
+  const [staticSubjectRefsText, setStaticSubjectRefsText] = useState('')
   const [dynamicUniverseId, setDynamicUniverseId] = useState('')
-  const [subjectKind, setSubjectKind] = useState<SubjectKind>(thesisHandoff?.subjectRef.kind ?? 'issuer')
-  const [subjectId, setSubjectId] = useState(thesisHandoff?.subjectRef.id ?? '')
+  const [subjectKind, setSubjectKind] = useState<SubjectKind>('issuer')
+  const [subjectId, setSubjectId] = useState('')
   const [alertRuleId, setAlertRuleId] = useState('')
   const [alertSeverity, setAlertSeverity] = useState('high')
   const [alertHeadline, setAlertHeadline] = useState('')
@@ -78,14 +71,7 @@ export function AgentsPage() {
   const [alertMobilePush, setAlertMobilePush] = useState(false)
   const [alertDigest, setAlertDigest] = useState(false)
   const [activity, setActivity] = useState('Idle')
-  const [formMessage, setFormMessage] = useState<{ tone: 'error' | 'info'; text: string } | null>(thesisHandoff
-    ? {
-        tone: 'info',
-        text: thesisHandoff.kind === 'discovery'
-          ? 'Review this cited discovery research, create the agent, then draft and save its conditions.'
-          : 'Review this Analyze memo, create the agent, then draft and save its conditions.',
-      }
-    : null)
+  const [formMessage, setFormMessage] = useState<{ tone: 'error' | 'info'; text: string } | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const preservesUnsupportedUniverse =
     editingAgent?.universe !== undefined && !canRoundTripUniverse(editingAgent.universe)
@@ -408,14 +394,6 @@ export function AgentsPage() {
           className={FIELD_CLASS}
         />
       </label>
-      {discoveryHandoff ? (
-        <section aria-label="Discovery research conditions" className="rounded-md border border-line bg-surface-2 p-3 text-sm text-fg">
-          <h3 className="font-medium">Research starter conditions</h3>
-          <p className="mt-1 text-xs text-muted">{discoveryHandoff.conditions.length} of {discoveryHandoff.conditions.length + discoveryHandoff.trimmedConditions} research conditions are shown. They are not saved until you use the existing thesis actions.</p>
-          {discoveryHandoff.trimmedConditions > 0 ? <p className="mt-1 text-xs text-muted">{discoveryHandoff.trimmedConditions} conditions were trimmed to keep this handoff reviewable.</p> : null}
-          {discoveryHandoff.conditions.length > 0 ? <ul className="mt-2 list-disc space-y-1 pl-5 text-xs">{discoveryHandoff.conditions.map((condition, index) => <li key={`${condition.statement}:${index}`}>{condition.statement} — falsifier: {condition.falsifier} · {condition.horizon}</li>)}</ul> : <p className="mt-2 text-xs text-muted">No research conditions were included in this handoff.</p>}
-        </section>
-      ) : null}
       {editingStructuredThesis ? (
         <p className="rounded-md border border-accent/40 bg-accent-soft px-3 py-2 text-xs text-fg-soft">
           This agent has a versioned thesis. Edit its thesis and conditions in the Thesis conditions panel. Create another agent to monitor a different company.

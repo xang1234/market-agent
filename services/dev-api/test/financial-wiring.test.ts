@@ -45,7 +45,7 @@ test("financial routes require an identity before touching the database", async 
     assert.equal(owned.status, 404, "an authenticated caller reaches the owner-scoped handler");
     assert.ok(queries.length > 0);
 
-    assert.equal((await fetch(`${base}/v1/discovery/campaigns`)).status, 418, "other routes pass through");
+    assert.equal((await fetch(`${base}/v1/agents`)).status, 418, "other routes pass through");
   } finally {
     await close();
   }

@@ -3,9 +3,7 @@
 //   DATABASE_URL=... SEC_EDGAR_USER_AGENT=... S3_* =... \
 //     npm run backfill:sec-filings [-- <issuer_uuid> ...]
 //
-// With no arguments, backfills every issuer that has a CIK. Blobs are written
-// to S3/MinIO (not the in-process memory store) because consumers like
-// analyst-grids reader columns load document text via S3.
+// With no arguments, backfills every issuer that has a CIK.
 
 import { createEvidenceCliRuntime } from "./evidence-cli-runtime.ts";
 import { backfillIssuerFilings } from "./sec-filings-backfill.ts";

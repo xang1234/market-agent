@@ -5,7 +5,6 @@ export const NAV_HOTKEYS: ReadonlyArray<{ key: string; to: string }> = [
   { key: 'a', to: '/agents' },
   { key: 'c', to: '/chat' },
   { key: 's', to: '/screener' },
-  { key: 'g', to: '/analyst-grids' },
 ]
 
 export function navPathForKey(key: string): string | null {

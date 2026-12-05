@@ -1,4 +1,3 @@
-import { analyzePathForSubject } from '../analyze/analyzeEntry.ts'
 import { subjectRouteParam, type SubjectRef } from '../symbol/search.ts'
 
 export const HOME_SYMBOL_TABS = [
@@ -36,10 +35,6 @@ export type HomeCardDestination =
 export function homeCardPath(destination: HomeCardDestination): string | null {
   if (destination.kind === 'symbol') {
     return `/symbol/${subjectRouteParam(destination.subject_ref)}/${destination.tab}`
-  }
-
-  if (destination.kind === 'analyze') {
-    return analyzePathForSubject(destination.subject_ref, destination.intent)
   }
 
   return null

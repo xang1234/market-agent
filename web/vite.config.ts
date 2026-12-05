@@ -20,10 +20,6 @@ export default defineConfig(({ mode }) => ({
         target: process.env.CHAT_ORIGIN ?? 'http://127.0.0.1:4310',
         changeOrigin: true,
       },
-      '/v1/analyze': {
-        target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
-        changeOrigin: true,
-      },
       '/v1/agents': {
         target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
         changeOrigin: true,
@@ -33,10 +29,6 @@ export default defineConfig(({ mode }) => ({
         changeOrigin: true,
       },
       '/v1/dev': {
-        target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
-        changeOrigin: true,
-      },
-      '/v1/themes': {
         target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
         changeOrigin: true,
       },
@@ -72,10 +64,6 @@ export default defineConfig(({ mode }) => ({
       },
       '/v1/evidence': {
         target: process.env.EVIDENCE_ORIGIN ?? 'http://127.0.0.1:4335',
-        changeOrigin: true,
-      },
-      '/v1/analyst-grids': {
-        target: process.env.ANALYST_GRIDS_ORIGIN ?? 'http://127.0.0.1:8093',
         changeOrigin: true,
       },
     },

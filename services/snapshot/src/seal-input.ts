@@ -1,12 +1,3 @@
-// The shared seal-input core: builders that assemble a SnapshotSealInput from
-// the content backing a block. Fact-backed blocks (deterministic DB reads —
-// peer_table's metrics_comparison, revenue_bars, analyst-grid metric cells)
-// seal with a fact_binding per cited ref; claim-backed blocks (LLM-derived —
-// analyst-grid reader cells) seal with claim/document refs plus tool-call
-// provenance. Lives in services/snapshot because both the analyze and
-// analyst-grids services consume it and it speaks entirely in snapshot-layer
-// types. The caller seals the returned input inside its transaction.
-
 import {
   DETERMINISTIC_SNAPSHOT_MANIFEST,
   STAGED_SNAPSHOT_MANIFEST,
@@ -169,10 +160,6 @@ export type ClaimSealClaim = { claim_id: UUID; source_id: UUID };
 export type ClaimSealDocument = { document_id: UUID; source_id: UUID };
 export type SealToolCallRef = { tool_call_id: UUID; result_hash: string };
 
-// The claim-backed sibling of buildFactBackedSealInput, for LLM-derived blocks
-// (analyst-grid reader cells). The manifest is STAGED only — never
-// DETERMINISTIC — so the sealer's tool-call provenance audit applies: every
-// tool_call_id must exist in tool_call_logs with a matching result_hash.
 export function buildClaimBackedSealInput(input: {
   block: SealableBlock & {
     kind: string;

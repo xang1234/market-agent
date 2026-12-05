@@ -50,7 +50,7 @@ async function fixture(t: TestContext, name: string, metric = UNCATALOGUED_CASH)
 
 test('full agent edits accept an unchanged universe regardless of JSON object key order', options, async t => {
   const { db, pool, agent } = await fixture(t, 'thesis-review-universe');
-  const services = createServiceDevApiAdapters({ db: pool, async sealAnalyzeSnapshot() { throw new Error('unused'); } });
+  const services = createServiceDevApiAdapters({ db: pool });
   const universe = { mode: 'static', subject_refs: [{ kind: 'issuer', id: ISSUER }] };
   const saved = await services.agents.update({ userId: USER, agentId: agent.agent_id, body: { name: 'Renamed cash monitor', cadence: 'hourly', thesis: agent.thesis, universe } });
   assert.equal(saved?.name, 'Renamed cash monitor');

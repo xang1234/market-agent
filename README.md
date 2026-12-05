@@ -37,7 +37,7 @@ Open <http://localhost:5173>. Dev mode signs you in as a mock user. Go to **Chat
 
 ### Run it on live data
 
-The full stack needs Docker for Postgres and MinIO. Add your keys to `.env.dev`, then start it:
+Live data needs Docker for Postgres. Add your keys to `.env.dev`, then start it:
 
 ```bash
 # in .env.dev
@@ -52,8 +52,10 @@ JUDGE_LITELLM_MODEL=anthropic/claude-haiku-5-5
 ```
 
 ```bash
-./scripts/dev-shell.sh up   # installs packages, migrates, seeds, and starts the services
+./scripts/dev-shell.sh up   # installs packages, migrates, seeds, and starts Postgres and the app
 ```
+
+`DEV_PROFILE=full` also starts the screener, portfolio, home, and evidence services, with MinIO.
 
 Chat answers only from facts already stored. Open a company's symbol page once, on the **Financials** tab, to fetch its SEC facts before you ask about it.
 
@@ -76,7 +78,7 @@ Chat answers only from facts already stored. Open a company's symbol page once, 
   </tr>
   <tr>
     <td><b>Research a company.</b> Price history, key stats, analyst consensus, and price targets, with financials, earnings, holders, and signals one tab away.</td>
-    <td><b>Screen the market.</b> Filter by sector, growth, valuation, returns, and technicals. Save a screen and reuse it as a universe for agents and grids.</td>
+    <td><b>Screen the market.</b> Filter by sector, growth, valuation, returns, and technicals. Save a screen and reuse it as a universe for agents.</td>
   </tr>
   <tr>
     <td><img src="docs/media/agents.png" alt="A thesis agent's assessment: two numeric thresholds met, one narrative condition unresolved"></td>

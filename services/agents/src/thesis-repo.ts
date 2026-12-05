@@ -1,4 +1,4 @@
-import { normalizeUniverseToIssuers } from "../../analyst-grids/src/subject-normalization.ts";
+import { normalizeUniverseToIssuers } from "./subject-normalization.ts";
 import { withTransaction } from "../../evidence/src/transaction.ts";
 import { isSubjectRef, type SubjectRef } from "../../shared/src/subject-ref.ts";
 import type { QueryExecutor } from "./agent-repo.ts";

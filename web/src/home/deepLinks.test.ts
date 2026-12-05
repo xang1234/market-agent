@@ -34,20 +34,8 @@ test('symbol tab destinations use signals as the Reddit-like route bucket', () =
   )
 })
 
-test('homeCardPath maps Analyze memo destinations through the existing Analyze entry URL', () => {
-  const destination: HomeCardDestination = {
-    kind: 'analyze',
-    subject_ref: LISTING_REF,
-    intent: 'memo',
-  }
-
-  assert.equal(
-    homeCardPath(destination),
-    '/analyze?subject=listing%3A55555555-5555-4555-a555-555555555555&intent=memo',
-  )
-})
-
-test('homeCardPath does not invent routes for theme or none destinations', () => {
+test('homeCardPath does not invent routes for analyze, theme or none destinations', () => {
+  assert.equal(homeCardPath({ kind: 'analyze', subject_ref: LISTING_REF, intent: 'memo' }), null)
   assert.equal(
     homeCardPath({
       kind: 'theme',

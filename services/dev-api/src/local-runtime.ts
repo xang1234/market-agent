@@ -1,8 +1,8 @@
 import { getCurrentThesis } from "../../agents/src/thesis-repo.ts";
 import { getAgent, type AgentUniverse } from "../../agents/src/agent-repo.ts";
 import type { AgentLoopStages } from "../../agents/src/agent-loop.ts";
-import { resolveUniverse, type UniverseResolverDeps } from "../../analyst-grids/src/universe.ts";
-import { createUniverseResolverDeps, resolveScreenWith } from "../../analyst-grids/src/universe-wiring.ts";
+import { resolveUniverse, type UniverseResolverDeps } from "../../agents/src/universe.ts";
+import { resolvePortfolio, resolveScreenWith } from "../../agents/src/universe-wiring.ts";
 import { createPostgresCandidateRepository } from "../../screener/src/db-candidates.ts";
 import { createVendorScreenerCandidateRepository } from "../../screener/src/db-candidates-vendor.ts";
 import { executeScreenerQuery } from "../../screener/src/executor.ts";
@@ -11,15 +11,11 @@ import { createPostgresScreenRepository } from "../../screener/src/screen-reposi
 import { resolveDynamicWatchlistMembers } from "../../watchlists/src/dynamic-membership.ts";
 import type { QueryExecutor as WatchlistsQueryExecutor } from "../../watchlists/src/queries.ts";
 import type { SubjectRef } from "../../shared/src/subject-ref.ts";
-import { createDiscoveryRepository } from "../../discovery/src/repository.ts";
-import { createDiscoveryReadModel } from "../../discovery/src/read-model.ts";
-import { createDiscoveryService as createDiscoveryCampaignService } from "../../discovery/src/service.ts";
 import { createThesisAgentLoopStages } from "./thesis-runtime.ts";
 import { randomUUID } from "node:crypto";
 
 import { Pool } from "pg";
 import { logPoolErrors } from "../../shared/src/pool-client.ts";
-import { failed } from "../../shared/src/outcome.ts";
 
 import {
   addClaimClusterMember,
@@ -38,45 +34,13 @@ import type { JsonValue, QueryExecutor } from "../../observability/src/types.ts"
 import { serializeJsonValue } from "../../observability/src/types.ts";
 import { writeRunActivity } from "../../observability/src/run-activity.ts";
 import { generateFinding, type FindingRow } from "../../agents/src/finding-generator.ts";
-import type { SnapshotManifestDraft, SnapshotSubjectRef } from "../../snapshot/src/manifest-staging.ts";
-import { STAGED_SNAPSHOT_MANIFEST, stageSnapshotManifest } from "../../snapshot/src/manifest-staging.ts";
-import {
-  sealSnapshotInTransaction,
-  sealSnapshotWithPool,
-  snapshotTransactionClient,
-  type SnapshotSealInput,
-  type SnapshotSealResult,
-} from "../../snapshot/src/snapshot-sealer.ts";
-import { mergeSealInputs } from "../../analyze/src/seal-input-merge.ts";
-import { runDeterministicSections } from "../../analyze/src/section-runner.ts";
-import type { AnalyzePlaybook } from "../../analyze/src/playbook.ts";
-import { publishAnalyzeFinancialSections } from "../../analyze/src/financial-section.ts";
+import { stageSnapshotManifest, type SnapshotSubjectRef } from "../../snapshot/src/manifest-staging.ts";
+import { sealSnapshotInTransaction, snapshotTransactionClient } from "../../snapshot/src/snapshot-sealer.ts";
 import { createEvidenceFinancialPort } from "../../financial-engine/src/evidence-adapter.ts";
-import { createSqlPeerSetResolver } from "../../fundamentals/src/peer-set-resolver.ts";
-import { FundamentalsDataUnavailableError } from "../../fundamentals/src/availability.ts";
-import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
-import type { SecEdgarFetcher } from "../../fundamentals/src/sec-edgar.ts";
-import { processSecFetcher } from "../../fundamentals/src/sec-edgar-http.ts";
-import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
-import { consensusRepositoryFromEnv } from "../../fundamentals/src/dev-providers.ts";
-import { createPostgresIssuerProfileRepository } from "../../fundamentals/src/issuer-repository.ts";
-import { createPostgresMarketCacheRepository } from "../../market/src/cache-repository.ts";
-import { createCurrentPriceSource } from "../../analyze/src/current-price-source.ts";
-import type { IssuerSubjectRef } from "../../fundamentals/src/subject-ref.ts";
-import { analyzeAgentWorkflow, type AnalyzeAgentDeps } from "./analyze-agent.ts";
 import type {
   DevApiAgentLoopStageFactory,
   DevApiServiceAdapterDeps,
 } from "./http.ts";
-
-/** Durable campaign reads and saves are available locally; provider wiring remains Task 10-owned. */
-export function createDiscoveryService(input: { db: Pool }) {
-  return createDiscoveryCampaignService({
-    repo: createDiscoveryRepository(input.db, { clock: () => new Date() }),
-    reads: createDiscoveryReadModel(input.db),
-    readiness: () => ({ ready: false, missing: ["model", "search", "reference"] }),
-  });
-}
 
 let localPool: Pool | null = null;
 
@@ -91,168 +55,6 @@ type LocalRuntimeClusterGroup = {
 type LocalRuntimeClusterEvidence = {
   evidence: LocalRuntimeEvidence;
   clusters: ReadonlyArray<LocalRuntimeClusterGroup>;
-};
-
-export const analyzeAgentDeps = (env: NodeJS.ProcessEnv, client?: AnalyzeAgentDeps["client"]): AnalyzeAgentDeps => ({
-  // A getter, so the pool opens on the first read that needs it and reopens after a test closes it.
-  get db() {
-    return pool();
-  },
-  env,
-  logToolCalls: async (calls) => {
-    for (const call of calls) {
-      if (call.status !== "ok" || call.result === undefined) continue;
-      await writeLocalToolCallLog(pool(), { toolCallId: call.tool_call_id, toolName: call.tool_name, args: (call.arguments ?? {}) as JsonValue, result: call.result as JsonValue });
-    }
-  },
-  ...(client ? { client } : {}),
-});
-
-export const runAnalyzeWorkflow = analyzeAgentWorkflow(analyzeAgentDeps(process.env));
-
-// Builds the narrative memo's seal input from its blocks (fact_refs: []). Shared
-// with the per-section run path so the memo and deterministic-section seal inputs
-// merge through one uniform SnapshotSealInput shape.
-export async function buildMemoSealInput(input: {
-  snapshotId: string;
-  userId: string;
-  blocks: ReadonlyArray<Record<string, unknown>>;
-}): Promise<SnapshotSealInput> {
-  // A certified figure stays sealed under its own engine snapshot.
-  const blocks = input.blocks.filter((block) => block.kind !== "financial_answer");
-  const asOf = maxBlockAsOf(blocks) ?? new Date().toISOString();
-  const subjectRefs = subjectRefsFromBlocks(blocks);
-  const manifest = await manifestFromBlockRefs({
-    subjectRefs,
-    asOf,
-    modelVersion: "dev-api-local-runtime",
-    blocks,
-  });
-  const verifierRows = await loadVerifierRowsForRefs(pool(), {
-    source_ids: manifest.source_ids,
-    document_refs: manifest.document_refs,
-    claim_refs: manifest.claim_refs,
-    user_id: input.userId,
-  });
-  return {
-    snapshot_id: input.snapshotId,
-    manifest,
-    blocks: blocks as never,
-    sources: verifierRows.sources,
-    documents: verifierRows.documents,
-    claims: verifierRows.claims,
-  };
-}
-
-export async function sealAnalyzeSnapshot(
-  input: Parameters<DevApiServiceAdapterDeps["sealAnalyzeSnapshot"]>[0],
-) {
-  const sealInput = await buildMemoSealInput({
-    snapshotId: input.snapshotId,
-    userId: input.userId,
-    blocks: input.blocks as ReadonlyArray<Record<string, unknown>>,
-  });
-  return sealSnapshotWithPool(pool(), sealInput);
-}
-
-function analyzeSectionDeps() {
-  const db = pool();
-  const price = createCurrentPriceSource(
-    createPostgresIssuerProfileRepository(db),
-    createPostgresMarketCacheRepository(db),
-  );
-  return { db, consensus: consensusRepositoryFromEnv(db), price };
-}
-
-export function primaryIssuerRef(
-  subjectRefs: ReadonlyArray<{ kind: string; id: string }>,
-): IssuerSubjectRef | null {
-  const issuer = subjectRefs.find((ref) => ref.kind === "issuer");
-  return issuer ? { kind: "issuer", id: issuer.id } : null;
-}
-
-export async function buildAnalyzeRunSeals(input: {
-  snapshotId: string;
-  userId: string;
-  memoBlocks: ReadonlyArray<Record<string, unknown>>;
-  playbook: AnalyzePlaybook;
-  subjectRefs: ReadonlyArray<{ kind: string; id: string }>;
-  asOf: string;
-}): Promise<{
-  blocks: ReadonlyArray<Record<string, unknown>>;
-  sealSnapshot: () => Promise<SnapshotSealResult>;
-}> {
-  const memoSeal = await buildMemoSealInput({
-    snapshotId: input.snapshotId,
-    userId: input.userId,
-    blocks: input.memoBlocks,
-  });
-  const sectionSeals = await runDeterministicSections(analyzeSectionDeps(), {
-    playbook: input.playbook,
-    primary: primaryIssuerRef(input.subjectRefs),
-    snapshotId: input.snapshotId,
-    asOf: input.asOf,
-  });
-  const merged = mergeSealInputs(memoSeal, sectionSeals);
-  return {
-    blocks: [...input.memoBlocks, ...sectionSeals.flatMap((seal) => seal.blocks as ReadonlyArray<Record<string, unknown>>)],
-    sealSnapshot: () => sealSnapshotWithPool(pool(), merged),
-  };
-}
-
-const ANALYZE_FINANCIAL_PEER_LIMIT = 5;
-
-const secFetcher = processSecFetcher(process.env);
-
-const HYDRATION_BUDGET_MS = 15_000;
-
-// Every failure, SEC's or the store's, is logged with its cause, and an issuer
-// that stored nothing with the reason; either leaves the engine to report the
-// gap, and the memo never fails for want of fresh facts. Hydration past its
-// budget keeps running, and the memo freezes its cutoff without it.
-export async function hydrateAnalyzeIssuers(
-  db: Pool,
-  fetcher: SecEdgarFetcher | null,
-  reads: ReadonlyMap<string, ReadonlyMap<string, number>>,
-  logger: Pick<Console, "warn"> = console,
-  budgetMs = HYDRATION_BUDGET_MS,
-): Promise<void> {
-  if (fetcher === null) return;
-  const settled = Promise.all([...reads].map(async ([issuerId, issuerReads]) => {
-    const outcome = await hydrateSecIssuerLatestYears(db, { issuerId, reads: issuerReads, fetcher, sourceId: SEC_EDGAR_FILING_SOURCE_ID, logger }).catch(failed);
-    switch (outcome.status) {
-      case "stored":
-        return;
-      case "empty":
-        // A frozen golden issuer is seeded, not hydrated, so it has no gap to explain.
-        if (outcome.reason === "frozen_issuer") return;
-        logger.warn("analyze SEC hydration stored nothing; the engine reports the gap", { issuer_id: issuerId, reason: outcome.reason });
-        return;
-      case "failed":
-        logger.warn("analyze SEC hydration failed; the engine reports the gap", {
-          issuer_id: issuerId,
-          reason: outcome.cause instanceof FundamentalsDataUnavailableError ? outcome.cause.reason : "store_failed",
-          error: outcome.cause.message,
-        });
-    }
-  }));
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const overBudget = new Promise<true>((resolve) => {
-    timer = setTimeout(() => resolve(true), budgetMs);
-  });
-  if (await Promise.race([settled.then(() => false), overBudget])) {
-    logger.warn("analyze SEC hydration ran past its budget; the memo uses the facts stored so far", { budget_ms: budgetMs });
-  }
-  clearTimeout(timer);
-}
-
-export const analyzeFinancial = {
-  resolvePeers: async (primaryIssuerId: string) =>
-    (await createSqlPeerSetResolver(pool()).resolvePeers(primaryIssuerId, { limit: ANALYZE_FINANCIAL_PEER_LIMIT }))
-      .map((peer) => ({ kind: "issuer" as const, id: peer.id })),
-  hydrate: (reads: ReadonlyMap<string, ReadonlyMap<string, number>>) => hydrateAnalyzeIssuers(pool(), secFetcher, reads),
-  publish: (run: Parameters<typeof publishAnalyzeFinancialSections>[1]) =>
-    publishAnalyzeFinancialSections({ pool: pool(), evidence: createEvidenceFinancialPort }, run),
 };
 
 export async function inspectEvidence(
@@ -282,14 +84,10 @@ export class AgentUniverseUnavailableError extends Error {
   name = "AgentUniverseUnavailableError";
 }
 
-// The grids replay a screen over reported candidates and read a watchlist's
-// stored members only. An agent follows the screener's candidate source and
-// the watchlist's mode, so a dynamic watchlist never reads as empty.
 export function agentUniverseResolvers(
   db: QueryExecutor,
   env: { SCREENER_CANDIDATE_SOURCE?: string } = process.env,
 ): UniverseResolverDeps {
-  const grid = createUniverseResolverDeps(db);
   const resolveScreen: UniverseResolverDeps["resolveScreen"] = async (userId, screenId) => {
     const source = (env.SCREENER_CANDIDATE_SOURCE ?? "reported").trim().toLowerCase();
     if (source !== "reported" && source !== "vendor") {
@@ -303,8 +101,8 @@ export function agentUniverseResolvers(
     }, userId, screenId);
   };
   return {
-    ...grid,
     resolveScreen,
+    resolvePortfolio: (userId, portfolioId) => resolvePortfolio(db, userId, portfolioId),
     resolveWatchlist: async (userId, watchlistId) => {
       const membership = await resolveDynamicWatchlistMembers({
         db: db as WatchlistsQueryExecutor,
@@ -764,105 +562,16 @@ async function writeLocalToolCallLog(db: QueryExecutor, input: {
   );
 }
 
-async function manifestFromBlockRefs(input: {
-  subjectRefs: ReadonlyArray<SnapshotSubjectRef>;
-  asOf: string;
-  modelVersion: string;
-  blocks: ReadonlyArray<Record<string, unknown>>;
-}): Promise<SnapshotManifestDraft> {
-  const toolCallIds = uuidRefsFromBlocks(input.blocks, "tool_call_ids");
-  const toolCallResultHashes = await loadToolCallResultHashes(toolCallIds);
-  return Object.freeze<SnapshotManifestDraft>({
-    [STAGED_SNAPSHOT_MANIFEST]: true,
-    subject_refs: Object.freeze([...input.subjectRefs]),
-    fact_refs: Object.freeze([]),
-    claim_refs: Object.freeze(uuidRefsFromBlocks(input.blocks, "claim_refs")),
-    event_refs: Object.freeze(uuidRefsFromBlocks(input.blocks, "event_refs")),
-    document_refs: Object.freeze(uuidRefsFromBlocks(input.blocks, "document_refs")),
-    series_specs: Object.freeze([]),
-    source_ids: Object.freeze(uuidRefsFromBlocks(input.blocks, "source_refs")),
-    tool_call_ids: Object.freeze(toolCallIds),
-    tool_call_result_hashes: Object.freeze(toolCallResultHashes),
-    as_of: input.asOf,
-    basis: "unadjusted",
-    normalization: "raw",
-    coverage_start: null,
-    allowed_transforms: Object.freeze({}),
-    model_version: input.modelVersion,
-    parent_snapshot: null,
-  });
-}
-
-async function loadToolCallResultHashes(
-  toolCallIds: ReadonlyArray<string>,
-): Promise<ReadonlyArray<{ tool_call_id: string; result_hash: string }>> {
-  if (toolCallIds.length === 0) return Object.freeze([]);
-  const { rows } = await pool().query<{ tool_call_id: string; result_hash: string }>(
-    `select tool_call_id::text as tool_call_id,
-            result_hash
-       from tool_call_logs
-      where tool_call_id = any($1::uuid[])
-        and status = 'ok'
-        and result_hash is not null`,
-    [toolCallIds],
-  );
-  const byId = new Map(rows.map((row) => [row.tool_call_id, row.result_hash]));
-  return Object.freeze(
-    toolCallIds.flatMap((tool_call_id) => {
-      const result_hash = byId.get(tool_call_id);
-      return result_hash === undefined ? [] : [Object.freeze({ tool_call_id, result_hash })];
-    }),
-  );
-}
-
-function uuidRefsFromBlocks(
-  blocks: ReadonlyArray<Record<string, unknown>>,
-  key: string,
-): string[] {
-  const seen = new Set<string>();
-  const refs: string[] = [];
-  for (const block of blocks) {
-    const values = block[key];
-    if (!Array.isArray(values)) continue;
-    for (const value of values) {
-      if (typeof value !== "string" || !isUuid(value) || seen.has(value)) continue;
-      seen.add(value);
-      refs.push(value);
-    }
-  }
-  return refs;
-}
-
 export async function closeLocalRuntimePoolForTests(): Promise<void> {
   const poolToClose = localPool;
   localPool = null;
   await poolToClose?.end();
 }
 
-function subjectRefsFromBlocks(blocks: ReadonlyArray<Record<string, unknown>>): ReadonlyArray<SnapshotSubjectRef> {
-  const refs: SnapshotSubjectRef[] = [];
-  for (const block of blocks) {
-    const subjectRefs = block.subject_refs;
-    if (!Array.isArray(subjectRefs)) continue;
-    for (const subjectRef of subjectRefs) {
-      if (isSnapshotSubjectRef(subjectRef)) refs.push(subjectRef);
-    }
-  }
-  return normalizeSubjectRefs(refs);
-}
-
 function normalizeSubjectRefs(
   refs: ReadonlyArray<unknown>,
 ): ReadonlyArray<SnapshotSubjectRef> {
   return refs.filter(isSnapshotSubjectRef);
-}
-
-function maxBlockAsOf(blocks: ReadonlyArray<Record<string, unknown>>): string | null {
-  const values = blocks
-    .map((block) => block.as_of)
-    .filter((value): value is string => typeof value === "string" && value.length > 0)
-    .sort();
-  return values.at(-1) ?? null;
 }
 
 function isSnapshotSubjectRef(value: unknown): value is SnapshotSubjectRef {

@@ -35,10 +35,6 @@ const home = page(() => import('./pages/HomePage'), 'HomePage')
 const agents = page(() => import('./pages/AgentsPage'), 'AgentsPage')
 const chat = page(() => import('./pages/ChatPage'), 'ChatLayout')
 const screener = page(() => import('./pages/ScreenerPage'), 'ScreenerPage')
-const analyze = page(() => import('./pages/AnalyzePage'), 'AnalyzePage')
-const grids = page(() => import('./analyst-grids/GridsPage.tsx'), 'GridsPage')
-const campaignList = page(() => import('./discovery/CampaignList.tsx'), 'CampaignList')
-const campaign = page(() => import('./discovery/CampaignPage.tsx'), 'CampaignPage')
 const review = page(() => import('./pages/ReviewPage'), 'ReviewPage')
 const settings = page(() => import('./pages/SettingsPage'), 'SettingsPage')
 const subject = page(() => import('./shell/SubjectDetailShell'), 'SubjectDetailShell')
@@ -53,15 +49,10 @@ const protAgents: RouteHandle = { scope: 'protected', label: 'Agents' }
 const protChat: RouteHandle = { scope: 'protected', label: 'Chat' }
 const protReview: RouteHandle = { scope: 'protected', label: 'Review' }
 const protSettings: RouteHandle = { scope: 'protected', label: 'Settings' }
-const protDiscovery: RouteHandle = { scope: 'protected', label: 'Discover' }
 
 // Route model per spec §3.7 + §3.8. WorkspaceShell is the layout route —
 // persistent across all primary-workspace transitions. Child routes render
 // via RouteScopeGate inside the shell's main canvas.
-//
-// Scope assignments come from spec §3.10:
-//   public:    Home, Screener, Analyze-entry, Symbol detail
-//   protected: Chat (+ threads), Agents
 //
 // createBrowserRouter is the v7 data-router API, required for useMatches()
 // (which RouteScopeGate depends on). createRoutesFromElements preserves the
@@ -82,11 +73,6 @@ const router = createBrowserRouter(
           <Route path=":threadId" element={null} />
         </Route>
         <Route path="screener" handle={publicHandle} lazy={screener} />
-        <Route path="analyze" handle={publicHandle} lazy={analyze} />
-        <Route path="analyst-grids" handle={publicHandle} lazy={grids} />
-        <Route path="discovery" handle={protDiscovery} lazy={campaignList} />
-        <Route path="discovery/:campaignId" handle={protDiscovery} lazy={campaign} />
-        <Route path="discovery/:campaignId/runs/:runId" handle={protDiscovery} lazy={campaign} />
         <Route path="symbol/:subjectRef" handle={publicHandle} lazy={subject}>
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" lazy={page(sections, 'OverviewSection')} />

@@ -600,52 +600,6 @@ jobs:
         working-directory: services/agents
         run: npm test
 
-  analyze:
-    name: analyze (typecheck, integration tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/analyze/package-lock.json
-            services/financial-core/package-lock.json
-            services/fundamentals/package-lock.json
-
-      # Analyze integration tests import the shared db/test Docker harness.
-      - name: Install db deps (needed by analyze integration harness)
-        working-directory: db
-        run: npm ci
-
-      # Numerical memo sections import financial-core sources, which resolve
-      # their own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by analyze financial sections)
-        working-directory: services/financial-core
-        run: npm ci
-
-      # Typechecking follows analyze's imports into fundamentals, whose SEC
-      # fetch boundary resolves lossless-json from its own node_modules.
-      - name: Install fundamentals deps (types reached by the analyze typecheck)
-        working-directory: services/fundamentals
-        run: npm ci
-
-      - name: Install analyze deps
-        working-directory: services/analyze
-        run: npm ci
-
-      - name: Typecheck analyze
-        working-directory: services/analyze
-        run: npm run typecheck
-
-      - name: Run analyze tests
-        working-directory: services/analyze
-        run: npm test
-
   artifact:
     name: artifact (typecheck, tests)
     runs-on: ubuntu-latest
@@ -861,143 +815,6 @@ jobs:
 
       - run: npm test
 
-  themes:
-    name: themes (typecheck, integration tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: db/package-lock.json
-
-      # Themes integration tests import the shared db/test Docker harness.
-      - name: Install db deps (needed by themes integration harness)
-        working-directory: db
-        run: npm ci
-
-      - name: Install themes deps
-        working-directory: services/themes
-        run: npm ci
-
-      - name: Typecheck themes
-        working-directory: services/themes
-        run: npm run typecheck
-
-      - name: Run themes tests
-        working-directory: services/themes
-        run: npm test
-
-  discovery:
-    name: discovery (typecheck, synthetic integration tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      DISCOVERY_ENABLED: false
-      DISCOVERY_SEARCH_API_KEY: synthetic-ci-key
-      SEC_EDGAR_USER_AGENT: market-agent-ci contact@example.invalid
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/discovery/package-lock.json
-            services/dev-api/package-lock.json
-            services/evidence/package-lock.json
-            services/financial-core/package-lock.json
-            services/fundamentals/package-lock.json
-            services/llm/package-lock.json
-            services/observability/package-lock.json
-            services/snapshot/package-lock.json
-
-      - name: Install db deps (needed by discovery integration harness)
-        working-directory: db
-        run: npm ci
-
-      - name: Install discovery deps
-        working-directory: services/discovery
-        run: npm ci
-
-      - name: Install fixture-harness dependencies
-        run: |
-          npm --prefix services/dev-api ci
-          npm --prefix services/evidence ci
-          npm --prefix services/financial-core ci
-          npm --prefix services/fundamentals ci
-          npm --prefix services/llm ci
-          npm --prefix services/observability ci
-          npm --prefix services/snapshot ci
-
-      - name: Typecheck discovery
-        working-directory: services/discovery
-        run: npm run typecheck
-
-      - name: Run recorded synthetic discovery tests
-        working-directory: services/discovery
-        run: npm test
-
-  analyst-grids:
-    name: analyst-grids (typecheck, integration tests)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/evidence/package-lock.json
-            services/analyst-grids/package-lock.json
-            services/financial-core/package-lock.json
-
-      - name: Install db deps (needed by analyst-grids integration harness)
-        working-directory: db
-        run: npm ci
-
-      # Numerical columns import financial-core sources, which resolve their
-      # own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by financial grid columns)
-        working-directory: services/financial-core
-        run: npm ci
-
-      # reader-wiring imports S3ObjectStore from evidence/, which resolves its
-      # own package dependencies from services/evidence/node_modules.
-      - name: Install evidence deps (needed by analyst-grids reader wiring)
-        working-directory: services/evidence
-        run: npm ci
-
-      - name: Install analyst-grids deps
-        working-directory: services/analyst-grids
-        run: npm ci
-
-      - name: Install fundamentals deps (types reached by the analyst-grids typecheck)
-        working-directory: services/fundamentals
-        run: npm ci
-
-      - name: Install llm deps (types reached by the analyst-grids typecheck)
-        working-directory: services/llm
-        run: npm ci
-
-      - name: Typecheck analyst-grids
-        working-directory: services/analyst-grids
-        run: npm run typecheck
-
-      - name: Run analyst-grids tests
-        working-directory: services/analyst-grids
-        run: npm test
-
   financial-core:
     name: financial-core (typecheck, tests)
     runs-on: ubuntu-latest
@@ -1126,7 +943,6 @@ jobs:
             web/package-lock.json
             services/market/package-lock.json
             services/resolver/package-lock.json
-            services/discovery/package-lock.json
             services/financial-core/package-lock.json
 
       # The contract tests import web's js-yaml/ajv and service sources that
@@ -1137,7 +953,6 @@ jobs:
           npm --prefix web ci
           npm --prefix services/market ci
           npm --prefix services/resolver ci
-          npm --prefix services/discovery ci
           npm --prefix services/financial-core ci
 
       - name: Run repository contract tests

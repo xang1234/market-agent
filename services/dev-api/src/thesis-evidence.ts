@@ -14,7 +14,7 @@ import type { SavedRuleDeps } from '../../financial-engine/src/saved-rule.ts';
 import { issuerLabels, loadLocalRuntimeEvidence, type LocalRuntimeClaimEvidence } from '../../evidence/src/local-runtime-evidence.ts';
 import { buildClaimBackedSealInput, buildFactBackedSealInput, toSealFactRow, type ClaimSealDocument } from '../../snapshot/src/seal-input.ts';
 import { sealSnapshotInTransaction, snapshotTransactionClient } from '../../snapshot/src/snapshot-sealer.ts';
-import { mergeSealInputs } from '../../analyze/src/seal-input-merge.ts';
+import { mergeSealInputs } from '../../snapshot/src/seal-input-merge.ts';
 import { writeToolCallLog } from '../../observability/src/tool-call.ts';
 type PacketFact = {
   fact_id: string;

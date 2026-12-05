@@ -1,4 +1,4 @@
-import { mintVendorPointFact } from "../../analyze/src/vendor-fact.ts";
+import { mintVendorPointFact } from "../../evidence/src/vendor-fact.ts";
 import { MAPPED_METRIC_KEYS, mapPayloadToVendorStats } from "./fact-mapper.ts";
 import { writeIssuerEnrichments } from "./enrichment-writer.ts";
 import { isAlreadyIngested, writeLedgerEntry, type LedgerStatus } from "./ledger.ts";

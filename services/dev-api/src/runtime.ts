@@ -8,11 +8,8 @@ import {
   type DevApiAgentLoopStageFactory,
   type DevApiServiceAdapterDeps,
 } from "./http.ts";
-import type { DiscoveryService } from "../../discovery/src/ports.ts";
 import { startFinancialWorkerFromEnv, type FinancialWorkerEnv } from "./financial-worker-bootstrap.ts";
 import { activeFinancialSurfaces, loadFinancialConfig, type FinancialEnv } from "./financial-env.ts";
-import { analyzeFinancialRecovery } from "../../analyze/src/financial-section.ts";
-import { gridFinancialRecovery } from "../../analyst-grids/src/financial-column.ts";
 import type { FinancialPool } from "../../financial-engine/src/ports.ts";
 import { requireFinancialReadiness } from "../../financial-engine/src/readiness.ts";
 import type { ParentRecovery } from "../../financial-engine/src/recovery.ts";
@@ -26,7 +23,6 @@ export type DevApiRuntimeEnv = FinancialWorkerEnv & FinancialEnv & {
   DEV_API_DATABASE_URL?: string;
   DATABASE_URL?: string;
   DEV_API_RUNTIME_MODULE?: string;
-  DEV_API_ANALYZE_SEAL_MODULE?: string;
   AGENT_SCHEDULER_INTERVAL_MS?: string;
 };
 
@@ -47,34 +43,16 @@ export async function createDevApiRuntimeFromEnv(
     return { adapters: createFixtureDevApiAdapters(), worker: null, scheduler: null };
   }
   const databaseUrl = env.DEV_API_DATABASE_URL ?? env.DATABASE_URL;
-  const sealModulePath = env.DEV_API_RUNTIME_MODULE?.trim() ||
-    env.DEV_API_ANALYZE_SEAL_MODULE?.trim() ||
-    DEFAULT_DEV_API_RUNTIME_MODULE;
+  const runtimeModulePath = env.DEV_API_RUNTIME_MODULE?.trim() || DEFAULT_DEV_API_RUNTIME_MODULE;
   if (!databaseUrl) return { adapters: undefined, worker: null, scheduler: null };
   const financialConfig = loadFinancialConfig(env);
 
-  const module = await import(moduleSpecifier(sealModulePath, cwd));
-  if (typeof module.sealAnalyzeSnapshot !== "function") {
-    throw new Error("DEV_API_RUNTIME_MODULE must export sealAnalyzeSnapshot");
-  }
-  if (module.runAnalyzeWorkflow !== undefined && typeof module.runAnalyzeWorkflow !== "function") {
-    throw new Error("DEV_API_RUNTIME_MODULE runAnalyzeWorkflow export must be a function");
-  }
+  const module = await import(moduleSpecifier(runtimeModulePath, cwd));
   if (module.createAgentLoopStages !== undefined && typeof module.createAgentLoopStages !== "function") {
     throw new Error("DEV_API_RUNTIME_MODULE createAgentLoopStages export must be a function");
   }
   if (module.inspectEvidence !== undefined && typeof module.inspectEvidence !== "function") {
     throw new Error("DEV_API_RUNTIME_MODULE inspectEvidence export must be a function");
-  }
-  if (module.buildAnalyzeRunSeals !== undefined && typeof module.buildAnalyzeRunSeals !== "function") {
-    throw new Error("DEV_API_RUNTIME_MODULE buildAnalyzeRunSeals export must be a function");
-  }
-  if (module.createDiscoveryService !== undefined && typeof module.createDiscoveryService !== "function") {
-    throw new Error("DEV_API_RUNTIME_MODULE createDiscoveryService export must be a function");
-  }
-  const lane = module.analyzeFinancial;
-  if (typeof lane?.resolvePeers !== "function" || typeof lane.hydrate !== "function" || typeof lane.publish !== "function") {
-    throw new Error("DEV_API_RUNTIME_MODULE must export analyzeFinancial with resolvePeers, hydrate and publish");
   }
 
   const { Pool } = await import("pg");
@@ -82,19 +60,11 @@ export async function createDevApiRuntimeFromEnv(
   // Nothing financial starts, the worker included, until its schema and versions are in place.
   await requireFinancialReadiness(pool, activeFinancialSurfaces(financialConfig));
   const worker = financialConfig.worker ? startFinancialWorkerFromEnv(pool, env, recoveryParents(pool)) : null;
-  if (!worker) console.warn("dev-api: FINANCIAL_WORKER_ENABLED=false, so interrupted financial runs, grid cells included, are not recovered");
-  const discovery = module.createDiscoveryService === undefined
-    ? undefined
-    : await module.createDiscoveryService({ db: pool }) as DiscoveryService;
+  if (!worker) console.warn("dev-api: FINANCIAL_WORKER_ENABLED=false, so interrupted financial runs are not recovered");
   const adapters = createServiceDevApiAdapters({
     db: pool,
-    sealAnalyzeSnapshot: module.sealAnalyzeSnapshot as DevApiServiceAdapterDeps["sealAnalyzeSnapshot"],
-    buildAnalyzeRunSeals: module.buildAnalyzeRunSeals as DevApiServiceAdapterDeps["buildAnalyzeRunSeals"],
-    runAnalyzeWorkflow: module.runAnalyzeWorkflow as DevApiServiceAdapterDeps["runAnalyzeWorkflow"],
     createAgentLoopStages: module.createAgentLoopStages as DevApiServiceAdapterDeps["createAgentLoopStages"],
     inspectEvidence: module.inspectEvidence as DevApiServiceAdapterDeps["inspectEvidence"],
-    analyzeFinancial: lane as DevApiServiceAdapterDeps["analyzeFinancial"],
-    discovery,
   });
   const scheduler = module.createAgentLoopStages === undefined
     ? null
@@ -102,11 +72,8 @@ export async function createDevApiRuntimeFromEnv(
   return { adapters, worker, scheduler };
 }
 
-/** Parents whose verified units are resumable after a restart. Discovery-owned runs are never resumed here, only under the Discovery worker's fence. */
 export function recoveryParents(db: FinancialPool): Readonly<Record<string, ParentRecovery>> {
   return {
-    analyze_memo_run: analyzeFinancialRecovery(db),
-    analyst_grid_run: gridFinancialRecovery(db),
     screener_valuation_run: screenerUniverseRecovery(db),
   };
 }
