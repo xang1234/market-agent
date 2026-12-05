@@ -291,6 +291,14 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   LongTermDebtNoncurrent: "long_term_debt_noncurrent",
   CommercialPaper: "commercial_paper",
   ShortTermBorrowings: "short_term_borrowings",
+  // Standard concepts some filers tag instead of the parts above (#809): each is
+  // its own figure, and net cash and total debt count a part beside the total
+  // that includes it once (BALANCE_COMPONENTS).
+  MarketableSecurities: "marketable_securities",
+  OtherShortTermBorrowings: "other_short_term_borrowings",
+  LongTermDebtAndCapitalLeaseObligationsCurrent: "long_term_debt_and_lease_current",
+  LongTermDebtAndCapitalLeaseObligations: "long_term_debt_and_lease_noncurrent",
+  DebtCurrent: "debt_current",
   RevenueRemainingPerformanceObligation: "remaining_performance_obligations",
   // ponytail: no total_debt. Filers split debt across LongTermDebt, its current and
   // noncurrent parts, and commercial paper; summing tags is a definition, not a
@@ -886,6 +894,11 @@ const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "long_term_debt_noncurrent",
   "commercial_paper",
   "short_term_borrowings",
+  "marketable_securities",
+  "other_short_term_borrowings",
+  "long_term_debt_and_lease_current",
+  "long_term_debt_and_lease_noncurrent",
+  "debt_current",
   "remaining_performance_obligations",
 ]);
 

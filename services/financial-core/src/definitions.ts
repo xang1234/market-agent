@@ -85,10 +85,19 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("marketable_securities_noncurrent", "Marketable securities (noncurrent)", "balance", "currency"),
     metric("debt_securities_current", "Debt securities (current)", "balance", "currency"),
     metric("short_term_investments", "Short-term investments", "balance", "currency"),
+    // us-gaap MarketableSecurities, which names no current or noncurrent class (KO).
+    metric("marketable_securities", "Marketable securities", "balance", "currency"),
     metric("long_term_debt_current", "Long-term debt (current portion)", "balance", "currency"),
     metric("long_term_debt_noncurrent", "Long-term debt (noncurrent)", "balance", "currency"),
     metric("commercial_paper", "Commercial paper", "balance", "currency"),
     metric("short_term_borrowings", "Short-term borrowings", "balance", "currency"),
+    metric("other_short_term_borrowings", "Other short-term borrowings", "balance", "currency"),
+    // us-gaap LongTermDebtAndCapitalLeaseObligations and its current part (KO, HON):
+    // long-term debt with finance leases. Operating lease liabilities have their own concepts.
+    metric("long_term_debt_and_lease_current", "Long-term debt and lease obligation (current)", "balance", "currency"),
+    metric("long_term_debt_and_lease_noncurrent", "Long-term debt and lease obligation (noncurrent)", "balance", "currency"),
+    // us-gaap DebtCurrent: short-term debt with the current part of long-term debt (PEP, CSCO, QCOM).
+    metric("debt_current", "Debt (current)", "balance", "currency"),
     metric("remaining_performance_obligations", "Remaining performance obligations", "balance", "currency"),
     metric("total_assets", "Total assets", "balance", "currency"),
     metric("total_liabilities", "Total liabilities", "balance", "currency"),
@@ -179,23 +188,53 @@ export type BalanceSide = "cash" | "debt";
 
 /**
  * A balance net cash and total debt read (ADR 0006): its side, whether the
- * definition needs it, and the keys that would count one balance-sheet line
- * twice beside it on one date. Leases, equity investments, restricted cash,
- * pensions and finance-arm receivables are not components.
+ * definition needs it, the keys that may be the same balance-sheet line beside
+ * it on one date (`excludes`: both reported is conflicting evidence), and the
+ * keys it totals (`contains`: beside it, a part is counted in it, #809).
+ * Operating leases, equity investments, restricted cash, pensions and
+ * finance-arm receivables are not components.
  */
-export type BalanceComponent = Readonly<{ metric_key: MetricKey; side: BalanceSide; required: boolean; excludes?: ReadonlyArray<MetricKey> }>;
+export type BalanceComponent = Readonly<{
+  metric_key: MetricKey;
+  side: BalanceSide;
+  required: boolean;
+  excludes?: ReadonlyArray<MetricKey>;
+  contains?: ReadonlyArray<MetricKey>;
+}>;
 
+// Each `contains` lists every key nested anywhere under it. In SEC's bulk
+// companyfacts of 2026-11-24, a part a 10-K tags beside its total at one date is
+// no larger than it for 85% to 95% of such dates, by pair (#809); a larger part
+// is not inside it, so the sum is conflicting evidence.
 export const BALANCE_COMPONENTS = [
   { metric_key: "cash_and_equivalents", side: "cash", required: true },
   { metric_key: "marketable_securities_current", side: "cash", required: false },
   { metric_key: "marketable_securities_noncurrent", side: "cash", required: false },
   { metric_key: "short_term_investments", side: "cash", required: false, excludes: ["marketable_securities_current"] },
   { metric_key: "debt_securities_current", side: "cash", required: false, excludes: ["marketable_securities_current"] },
+  {
+    metric_key: "marketable_securities", side: "cash", required: false,
+    contains: ["marketable_securities_current", "marketable_securities_noncurrent"],
+    excludes: ["short_term_investments", "debt_securities_current"],
+  },
   { metric_key: "long_term_debt_current", side: "debt", required: false },
   { metric_key: "long_term_debt_noncurrent", side: "debt", required: false },
   { metric_key: "commercial_paper", side: "debt", required: false },
-  { metric_key: "short_term_borrowings", side: "debt", required: false },
+  { metric_key: "short_term_borrowings", side: "debt", required: false, contains: ["other_short_term_borrowings"] },
+  { metric_key: "other_short_term_borrowings", side: "debt", required: false },
+  { metric_key: "long_term_debt_and_lease_current", side: "debt", required: false, contains: ["long_term_debt_current"] },
+  { metric_key: "long_term_debt_and_lease_noncurrent", side: "debt", required: false, contains: ["long_term_debt_noncurrent"] },
+  {
+    metric_key: "debt_current", side: "debt", required: false,
+    contains: ["long_term_debt_current", "commercial_paper", "short_term_borrowings", "other_short_term_borrowings", "long_term_debt_and_lease_current"],
+  },
 ] as const satisfies ReadonlyArray<BalanceComponent>;
+
+/** Whether the definition may count two components as one line: either excludes or contains the other. */
+export function mayBeOneLine(a: BalanceComponent, b: BalanceComponent): boolean {
+  const covers = (x: BalanceComponent, y: BalanceComponent) => Boolean(x.excludes?.includes(y.metric_key) || x.contains?.includes(y.metric_key));
+  return covers(a, b) || covers(b, a);
+}
 
 export type BalanceSumKind = "net_cash" | "total_debt";
 

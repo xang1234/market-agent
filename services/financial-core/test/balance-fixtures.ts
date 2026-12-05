@@ -1,5 +1,5 @@
 // The plan and bindings net cash and total debt are tested on (ADR 0006,
-// #602): one subject's nine balances at AAPL's FY2026 10-K (accession
+// #602): one subject's balances at AAPL's FY2026 10-K (accession
 // 0000320193-26-000026, 2026-09-26), which reports cash 36.305B, marketable
 // securities 20.417B current and 80.213B noncurrent, commercial paper 1.997B
 // and long-term debt 9.906B current and 68.208B noncurrent.
@@ -8,12 +8,16 @@ import assert from "node:assert/strict";
 import { hashCanonical } from "../src/canonical.ts";
 import type { BoundFinancialInputV1, FinancialPlan, LocalId, PeriodSelector, ReasonCode } from "../src/contracts.ts";
 import { evaluateBoundPlan, nodeLineageHashes, unitPublication, type ExpectedResult, type SlotBinding } from "../src/bound-evaluation.ts";
+import { BALANCE_COMPONENTS } from "../src/definitions.ts";
+import { OPERATION_REGISTRY } from "../src/operation-registry.ts";
 import { validateFinancialPlan } from "../src/validate.ts";
 import { planFixture } from "./fixtures.ts";
 import { boundInput, SLOTS, type InputSpec } from "./operand-fixtures.ts";
 
-export const CASH = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-export const DEBT = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
+export const CASH: string[] = BALANCE_COMPONENTS.filter((component) => component.side === "cash").map((component) => component.metric_key);
+export const DEBT: string[] = BALANCE_COMPONENTS.filter((component) => component.side === "debt").map((component) => component.metric_key);
+export const NET_CASH_VERSION = OPERATION_REGISTRY.net_cash.operation_version;
+export const TOTAL_DEBT_VERSION = OPERATION_REGISTRY.total_debt.operation_version;
 export const FY2026: PeriodSelector = { kind: "fiscal_period", fiscal_year: 2026, fiscal_period: "FY" };
 export const USD = { kind: "currency", currency: "USD" };
 export const DIGEST = "c".repeat(64);
@@ -25,8 +29,8 @@ export function balancePlan(edit: (operations: Node[]) => Node[] = (operations) 
   const wired = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, key]));
   const operations = edit([
     ...[...CASH, ...DEBT].map(reported),
-    { node_id: "net_cash", operation: "net_cash", operation_version: "net_cash.v1", ...wired([...CASH, ...DEBT]) },
-    { node_id: "total_debt", operation: "total_debt", operation_version: "total_debt.v1", ...wired(DEBT) },
+    { node_id: "net_cash", operation: "net_cash", operation_version: NET_CASH_VERSION, ...wired([...CASH, ...DEBT]) },
+    { node_id: "total_debt", operation: "total_debt", operation_version: TOTAL_DEBT_VERSION, ...wired(DEBT) },
   ]);
   return validateFinancialPlan({
     ...planFixture(),

@@ -4114,5 +4114,1024 @@
     }
    }
   }
+ },
+ "KO": {
+  "cik": 21344,
+  "entityName": "COCA COLA CO",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2023-12-31",
+        "val": 9366000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2023Q4I"
+       },
+       {
+        "end": "2024-12-31",
+        "val": 10828000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 10270000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       }
+      ]
+     }
+    },
+    "MarketableSecurities": {
+     "label": "Marketable Securities",
+     "description": "Amount of investment in marketable security.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 1723000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 1934000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       }
+      ]
+     }
+    },
+    "CommercialPaper": {
+     "label": "Commercial Paper",
+     "description": "Carrying value as of the balance sheet date of short-term borrowings using unsecured obligations issued by banks, corporations and other borrowers to investors. The maturities of these money market securities generally do not exceed 270 days.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 1139000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 1495000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       }
+      ]
+     }
+    },
+    "OtherShortTermBorrowings": {
+     "label": "Other Short-term Borrowings",
+     "description": "Amount of borrowings classified as other, maturing within one year or the normal operating cycle, if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 360000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 56000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2025Q4I"
+       }
+      ]
+     }
+    },
+    "LongTermDebtAndCapitalLeaseObligationsCurrent": {
+     "label": "Long-term Debt and Lease Obligation, Current",
+     "description": "Amount of long-term debt and lease obligation, classified as current.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 648000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 1822000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       }
+      ]
+     }
+    },
+    "LongTermDebtAndCapitalLeaseObligations": {
+     "label": "Long-term Debt and Lease Obligation",
+     "description": "Amount of long-term debt and lease obligation, classified as noncurrent.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 42375000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 42119000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20"
+       }
+      ]
+     }
+    },
+    "NetIncomeLoss": {
+     "label": "Net Income (Loss) Attributable to Parent",
+     "description": "The portion of profit or loss for the period, net of income taxes, which is attributable to the parent.",
+     "units": {
+      "USD": [
+       {
+        "start": "2023-01-01",
+        "end": "2023-12-31",
+        "val": 10714000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2023"
+       },
+       {
+        "start": "2024-01-01",
+        "end": "2024-12-31",
+        "val": 10631000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2024"
+       },
+       {
+        "start": "2025-01-01",
+        "end": "2025-12-31",
+        "val": 13107000000,
+        "accn": "0001628280-26-010047",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-20",
+        "frame": "CY2025"
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ "HON": {
+  "cik": 773840,
+  "entityName": "Honeywell International Inc",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 9906000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 12487000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       }
+      ]
+     }
+    },
+    "ShortTermInvestments": {
+     "label": "Short-term Investments",
+     "description": "Amount of investments including trading securities, available-for-sale securities, held-to-maturity securities, and short-term investments classified as other and current.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 386000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 443000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       }
+      ]
+     }
+    },
+    "ShortTermBorrowings": {
+     "label": "Short-term Debt",
+     "description": "Reflects the total carrying amount as of the balance sheet date of debt having initial terms less than one year or the normal operating cycle, if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 4273000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 5893000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       }
+      ]
+     }
+    },
+    "LongTermDebtAndCapitalLeaseObligationsCurrent": {
+     "label": "Long-term Debt and Lease Obligation, Current",
+     "description": "Amount of long-term debt and lease obligation, classified as current.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 1325000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 1546000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       }
+      ]
+     }
+    },
+    "LongTermDebtAndCapitalLeaseObligations": {
+     "label": "Long-term Debt and Lease Obligation",
+     "description": "Amount of long-term debt and lease obligation, classified as noncurrent.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 25440000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 27141000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       }
+      ]
+     }
+    },
+    "NetIncomeLoss": {
+     "label": "Net Income (Loss) Attributable to Parent",
+     "description": "The portion of profit or loss for the period, net of income taxes, which is attributable to the parent.",
+     "units": {
+      "USD": [
+       {
+        "start": "2023-01-01",
+        "end": "2023-12-31",
+        "val": 5658000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2023"
+       },
+       {
+        "start": "2024-01-01",
+        "end": "2024-03-31",
+        "val": 1462000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q1"
+       },
+       {
+        "start": "2024-04-01",
+        "end": "2024-06-30",
+        "val": 1545000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q2"
+       },
+       {
+        "start": "2024-07-01",
+        "end": "2024-09-30",
+        "val": 1413000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q3"
+       },
+       {
+        "start": "2024-01-01",
+        "end": "2024-12-31",
+        "val": 5705000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024"
+       },
+       {
+        "start": "2024-10-01",
+        "end": "2024-12-31",
+        "val": 1285000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2024Q4"
+       },
+       {
+        "start": "2025-01-01",
+        "end": "2025-03-31",
+        "val": 1449000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       },
+       {
+        "start": "2025-04-01",
+        "end": "2025-06-30",
+        "val": 1570000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       },
+       {
+        "start": "2025-07-01",
+        "end": "2025-09-30",
+        "val": 1825000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17"
+       },
+       {
+        "start": "2025-01-01",
+        "end": "2025-12-31",
+        "val": 4729000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2025"
+       },
+       {
+        "start": "2025-10-01",
+        "end": "2025-12-31",
+        "val": -115000000,
+        "accn": "0000773840-26-000013",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-17",
+        "frame": "CY2025Q4"
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ "PEP": {
+  "cik": 77476,
+  "entityName": "PEPSICO INC",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-28",
+        "val": 8505000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-27",
+        "val": 9159000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03"
+       }
+      ]
+     }
+    },
+    "ShortTermInvestments": {
+     "label": "Short-term Investments",
+     "description": "Amount of investments including trading securities, available-for-sale securities, held-to-maturity securities, and short-term investments classified as other and current.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-28",
+        "val": 761000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-27",
+        "val": 371000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03"
+       }
+      ]
+     }
+    },
+    "LongTermDebtNoncurrent": {
+     "label": "Long-term Debt, Excluding Current Maturities",
+     "description": "Amount after unamortized (discount) premium and debt issuance costs of long-term debt classified as noncurrent and excluding amounts to be repaid within one year or the normal operating cycle, if longer. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-28",
+        "val": 37224000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-27",
+        "val": 42321000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2025Q4I"
+       }
+      ]
+     }
+    },
+    "DebtCurrent": {
+     "label": "Debt, Current",
+     "description": "Amount of short-term debt and current maturity of long-term debt and capital lease obligations due within one year or the normal operating cycle, if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-28",
+        "val": 7082000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-27",
+        "val": 6861000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2025Q4I"
+       }
+      ]
+     }
+    },
+    "NetIncomeLoss": {
+     "label": "Net Income (Loss) Attributable to Parent",
+     "description": "The portion of profit or loss for the period, net of income taxes, which is attributable to the parent.",
+     "units": {
+      "USD": [
+       {
+        "start": "2023-01-01",
+        "end": "2023-12-30",
+        "val": 9074000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2023"
+       },
+       {
+        "start": "2023-12-31",
+        "end": "2024-12-28",
+        "val": 9578000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2024"
+       },
+       {
+        "start": "2024-12-29",
+        "end": "2025-12-27",
+        "val": 8240000000,
+        "accn": "0000077476-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-02-03",
+        "frame": "CY2025"
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ "CSCO": {
+  "cik": 858877,
+  "entityName": "CISCO SYSTEMS, INC.",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-26",
+        "val": 8346000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-25",
+        "val": 7218000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       }
+      ]
+     }
+    },
+    "ShortTermInvestments": {
+     "label": "Short-term Investments",
+     "description": "Amount of investments including trading securities, available-for-sale securities, held-to-maturity securities, and short-term investments classified as other and current.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-26",
+        "val": 7764000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-25",
+        "val": 8700000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       }
+      ]
+     }
+    },
+    "LongTermDebtCurrent": {
+     "label": "Long-term Debt, Current Maturities",
+     "description": "Amount, after unamortized (discount) premium and debt issuance costs, of long-term debt, classified as current. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-26",
+        "val": 1750000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-25",
+        "val": 3500000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       }
+      ]
+     }
+    },
+    "LongTermDebtNoncurrent": {
+     "label": "Long-term Debt, Excluding Current Maturities",
+     "description": "Amount after unamortized (discount) premium and debt issuance costs of long-term debt classified as noncurrent and excluding amounts to be repaid within one year or the normal operating cycle, if longer. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-26",
+        "val": 22861000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-25",
+        "val": 19372000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       }
+      ]
+     }
+    },
+    "DebtCurrent": {
+     "label": "Debt, Current",
+     "description": "Amount of short-term debt and current maturity of long-term debt and capital lease obligations due within one year or the normal operating cycle, if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-26",
+        "val": 5232000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-25",
+        "val": 10161000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       }
+      ]
+     }
+    },
+    "NetIncomeLoss": {
+     "label": "Net Income (Loss) Attributable to Parent",
+     "description": "The portion of profit or loss for the period, net of income taxes, which is attributable to the parent.",
+     "units": {
+      "USD": [
+       {
+        "start": "2023-07-30",
+        "end": "2024-07-27",
+        "val": 10320000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       },
+       {
+        "start": "2024-07-28",
+        "end": "2025-07-26",
+        "val": 10180000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       },
+       {
+        "start": "2025-07-27",
+        "end": "2026-07-25",
+        "val": 13267000000,
+        "accn": "0000858877-26-000132",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-02"
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ "QCOM": {
+  "cik": 804328,
+  "entityName": "QUALCOMM INC/DE",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-09-28",
+        "val": 5520000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2025Q3I"
+       },
+       {
+        "end": "2026-09-27",
+        "val": 4636000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2026Q3I"
+       }
+      ]
+     }
+    },
+    "MarketableSecuritiesCurrent": {
+     "label": "Marketable Securities, Current",
+     "description": "Amount of investment in marketable security, classified as current.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-09-28",
+        "val": 4635000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2025Q3I"
+       },
+       {
+        "end": "2026-09-27",
+        "val": 3045000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2026Q3I"
+       }
+      ]
+     }
+    },
+    "LongTermDebtCurrent": {
+     "label": "Long-term Debt, Current Maturities",
+     "description": "Amount, after unamortized (discount) premium and debt issuance costs, of long-term debt, classified as current. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-09-28",
+        "val": 0,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2025Q3I"
+       },
+       {
+        "end": "2026-09-27",
+        "val": 1993000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2026Q3I"
+       }
+      ]
+     }
+    },
+    "LongTermDebtNoncurrent": {
+     "label": "Long-term Debt, Excluding Current Maturities",
+     "description": "Amount after unamortized (discount) premium and debt issuance costs of long-term debt classified as noncurrent and excluding amounts to be repaid within one year or the normal operating cycle, if longer. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-09-28",
+        "val": 14811000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2025Q3I"
+       },
+       {
+        "end": "2026-09-27",
+        "val": 12620000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2026Q3I"
+       }
+      ]
+     }
+    },
+    "DebtCurrent": {
+     "label": "Debt, Current",
+     "description": "Amount of short-term debt and current maturity of long-term debt and capital lease obligations due within one year or the normal operating cycle, if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-09-28",
+        "val": 0,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2025Q3I"
+       },
+       {
+        "end": "2026-09-27",
+        "val": 2492000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2026Q3I"
+       }
+      ]
+     }
+    },
+    "NetIncomeLoss": {
+     "label": "Net Income (Loss) Attributable to Parent",
+     "description": "The portion of profit or loss for the period, net of income taxes, which is attributable to the parent.",
+     "units": {
+      "USD": [
+       {
+        "start": "2023-09-25",
+        "end": "2024-09-29",
+        "val": 10142000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2024"
+       },
+       {
+        "start": "2024-09-30",
+        "end": "2025-09-28",
+        "val": 5541000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2025"
+       },
+       {
+        "start": "2025-09-29",
+        "end": "2026-09-27",
+        "val": 13628000000,
+        "accn": "0000804328-26-000128",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-11-04",
+        "frame": "CY2026"
+       }
+      ]
+     }
+    }
+   }
+  }
  }
 }

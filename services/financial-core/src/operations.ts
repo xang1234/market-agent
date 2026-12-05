@@ -355,7 +355,8 @@ export function freeCashFlow(node: FreeCashFlowNode, operatingCashFlow: Financia
  * at one fiscal year-end, added or subtracted as the definition says. A
  * component the filing does not report arrives as null and is left out, never
  * read as zero; without a required one, or any balance on a side, there is no
- * figure.
+ * figure. A part reported beside a total that contains it is counted in that
+ * total (#809).
  */
 export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<FinancialOperand | null>): OperandOutcome {
   const sides = BALANCE_SUM_SIDES[node.operation];
@@ -372,7 +373,7 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
     Object.keys(sides).some((side) => !present.some(({ component }) => component.side === side));
   const [first] = present;
   if (unmet || first === undefined) {
-    return operationGap("missing_input", "The 10-K reports no cash and equivalents, or none of the four mapped debt lines; a line it does not report is never read as zero.");
+    return operationGap("missing_input", "The 10-K reports no cash and equivalents, or none of the mapped debt lines; a line it does not report is never read as zero.");
   }
   for (const { operand } of present.slice(1)) {
     const incompatible = subjectMismatch(first.operand, operand) ?? measurementMismatch(first.operand, operand) ?? periodMismatch(first.operand, operand) ??
@@ -388,7 +389,11 @@ export function balanceSum(node: BalanceSumNode, operands: ReadonlyArray<Financi
   if (present.some(({ operand }) => rationalSign(operand.value) < 0)) {
     return operationGap("incompatible_definition", "A cash, securities or debt balance is never negative; a negative reported value is not one.");
   }
-  const total = present.reduce<ExactRational | null>((sum, { component, operand }) => {
+  const totalsOf = (part: (typeof present)[number]) => present.filter(({ component }) => component.contains?.includes(part.component.metric_key));
+  if (present.some((part) => totalsOf(part).some((total) => compareRationals(part.operand.value, total.operand.value) > 0))) {
+    return operationGap("conflicting_evidence", "A reported line is larger than a reported total that would include it, so the two are not one nested line.");
+  }
+  const total = present.filter((part) => totalsOf(part).length === 0).reduce<ExactRational | null>((sum, { component, operand }) => {
     if (sum === null) return null;
     return sides[component.side] === "add" ? addRationals(sum, operand.value) : subtractRationals(sum, operand.value);
   }, ZERO);
