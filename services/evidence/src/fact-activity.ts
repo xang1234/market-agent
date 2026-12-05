@@ -12,11 +12,20 @@ export function factActiveSql(alias: string, cutoff?: string): string {
                              and successor.observed_at > ${cutoff}))`;
 }
 
+function factRecordedBySql(alias: string, cutoff: string): string {
+  return `${alias}.as_of <= ${cutoff}
+          and ${alias}.observed_at <= ${cutoff}
+          and (${alias}.reported_at is null or ${alias}.reported_at <= ${cutoff})`;
+}
+
+export function factVisibleAtSql(alias: string, cutoff: string): string {
+  return `(${alias}.invalidated_at is null or ${alias}.invalidated_at > ${cutoff})
+          and ${factRecordedBySql(alias, cutoff)}`;
+}
+
 // Known by the cutoff: active then (above), and dated, observed and reported at
 // or before it, so a backdated filing ingested later does not count.
 export function factKnownAtSql(alias: string, cutoff: string): string {
   return `${factActiveSql(alias, cutoff)}
-          and ${alias}.as_of <= ${cutoff}
-          and ${alias}.observed_at <= ${cutoff}
-          and (${alias}.reported_at is null or ${alias}.reported_at <= ${cutoff})`;
+          and ${factRecordedBySql(alias, cutoff)}`;
 }
