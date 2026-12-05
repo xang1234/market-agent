@@ -561,3 +561,37 @@ test("a stale cached bar declines valuation in live mode, while frozen-data mode
   assert.equal(conflictedVal.data.reverse_dcf.kind, "declined");
   assert.equal(conflictedVal.data.reverse_dcf.reason_code, "conflicting_evidence");
 });
+
+test("mixed-currency or conflicting balance lines withhold debt, net cash, and EV with specific reasons", () => {
+  const withoutDebt = YEARS.filter((row) => row.metric_key !== "long_term_debt" && row.metric_key !== "short_term_debt");
+  const mixed = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([
+      ...QUARTERS,
+      ...withoutDebt,
+      fact("debt_current", "point", "2026-01-25", "100000000", { fiscal_year: 2026, fiscal_period: "FY", currency: "USD" }),
+      fact("long_term_debt_current", "point", "2026-01-25", "90000000", { fiscal_year: 2026, fiscal_period: "FY", currency: "EUR" }),
+    ], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(mixed.companies[0]!.annual_financials.status, "ok");
+  assert.equal(mixed.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
+  assert.equal(mixed.companies[0]!.annual_financials.data[0]!.values.net_cash, undefined);
+  assert.equal(mixed.companies[0]!.valuation.status, "ok");
+  assert.equal(mixed.companies[0]!.valuation.data.values.enterprise_value, undefined);
+  assert.ok(mixed.companies[0]!.valuation.data.notes.some((note) => note.includes("different currencies")));
+
+  const partsExceed = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([
+      ...QUARTERS,
+      ...withoutDebt,
+      fact("debt_current", "point", "2026-01-25", "60000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+      fact("long_term_debt_current", "point", "2026-01-25", "40000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+      fact("short_term_borrowings", "point", "2026-01-25", "30000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+    ], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(partsExceed.companies[0]!.valuation.status, "ok");
+  assert.equal(partsExceed.companies[0]!.valuation.data.values.enterprise_value, undefined);
+  assert.ok(partsExceed.companies[0]!.valuation.data.notes.some((note) => note.includes("conflict or overlap")));
+  assert.ok(!partsExceed.companies[0]!.valuation.data.notes.some((note) => note.includes("missing or ineligible")));
+});
