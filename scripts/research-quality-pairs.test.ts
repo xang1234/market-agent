@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { Refusal, questionSetDigest, type AnsweredTurn, type RunRecord, type Score } from "./research-quality-eval.ts";
+import { MODEL_PRICING_PER_M, Refusal, questionSetDigest, usd, type AnsweredTurn, type RunRecord, type Score } from "./research-quality-eval.ts";
 import {
   buildPair,
   confounded,
@@ -20,7 +20,9 @@ import {
   type PairKey,
   type PairScores,
 } from "./research-quality-pairs.ts";
-import { QUESTIONS, RUBRIC } from "./research-quality-questions.ts";
+import { LEGACY_QUESTIONS, LEGACY_RUBRIC, QUESTIONS, RUBRIC } from "./research-quality-questions.ts";
+
+const LEGACY_DIGEST = questionSetDigest(LEGACY_QUESTIONS, LEGACY_RUBRIC);
 
 const said = (text: string, answeredBy: string | null = "a/m"): AnsweredTurn =>
   ({ message: "m", outcome: "completed", blocks: [{ kind: "rich_text", segments: [{ type: "text", text }] }], elapsedMs: 1000, answeredBy, assertions: null });
@@ -30,10 +32,10 @@ const runOf = (run: string, revision: string, turns: Record<string, AnsweredTurn
   run,
   model: `${run}-route/model`,
   blind: true,
-  provenance: { revision, runnerRevision: "runner0000000000cccc", dirty: false, questionSetDigest: questionSetDigest(), datasetRevision: "2".repeat(64) },
+  provenance: { revision, runnerRevision: "runner0000000000cccc", dirty: false, questionSetDigest: LEGACY_DIGEST, datasetRevision: "2".repeat(64) },
   planned: IDS,
   complete,
-  questions: Object.entries(turns).map(([id, t]) => ({ question: QUESTIONS.find((q) => q.id === id)!, threadId: `thread-${run}-${id}`, turns: t })),
+  questions: Object.entries(turns).map(([id, t]) => ({ question: LEGACY_QUESTIONS.find((q) => q.id === id)!, threadId: `thread-${run}-${id}`, turns: t })),
 });
 const baselineRun = runOf("2026-10-01T000000", "baserev0000000000aaaa", {
   "single-latest-quarter": [said("Ottawa on the latest quarter.")],
@@ -79,7 +81,7 @@ test("two runs of different question sets or datasets, or of another question se
   const otherData = { ...candidateRun, provenance: { ...candidateRun.provenance, datasetRevision: "3".repeat(64) } };
   assert.throws(() => paired(7, "p", baselineRun, otherData), refusal(/their datasetRevision differs/u));
   const old = (run: RunRecord) => ({ ...run, provenance: { ...run.provenance, questionSetDigest: "1".repeat(64) } });
-  assert.throws(() => paired(7, "p", old(baselineRun), old(candidateRun)), refusal(new RegExp(`they ran question set 1{64}, but this runner's is ${questionSetDigest()} \\(its questions or rubric changed since\\); pair them from the runner revision that ran them$`, "u")));
+  assert.throws(() => paired(7, "p", old(baselineRun), old(candidateRun)), refusal(new RegExp(`they ran question set 1{64}, but this runner's legacy-v0 is ${LEGACY_DIGEST} \\(its questions or rubric changed since\\); pair them from the runner revision that ran them$`, "u")));
   const seen = /^can't pair 2026-10-02T000000: it wasn't run with --blind, so its report may have been read; rerun it with --blind$/u;
   assert.throws(() => paired(7, "p", baselineRun, { ...candidateRun, blind: false }), refusal(seen));
   const { blind: _blind, ...unmarked } = candidateRun;
@@ -91,6 +93,8 @@ test("two runs of different question sets or datasets, or of another question se
   assert.throws(() => readRun(path), refusal(/legacy\.run\.json is not a run record/u));
   await writeFile(path, JSON.stringify(candidateRun));
   assert.equal(readRun(path).run, "2026-10-02T000000");
+  await writeFile(path, JSON.stringify({ ...candidateRun, suite: "investor-v9" }));
+  assert.throws(() => readRun(path), refusal(/legacy\.run\.json is not a run record/u), "a suite this runner doesn't know");
 });
 
 test("the packet shows both answers and never which run, revision or model wrote them (#222)", () => {
@@ -227,18 +231,29 @@ test("a pair both arms answered is confounded when a turn names two different mo
   // A failed arm is not compared, so it is never confounded.
   assert.equal(confounded([said("x", "a/m")], [failed("provider_error")]), false);
   assert.equal(confounded([said("x", "a/m"), said("x2", "a/m")], [said("y", "b/m"), failed("timeout")]), false);
+
+  // A tool loop that fell back mid-turn and recovered answers as its primary; its usage still names both models.
+  const recovered = (models: string[], answeredBy = "a/m"): AnsweredTurn =>
+    ({ ...said("z", answeredBy), usage: { input_tokens: 2, output_tokens: 2, by_model: Object.fromEntries(models.map((model) => [model, { input_tokens: 1, output_tokens: 1 }])) } });
+  assert.equal(confounded([said("x", "a/m")], [recovered(["b/m", "a/m"])]), true);
+  assert.equal(confounded([recovered(["a/m", "b/m"])], [recovered(["b/m", "a/m"])]), false);
+  assert.equal(confounded([recovered(["a/m", "b/m"], "a/m")], [recovered(["b/m", "a/m"], "b/m")]), true);
+  assert.equal(confounded([said("x", "a/m")], [recovered(["a/m"], "a/m")]), false);
+  assert.equal(confounded([recovered(["a/m", "b/m"])], [said("y", null)]), false);
+  const candidate = { ...candidateRun, questions: candidateRun.questions.map((q) => (q.question.id === "single-latest-quarter" ? { ...q, turns: [recovered(["fallback/other", "a/m"])] } : q)) };
+  assert.equal(paired(7, "2026-10-03T000000", baselineRun, candidate).key.pairs["single-latest-quarter"]!.confounded, true);
 });
 
 function scoreArm(scores: PairScores, key: PairKey, id: string, arm: Arm, values: number[]): void {
   const side = sideOf(key, id, arm);
-  RUBRIC.forEach((criterion, i) => {
+  LEGACY_RUBRIC.forEach((criterion, i) => {
     if (scores.pairs[id]![side][criterion.id] !== "n/a") scores.pairs[id]![side][criterion.id] = values[i] as Score;
   });
 }
 
 const scoreAll = (scores: PairScores) => {
   for (const cells of Object.values(scores.pairs)) {
-    for (const side of ["A", "B"] as const) for (const criterion of RUBRIC) if (cells[side][criterion.id] === null) cells[side][criterion.id] = 2;
+    for (const side of ["A", "B"] as const) for (const criterion of [...LEGACY_RUBRIC, ...RUBRIC]) if (cells[side][criterion.id] === null) cells[side][criterion.id] = 2;
   }
 };
 
@@ -521,6 +536,10 @@ test("a key missing what the reveal reads is refused in one line (#222)", async 
     { ...key, missing: { "peer-two": "baseline" } },
     { ...key, missing: { "peer-two": [] } },
     { ...key, missing: { "peer-two": ["baseline", "baseline"] } },
+    { ...key, armMetrics: { ...key.armMetrics!, baseline: { ...key.armMetrics!.baseline, latencyMs: undefined } } },
+    { ...key, armMetrics: { ...key.armMetrics!, baseline: { ...key.armMetrics!.baseline, completedTurns: "2" } } },
+    { ...key, armMetrics: { ...key.armMetrics!, candidate: { ...key.armMetrics!.candidate, usage: {} } } },
+    { ...key, armMetrics: { ...key.armMetrics!, candidate: { ...key.armMetrics!.candidate, costUsd: { rateLabel: "r" } } } },
   ];
   for (const value of broken) {
     await writeFile(keyFile, JSON.stringify(value));
@@ -595,4 +614,88 @@ test("a pairing from any other question set lacking decision_useful refuses, tho
   withoutDecisionUseful(scores);
   await writeScores(scores);
   assert.throws(() => revealPair(dir, keyFile, false), refusal(/^6 applicable cells are unscored \([a-z-]+ [AB] decision_useful; /u));
+});
+
+const INVESTOR_IDS = ["valuation-vs-base-rates", "missing-data-fcf"];
+const investorRun = (run: string, revision: string, elapsedMs: [number, number], cacheRead: number): RunRecord => ({
+  run,
+  model: "anthropic/claude-sonnet-5-5",
+  suite: "investor-v1",
+  blind: true,
+  provenance: { revision, runnerRevision: "runner0000000000cccc", dirty: false, questionSetDigest: questionSetDigest(), datasetRevision: "2".repeat(64) },
+  planned: INVESTOR_IDS,
+  complete: true,
+  questions: INVESTOR_IDS.map((id, i) => ({
+    question: QUESTIONS.find((q) => q.id === id)!,
+    threadId: `thread-${run}-${id}`,
+    turns: [{ ...said(`${run} answer ${i}.`, "anthropic/claude-sonnet-5-5"), elapsedMs: elapsedMs[i], usage: { input_tokens: 100_000, output_tokens: 1_000, cache_read_tokens: cacheRead, cache_write_tokens: 0, llm_calls: 2 } }],
+  })),
+});
+
+test("an investor-v1 pairing scores on its own rubric and labels, and only the reveal shows each arm's latency, cache and cost", () => {
+  const { packet, scores, key } = buildPair(
+    investorRun("2026-12-05T000000", "baserev0000000000aaaa", [10_000, 20_000], 0),
+    investorRun("2026-12-05T000001", "candrev1111111111bbbb", [4_000, 6_000], 90_000),
+    7, "2026-12-05T000002", FILES,
+  );
+  assert.equal(key.suite, "investor-v1");
+  assert.match(packet, /- \*\*verdict_and_tradeoff\*\*: Does it lead with a direct verdict/u);
+  assert.match(packet, /Failure labels: `no_verdict`, /u);
+  assert.doesNotMatch(packet, /no_invented_numbers|weak_conclusion/u);
+  assert.doesNotMatch(packet, /p50|cache|LLM call|\$0\.|claude-sonnet|latency/iu, "the packet can't tell the arms apart by speed or cost");
+  assert.deepEqual(Object.keys(scores.pairs["missing-data-fcf"]!.A), RUBRIC.map((c) => c.id));
+  assert.equal(scores.pairs["missing-data-fcf"]!.A.verdict_and_tradeoff, "n/a");
+
+  scores.pairs["valuation-vs-base-rates"]!.labels.A = ["weak_conclusion"];
+  scoreAll(scores);
+  assert.throws(() => reveal(key, scores), refusal(/unknown failure label 'weak_conclusion'; use one of no_verdict, /u));
+  scores.pairs["valuation-vs-base-rates"]!.labels.A = ["missing_base_rate"];
+  const sonnet = MODEL_PRICING_PER_M["claude-sonnet-5-5"]!;
+  const uncachedCost = usd((100_000 * sonnet.input + 1_000 * sonnet.output) / 1e6);
+  const cachedCost = usd((10_000 * sonnet.input + 90_000 * sonnet.cacheRead + 1_000 * sonnet.output) / 1e6);
+  const rateText = `claude-sonnet-5-5 ($${sonnet.input}/$${sonnet.output} input/output, $${sonnet.cacheRead}/$${sonnet.cacheWrite} cache read/write per 1M tokens)`;
+  const { report } = reveal(key, scores);
+  assert.ok(report.includes([
+    "## Latency, cost, and cache",
+    "",
+    "| arm | completed turns | p50 | p90 | mean | cache hit | LLM calls/turn | cost/turn, cache-adjusted | cost/turn, no cache reads |",
+    "|---|---|---|---|---|---|---|---|---|",
+    `| baseline | 2 of 2 | 15.0s | 20.0s | 15.0s | 0.0% | 2.0 | ${uncachedCost} | ${uncachedCost} |`,
+    `| candidate | 2 of 2 | 5.0s | 6.0s | 5.0s | 90.0% | 2.0 | ${cachedCost} | ${uncachedCost} |`,
+    "",
+    `Rates: baseline at ${rateText}; candidate at ${rateText}.`,
+    "",
+    "## Mapping",
+  ].join("\n")), report);
+  assert.match(report, /\| fact_and_gap_integrity \| 4\/4 \| 4\/4 \| 0 over 2 pairs \| — \(no pairs\) \|/u);
+  assert.match(report, /\| missing_base_rate \| [01] \| [01] \|/u);
+});
+
+test("the reveal's cost per turn says how many of an arm's turns it covers when some went unpriced", async () => {
+  const candidate = investorRun("2026-12-05T000001", "candrev1111111111bbbb", [4_000, 6_000], 0);
+  candidate.questions[1]!.turns[0]!.answeredBy = "opencode-go/qwen3.8-max";
+  const { scores, key } = buildPair(investorRun("2026-12-05T000000", "baserev0000000000aaaa", [10_000, 20_000], 0), candidate, 7, "2026-12-05T000002", FILES);
+  scoreAll(scores);
+  const keyFile = join(await mkdtemp(join(tmpdir(), "eval-key-")), "key.json");
+  await writeFile(keyFile, JSON.stringify(key));
+  const sonnet = MODEL_PRICING_PER_M["claude-sonnet-5-5"]!;
+  const cost = usd((100_000 * sonnet.input + 1_000 * sonnet.output) / 1e6);
+  const { report } = reveal(readKey(keyFile), scores);
+  assert.ok(report.includes(`| baseline | 2 of 2 | 15.0s | 20.0s | 15.0s | 0.0% | 2.0 | ${cost} | ${cost} |`), report);
+  assert.ok(report.includes(`| candidate | 2 of 2 | 5.0s | 6.0s | 5.0s | 0.0% | 2.0 | ${cost} (1/2 priced) | ${cost} (1/2 priced) |`), report);
+});
+
+test("a key made before suites reveals on legacy-v0 and says it has no latency or cost", async () => {
+  const { scores, key } = paired();
+  delete key.suite;
+  delete key.armMetrics;
+  scoreAll(scores);
+  const { report } = reveal(key, scores);
+  assert.match(report, /## Latency, cost, and cache\n\nNot recorded: this pairing's key predates latency and cost tracking\.\n/u);
+  assert.match(report, /\| decision_useful \| /u);
+  const keyFile = join(await mkdtemp(join(tmpdir(), "eval-key-")), "key.json");
+  await writeFile(keyFile, JSON.stringify(key));
+  assert.equal(readKey(keyFile).suite, undefined);
+  await writeFile(keyFile, JSON.stringify({ ...key, suite: "investor-v9" }));
+  assert.throws(() => readKey(keyFile), refusal(/key\.json is not a pairing key$/u));
 });

@@ -2,7 +2,7 @@
 // the frozen golden dataset written into the request and no chat pipeline, so a blinded
 // pair against an app run measures what the pipeline adds.
 //
-//   node --experimental-strip-types scripts/research-quality-bare.ts run [--model anthropic/<model>]
+//   node --experimental-strip-types scripts/research-quality-bare.ts run [--model anthropic/<model>] [--suite investor-v1|legacy-v0]
 //   node --experimental-strip-types scripts/research-quality-pairs.ts pair <app.run.json> <bare.run.json>
 //   node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>...
 import { createHash } from "node:crypto";
@@ -25,6 +25,10 @@ import {
   ROOT,
   Refusal,
   blankScores,
+  cacheCostSummary,
+  computeRunMetrics,
+  latencySummary,
+  parseSuite,
   renderReport,
   runCli,
   runProvenance,
@@ -34,7 +38,7 @@ import {
   type AnsweredTurn,
   type RunRecord,
 } from "./research-quality-eval.ts";
-import { QUESTIONS, type EvalQuestion } from "./research-quality-questions.ts";
+import { DEFAULT_EVAL_SUITE, EVAL_SUITES, getEvalSuite, type EvalQuestion, type EvalSuite, type EvalSuiteId } from "./research-quality-questions.ts";
 
 // --- data brief -------------------------------------------------------------------
 
@@ -124,13 +128,35 @@ export function dataBrief(): string {
   return `${lines.join("\n")}\n`;
 }
 
-// The bare arm's instructions, as decided for #781. They name no eval, test, score or
-// comparison, so the model answers as it would for anyone.
-export function systemPrompt(question: EvalQuestion, brief = dataBrief()): string {
+const ON_FILE = `Use only the company data below. It is everything on file as of ${day(FROZEN_AS_OF)}. When the data does not cover something the question asks, say so plainly. Do not add facts or figures from outside the data.`;
+
+// The bare arm's instructions per suite: legacy-v0's as decided for #781, investor-v1's the
+// app analyst's framing (services/chat/src/cached-analyst.ts INSTRUCTIONS) less its dossier
+// tags and tools. Neither names an eval, test, score or comparison, so the model answers as
+// it would for anyone.
+const INSTRUCTIONS: Readonly<Record<EvalSuiteId, { intro: string; reader: string }>> = {
+  "investor-v1": {
+    intro: [
+      "You are a buy-side equity analyst answering an individual investor deciding what to do with a stock, in chat.",
+      "Lead with a clear verdict and the trade-off behind it. When the question weighs two companies, say what has to be true to choose one over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
+      "Ground valuation in what the price implies against the company's own base rates, naming any input you would need that is not on file. Weigh earnings and capital quality from what is on file, and name each signal that is not. Give the bull case, the bear case, and the concrete metric, margin or filing event that would break each.",
+      "When companies' fiscal years or quarters end months apart, say so wherever you set their periods side by side. Keep the figures from the data apart from your own judgment, and label assumptions as yours.",
+      ON_FILE,
+    ].join(" "),
+    reader: "investor",
+  },
+  "legacy-v0": {
+    intro: `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. ${ON_FILE}`,
+    reader: "portfolio manager",
+  },
+};
+
+export function systemPrompt(question: EvalQuestion, brief = dataBrief(), suite: EvalSuiteId = DEFAULT_EVAL_SUITE): string {
   const subject = question.turns.find((turn) => turn.subjectText)?.subjectText;
+  const { intro, reader } = INSTRUCTIONS[suite];
   return [
-    `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. Use only the company data below. It is everything on file as of ${day(FROZEN_AS_OF)}. When the data does not cover something the question asks, say so plainly. Do not add facts or figures from outside the data.`,
-    ...(subject ? [`The portfolio manager opened this conversation from the ${subject} page.`] : []),
+    intro,
+    ...(subject ? [`The ${reader} opened this conversation from the ${subject} page.`] : []),
     brief,
   ].join("\n\n");
 }
@@ -142,7 +168,8 @@ export const MESSAGES_URL = "https://api.anthropic.com/v1/messages";
 export const ANTHROPIC_VERSION = "2026-10-21";
 
 export type ContentBlock = Record<string, unknown> & { type: string };
-export type Usage = { input_tokens: number; output_tokens: number };
+// input_tokens includes the cache reads and writes, as chat counts them (services/llm pi-adapter).
+export type Usage = { input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number };
 export type MessagesResult =
   | { ok: true; model: string; content: ContentBlock[]; text: string; stopReason: string | null; usage: Usage }
   | { ok: false; outcome: "provider_error" | "timeout"; error: string; status?: number };
@@ -268,6 +295,8 @@ async function readStream(response: Response): Promise<Attempt> {
     usage: {
       input_tokens: (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0),
       output_tokens: usage.output_tokens ?? 0,
+      ...(typeof usage.cache_read_input_tokens === "number" ? { cache_read_tokens: usage.cache_read_input_tokens } : {}),
+      ...(typeof usage.cache_creation_input_tokens === "number" ? { cache_write_tokens: usage.cache_creation_input_tokens } : {}),
     },
   };
 }
@@ -306,19 +335,20 @@ export function bareModel(flag = DEFAULT_BARE_MODEL): { channel: "anthropic"; mo
   return { channel: "anthropic", model };
 }
 
-export type BareRunOptions = { model?: string; effort?: Effort; call: CallMessages; dir?: string; now?: Date; log?: (line: string) => void };
+export type BareRunOptions = { model?: string; effort?: Effort; suite?: EvalSuite; call: CallMessages; dir?: string; now?: Date; log?: (line: string) => void };
 
 // One conversation per question, its turns sent in order. Files are created exclusively
 // and rewritten after each question, as the app runner's are, so an error late in the run
 // keeps every answer before it. A turn after one that failed isn't sent.
-export async function runBare({ model: flag, effort, call, dir = BLIND_RUNS_DIR, now = new Date(), log = console.log }: BareRunOptions): Promise<{ record: BareRunRecord; file: string }> {
+export async function runBare({ model: flag, effort, suite = getEvalSuite(), call, dir = BLIND_RUNS_DIR, now = new Date(), log = console.log }: BareRunOptions): Promise<{ record: BareRunRecord; file: string }> {
   const { channel, model } = bareModel(flag);
-  const provenance = runProvenance(ROOT);
+  const provenance = runProvenance(ROOT, ROOT, suite);
   const brief = dataBrief();
   const stamp = runStamp(now);
   const record: BareRunRecord = {
     run: stamp,
     model: `${channel}/${model}`,
+    suite: suite.id,
     blind: true,
     arm: "bare",
     request: {
@@ -333,21 +363,21 @@ export async function runBare({ model: flag, effort, call, dir = BLIND_RUNS_DIR,
       retry: "once on 429, 5xx, overloaded or a dropped connection",
     },
     provenance,
-    planned: QUESTIONS.map((question) => question.id),
+    planned: suite.questions.map((question) => question.id),
     complete: false,
     questions: [],
   };
   mkdirSync(dir, { recursive: true });
   const file = join(dir, `${stamp}.run.json`);
-  writeFileSync(join(dir, `${stamp}.scores.json`), `${JSON.stringify(blankScores(stamp, record.model), null, 2)}\n`, { flag: "wx" });
+  writeFileSync(join(dir, `${stamp}.scores.json`), `${JSON.stringify(blankScores(stamp, record.model, suite), null, 2)}\n`, { flag: "wx" });
   const save = (flag?: "wx") => {
     writeFileSync(join(dir, `${stamp}.md`), renderReport(stamp, record.model, "", record.questions, provenance, record), { flag });
     writeFileSync(file, serializeRun(record), { flag });
   };
   save("wx");
   log(`report: ${join(dir, `${stamp}.md`)}\nrun:    ${file}\n`);
-  for (const question of QUESTIONS) {
-    const system = systemPrompt(question, brief);
+  for (const question of suite.questions) {
+    const system = systemPrompt(question, brief, suite.id);
     const messages: Array<{ role: "user" | "assistant"; content: string | ContentBlock[] }> = [];
     const turns: BareTurn[] = [];
     for (const turn of question.turns) {
@@ -379,7 +409,7 @@ export async function runBare({ model: flag, effort, call, dir = BLIND_RUNS_DIR,
         blocks: result.text === "" ? [] : [{ kind: "rich_text", segments: [{ type: "text", text: result.text }] }],
         elapsedMs,
         answeredBy: outcome === "completed" ? `${channel}/${result.model}` : null,
-        usage: result.usage,
+        usage: { ...result.usage, llm_calls: 1 },
         stopReason: result.stopReason,
         thinkingBlocks: result.content.filter((block) => block.type === "thinking" || block.type === "redacted_thinking").length,
       });
@@ -393,20 +423,20 @@ export async function runBare({ model: flag, effort, call, dir = BLIND_RUNS_DIR,
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   await runCli(async () => {
-    const { positionals: [command], values } = parseArgs({ allowPositionals: true, options: { model: { type: "string" }, effort: { type: "string" } } });
+    const { positionals: [command], values } = parseArgs({ allowPositionals: true, options: { model: { type: "string" }, effort: { type: "string" }, suite: { type: "string" } } });
     if (command !== "run") {
-      console.error(`usage: research-quality-bare.ts run [--model anthropic/<model>] [--effort ${EFFORTS.join("|")}]`);
+      console.error(`usage: research-quality-bare.ts run [--model anthropic/<model>] [--effort ${EFFORTS.join("|")}] [--suite ${Object.keys(EVAL_SUITES).join("|")}]`);
       process.exitCode = 2;
       return;
     }
     const effort = values.effort as Effort | undefined;
     if (effort !== undefined && !EFFORTS.includes(effort)) throw new Refusal(`--effort ${effort} isn't one of ${EFFORTS.join(", ")}`);
+    const suite = parseSuite(values.suite);
     const apiKey = process.env.LLM_ANTHROPIC_API_KEY?.trim();
     if (!apiKey) throw new Refusal("set LLM_ANTHROPIC_API_KEY (the app's anthropic channel key) to run the bare arm");
     const startedAt = Date.now();
-    const { record, file } = await runBare({ model: values.model, effort, call: (body) => callMessages(body, { apiKey }) });
-    const turns = record.questions.flatMap((question) => question.turns);
-    const sum = (pick: (usage: NonNullable<BareTurn["usage"]>) => number) => turns.reduce((total, turn) => total + (turn.usage ? pick(turn.usage) : 0), 0);
-    console.log(`\ndone: ${record.questions.length} questions, ${turns.filter((turn) => turn.outcome === "completed").length} of ${turns.length} turns completed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s; ${sum((usage) => usage.input_tokens)} input / ${sum((usage) => usage.output_tokens)} output tokens\n${file}`);
+    const { record, file } = await runBare({ model: values.model, effort, suite, call: (body) => callMessages(body, { apiKey }) });
+    const metrics = computeRunMetrics(record.questions, record.model);
+    console.log(`\ndone: ${record.questions.length} questions, ${metrics.completedTurns} of ${metrics.totalTurns} turns completed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s; ${metrics.usage.totalInput} input / ${metrics.usage.totalOutput} output tokens\nlatency: ${latencySummary(metrics)}\ncache and cost: ${cacheCostSummary(metrics)}\n${file}`);
   });
 }

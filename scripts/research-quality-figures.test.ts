@@ -21,7 +21,7 @@ import {
   type LabelledFigure,
   type Labeller,
 } from "./research-quality-figures.ts";
-import { QUESTIONS } from "./research-quality-questions.ts";
+import { LEGACY_QUESTIONS, LEGACY_RUBRIC } from "./research-quality-questions.ts";
 
 const ref = (company: string, metric: GoldenRef["metric"], fiscal_year: number | null, fiscal_period: GoldenRef["fiscal_period"], extra: Partial<GoldenRef> = {}): GoldenRef =>
   ({ company, metric, fiscal_year, fiscal_period, segment: null, date: null, ...extra });
@@ -107,10 +107,10 @@ const runWith = (turns: RunRecord["questions"][number]["turns"]): RunRecord => (
   run: "2026-11-25T000000",
   model: "anthropic/claude-sonnet-5-5",
   blind: true,
-  provenance: { revision: "r", runnerRevision: "r", dirty: false, questionSetDigest: questionSetDigest(), datasetRevision: "d" },
-  planned: [QUESTIONS[0]!.id],
+  provenance: { revision: "r", runnerRevision: "r", dirty: false, questionSetDigest: questionSetDigest(LEGACY_QUESTIONS, LEGACY_RUBRIC), datasetRevision: "d" },
+  planned: [LEGACY_QUESTIONS[0]!.id],
   complete: true,
-  questions: [{ question: QUESTIONS[0]!, threadId: "", turns }],
+  questions: [{ question: LEGACY_QUESTIONS[0]!, threadId: "", turns }],
 });
 const text = (markdown: string) => [{ kind: "rich_text", segments: [{ type: "text", text: markdown }] }];
 

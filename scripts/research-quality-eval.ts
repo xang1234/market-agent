@@ -1,9 +1,9 @@
-// Research-quality eval runner (#124): sends every question in
+// Research-quality eval runner (#124): sends every question of a suite in
 // research-quality-questions.ts through a running analyst-mode stack (live model, frozen
 // data), then writes a dated report for the owner to score and a scores file beside it.
 //
 //   DEV_PROFILE=chat DEV_MODE=analyst ./scripts/dev-shell.sh up
-//   node --experimental-strip-types scripts/research-quality-eval.ts run [base URL] [--stack-dir <checkout>] [--blind]
+//   node --experimental-strip-types scripts/research-quality-eval.ts run [base URL] [--stack-dir <checkout>] [--blind] [--suite investor-v1|legacy-v0]
 //   (score: fill in <run>.scores.json)
 //   node --experimental-strip-types scripts/research-quality-eval.ts summary
 //   (pair two runs blind: scripts/research-quality-pairs.ts)
@@ -15,7 +15,19 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
 import { api, runTurn } from "../services/chat/scripts/golden-live-check.ts";
-import { QUESTIONS, RUBRIC, type Criterion, type CriterionId, type EvalQuestion } from "./research-quality-questions.ts";
+import {
+  EVAL_SUITES,
+  QUESTIONS,
+  RUBRIC,
+  detectSuiteForScores,
+  getEvalSuite,
+  isEvalSuiteId,
+  type Criterion,
+  type CriterionId,
+  type EvalQuestion,
+  type EvalSuite,
+  type EvalSuiteId,
+} from "./research-quality-questions.ts";
 
 export const RUNS_DIR = fileURLToPath(new URL("../docs/eval-runs/research-quality/", import.meta.url));
 export const ROOT = fileURLToPath(new URL("..", import.meta.url));
@@ -40,12 +52,27 @@ export async function runCli(main: () => void | Promise<void>): Promise<void> {
 
 export type Block = Record<string, unknown> & { kind?: string; title?: string };
 type Message = { role: string; blocks: Block[]; answered_by?: string | null };
-type AnswerUsage = { input_tokens: number; output_tokens: number; reasoning_tokens?: number };
+// As chat reports it on turn.completed (services/chat/src/coordinator.ts answer_usage),
+// summed over the answer's calls. input_tokens already includes the cache reads and
+// writes (services/llm/src/pi-adapter.ts), so the uncached input is what's left of it.
+export type ModelTokenUsage = {
+  input_tokens: number;
+  output_tokens: number;
+  reasoning_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  llm_calls?: number;
+};
+export type AnswerUsage = ModelTokenUsage & {
+  by_model?: Record<string, ModelTokenUsage>;
+};
 export type Score = 0 | 1 | 2 | "n/a" | null;
+// suite is absent from files written before suites (all legacy-v0); detectSuiteForScores reads those by their ids.
 export type ScoresFile = {
   run: string;
   model: string;
-  scores: Record<string, Record<CriterionId, Score> & { notes: string }>;
+  suite?: EvalSuiteId;
+  scores: Record<string, Partial<Record<CriterionId, Score>> & { notes: string }>;
 };
 export type TurnOutcome = "completed" | "timeout" | "provider_error" | "missing_answer" | "skipped";
 
@@ -106,13 +133,22 @@ export type RunProvenance = { revision: string; runnerRevision: string; dirty: b
 // The machine-readable run, <run>.run.json: the answers and their per-turn facts. It
 // holds no environment values, headers, prompts or provider payloads. planned is every
 // question the run meant to ask; complete is set only once the last one was asked, so a
-// run that stopped early says so. blind: written under .dev/ for pairing.
-export type RunRecord = { run: string; model: string; blind: boolean; provenance: RunProvenance; planned: string[]; complete: boolean; questions: AnsweredQuestion[] };
+// run that stopped early says so. blind: written under .dev/ for pairing. suite is absent
+// from records made before suites, which all ran legacy-v0.
+export type RunRecord = { run: string; model: string; suite?: EvalSuiteId; blind: boolean; provenance: RunProvenance; planned: string[]; complete: boolean; questions: AnsweredQuestion[] };
+
+export const runSuite = (record: Pick<RunRecord, "suite">): EvalSuite => getEvalSuite(record.suite ?? "legacy-v0");
 
 const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
 
 export const questionSetDigest = (questions: ReadonlyArray<EvalQuestion> = QUESTIONS, rubric: ReadonlyArray<Criterion> = RUBRIC) =>
   sha256(JSON.stringify({ questions, rubric }));
+
+export function parseSuite(text: string | undefined): EvalSuite {
+  if (text === undefined) return getEvalSuite();
+  if (!isEvalSuiteId(text)) throw new Refusal(`--suite ${text} isn't one of ${Object.keys(EVAL_SUITES).join(", ")}`);
+  return getEvalSuite(text);
+}
 
 // What `npm run seed:golden` loads (services/chat/test/golden/dataset.ts seedGoldenDataset):
 // the dataset module, the seed SQL it runs, and the issuer ids it imports.
@@ -147,7 +183,7 @@ const git = (dir: string, ...args: string[]) => execFileSync("git", ["-C", dir, 
 
 // Refuses anything but the top of a git checkout, so a run that can't name what it
 // measured sends nothing.
-export function runProvenance(stackDir: string, runnerDir = ROOT): RunProvenance {
+export function runProvenance(stackDir: string, runnerDir = ROOT, suite = getEvalSuite()): RunProvenance {
   if (!existsSync(stackDir)) throw new Refusal(`--stack-dir ${stackDir} does not exist`);
   let top: string;
   try {
@@ -161,7 +197,7 @@ export function runProvenance(stackDir: string, runnerDir = ROOT): RunProvenance
     runnerRevision: git(runnerDir, "rev-parse", "HEAD"),
     // Untracked files are left out: build output and caches would mark every checkout dirty.
     dirty: git(stackDir, "status", "--porcelain", "--untracked-files=no") !== "",
-    questionSetDigest: questionSetDigest(),
+    questionSetDigest: questionSetDigest(suite.questions, suite.rubric),
     datasetRevision: datasetRevision(stackDir),
   };
 }
@@ -291,7 +327,8 @@ export function renderBlock(block: Block, cite?: (segment: RefSegment, block: Bl
 
 export const short = (digest: string | undefined) => (digest === undefined ? "unknown" : `\`${digest.slice(0, 12)}\``);
 
-export const rubricLines = () => RUBRIC.map((c) => `- **${c.id}**: ${c.question} 0 = ${c.anchors[0]}; 1 = ${c.anchors[1]}; 2 = ${c.anchors[2]}.`);
+export const rubricLines = (rubric: ReadonlyArray<Criterion> = RUBRIC) =>
+  rubric.map((c) => `- **${c.id}**: ${c.question} 0 = ${c.anchors[0]}; 1 = ${c.anchors[1]}; 2 = ${c.anchors[2]}.`);
 
 export function renderReport(
   run: string,
@@ -299,15 +336,17 @@ export function renderReport(
   base: string,
   answered: ReadonlyArray<AnsweredQuestion>,
   provenance?: RunProvenance,
-  progress?: Pick<RunRecord, "planned" | "complete">,
+  record?: Pick<RunRecord, "planned" | "complete" | "suite">,
 ): string {
+  const suite = runSuite({ suite: record?.suite });
+  const metrics = computeRunMetrics(answered, model);
   const tree = provenance?.dirty === undefined ? "" : provenance.dirty ? " with uncommitted changes" : ", clean";
   const asked = new Set(answered.map(({ question }) => question.id));
-  const notAsked = progress?.planned.filter((id) => !asked.has(id)) ?? [];
+  const notAsked = record?.planned.filter((id) => !asked.has(id)) ?? [];
   const lines = [
     `# Research-quality eval: ${run}`,
     "",
-    ...(progress && !progress.complete ? [`**Incomplete run:** ${asked.size} of ${progress.planned.length} planned questions asked${notAsked.length > 0 ? `; not asked: ${notAsked.join(", ")}` : ""}.`, ""] : []),
+    ...(record && !record.complete ? [`**Incomplete run:** ${asked.size} of ${record.planned.length} planned questions asked${notAsked.length > 0 ? `; not asked: ${notAsked.join(", ")}` : ""}.`, ""] : []),
     `Stack revision: ${short(provenance?.revision)}${tree}. Runner revision: ${short(provenance?.runnerRevision)}. Question set: ${short(provenance?.questionSetDigest)}. Dataset: ${short(provenance?.datasetRevision)}.`,
     "",
     // Which models actually answered, as chat recorded each turn (#183).
@@ -315,15 +354,19 @@ export function renderReport(
     "",
     `Answer tokens: ${usageSummary(answered)}.`,
     "",
+    `Latency: ${latencySummary(metrics)}.`,
+    "",
+    `Cache and cost: ${cacheCostSummary(metrics)}.`,
+    "",
     `Assertions: ${assertionSummary(answered)}.`,
     "",
-    `Model: \`${model}\`. Data: frozen golden dataset. Score each question in \`${run}.scores.json\` (rubric below),`,
+    `Suite: \`${suite.id}\` (${suite.label}). Model: \`${model}\`. Data: frozen golden dataset. Score each question in \`${run}.scores.json\` (rubric below),`,
     "then run `node --experimental-strip-types scripts/research-quality-eval.ts summary`.",
     "Bold figures are cited (linked to a fact); open the thread link for charts and sources.",
     "",
     "## Rubric (0 / 1 / 2)",
     "",
-    ...rubricLines(),
+    ...rubricLines(suite.rubric),
   ];
   for (const { question, threadId, turns, traces } of answered) {
     lines.push("", `## ${question.id} (${question.kind})`);
@@ -337,7 +380,7 @@ export function renderReport(
       lines.push("", `### Q: ${turn.message}${subject ? ` (opened from the ${subject} page)` : ""}`, "");
       if (turn.outcome === "skipped") lines.push("**Not sent: an earlier turn didn't complete.**", "");
       else if (turn.outcome !== "completed") lines.push(`**Turn ended with ${turn.outcome}.**`, "");
-      lines.push(`_${turnFacts(turn)}._`, "");
+      lines.push(`_${turnFacts(turn, model)}._`, "");
       if (turn.assertions) lines.push(...renderAssertions(turn.assertions), "");
       lines.push(...turn.blocks.flatMap((block) => [renderBlock(block), ""]));
     }
@@ -365,9 +408,16 @@ export const answeredByShown = (turn: Pick<AnsweredTurn, "outcome" | "answeredBy
   : turn.answeredBy === null ? "none (no model wrote it)"
   : `\`${turn.answeredBy}\``;
 
-function turnFacts(turn: AnsweredTurn): string {
-  const tokens = turn.usage ? `; ${turn.usage.input_tokens} input / ${turn.usage.output_tokens} output tokens${turn.usage.reasoning_tokens === undefined ? "" : ` (${turn.usage.reasoning_tokens} reasoning)`}` : "";
-  return `Outcome: ${turn.outcome}; time: ${recorded(turn.elapsedMs, (ms) => `${(ms / 1000).toFixed(1)}s`)}; answered by: ${answeredByShown(turn)}; checks: ${recorded(turn.assertions, formatChecks)}${tokens}`;
+function turnFacts(turn: AnsweredTurn, fallbackModel: string): string {
+  const usage = turn.usage;
+  const cached = usage && (usage.cache_read_tokens !== undefined || usage.cache_write_tokens !== undefined)
+    ? ` (${usage.cache_read_tokens ?? 0} cache read, ${usage.cache_write_tokens ?? 0} cache write)`
+    : "";
+  const tokens = usage ? `; ${usage.input_tokens} input${cached} / ${usage.output_tokens} output tokens${usage.reasoning_tokens === undefined ? "" : ` (${usage.reasoning_tokens} reasoning)`}` : "";
+  const calls = usage?.llm_calls === undefined ? "" : `; ${usage.llm_calls} LLM call${usage.llm_calls === 1 ? "" : "s"}`;
+  const cost = usage ? priceTurn(usage, turn.answeredBy ?? fallbackModel)?.cost ?? null : null;
+  const costText = cost ? `; cost ${usd(cost.cacheAdjusted)} (${usd(cost.withoutCacheReads)} with no cache reads)` : "";
+  return `Outcome: ${turn.outcome}; time: ${recorded(turn.elapsedMs, seconds)}; answered by: ${answeredByShown(turn)}; checks: ${recorded(turn.assertions, formatChecks)}${tokens}${calls}${costText}`;
 }
 
 // A turn's assertion check: each accepted assertion with its evidence, each
@@ -425,14 +475,184 @@ export function usageSummary(answered: ReadonlyArray<AnsweredQuestion>): string 
     + ` over ${usages.length} turn${usages.length === 1 ? "" : "s"}`;
 }
 
-export function blankScores(run: string, model: string): ScoresFile {
+type Rates = Readonly<{ input: number; output: number; cacheRead: number; cacheWrite: number }>;
+
+// USD per 1M tokens: input, output, cache read, and cache write at the 5-minute TTL
+// (1.25x input on Anthropic; OpenAI bills a cache write as plain input). Anthropic's are
+// its list prices as of 2026-11, OpenAI's its list prices for these models.
+export const MODEL_PRICING_PER_M: Readonly<Record<string, Rates>> = {
+  "claude-opus-5-5": { input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5 },
+  "claude-sonnet-5-5": { input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5 },
+  // ponytail: the rate for prompts up to 100K tokens; a longer one lists at $0.50/$2.50, so it would be underpriced.
+  "claude-haiku-5-5": { input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125 },
+  "claude-sonnet-4-5": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+  "claude-sonnet-4": { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75 },
+  "gpt-5": { input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 1.25 },
+  "gpt-5-mini": { input: 0.25, output: 2, cacheRead: 0.025, cacheWrite: 0.25 },
+};
+
+// A dated snapshot (Anthropic's -20250929, OpenAI's -2025-08-07) is priced as its model.
+const baseModelId = (label: string) => label.split(" (")[0]!.split("/").at(-1)!.trim().replace(/-(?:\d{8}|\d{4}-\d{2}-\d{2})$/u, "");
+
+export function modelRates(label: string | null | undefined): { id: string; rates: Rates } | null {
+  if (!label) return null;
+  const id = baseModelId(label);
+  return Object.hasOwn(MODEL_PRICING_PER_M, id) ? { id, rates: MODEL_PRICING_PER_M[id]! } : null;
+}
+
+// Output is billed as reported (a provider's reasoning tokens are part of it).
+export function turnCost(usage: ModelTokenUsage, rates: Rates | undefined): { cacheAdjusted: number; withoutCacheReads: number } | null {
+  if (!rates) return null;
+  const read = usage.cache_read_tokens ?? 0;
+  const write = usage.cache_write_tokens ?? 0;
+  const uncached = Math.max(0, usage.input_tokens - read - write);
+  const rest = write * rates.cacheWrite + usage.output_tokens * rates.output;
+  return {
+    cacheAdjusted: (uncached * rates.input + read * rates.cacheRead + rest) / 1e6,
+    withoutCacheReads: ((uncached + read) * rates.input + rest) / 1e6,
+  };
+}
+
+function priceTurn(usage: AnswerUsage, fallbackModel: string | null | undefined): { cost: { cacheAdjusted: number; withoutCacheReads: number }; rates: Array<{ id: string; rates: Rates }> } | null {
+  const buckets = usage.by_model ? Object.entries(usage.by_model) : [];
+  if (buckets.length === 0) {
+    const found = modelRates(fallbackModel);
+    return found ? { cost: turnCost(usage, found.rates)!, rates: [found] } : null;
+  }
+  let cacheAdjusted = 0;
+  let withoutCacheReads = 0;
+  const rates: Array<{ id: string; rates: Rates }> = [];
+  for (const [model, bucket] of buckets) {
+    const found = modelRates(model);
+    if (!found) return null;
+    const part = turnCost(bucket, found.rates)!;
+    cacheAdjusted += part.cacheAdjusted;
+    withoutCacheReads += part.withoutCacheReads;
+    rates.push(found);
+  }
+  return { cost: { cacheAdjusted, withoutCacheReads }, rates };
+}
+
+export type RunMetrics = Readonly<{
+  completedTurns: number;
+  // Every recorded turn, those skipped after a failure included.
+  totalTurns: number;
+  failedTurns: number;
+  // Over completed turns with a recorded time: p50 is the exact median, p90 the nearest rank.
+  latencyMs: Readonly<{ n: number; p50: number | null; p90: number | null; mean: number | null }>;
+  // Over turns that reported usage. cacheHitRate: cache reads over input, on the turns that report cache reads.
+  usage: Readonly<{
+    n: number;
+    totalInput: number;
+    totalOutput: number;
+    totalCacheRead: number;
+    totalCacheWrite: number;
+    totalLlmCalls: number;
+    cacheReportedTurns: number;
+    cacheHitRate: number | null;
+    meanCallsPerTurn: number | null;
+  }>;
+  // Over the turns whose model has rates; null when none has. billableTurns: the completed
+  // turns and any other that reported usage, which a full-run cost would cover.
+  costUsd: Readonly<{
+    totalWithoutCacheReads: number;
+    meanWithoutCacheReads: number;
+    totalCacheAdjusted: number;
+    meanCacheAdjusted: number;
+    pricedTurns: number;
+    billableTurns: number;
+    rateLabel: string;
+  }> | null;
+}>;
+
+const sum = (values: ReadonlyArray<number>) => values.reduce((total, value) => total + value, 0);
+
+export function computeRunMetrics(answered: ReadonlyArray<Pick<AnsweredQuestion, "turns">>, fallbackModel?: string): RunMetrics {
+  const turns = answered.flatMap((question) => question.turns);
+  const completed = turns.filter((turn) => turn.outcome === "completed");
+  const times = completed.flatMap((turn) => (typeof turn.elapsedMs === "number" && Number.isFinite(turn.elapsedMs) ? [turn.elapsedMs] : [])).sort((a, b) => a - b);
+  const n = times.length;
+  const used = turns.flatMap((turn) => (turn.usage ? [{ usage: turn.usage, model: turn.answeredBy ?? fallbackModel }] : []));
+  const total = (rows: typeof used, pick: (usage: AnswerUsage) => number | undefined) => sum(rows.map(({ usage }) => pick(usage) ?? 0));
+  const cacheReported = used.filter(({ usage }) => usage.cache_read_tokens !== undefined);
+  const callsReported = used.filter(({ usage }) => usage.llm_calls !== undefined);
+  const cacheInput = total(cacheReported, (usage) => usage.input_tokens);
+  const priced = used.flatMap(({ usage, model }) => {
+    const found = priceTurn(usage, model);
+    return found ? [found] : [];
+  });
+  const rateLabel = [...new Map(priced.flatMap(({ rates }) => rates).map(({ id, rates }) => [id, rates]))]
+    .map(([id, r]) => `${id} ($${r.input}/$${r.output} input/output, $${r.cacheRead}/$${r.cacheWrite} cache read/write per 1M tokens)`)
+    .join("; ");
+  const costs = {
+    withoutCacheReads: sum(priced.map(({ cost }) => cost.withoutCacheReads)),
+    adjusted: sum(priced.map(({ cost }) => cost.cacheAdjusted)),
+  };
+  return {
+    completedTurns: completed.length,
+    totalTurns: turns.length,
+    failedTurns: turns.filter((turn) => turn.outcome !== "completed" && turn.outcome !== "skipped").length,
+    latencyMs: n === 0
+      ? { n, p50: null, p90: null, mean: null }
+      : { n, p50: n % 2 === 1 ? times[(n - 1) / 2]! : (times[n / 2 - 1]! + times[n / 2]!) / 2, p90: times[Math.ceil(0.9 * n) - 1]!, mean: sum(times) / n },
+    usage: {
+      n: used.length,
+      totalInput: total(used, (usage) => usage.input_tokens),
+      totalOutput: total(used, (usage) => usage.output_tokens),
+      totalCacheRead: total(used, (usage) => usage.cache_read_tokens),
+      totalCacheWrite: total(used, (usage) => usage.cache_write_tokens),
+      totalLlmCalls: total(callsReported, (usage) => usage.llm_calls),
+      cacheReportedTurns: cacheReported.length,
+      cacheHitRate: cacheInput > 0 ? total(cacheReported, (usage) => usage.cache_read_tokens) / cacheInput : null,
+      meanCallsPerTurn: callsReported.length > 0 ? total(callsReported, (usage) => usage.llm_calls) / callsReported.length : null,
+    },
+    costUsd: priced.length === 0 ? null : {
+      totalWithoutCacheReads: costs.withoutCacheReads,
+      meanWithoutCacheReads: costs.withoutCacheReads / priced.length,
+      totalCacheAdjusted: costs.adjusted,
+      meanCacheAdjusted: costs.adjusted / priced.length,
+      pricedTurns: priced.length,
+      billableTurns: turns.filter((turn) => turn.outcome === "completed" || turn.usage).length,
+      rateLabel,
+    },
+  };
+}
+
+export const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+export const usd = (value: number) => `$${value.toFixed(4)}`;
+export const percent = (rate: number) => `${(rate * 100).toFixed(1)}%`;
+
+// A mean over the priced turns only, so a partly priced run says how many it covers.
+export const costPerTurn = (cost: NonNullable<RunMetrics["costUsd"]>, mean: number) =>
+  `${usd(mean)}${cost.pricedTurns < cost.billableTurns ? ` (${cost.pricedTurns}/${cost.billableTurns} priced)` : ""}`;
+
+export function latencySummary({ latencyMs, failedTurns }: RunMetrics): string {
+  const { n, p50, p90, mean } = latencyMs;
+  const failed = failedTurns > 0 ? `; ${failedTurns} failed` : "";
+  if (p50 === null || p90 === null || mean === null) return `not recorded${failed}`;
+  return `p50 ${seconds(p50)}, p90 ${seconds(p90)}, mean ${seconds(mean)} over ${n} completed turn${n === 1 ? "" : "s"}${failed}`;
+}
+
+export function cacheCostSummary({ usage, costUsd }: RunMetrics): string {
+  if (usage.n === 0) return "not reported";
+  return [
+    usage.cacheHitRate === null ? "cache reads not reported" : `${percent(usage.cacheHitRate)} of input read from cache (${usage.cacheReportedTurns} of ${usage.n} turns report it)`,
+    usage.meanCallsPerTurn === null ? "LLM calls not reported" : `${usage.meanCallsPerTurn.toFixed(1)} LLM calls per turn`,
+    costUsd === null
+      ? "no turn priced (no rates for its model)"
+      : `${usd(costUsd.meanCacheAdjusted)} per turn cache-adjusted, ${usd(costUsd.meanWithoutCacheReads)} with no cache reads, ${costUsd.pricedTurns} of ${costUsd.billableTurns} turns priced at ${costUsd.rateLabel}`,
+  ].join("; ");
+}
+
+export function blankScores(run: string, model: string, suite: EvalSuite = getEvalSuite()): ScoresFile {
   return {
     run,
     model,
-    scores: Object.fromEntries(QUESTIONS.map((q) => [
+    suite: suite.id,
+    scores: Object.fromEntries(suite.questions.map((q) => [
       q.id,
       {
-        ...Object.fromEntries(RUBRIC.map((c) => [c.id, q.notApplicable?.includes(c.id) ? "n/a" : null])),
+        ...Object.fromEntries(suite.rubric.map((c) => [c.id, q.notApplicable?.includes(c.id) ? "n/a" : null])),
         notes: "",
       },
     ])) as ScoresFile["scores"],
@@ -460,24 +680,35 @@ export function readCell(where: string, score: unknown, notApplicable: string | 
 // missing from a file that predates it: in none of its cells, it reads as not scored there,
 // never as unscored or 0. Any other missing cell is unscored. A file known to postdate the
 // rubric, or with no cells at all, is held to the whole rubric, so it can't look complete.
-export function criteriaIn(cells: ReadonlyArray<object | undefined>, mayPredate = true): Set<CriterionId> {
+export function criteriaIn(rubric: ReadonlyArray<Criterion>, cells: ReadonlyArray<object | undefined>, mayPredate = true): Set<CriterionId> {
   const present = cells.filter((cell) => cell !== undefined);
   const scored = (c: Criterion) => !c.addedLater || !mayPredate || present.length === 0 || present.some((cell) => c.id in cell);
-  return new Set(RUBRIC.filter(scored).map((c) => c.id));
+  return new Set(rubric.filter(scored).map((c) => c.id));
 }
 
-// One line per run, so trends show run to run. Scores are hand-edited, so the file is
-// checked against the question set before anything is totalled, and every mistake is an
-// error naming where it is: an unknown question, a score other than 0, 1, 2 or null
-// (unscored), or "n/a" anywhere but where the question declares it (and only there).
-// A question missing from the file counts as unscored, so an incomplete run can't look
-// complete. ponytail: a question later removed from QUESTIONS makes older runs error;
-// drop it from those files too.
-export function summarize(files: ReadonlyArray<ScoresFile>): string {
-  const lines = [`run | model | total | ${RUBRIC.map((c) => c.id).join(" | ")} | unscored`];
+// One table per suite, one line per run, so trends show run to run. Scores are
+// hand-edited, so each file is checked against its suite's questions before anything is
+// totalled, and every mistake is an error naming where it is: an unknown suite or
+// question, a score other than 0, 1, 2 or null (unscored), or "n/a" anywhere but where
+// the question declares it (and only there). A question missing from the file counts as
+// unscored, so an incomplete run can't look complete. p50 and cost/turn come from the
+// run's run.json when metricsByRun has it. ponytail: a question later removed from a
+// suite makes older runs error; drop it from those files too.
+export function summarize(files: ReadonlyArray<ScoresFile>, metricsByRun: ReadonlyMap<string, RunMetrics> = new Map()): string {
+  const bySuite = new Map<EvalSuite, ScoresFile[]>();
+  for (const file of files) {
+    const suite = detectSuiteForScores(file);
+    if (!suite) throw new Refusal(`${file.run}: unknown suite '${String(file.suite)}'; use ${Object.keys(EVAL_SUITES).join(" or ")}`);
+    bySuite.set(suite, [...(bySuite.get(suite) ?? []), file]);
+  }
+  return [...bySuite].map(([suite, group]) => summarizeSuite(suite, group, metricsByRun)).join("\n\n");
+}
+
+function summarizeSuite({ id, label, rubric, questions, regressionCriterionId }: EvalSuite, files: ReadonlyArray<ScoresFile>, metricsByRun: ReadonlyMap<string, RunMetrics>): string {
+  const lines = [`${id}: ${label}`, "", `run | model | total | ${rubric.map((c) => c.id).join(" | ")} | unscored | p50 | cost/turn`];
   const regressions: string[] = [];
-  const notScored = new Map(RUBRIC.map((c) => [c.id, [] as string[]]));
-  const known = new Set(QUESTIONS.map((q) => q.id));
+  const notScored = new Map(rubric.map((c) => [c.id, [] as string[]]));
+  const known = new Set(questions.map((q) => q.id));
   for (const file of files) {
     for (const questionId of Object.keys(file.scores)) {
       if (!known.has(questionId)) throw new Refusal(`${file.run}: unknown question '${questionId}'`);
@@ -485,15 +716,15 @@ export function summarize(files: ReadonlyArray<ScoresFile>): string {
     let total = 0;
     let max = 0;
     let unscored = 0;
-    const perCriterion = RUBRIC.map(() => ({ total: 0, max: 0 }));
-    const scoredOn = criteriaIn(Object.values(file.scores));
-    RUBRIC.forEach((criterion) => {
+    const perCriterion = rubric.map(() => ({ total: 0, max: 0 }));
+    const scoredOn = criteriaIn(rubric, Object.values(file.scores));
+    rubric.forEach((criterion) => {
       if (!scoredOn.has(criterion.id)) notScored.get(criterion.id)!.push(file.run);
     });
-    for (const question of QUESTIONS) {
+    for (const question of questions) {
       const questionId = question.id;
       const scores = file.scores[questionId];
-      RUBRIC.forEach((criterion, i) => {
+      rubric.forEach((criterion, i) => {
         if (!scoredOn.has(criterion.id)) return;
         const score = readCell(`${file.run}: ${questionId}.${criterion.id}`, scores?.[criterion.id], question.notApplicable?.includes(criterion.id) ? "this question declares it N/A" : null);
         if (score === undefined) return;
@@ -505,23 +736,27 @@ export function summarize(files: ReadonlyArray<ScoresFile>): string {
         max += 2;
         perCriterion[i]!.total += score;
         perCriterion[i]!.max += 2;
-        if (criterion.id === "no_invented_numbers" && score === 0) regressions.push(`${file.run} ${questionId}`);
+        if (criterion.id === regressionCriterionId && score === 0) regressions.push(`${file.run} ${questionId}`);
       });
     }
+    const p50 = metricsByRun.get(file.run)?.latencyMs.p50 ?? null;
+    const cost = metricsByRun.get(file.run)?.costUsd ?? null;
     lines.push([
       file.run,
       file.model,
       `${total}/${max}`,
-      ...perCriterion.map((c, i) => (scoredOn.has(RUBRIC[i]!.id) ? `${c.total}/${c.max}` : "not scored")),
+      ...perCriterion.map((c, i) => (scoredOn.has(rubric[i]!.id) ? `${c.total}/${c.max}` : "not scored")),
       String(unscored),
+      p50 === null ? "—" : seconds(p50),
+      cost === null ? "—" : costPerTurn(cost, cost.meanCacheAdjusted),
     ].join(" | "));
   }
-  for (const [id, runs] of notScored) {
+  for (const [criterionId, runs] of notScored) {
     if (runs.length === 0) continue;
-    lines.push("", `${id} is not scored in ${runs.length} run${runs.length === 1 ? "" : "s"} (${runs[0]}${runs.length > 1 ? ` to ${runs.at(-1)}` : ""}), scored before it was in the rubric. Their totals leave it out, so compare totals only between runs scored on the same criteria.`);
+    lines.push("", `${criterionId} is not scored in ${runs.length} run${runs.length === 1 ? "" : "s"} (${runs[0]}${runs.length > 1 ? ` to ${runs.at(-1)}` : ""}), scored before it was in the rubric. Their totals leave it out, so compare totals only between runs scored on the same criteria.`);
   }
   if (regressions.length > 0) {
-    lines.push("", "0 on no_invented_numbers (each needs a regression test):", ...regressions.map((r) => `  ${r}`));
+    lines.push("", `0 on ${regressionCriterionId} (each needs a regression test):`, ...regressions.map((r) => `  ${r}`));
   }
   return lines.join("\n");
 }
@@ -540,8 +775,8 @@ export function modelForRun(primaryModel: string | null | undefined, override: s
 // never overwrite another.
 export const runStamp = (date: Date) => date.toISOString().slice(0, 19).replace(/[:]/gu, "");
 
-async function run(base: string, stackDir: string, blind: boolean): Promise<void> {
-  const provenance = runProvenance(stackDir);
+async function run(base: string, stackDir: string, blind: boolean, suite: EvalSuite): Promise<void> {
+  const provenance = runProvenance(stackDir, ROOT, suite);
   type Settings = { primaryModel?: string | null; fallbackModels?: string[] };
   const settings = await api<{ settings?: Settings }>(base, "GET", "/v1/dev/llm-settings")
     .then((read) => ({ primaryModel: read.settings?.primaryModel, fallbackModels: read.settings?.fallbackModels ?? [], why: "no primary model is set" }))
@@ -551,7 +786,7 @@ async function run(base: string, stackDir: string, blind: boolean): Promise<void
   const model = modelLabel(modelForRun(settings.primaryModel, process.env.EVAL_MODEL, settings.why), settings.fallbackModels);
   const stamp = runStamp(new Date());
   const answered: AnsweredQuestion[] = [];
-  const planned = QUESTIONS.map((question) => question.id);
+  const planned = suite.questions.map((question) => question.id);
   const traceDir = traceDirFor(stackDir, process.env);
   // Both files exist from the start, created exclusively (a run never overwrites
   // another); the report is rewritten after each question, so an error late in the run
@@ -562,13 +797,13 @@ async function run(base: string, stackDir: string, blind: boolean): Promise<void
   const scores = join(dir, `${stamp}.scores.json`);
   const record = join(dir, `${stamp}.run.json`);
   const save = (complete: boolean, flag?: "wx") => {
-    writeFileSync(report, renderReport(stamp, model, base, answered, provenance, { planned, complete }), { flag });
-    writeFileSync(record, serializeRun({ run: stamp, model, blind, provenance, planned, complete, questions: answered }), { flag });
+    writeFileSync(report, renderReport(stamp, model, base, answered, provenance, { planned, complete, suite: suite.id }), { flag });
+    writeFileSync(record, serializeRun({ run: stamp, model, suite: suite.id, blind, provenance, planned, complete, questions: answered }), { flag });
   };
-  writeFileSync(scores, `${JSON.stringify(blankScores(stamp, model), null, 2)}\n`, { flag: "wx" });
+  writeFileSync(scores, `${JSON.stringify(blankScores(stamp, model, suite), null, 2)}\n`, { flag: "wx" });
   save(false, "wx");
   console.log(`report: ${report}\nscore:  ${scores}\nrun:    ${record}\n`);
-  for (const question of QUESTIONS) {
+  for (const question of suite.questions) {
     const { thread_id: threadId } = await api<{ thread_id: string }>(base, "POST", "/v1/chat/threads", { title: `Eval: ${question.id}` });
     const turns: AnsweredQuestion["turns"] = [];
     let answersSoFar = 0;
@@ -608,7 +843,8 @@ async function run(base: string, stackDir: string, blind: boolean): Promise<void
     answered.push({ question, threadId, turns, traces: threadTraces(traceDir, threadId, stackDir) });
     save(answered.length === planned.length);
   }
-  console.log(`\ndone: ${answered.length} questions in ${report}`);
+  const metrics = computeRunMetrics(answered, model);
+  console.log(`\ndone: ${answered.length} questions in ${report}\nlatency: ${latencySummary(metrics)}\ncache and cost: ${cacheCostSummary(metrics)}`);
 }
 
 // Where the evaluated stack's chat service writes turn traces: dev-shell's default
@@ -643,23 +879,32 @@ export function readRuns(dir: string): ScoresFile[] {
     .map((name) => JSON.parse(readFileSync(join(dir, name), "utf8")) as ScoresFile);
 }
 
+export function readRunMetrics(dir: string, files: ReadonlyArray<ScoresFile>): Map<string, RunMetrics> {
+  return new Map(files.flatMap((file) => {
+    const path = join(dir, `${file.run}.run.json`);
+    if (!existsSync(path)) return [];
+    const record = readRunRecord(path);
+    return [[file.run, computeRunMetrics(record.questions, record.model)] as const];
+  }));
+}
+
 function summary(): void {
   const files = readRuns(RUNS_DIR);
-  console.log(files.length > 0 ? summarize(files) : `no scored runs in ${RUNS_DIR}`);
+  console.log(files.length > 0 ? summarize(files, readRunMetrics(RUNS_DIR, files)) : `no scored runs in ${RUNS_DIR}`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   await runCli(async () => {
     const { positionals: [command, base], values } = parseArgs({
       allowPositionals: true,
-      options: { "stack-dir": { type: "string" }, blind: { type: "boolean", default: false } },
+      options: { "stack-dir": { type: "string" }, blind: { type: "boolean", default: false }, suite: { type: "string" } },
     });
     // The checkout the evaluated stack runs from, which may not be the runner's (#222).
     const stackDir = resolve(values["stack-dir"] ?? process.env.EVAL_STACK_DIR ?? ROOT);
-    if (command === "run") await run(base ?? process.env.EVAL_BASE_URL ?? "http://127.0.0.1:5173", stackDir, values.blind);
+    if (command === "run") await run(base ?? process.env.EVAL_BASE_URL ?? "http://127.0.0.1:5173", stackDir, values.blind, parseSuite(values.suite));
     else if (command === "summary") summary();
     else {
-      console.error("usage: research-quality-eval.ts run [base URL] [--stack-dir <checkout>] [--blind] | summary");
+      console.error(`usage: research-quality-eval.ts run [base URL] [--stack-dir <checkout>] [--blind] [--suite ${Object.keys(EVAL_SUITES).join("|")}] | summary`);
       process.exitCode = 2;
     }
   });

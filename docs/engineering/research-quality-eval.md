@@ -1,55 +1,94 @@
 # Research-quality eval (#124)
 
-Tests prove the plumbing works. They don't show whether an answer helps an analyst. This eval is twelve questions that
-the owner scores by hand, so answer quality can be compared from one run to the next.
+Tests prove the plumbing works. They don't show whether an answer helps someone decide. This eval is a set of questions
+that the owner scores by hand, so answer quality can be compared from one run to the next. Every run also records its
+latency, prompt-cache hits and cost.
 
-- **Questions and rubric:** `scripts/research-quality-questions.ts`. Every question runs on the frozen golden dataset:
-  NVDA, AMD and AAPL, with quarterly and annual income metrics, quotes and daily price bars from 2025-12-01, plus NVDA's
-  business-segment revenue for its latest quarter, and one filed claim: AMD's explanation of its Q2 2025 margin drop,
-  quoted from its earnings release (8-K exhibit 99.1, #282). Nothing else is seeded, so the missing-data questions have
-  one honest answer: "not available", and only AMD's Q2 2025 has a cause in evidence.
-- **Rubric:** seven criteria, each scored 0–2, with fixed meanings for 0, 1 and 2:
-  1. correct companies;
-  2. comparable periods;
-  3. figures match sources;
-  4. conclusions justified;
-  5. counterarguments;
-  6. no invented numbers;
-  7. decision useful: could a portfolio manager act on it, and does it name the figure, threshold or event in the data
-     that would change a view of the stock?
-  The first six check accuracy and reasoning; the seventh checks whether the answer helps someone decide. It differs
-  from counterarguments, which asks what cuts the other way, by asking what to watch. It never rewards a buy, sell or
-  hold call, a price target or advice wording, since the product forbids them (#201, #224). The missing-data questions
-  mark it N/A: an honest "not available" has nothing to act on.
-  Each question carries an `expect` note (what a good answer does, and the trap), so the scorer doesn't have to work it
-  out from the data. A question can mark criteria `notApplicable`. Those are scored N/A and left out of totals, so an
-  honest "not available" answer isn't penalized for having no figures to judge.
-- **Coverage:** single company, margin trend, what changed (cause not in evidence), a cause in evidence, a segment drill-down, peer comparison (two and three
-  companies), a mismatched-fiscal-year trap, two missing-data questions, a three-turn follow-up, and a thread opened
-  from a ticker page.
+The questions, rubrics and suites are in `scripts/research-quality-questions.ts`. Each question runs on the frozen golden
+dataset: NVDA, AMD and AAPL, with quarterly and annual income metrics, quotes and daily price bars from 2025-12-01,
+NVDA's business-segment revenue for its latest quarter, and one filed claim. The claim is AMD's explanation of its
+Q2 2025 margin drop, quoted from its earnings release (8-K exhibit 99.1, #282). Nothing else is seeded. No share count,
+cash flow, balance sheet, guidance, insider trade or buyback is on file, so no multiple can be computed, and the
+missing-data questions have one honest answer: "not on file".
+
+## Suites
+
+`EVAL_SUITES` holds two suites. `run` takes `--suite <id>`, and `investor-v1` is the default.
+
+- **`investor-v1`: investor decisions.** Ten questions an individual investor asks before acting. They cover
+  valuation against base rates, an earnings-quality comparison, capital allocation, thesis kill-switches, the cause
+  and durability of AMD's Q2 FY2025 margin swing, NVDA against AAPL across mismatched fiscal years, NVDA's
+  segment concentration, AMD's missing segments, AMD's missing free cash flow, and a three-turn thesis drill. The
+  drill's second turn charts NVDA against AMD year to date, and its later turns reuse the thread's cached prompt.
+  Six criteria, each 0, 1 or 2:
+  1. `verdict_and_tradeoff`: a direct verdict and a decision rule ("choose A over B if you believe X"), with cited
+     facts kept apart from judgment.
+  2. `valuation_and_base_rates`: what the price implies against historical base rates, with each missing valuation
+     input named, never invented.
+  3. `earnings_and_capital_quality`: margins, FCF conversion, SBC, GAAP against non-GAAP, segment concentration,
+     guidance record, balance sheet, capital allocation and insiders, from what is on file, with each gap named.
+  4. `falsifiers_and_risks`: the bull case, the bear case, and the metric, margin or filing event that breaks each.
+  5. `period_and_scope_accuracy`: exactly the companies asked about, on named periods, with any fiscal-calendar
+     mismatch stated (NVDA's year ends in January, AAPL's in September).
+  6. `fact_and_gap_integrity`: every figure matches its source, and nothing is invented. A 0 here becomes a
+     regression test.
+- **`legacy-v0`: research quality.** The twelve questions and seven criteria every committed run in
+  `docs/eval-runs/research-quality/` was scored on: correct companies, comparable periods, figures match sources,
+  conclusions justified, counterarguments, no invented numbers (its regression criterion), and decision useful. Its
+  `decision_useful` never rewarded a buy, sell or hold call (#201, #224). The suite is kept unchanged, so its
+  question-set digest stays `2a1d31d1…` and its old blind runs still pair. Run it with `--suite legacy-v0` to compare
+  against those runs.
+
+Each question carries an `expect` note (what a good answer does, and the trap), so the scorer doesn't have to work it
+out from the data. A question can mark criteria `notApplicable`. Those are scored N/A and left out of totals. Both
+missing-data questions mark the verdict, valuation, quality and falsifier criteria N/A, so an honest "not on file"
+is judged only on scope and integrity.
 
 ## Running and scoring
 
 1. Start analyst mode (a live model on the frozen data; every model call is billed to your keys):
    `DEV_PROFILE=chat DEV_MODE=analyst ./scripts/dev-shell.sh up`.
-2. Run the questions: `node --experimental-strip-types scripts/research-quality-eval.ts run [base URL]`. It writes three
-   files to `docs/eval-runs/research-quality/`, named by the run's UTC time:
-   - `<run>.md`, the report. It opens with the run's provenance. For each question it shows the expectation, every
-     turn's answer and a link to the thread. Prose is shown in full with cited figures in bold, the engine's answer as
-     its labelled results, gaps with their reason, tables and series, and other blocks by their title and figures.
-     Each turn shows its outcome (`completed`, `timeout`, `provider_error`, `missing_answer` or `skipped`), elapsed
-     time, answering model, and assertions accepted and rejected by check. Open the thread for charts and sources.
-   - `<run>.scores.json`, the scores. Every score starts as `null`; not-applicable criteria are already set to `"n/a"`.
-   - `<run>.run.json`, the run record: provenance, the questions the run planned and whether it asked them all
-     (`complete`), plus every turn's answer blocks and facts, for pairing two runs. It holds no environment values,
-     headers, prompts or provider payloads. A run that stopped early says so at the top of its report.
+2. Run the questions: `node --experimental-strip-types scripts/research-quality-eval.ts run [base URL] [--suite <id>]`.
+   It writes three files to `docs/eval-runs/research-quality/`, named by the run's UTC time:
+   - `<run>.md`, the report. It opens with the run's provenance, latency, cache hits and cost. For each question it
+     shows the expectation, every turn's answer and a link to the thread. Prose is shown in full with cited figures in
+     bold, the engine's answer as its labelled results, gaps with their reason, tables and series, and other blocks by
+     their title and figures. Each turn shows its outcome (`completed`, `timeout`, `provider_error`, `missing_answer`
+     or `skipped`), elapsed time, answering model, assertions accepted and rejected by check, tokens with their cache
+     reads and writes, LLM calls and cost. Open the thread for charts and sources.
+   - `<run>.scores.json`, the scores, with the run's `suite`. Every score starts as `null`; not-applicable criteria
+     are already set to `"n/a"`.
+   - `<run>.run.json`, the run record: its suite, provenance, the questions the run planned and whether it asked
+     them all (`complete`), plus every turn's answer blocks and facts, for pairing two runs. It holds no environment
+     values, headers, prompts or provider payloads. A run that stopped early says so at the top of its report.
 3. Score each question 0, 1 or 2 in `<run>.scores.json`, with notes, and commit both files.
-4. Run `node --experimental-strip-types scripts/research-quality-eval.ts summary`. It prints one line per run (total and
-   per criterion, leaving out N/A and unscored), so trends show from run to run. It also lists every 0 on
-   `no_invented_numbers`, and each of those becomes a regression test. A run scored before a criterion joined the
-   rubric (every run before `decision_useful`) shows it `not scored`, and its total leaves it out (only a criterion marked `addedLater` in `RUBRIC`; any
-   other criterion missing from a file is unscored); the summary names
-   those runs, since their totals cover fewer criteria and don't compare with later ones.
+4. Run `node --experimental-strip-types scripts/research-quality-eval.ts summary`. It prints one table per suite and
+   one line per run: the total and each criterion, leaving out N/A and unscored, then the run's p50 latency and
+   cache-adjusted cost per turn, read from `<run>.run.json` (`—` when the run.json isn't committed). A file without a
+   `suite` field predates suites and is read as the suite that knows its question ids. The summary also lists every 0
+   on the suite's regression criterion, and each of those becomes a regression test. A run scored before a criterion
+   joined its rubric (every legacy run before `decision_useful`) shows it `not scored`, and its total leaves it out.
+   Only a criterion marked `addedLater` can read that way; any other criterion missing from a file is unscored. The
+   summary names those runs, since their totals cover fewer criteria and don't compare with later ones.
+
+## Latency, cache and cost
+
+`computeRunMetrics` in `scripts/research-quality-eval.ts` computes them from a run's turns, with no clock or network:
+
+- **Latency** covers completed turns with a recorded time. p50 is the exact median, and p90 is the nearest rank
+  (`sorted[ceil(0.9 × n) − 1]`).
+- **Cache hit rate** is cache reads over input tokens, on the turns that report cache reads. Chat reports
+  `answer_usage` on `turn.completed` summed over the answer's calls, with `llm_calls` and the cache reads and writes
+  when the provider gives them (`services/chat/src/cached-analyst.ts`). The bare arm records one call per turn.
+- **Cost** prices each token once. `input_tokens` already includes cache reads and writes
+  (`services/llm/src/pi-adapter.ts`), so uncached input is `input_tokens − cache reads − cache writes`. The
+  cache-adjusted cost bills each part at its own rate. The cost "with no cache reads" bills the reads as fresh input,
+  so it is the upper bound. Rates come from `MODEL_PRICING_PER_M` (USD per 1M tokens, cache writes at the 5-minute
+  TTL). A turn is priced by the model that answered it, else by the run's model, matched after the last `/`, with a
+  dated snapshot priced as its model. When a multi-step tool loop falls back across different models, `answer_usage.by_model`
+  records each model's tokens so every step is priced at its own rate, and any unpriced model leaves the turn unpriced. A model not in the table has no cost, never an estimate, and the report says
+  how many turns were priced. Cost per turn averages the priced turns only, so when some completed turns (or other
+  turns that reported usage) went unpriced, the summary, report and reveal show `(k/N priced)` beside it.
 
 The first scored run is the baseline. Each run records the primary model from the LLM settings, since a model change
 alone can move scores. If the settings can't be read, the run stops before sending anything; set
@@ -82,30 +121,34 @@ on the same frozen data, then pair the two run records:
    `.dev/eval-runs/research-quality/` (gitignored) where a scorer browsing `docs/` won't see which arm is which.
 2. `node --experimental-strip-types scripts/research-quality-pairs.ts pair <baseline.run.json> <candidate.run.json> [--seed N]`.
    It refuses a run not made with `--blind` (its run.json lacks `"blind": true`), and two runs whose question-set
-   digest or dataset revision differ, or whose question set isn't the current runner's. The digest covers the rubric,
-   so runs made before `decision_useful` pair only from the runner revision that ran them. The pairing is named by its
+   digest or dataset revision differ, or whose question set isn't the current runner's for their suite. A run.json
+   without a `suite` field predates suites and ran `legacy-v0`. The digest covers the rubric, so runs made before
+   `decision_useful` pair only from the runner revision that ran them. The pairing is named by its
    UTC stamp, so a second pairing in the same second is refused. It writes `pairs.md` and a blank `pairs.scores.json`
    to `docs/eval-runs/research-quality/pairs/<pairing>/`, and the key to `.dev/eval-keys/<pairing>.key.json`,
-   gitignored under `.dev/`. The packet shuffles question order and A/B per question from the seed (a whole number below 2^32,
+   gitignored under `.dev/`. The key also records the suite and each arm's latency, cache and cost, which the packet
+   never shows, since they would tell the arms apart. The packet shuffles question order and A/B per question from the seed (a whole number below 2^32,
    random unless given; the key records it). It shows each question, its expectation and N/A rules, the rubric and
    both answers, never the run, revision or model. Each cited figure carries a number, and a list after the answer
    says what it points at: the engine result's company, measure, period and value, or the fact's period, unit and
    cutoff. Each block's sources are named S1, S2... per answer in the order they appear, since source ids are minted
    per stack and would tell the answers apart. An answer with a turn that didn't complete is shown as no answer and its
    cells start `"n/a"`. A question one run never asked (it stopped early) is left out of the packet, which names it.
-3. Score both answers per criterion in `pairs.scores.json` and add failure labels: `wrong_subject`, `wrong_period`,
-   `unsupported_figure`, `invented_figure`, `weak_conclusion`, `missing_counterpoint`, `unstated_gap`. The reveal adds
-   `operational_failure` wherever an arm gave no answer.
+3. Score both answers per criterion in `pairs.scores.json` and add the failure labels the packet lists, which are the
+   suite's `failureLabels`. `investor-v1` adds `no_verdict`, `invented_cause`, `missing_base_rate` and
+   `missing_falsifier` to the shared labels. The reveal adds `operational_failure` wherever an arm gave no answer.
 4. `node --experimental-strip-types scripts/research-quality-pairs.ts reveal <pairs dir> [key file] [--incomplete]`. The
    key defaults to the one named by the pairs folder, and a key or scores from another pairing, or from another
    pairing's folder, are refused before anything is written. It refuses while an
    applicable cell is `null`; `--incomplete` reveals anyway and names the review incomplete. It writes `reveal.md`
-   once: the mapping, each arm's totals per criterion over its own scored cells, per-criterion deltas as `+N over K
+   once: each arm's p50, p90 and mean latency, cache hit rate, LLM calls per turn and cost per turn (a key made before
+   suites says it has none), the mapping, each arm's totals per criterion over its own scored cells, per-criterion deltas as `+N over K
    pairs`, per-question deltas, what wasn't compared, unscored cells, each turn's outcome and model, failure-label
    counts, and each question's labels and notes. A pairing made before a criterion joined the rubric (its key records
    the question set every committed pairing ran, `4593f805…`, and no cell has the criterion) reveals with it `not scored` and says so above the
-   totals. Only a criterion marked `addedLater` in `RUBRIC` can read that way; any other missing cell is unscored. Only pairs both arms answered are compared. A compared pair is
-   confounded when a turn names a different model in each arm, or an arm's record lacks the field: its deltas are shown
+   totals. Only a criterion marked `addedLater` in its rubric can read that way; any other missing cell is unscored. Only pairs both arms answered are compared. A compared pair is
+   confounded when a turn ran on different models in each arm (every step's model from `answer_usage.by_model` when
+   recorded, so a tool loop that fell back and recovered counts, else `answered_by`), or an arm's record lacks the field: its deltas are shown
    apart and left out of the attributed delta. A turn no model wrote (chat omits `answered_by` for an engine answer
    without commentary or a fixed reply) confounds nothing, since a model against no model is the change measured. There is no single overall score. Notes show on their question's line. Before
    writing `reveal.md`, every reveal, `--incomplete` included, copies both runs' reports and run.json into the pairs
@@ -128,20 +171,23 @@ shows what the pipeline adds. The figure check marks every number an answer stat
 To run the bare arm:
 
 1. Set `LLM_ANTHROPIC_API_KEY` to the app's anthropic channel key.
-2. Run `node --experimental-strip-types scripts/research-quality-bare.ts run [--model anthropic/<model>]`. The model
-   defaults to `anthropic/claude-sonnet-5-5`. Each question is one conversation, and its turns go in order to the
-   Messages API.
+2. Run `node --experimental-strip-types scripts/research-quality-bare.ts run [--model anthropic/<model>] [--suite <id>]`.
+   The model defaults to `anthropic/claude-sonnet-5-5` and the suite to `investor-v1`. Each question is one
+   conversation, and its turns go in order to the Messages API.
 3. Pair it with an app run made with `--blind` from a checkout at the same commit:
    `node --experimental-strip-types scripts/research-quality-pairs.ts pair <app.run.json> <bare.run.json>`.
 
 The run writes `<run>.run.json`, `<run>.md` and `<run>.scores.json` to `.dev/eval-runs/research-quality/`, with
 `"blind": true`. Its provenance is this checkout's commit, question set and dataset revision. Each answer is one
 `rich_text` block. Each turn records the answering model as chat does (`anthropic/claude-sonnet-5-5`), so the pair
-tool doesn't count the pair as confounded. The record also holds `"arm": "bare"` and the `request` settings. The
+tool doesn't count the pair as confounded. Its usage records the cache reads and writes the API reports, and one LLM
+call. The record also holds `"arm": "bare"` and the `request` settings. The
 pairing packet shows neither.
 
-The system prompt is the analyst instructions, the page the conversation opened from when a question has one, and
-the data brief. `dataBrief()` in `scripts/research-quality-bare.ts` writes the brief from the exports of
+The system prompt is the suite's analyst instructions, the page the conversation opened from when a question has one,
+and the data brief. For `investor-v1` the instructions are the app analyst's framing (`INSTRUCTIONS` in
+`services/chat/src/cached-analyst.ts`) without its dossier tags and tools. For `legacy-v0` they are the #781
+instructions, unchanged. `dataBrief()` in `scripts/research-quality-bare.ts` writes the brief from the exports of
 `services/chat/test/golden/dataset.ts`. It holds every value the seed loads: statements, segments, quotes, daily bars
 and AMD's filed explanation. The request sets `max_tokens` to 8192 and streams. It sends no `thinking`, effort,
 temperature or tools, so the API defaults apply. On Claude Sonnet 5.5 the default runs adaptive thinking, and each
@@ -196,3 +242,17 @@ owner's scoring: no LLM judge or machine prose score.
 
 Rejected assertions in the reports above are counted by the check they failed, so a wrong number or citation
 (`binding`) reads apart from a wrong ranking or trend (`comparative`).
+
+## Eval contracts
+
+`scripts/investor-eval-contracts.test.ts` runs in CI with the other `scripts/*.test.ts` files, with no model or stack.
+It checks three things the investor questions depend on:
+
+- NVDA's and AAPL's FY2025 share a label but end eight months apart (2025-01-26 and 2025-09-27), and the dossier a
+  writer reads shows each end date beside the label. The `fiscal-calendar-tradeoff` expectation names the same dates.
+- `buildDossierRichTextBlock` turns `[F#]` and `[C#]` tags into fact and claim links, and a `[P#]` tag into a series
+  link only when its chart ships in the same message. A `[D#]` value stays plain text and holds when it is within half
+  a unit of its last written digit. An unknown tag is dropped, and a figure that doesn't match its tag shows the
+  dossier's value with a warning.
+- `computeRunMetrics` returns the exact median and the nearest-rank p90, prices cached tokens once, gives an unknown
+  model no cost, and `summarize` reads every committed legacy run beside an investor-v1 run.
