@@ -9,7 +9,7 @@ import {
 import { BlockRegistryProvider, createDefaultBlockRegistry } from './blocks'
 import { AuthProvider } from './shell/AuthContext'
 import { DEFAULT_MOCK_SESSION } from './shell/authTypes'
-import { webDevFlags } from './devFlags'
+import { landingPath, webDevFlags } from './devFlags'
 import type { RouteHandle } from './shell/routeHandle'
 import { ThemeProvider } from './shell/ThemeProvider'
 import { Announcer } from './ui/Announcer.tsx'
@@ -57,9 +57,7 @@ const protSettings: RouteHandle = { scope: 'protected', label: 'Settings' }
 // createBrowserRouter is the v7 data-router API, required for useMatches()
 // (which RouteScopeGate depends on). createRoutesFromElements preserves the
 // readable JSX route tree.
-//
-// The demo has recordings only for Chat, so it lands there.
-const landing = webDevFlags.demo ? '/chat' : '/home'
+const landing = landingPath(webDevFlags)
 const router = createBrowserRouter(
   createRoutesFromElements(
     <Route element={<WorkspaceShell />} HydrateFallback={ShellFrame}>

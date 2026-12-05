@@ -113,7 +113,7 @@ export async function fetchHomeSummary(args: CallArgs): Promise<HomeSummary> {
     signal: args.signal,
   })
   if (!response.ok) {
-    throw new HttpJsonError(response.status, await readJsonBody(response), `fetch home summary failed with HTTP ${response.status}`)
+    throw new HttpJsonError(response.status, await readJsonBody(response))
   }
   return (await response.json()) as HomeSummary
 }

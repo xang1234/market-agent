@@ -627,6 +627,8 @@ start_and_track_process() {
 export_web_flags() {
   export VITE_MA_FLAG_PLACEHOLDER_API="$MA_FLAG_PLACEHOLDER_API"
   export VITE_MA_FLAG_SHOW_DEV_BANNER="$MA_FLAG_SHOW_DEV_BANNER"
+  # The web app hides and skips the pages whose services the chat profile parks.
+  export VITE_MA_DEV_PROFILE="$DEV_PROFILE"
 }
 
 # UI mode (#123): only the one-process app, replaying a recorded fixture, so there are

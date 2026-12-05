@@ -306,6 +306,24 @@ test("the web app signs in with the dev mock session by default, unless opted ou
   assert.equal(offResult.stdout.trim(), "false");
 });
 
+test("the web app learns DEV_PROFILE, so the default chat profile lands on Chat and full keeps Home", async () => {
+  for (const [profile, expected] of [[undefined, "chat"], ["full", "full"]] as const) {
+    const fixture = await createShellFixture();
+    const result = await runBash(
+      [
+        ...(profile ? [`export DEV_PROFILE=${profile}`] : ["unset DEV_PROFILE"]),
+        "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
+        "export_web_flags",
+        'printf "%s" "$VITE_MA_DEV_PROFILE"',
+      ].join("\n"),
+      fixture.root,
+    );
+    await rm(fixture.root, { recursive: true, force: true });
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.trim(), expected);
+  }
+});
+
 test("up restarts a running web process when its VITE_* settings changed, and only then", async () => {
   const { result, trace } = await traceUp({ DEV_PROFILE: "full" }, [
     'stop_process(){ printf "stop:%s\\n" "$1" >> "$TRACE_FILE"; kill "$(cat "$PID_DIR/$1.pid")" 2>/dev/null; rm -f "$PID_DIR/$1.pid"; }',

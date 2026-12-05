@@ -8,7 +8,7 @@ import {
   SlidersHorizontal,
   type LucideIcon,
 } from 'lucide-react'
-import { webDevFlags } from '../devFlags'
+import { pageAvailable, webDevFlags } from '../devFlags'
 import { NAV_HOTKEYS } from './navHotkeys'
 
 // Path → single-key hint, sourced from the same table the global keydown
@@ -28,7 +28,7 @@ const PRIMARY_WORKSPACES: ReadonlyArray<{ to: string; label: string; icon: Lucid
   ...(webDevFlags.llmSettingsEnabled
     ? [{ to: '/settings', label: 'Settings', icon: Settings }]
     : []),
-]
+].filter(({ to }) => pageAvailable(webDevFlags, to))
 
 export function SidebarNav({ compact = false }: { compact?: boolean }) {
   return (

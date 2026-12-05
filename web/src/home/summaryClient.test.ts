@@ -38,14 +38,20 @@ test('fetchHomeSummary threads x-user-id and parses the envelope', async () => {
   assert.equal(summary.watchlist_movers.reason, 'no_default_watchlist')
 })
 
-test('fetchHomeSummary throws on non-ok response', async () => {
-  const fetchImpl: typeof fetch = async () => fixedResponse({ error: 'boom' }, { status: 500 })
+test("fetchHomeSummary throws the server's error, so a parked Home names DEV_PROFILE=full", async () => {
+  const error = '/v1/home is parked under DEV_PROFILE=chat; use DEV_PROFILE=full'
+  const fetchImpl: typeof fetch = async () => fixedResponse({ error }, { status: 503 })
   await assert.rejects(
     fetchHomeSummary({ userId: USER_ID, fetchImpl }),
-    (error: unknown) =>
-      error instanceof HttpJsonError &&
-      error.status === 500 &&
-      error.message === 'fetch home summary failed with HTTP 500' &&
-      JSON.stringify(error.body) === JSON.stringify({ error: 'boom' }),
+    (thrown: unknown) =>
+      thrown instanceof HttpJsonError &&
+      thrown.status === 503 &&
+      thrown.message === error &&
+      JSON.stringify(thrown.body) === JSON.stringify({ error }),
   )
+})
+
+test('fetchHomeSummary falls back to the status when the body names no error', async () => {
+  const fetchImpl: typeof fetch = async () => new Response('', { status: 500 })
+  await assert.rejects(fetchHomeSummary({ userId: USER_ID, fetchImpl }), { name: 'HttpJsonError', message: 'HTTP 500' })
 })

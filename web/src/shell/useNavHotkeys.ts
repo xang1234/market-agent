@@ -1,6 +1,7 @@
 import { useEffect } from 'react'
 import { useNavigate } from 'react-router-dom'
 
+import { pageAvailable, webDevFlags } from '../devFlags.ts'
 import { isTypingTarget } from './isTypingTarget.ts'
 import { navPathForKey } from './navHotkeys.ts'
 
@@ -13,7 +14,7 @@ export function useNavHotkeys() {
       if (event.metaKey || event.ctrlKey || event.altKey) return
       if (isTypingTarget(event.target)) return
       const path = navPathForKey(event.key.toLowerCase())
-      if (path === null) return
+      if (path === null || !pageAvailable(webDevFlags, path)) return
       event.preventDefault()
       navigate(path)
     }

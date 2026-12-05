@@ -1,6 +1,6 @@
 ---
 name: verify-market-agent
-description: Launch market-agent's dev stack and prove behavior on it with scripted checks of issuer identity, CIK discovery, the weekly reference import, the 8-K backfill, the Analyze memo flow, and a browser scorecard of chat conversations, and run a package's test suite with per-file logs. Use when verifying a resolver, ingestion, evidence, Analyze, or chat change on the real stack, or when a long local suite needs progress you can read.
+description: Launch market-agent's dev stack and prove behavior on it with scripted checks of issuer identity, CIK discovery, the weekly reference import, the 8-K backfill, the Agents thesis flow, page layouts, and a browser scorecard of chat conversations, and run a package's test suite with per-file logs. Use when verifying a resolver, ingestion, evidence, agents, or chat change on the real stack, or when a long local suite needs progress you can read.
 ---
 
 # Verify market-agent
@@ -11,7 +11,7 @@ Every command is `scripts/verify` in this skill. **Run it from inside the checko
 
 ```bash
 $V init-env 100                # First time in a worktree. Shifts every port by 100 and takes the main checkout's keys; model settings are read from this worktree's own .env.dev.
-$V up                          # DEV_MODE=data on Node 22.18. Takes minutes on a fresh checkout.
+$V up                          # DEV_PROFILE=full, DEV_MODE=data on Node 22.18. Takes minutes on a fresh checkout.
 $V up analyst                  # DEV_MODE=analyst: also writes chat turn traces and [llm] usage lines, which the scorecard reads.
 $V doctor                      # Ready means exit 0 and no FAIL line.
 $V import                      # Fresh database only: seeds about 10,000 listings.
@@ -21,7 +21,7 @@ $V import                      # Fresh database only: seeds about 10,000 listing
 
 ## Doctor
 
-`$V doctor` is read-only and exits non-zero on any `FAIL`. It checks that this checkout's processes own the web, resolver, dev-api, fundamentals and evidence ports, then probes Postgres, the analyze templates, the resolver's API, and the evidence bucket. Run it first whenever something looks off.
+`$V doctor` is read-only and exits non-zero on any `FAIL`. It checks that this checkout's processes own the web, resolver, dev-api, fundamentals and evidence ports, then probes Postgres, the resolver's API, and the evidence bucket. Run it first whenever something looks off.
 
 ## Drive
 
@@ -39,9 +39,8 @@ $V import                      # Fresh database only: seeds about 10,000 listing
 | `$V blob-strip reingest DIR...` | Ingests each file again as a filing through `ingestDocument`, as a re-fetch of SEC's bytes would. One line per file says whether it found the stored document and how it is stored. Exits 1 when a file made a second filing for its `content_hash`, or got back a user's upload or another kind's document. |
 | `$V blob-strip upload DIR...` | Ingests each file as one test user's upload (`kind = 'upload'`, `user_private`), so a following `reingest` shows a filing ingest never returns or shares it. |
 | `$V restatements AAPL GE` | After a backfill: each ticker's later-filing rows by relation, how many equal or sit within 0.1% of the figure they replaced, the largest and smallest percent change, and the five smallest changes. Read those five: rounding stored as a restatement is a bug. |
-| `$V memo [AAPL]` | Drives symbol page → Analyze → Generate memo in a real browser. Exits 1 unless the memo generates on that subject and cites 8-K claims, so backfill first. |
-| `$V analyze-layout [NVDA]` | Opens the subject's newest stored Investment memo on Analyze (or generates one) at 1280, 1440 and 390 px, light and dark, with the evidence inspector closed and open. Exits 1 if a desktop memo canvas is under 300 px or a pane scrolls sideways. Saves a still per view. |
-| `$V page-layout [NVDA]` | Agents with an agent selected, the subject's Symbol overview and Screener, plus Review, Grids and Home, at 1024, 1280 and 1440 px, light and dark, with the evidence inspector closed and open (it opens from the newest stored memo, as `analyze-layout` does, and stays docked while the script routes in the app). Exits 1 if a part a page names, such as the thesis panel, the company profile or a key stat, is under its floor, or a pane scrolls sideways. Creates an agent named "Layout check agent" the first time. Saves a still per view and every grid's columns in `report.json`. |
+| `$V page-layout [NVDA]` | Agents with an agent selected, the subject's Symbol overview and Screener, plus Review and Home, at 1024, 1280 and 1440 px, light and dark. Exits 1 if a part a page names, such as the thesis panel, the company profile or a key stat, is under its floor, or a pane scrolls sideways. Creates an agent named "Layout check agent" the first time. Saves a still per view and every grid's columns in `report.json`. |
+| `$V agents [NVDA] [--conditions=FILE]` | Creates a thesis agent on the subject, drafts its conditions (or types them from FILE), and runs it twice. Exits 1 unless every condition shows two dated assessments citing F or C refs, and nothing scrolls sideways at 390 px; see [agents-monitor.md](features/agents-monitor.md). |
 | `$V scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]` | Drives each conversation in `features/chat-cases.json` (or `--file`) in a new thread per run, N runs (1 to 5, default 1), in a real browser. Per turn it records subjects, tools, judge verdicts, time to first answer text, to the saved row and to the rendered reply, long tasks, layout shift, console errors, and model calls and tokens. Exits 1 on a failed expectation, a blown budget, or a reply not saved within 240s. Writes `report.json` and `summary.md`, and prints the summary. Tools, judge and usage need `$V up analyst`; see [chat-scorecard.md](features/chat-scorecard.md). |
 | `$V chat "AAPL bear 20x, base 25x, bull 30x" "what if base were 22x?"` | The scorecard on one ad-hoc case with no expectations: the questions in one new thread. Exits 1 unless every turn saves within 240s. |
 | `$V scroll THREAD_ID [messages.json]` | Opens the thread at heights 700 to 1300 and flags each one where the list never settles (React's "Maximum update depth exceeded"). Then, at 4x CPU throttle and `HISTORY_HEIGHT` (default 800), it wheels from the end to the top and counts content jumps: frames where a visible message moves by something other than the wheel. Last it asks `ASK` at the end, scrolls up mid-stream, and checks that the view holds and that following the end resumes. Prints `report.json`. A `messages.json` from a chat run replaces the thread's history and skips the live question. |
@@ -53,7 +52,7 @@ Feature recipes are in [`features/README.md`](features/README.md). A proof that 
 
 ## Evidence
 
-Everything goes to `.dev/verify/` in the checkout: identity states, import logs, suite logs, for each memo run `report.json`, `page.txt`, and screenshots, and for each scorecard or chat run `report.json`, `summary.md`, and per case and run `turn-N.png`, `page.txt`, and `messages.json`.
+Everything goes to `.dev/verify/` in the checkout: identity states, import logs, suite logs, for each agents or page-layout run `report.json` and screenshots, and for each scorecard or chat run `report.json`, `summary.md`, and per case and run `turn-N.png`, `page.txt`, and `messages.json`.
 
 Proof standards:
 - Use the real path: the resolver's HTTP API and the browser, not internal functions.
@@ -75,5 +74,5 @@ Neither removes `.dev/verify/`. Copy evidence out before removing a worktree. Ne
 - **A stack dies with the background task that started it.** Run `$V up` in the foreground, and only long steps like `$V import` in the background. An empty answer from the resolver usually means the stack is gone, so run `$V doctor`.
 - **A fresh import takes 8 to 30 minutes** and `--force` about 11, depending on machine load, so give them a long timeout. A killed import leaves partial rows and no ledger entry, so rerunning `$V import` completes it.
 - **The Docker test suites compete for the machine.** Rerun a failing file alone with `$V suite` before calling it a real failure.
-- **Run on Node 22.** `up`, `memo`, `chat` and `scorecard` use 22.18 (arm64) and `suite` uses 22.19 (CI's version). Both must be installed under nvm, and `suite` needs `timeout` from coreutils.
+- **Run on Node 22.** `up`, `agents`, `chat` and `scorecard` use 22.18 (arm64) and `suite` uses 22.19 (CI's version). Both must be installed under nvm, and `suite` needs `timeout` from coreutils.
 - **Don't symlink `node_modules`.** `dev-shell up` runs `npm ci`, which empties the target of a symlink.

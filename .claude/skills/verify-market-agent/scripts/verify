@@ -53,9 +53,10 @@ check() {
   else printf 'FAIL  %-22s %s\n' "$label" "$detail"; FAILED=$((FAILED + 1)); fi
 }
 
-# up [MODE]: DEV_MODE, data by default. The chat scorecard wants analyst.
+# up [MODE]: DEV_MODE, data by default. The chat scorecard wants analyst. The full
+# profile, since doctor and the browser checks need every service.
 cmd_up() {
-  PATH="$NODE_APP:$PATH" DEV_MODE="${1:-data}" caffeinate -ims "$ROOT/scripts/dev-shell.sh" up
+  PATH="$NODE_APP:$PATH" DEV_PROFILE=full DEV_MODE="${1:-data}" caffeinate -ims "$ROOT/scripts/dev-shell.sh" up
 }
 
 # --volumes also deletes this stack's database and blobs. Evidence survives both.
@@ -68,7 +69,7 @@ cmd_doctor() {
   echo "checkout  $ROOT @ $(git rev-parse --short HEAD) ($(git rev-parse --abbrev-ref HEAD))"
   echo "env       $ENV_FILE"
   # "running" means this checkout's process owns the port, not just that it answers.
-  local status name state pg=0 issuers="" templates="" code
+  local status name state pg=0 issuers="" code
   status="$(PATH="$NODE_APP:$PATH" "$ROOT/scripts/dev-shell.sh" status)"
   for name in web resolver dev-api fundamentals evidence; do
     state="$(printf '%s\n' "$status" | awk -v name="$name" '$1 == name { print $2 }')"
@@ -77,10 +78,6 @@ cmd_doctor() {
 
   if issuers="$(sql 'select count(*) || $$ issuers, $$ || count(cik) || $$ with a CIK$$ from issuers' 2>/dev/null)"; then pg=1; fi
   check postgres "$pg" "$issuers"
-  if [[ "$pg" == "1" ]]; then
-    templates="$(sql 'select count(*) from analyze_templates where deleted_at is null')"
-    [[ "$templates" -ge 2 ]] && check analyze-templates 1 "$templates" || check analyze-templates 0 "$templates (Generate will 404)"
-  fi
   code="$(curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"text":"AAPL"}' "$RESOLVER_URL/v1/subjects/resolve" || true)"
   [[ "$code" == "200" ]] && check resolver-http 1 "$RESOLVER_URL" || check resolver-http 0 "$RESOLVER_URL answered $code"
   if [[ -n "${S3_ENDPOINT:-}" && -n "${S3_BUCKET:-}" ]]; then
@@ -272,24 +269,7 @@ cmd_restatements() {
        where place <= 5 order by ticker, place"
 }
 
-cmd_memo() {
-  local ticker="${1:-AAPL}" listing
-  listing="$(resolved_listing "$ticker")" || return 1
-  mkdir -p "$EVIDENCE"
-  PATH="$NODE_APP:$PATH" ROOT="$ROOT" WEB_URL="$WEB_URL" LISTING_ID="$listing" OUT="$EVIDENCE/memo-$ticker-$(stamp)" \
-    node "$HERE/memo-flow.mjs"
-}
-
-# analyze-layout [TICKER]: opens the newest stored memo, or generates one when none is stored.
-cmd_analyze_layout() {
-  local ticker="${1:-NVDA}" listing
-  listing="$(resolved_listing "$ticker")" || return 1
-  mkdir -p "$EVIDENCE"
-  PATH="$NODE_APP:$PATH" ROOT="$ROOT" WEB_URL="$WEB_URL" LISTING_ID="$listing" OUT="$EVIDENCE/analyze-layout-$ticker-$(stamp)" \
-    node "$HERE/analyze-layout.mjs"
-}
-
-# page-layout [TICKER]: opens the inspector from the newest stored memo, or generates one.
+# page-layout [TICKER]: TICKER picks the Symbol overview laid out beside the other pages.
 cmd_page_layout() {
   local ticker="${1:-NVDA}" listing
   listing="$(resolved_listing "$ticker")" || return 1
@@ -298,22 +278,20 @@ cmd_page_layout() {
     node "$HERE/page-layout.mjs"
 }
 
-# agents [TICKER] [--stored] [--conditions=FILE]: --stored opens the subject's newest
-# stored memo instead of generating one; --conditions types the conditions instead
-# of drafting them. Both stand in for a model when none answers.
+# agents [TICKER] [--conditions=FILE]: --conditions types the conditions instead of
+# drafting them, standing in for a model when none answers.
 cmd_agents() {
-  local ticker="NVDA" stored="" conditions="" arg listing
+  local ticker="NVDA" conditions="" arg listing
   for arg in "$@"; do
     case "$arg" in
-      --stored) stored=1 ;;
       --conditions=*) conditions="$(cd "$(dirname "${arg#--conditions=}")" && pwd)/$(basename "${arg#--conditions=}")" ;;
-      -*) echo "usage: agents [TICKER] [--stored] [--conditions=FILE]" >&2; return 2 ;;
+      -*) echo "usage: agents [TICKER] [--conditions=FILE]" >&2; return 2 ;;
       *) ticker="$(normalize_ticker "$arg")" || return 2 ;;
     esac
   done
   listing="$(resolved_listing "$ticker")" || return 1
   mkdir -p "$EVIDENCE"
-  PATH="$NODE_APP:$PATH" ROOT="$ROOT" WEB_URL="$WEB_URL" LISTING_ID="$listing" TICKER="$ticker" STORED="$stored" CONDITIONS="$conditions" \
+  PATH="$NODE_APP:$PATH" ROOT="$ROOT" WEB_URL="$WEB_URL" LISTING_ID="$listing" TICKER="$ticker" CONDITIONS="$conditions" \
     OUT="$EVIDENCE/agents-$ticker-$(stamp)" node "$HERE/agents-flow.mjs"
 }
 
@@ -426,8 +404,6 @@ case "${1:-}" in
   splits) shift; cmd_splits "$@" ;;
   backfill-8k) cmd_backfill_8k "${2:-}" ;;
   restatements) shift; cmd_restatements "$@" ;;
-  memo) shift; cmd_memo "$@" ;;
-  analyze-layout) shift; cmd_analyze_layout "$@" ;;
   page-layout) shift; cmd_page_layout "$@" ;;
   agents) shift; cmd_agents "$@" ;;
   lease-race) shift; cmd_lease_race "$@" ;;
@@ -435,5 +411,5 @@ case "${1:-}" in
   scroll) shift; cmd_scroll "$@" ;;
   scorecard) shift; cmd_scorecard "$@" ;;
   suite) shift; cmd_suite "$@" ;;
-  *) echo "usage: verify <init-env PORT_OFFSET|up [MODE]|down [--volumes]|doctor|sql QUERY|resolve TICKER...|identity [save|diff NAME]|ten-k-sections [save|diff NAME]|blob-strip files PATH...|seed PATH...|readers save|diff NAME|reingest PATH...|upload PATH...|rewrite-blobs [--dry-run] [--after ID]|import [--force]|fill-ciks|splits [--repair]|backfill-8k TICKER|restatements TICKER...|memo [TICKER]|analyze-layout [TICKER]|page-layout [TICKER]|agents [TICKER] [--stored] [--conditions=FILE]|lease-race [run-now|scheduled] [--thesis]|chat QUESTION...|scroll THREAD_ID [MESSAGES_JSON]|scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]|suite DIR [FILE...]>" >&2; exit 2 ;;
+  *) echo "usage: verify <init-env PORT_OFFSET|up [MODE]|down [--volumes]|doctor|sql QUERY|resolve TICKER...|identity [save|diff NAME]|ten-k-sections [save|diff NAME]|blob-strip files PATH...|seed PATH...|readers save|diff NAME|reingest PATH...|upload PATH...|rewrite-blobs [--dry-run] [--after ID]|import [--force]|fill-ciks|splits [--repair]|backfill-8k TICKER|restatements TICKER...|page-layout [TICKER]|agents [TICKER] [--conditions=FILE]|lease-race [run-now|scheduled] [--thesis]|chat QUESTION...|scroll THREAD_ID [MESSAGES_JSON]|scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]|suite DIR [FILE...]>" >&2; exit 2 ;;
 esac
