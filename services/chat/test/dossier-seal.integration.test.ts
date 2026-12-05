@@ -20,7 +20,7 @@ import { STAGED_SNAPSHOT_MANIFEST, type SnapshotManifestDraft } from "../../snap
 import { sealSnapshotInTransaction, snapshotTransactionClient } from "../../snapshot/src/snapshot-sealer.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { buildTurnDossier, renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
-import { loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
+import { loadBalanceComponentPresence, loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
 import { computeValuation } from "../src/valuation-tool.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -942,6 +942,175 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const staleSplitRead = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: staleSplitListing }, { id: staleSplitListing, label: "NVDS", timezone: "America/New_York" }, false);
     assert.equal(staleSplitRead.status, "declined");
     assert.equal(staleSplitRead.reason_code, "split_history_stale");
+  });
+
+  await t.test("extraction_correction resolves through its correction chain and its superseded or not-yet-public ancestors", async () => {
+    const prove = async (factId: string, token: string, locator: string) =>
+      recordFactPrecisionAttestation(client, {
+        fact_id: factId,
+        precision_class: "source_token_preserved",
+        raw_token: token,
+        token_proof_hash: createHash("sha256").update(`${locator}=${token}`).digest("hex"),
+        source_locator: locator,
+        validation_method: "dossier_test_declared_token.v1",
+      });
+    const newSource = async (url: string, at: string) => {
+      const hash = createHash("sha256").update(url).digest("hex");
+      const id = (await client.query<{ id: string }>(
+        `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
+         values ('sec_edgar', 'filing', $1, 'primary', 'public', $2::timestamptz, $3)
+         returning source_id::text as id`,
+        [url, at, `sha256:${hash}`],
+      )).rows[0]!.id;
+      await recordSourcePublicationAttestation(client, {
+        source_id: id,
+        document_id: null,
+        source_version_hash: hash,
+        available_not_before: null,
+        available_no_later_than: at,
+        timing_precision: "instant",
+        source_timezone: "UTC",
+        proof_method: "controlled_public_fetch",
+        proof_ref: url,
+        proof_hash: hash,
+        mapping_version: "dossier-test-declaration.v1",
+      });
+      return id;
+    };
+    const insertFact = async (input: {
+      subjectKind: "issuer" | "segment";
+      subjectId: string;
+      metric: string;
+      start: string | null;
+      end: string;
+      fy: number;
+      fp: string;
+      value: string;
+      at: string;
+      sourceId: string;
+      method: "reported" | "restated" | "extracted";
+      relation: "original" | "economic_restatement" | "extraction_correction" | "unverified_restatement";
+      supersedes?: string;
+      locator: string;
+      withPrecision?: boolean;
+    }) => {
+      const id = (await client.query<{ id: string }>(
+        `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period, value_num, unit, currency,
+                            as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence, supersedes)
+         select $1, $2::uuid, m.metric_id, case when $3::date is null then 'point' else 'fiscal_q' end, $3::date, $4::date, $5, $6, $7::numeric, 'currency', 'USD',
+                $8::timestamptz, $8::timestamptz, $8::timestamptz,
+                $9::uuid, $10, 'authoritative', 'filing_time', 'full', 1, $11::uuid
+           from metrics m where m.metric_key = $12
+         returning fact_id::text as id`,
+        [input.subjectKind, input.subjectId, input.start, input.end, input.fy, input.fp, input.value, input.at, input.sourceId, input.method, input.supersedes ?? null, input.metric],
+      )).rows[0]!.id;
+      if (input.withPrecision !== false) await prove(id, input.value, input.locator);
+      await recordFactFinancialContext(client, {
+        fact_id: id,
+        context_version: "sec_companyfacts.v1",
+        period_type: input.start === null ? "instant" : "duration",
+        dimension_scope: input.subjectKind === "issuer" ? "consolidated" : "segment",
+        dimension_members: input.subjectKind === "issuer" ? [] : [{ axis: "ProductOrServiceAxis", member: "GamingMember" }],
+        reporting_basis: input.relation === "original" ? "as_reported" : "as_restated",
+        adjustment_basis: "unadjusted",
+        share_basis: "not_applicable",
+        fiscal_calendar_version: "sec_edgar.v1",
+        disclosure_relation: input.relation,
+        source_context_ref: input.locator,
+      });
+      return id;
+    };
+
+    const origSrc1 = await newSource("https://www.sec.gov/nvda-ancestry-orig-1", "2024-03-01T00:00:00Z");
+    const restSrc1 = await newSource("https://www.sec.gov/nvda-ancestry-rest-1", "2025-03-01T00:00:00Z");
+    const corrSrc1 = await newSource("https://www.sec.gov/nvda-ancestry-corr-1", "2025-03-10T00:00:00Z");
+    const origId1 = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-01-31", end: "2022-05-01", fy: 2023, fp: "Q1", value: "1000000000", at: "2024-03-01T00:00:00Z", sourceId: origSrc1, method: "reported", relation: "original", locator: "ancestry:orig-1" });
+    const restId1 = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-01-31", end: "2022-05-01", fy: 2023, fp: "Q1", value: "900000000", at: "2025-03-01T00:00:00Z", sourceId: restSrc1, method: "restated", relation: "economic_restatement", supersedes: origId1, locator: "ancestry:rest-1", withPrecision: false });
+    const corrId1 = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-01-31", end: "2022-05-01", fy: 2023, fp: "Q1", value: "950000000", at: "2025-03-10T00:00:00Z", sourceId: corrSrc1, method: "restated", relation: "extraction_correction", supersedes: restId1, locator: "ancestry:corr-1" });
+    await client.query(`update facts set superseded_by = $2::uuid where fact_id = $1::uuid`, [restId1, corrId1]);
+
+    const origSrc2 = await newSource("https://www.sec.gov/nvda-ancestry-orig-2", "2024-06-01T00:00:00Z");
+    const restEarlySrc = await newSource("https://www.sec.gov/nvda-ancestry-rest-early", "2025-06-01T00:00:00Z");
+    const restLateSrc = await newSource("https://www.sec.gov/nvda-ancestry-rest-late", "2026-03-01T00:00:00Z");
+    const corrEarlySrc = await newSource("https://www.sec.gov/nvda-ancestry-corr-early", "2026-06-01T00:00:00Z");
+    const origId2 = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-05-02", end: "2022-07-31", fy: 2023, fp: "Q2", value: "790000000", at: "2024-06-01T00:00:00Z", sourceId: origSrc2, method: "reported", relation: "original", locator: "ancestry:orig-2" });
+    const restEarlyId = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-05-02", end: "2022-07-31", fy: 2023, fp: "Q2", value: "800000000", at: "2025-06-01T00:00:00Z", sourceId: restEarlySrc, method: "restated", relation: "economic_restatement", supersedes: origId2, locator: "ancestry:rest-early" });
+    const restLateId = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-05-02", end: "2022-07-31", fy: 2023, fp: "Q2", value: "820000000", at: "2026-03-01T00:00:00Z", sourceId: restLateSrc, method: "restated", relation: "economic_restatement", supersedes: origId2, locator: "ancestry:rest-late" });
+    const corrEarlyId = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-05-02", end: "2022-07-31", fy: 2023, fp: "Q2", value: "810000000", at: "2026-06-01T00:00:00Z", sourceId: corrEarlySrc, method: "restated", relation: "extraction_correction", supersedes: restEarlyId, locator: "ancestry:corr-early" });
+    await client.query(`update facts set superseded_by = $2::uuid where fact_id = $1::uuid`, [restEarlyId, corrEarlyId]);
+
+    const origSrc3 = await newSource("https://www.sec.gov/nvda-ancestry-orig-3", "2024-09-01T00:00:00Z");
+    const unvSrc = await newSource("https://www.sec.gov/nvda-ancestry-unv", "2025-06-01T00:00:00Z");
+    const corrUnvSrc = await newSource("https://www.sec.gov/nvda-ancestry-corr-unv", "2025-06-10T00:00:00Z");
+    const origId3 = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-08-01", end: "2022-10-30", fy: 2023, fp: "Q3", value: "690000000", at: "2024-09-01T00:00:00Z", sourceId: origSrc3, method: "reported", relation: "original", locator: "ancestry:orig-3" });
+    const unvId = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-08-01", end: "2022-10-30", fy: 2023, fp: "Q3", value: "700000000", at: "2025-06-01T00:00:00Z", sourceId: unvSrc, method: "restated", relation: "unverified_restatement", supersedes: origId3, locator: "ancestry:unv", withPrecision: false });
+    const corrUnvId = await insertFact({ subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-08-01", end: "2022-10-30", fy: 2023, fp: "Q3", value: "690000000", at: "2025-06-10T00:00:00Z", sourceId: corrUnvSrc, method: "restated", relation: "extraction_correction", supersedes: unvId, locator: "ancestry:corr-unv" });
+    await client.query(`update facts set superseded_by = $2::uuid where fact_id = $1::uuid`, [unvId, corrUnvId]);
+
+    const gamingSeg = (await client.query<{ id: string }>(
+      `insert into segments (issuer_id, name, axis, definition_as_of)
+       values ($1::uuid, 'Ancestry Gaming', 'business', '2024-01-01T00:00:00Z'::timestamptz)
+       returning segment_id::text as id`,
+      [NVDA],
+    )).rows[0]!.id;
+    const segOrigSrc = await newSource("https://www.sec.gov/nvda-ancestry-seg-orig", "2024-03-01T00:00:00Z");
+    const segRestSrc = await newSource("https://www.sec.gov/nvda-ancestry-seg-rest", "2025-03-01T00:00:00Z");
+    const segCorrSrc = await newSource("https://www.sec.gov/nvda-ancestry-seg-corr", "2025-03-10T00:00:00Z");
+    const segOrigId = await insertFact({ subjectKind: "segment", subjectId: gamingSeg, metric: "revenue", start: "2022-01-31", end: "2022-05-01", fy: 2023, fp: "Q1", value: "100000000", at: "2024-03-01T00:00:00Z", sourceId: segOrigSrc, method: "reported", relation: "original", locator: "ancestry:seg-orig" });
+    const segRestId = await insertFact({ subjectKind: "segment", subjectId: gamingSeg, metric: "revenue", start: "2022-01-31", end: "2022-05-01", fy: 2023, fp: "Q1", value: "90000000", at: "2025-03-01T00:00:00Z", sourceId: segRestSrc, method: "restated", relation: "economic_restatement", supersedes: segOrigId, locator: "ancestry:seg-rest" });
+    const segCorrId = await insertFact({ subjectKind: "segment", subjectId: gamingSeg, metric: "revenue", start: "2022-01-31", end: "2022-05-01", fy: 2023, fp: "Q1", value: "95000000", at: "2025-03-10T00:00:00Z", sourceId: segCorrSrc, method: "restated", relation: "extraction_correction", supersedes: segRestId, locator: "ancestry:seg-corr" });
+    await client.query(`update facts set superseded_by = $2::uuid where fact_id = $1::uuid`, [segRestId, segCorrId]);
+
+    const supersede = (factId: string, by: string) => client.query(`update facts set superseded_by = $2::uuid where fact_id = $1::uuid`, [factId, by]);
+    const q4 = { subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2022-10-31", end: "2023-01-29", fy: 2023, fp: "Q4", method: "restated" } as const;
+    const baseId4 = await insertFact({ ...q4, value: "600000000", at: "2024-12-01T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-chain-base", "2024-12-01T00:00:00Z"), method: "reported", relation: "original", locator: "chain:base" });
+    const corr1Id4 = await insertFact({ ...q4, value: "610000000", at: "2025-01-01T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-chain-corr-1", "2025-01-01T00:00:00Z"), relation: "extraction_correction", supersedes: baseId4, locator: "chain:corr-1", withPrecision: false });
+    const corr2Id4 = await insertFact({ ...q4, value: "620000000", at: "2025-02-01T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-chain-corr-2", "2025-02-01T00:00:00Z"), relation: "extraction_correction", supersedes: corr1Id4, locator: "chain:corr-2" });
+    await supersede(corr1Id4, corr2Id4);
+
+    // A restatement whose correction is not eligible at the cutoff (no precision proof, or public only after it) has no citable successor.
+    for (const [start, end, fp, correction] of [["2021-02-01", "2021-05-02", "Q1", "unproven"], ["2021-05-03", "2021-08-01", "Q2", "not-yet-public"]] as const) {
+      const period = { subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start, end, fy: 2022, fp, method: "restated" } as const;
+      const origId = await insertFact({ ...period, value: "500000000", at: "2023-03-01T00:00:00Z", sourceId: await newSource(`https://www.sec.gov/nvda-${correction}-orig`, "2023-03-01T00:00:00Z"), method: "reported", relation: "original", locator: `${correction}:orig` });
+      const restId = await insertFact({ ...period, value: "520000000", at: "2024-03-01T00:00:00Z", sourceId: await newSource(`https://www.sec.gov/nvda-${correction}-rest`, "2024-03-01T00:00:00Z"), relation: "economic_restatement", supersedes: origId, locator: `${correction}:rest` });
+      const corrId = correction === "unproven"
+        ? await insertFact({ ...period, value: "530000000", at: "2024-03-10T00:00:00Z", sourceId: await newSource(`https://www.sec.gov/nvda-${correction}-corr`, "2024-03-10T00:00:00Z"), relation: "extraction_correction", supersedes: restId, locator: `${correction}:corr`, withPrecision: false })
+        : await insertFact({ ...period, value: "530000000", at: "2026-08-31T20:00:00Z", sourceId: await newSource(`https://www.sec.gov/nvda-${correction}-corr`, "2026-09-01T06:00:00Z"), relation: "extraction_correction", supersedes: restId, locator: `${correction}:corr` });
+      await supersede(restId, corrId);
+    }
+
+    const q3y22 = { subjectKind: "issuer", subjectId: NVDA, metric: "revenue", start: "2021-08-02", end: "2021-10-31", fy: 2022, fp: "Q3", method: "restated" } as const;
+    const origIdLate = await insertFact({ ...q3y22, value: "450000000", at: "2023-09-01T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-late-orig", "2023-09-01T00:00:00Z"), method: "reported", relation: "original", locator: "late:orig" });
+    const restIdLate = await insertFact({ ...q3y22, value: "460000000", at: "2026-08-31T20:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-late-rest", "2026-09-01T06:00:00Z"), relation: "economic_restatement", supersedes: origIdLate, locator: "late:rest" });
+    const corrIdLate = await insertFact({ ...q3y22, value: "465000000", at: "2026-08-31T21:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-late-corr", "2026-08-31T21:00:00Z"), relation: "extraction_correction", supersedes: restIdLate, locator: "late:corr" });
+    await supersede(restIdLate, corrIdLate);
+
+    const balance = { subjectKind: "issuer", subjectId: NVDA, metric: "short_term_borrowings", start: null, end: "2020-01-26", fy: 2020, fp: "FY", method: "restated" } as const;
+    const origBalanceId = await insertFact({ ...balance, value: "290000000", at: "2020-03-01T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-balance-orig", "2020-03-01T00:00:00Z"), method: "reported", relation: "original", locator: "balance:orig" });
+    const unvBalanceId = await insertFact({ ...balance, value: "300000000", at: "2025-01-01T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-balance-unv", "2025-01-01T00:00:00Z"), relation: "unverified_restatement", supersedes: origBalanceId, locator: "balance:unv" });
+    const corrBalanceId = await insertFact({ ...balance, value: "310000000", at: "2025-01-10T00:00:00Z", sourceId: await newSource("https://www.sec.gov/nvda-balance-corr", "2025-01-10T00:00:00Z"), relation: "extraction_correction", supersedes: unvBalanceId, locator: "balance:corr" });
+    await supersede(origBalanceId, unvBalanceId);
+    await supersede(unvBalanceId, corrBalanceId);
+
+    const facts = await loadIssuerFacts(client, { issuer_id: NVDA, ...read });
+    const q1 = facts.find((row) => row.metric_key === "revenue" && row.period_end === "2022-05-01");
+    assert.equal(q1?.fact_id, corrId1, "extraction_correction of superseded economic_restatement beats original");
+    const q2 = facts.find((row) => row.metric_key === "revenue" && row.period_end === "2022-07-31");
+    assert.equal(q2?.fact_id, restLateId, "extraction_correction inherits earlier restatement filing date");
+    assert.equal(facts.some((row) => row.metric_key === "revenue" && row.period_end === "2022-10-30"), false, "extraction_correction of unverified_restatement declines period");
+    const revenueAt = (end: string) => facts.find((row) => row.metric_key === "revenue" && row.period_end === end);
+    assert.equal(revenueAt("2023-01-29")?.fact_id, corr2Id4, "a correction replaces every fact its correction chain corrects");
+    assert.equal(revenueAt("2021-05-02"), undefined, "a restatement superseded by an unproven correction declines, not the original");
+    assert.equal(revenueAt("2021-08-01"), undefined, "a restatement superseded by a not-yet-public correction declines, not the original");
+    assert.equal(revenueAt("2021-10-31")?.fact_id, corrIdLate, "a correction of a not-yet-public restatement is restated");
+
+    const presence = await loadBalanceComponentPresence(client, { issuer_id: NVDA, ...read });
+    assert.notEqual(presence.short_term_borrowings?.earliest_end, "2020-01-26", "a correction of an unverified restatement is no eligible balance");
+    assert.ok(presence.short_term_borrowings?.ineligible_ends.includes("2020-01-26"));
+
+    const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    const segQ1 = segments.find((row) => row.segment_name === "Ancestry Gaming" && row.period_end === "2022-05-01");
+    assert.equal(segQ1?.fact_id, segCorrId, "segment extraction_correction of superseded economic_restatement beats original");
   });
 });
 
