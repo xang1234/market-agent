@@ -233,10 +233,12 @@ test("a pair both arms answered is confounded when a turn names two different mo
   assert.equal(confounded([said("x", "a/m"), said("x2", "a/m")], [said("y", "b/m"), failed("timeout")]), false);
 
   // A tool loop that fell back mid-turn and recovered answers as its primary; its usage still names both models.
-  const recovered = (models: string[]): AnsweredTurn =>
-    ({ ...said("z", "a/m"), usage: { input_tokens: 2, output_tokens: 2, by_model: Object.fromEntries(models.map((model) => [model, { input_tokens: 1, output_tokens: 1 }])) } });
+  const recovered = (models: string[], answeredBy = "a/m"): AnsweredTurn =>
+    ({ ...said("z", answeredBy), usage: { input_tokens: 2, output_tokens: 2, by_model: Object.fromEntries(models.map((model) => [model, { input_tokens: 1, output_tokens: 1 }])) } });
   assert.equal(confounded([said("x", "a/m")], [recovered(["b/m", "a/m"])]), true);
   assert.equal(confounded([recovered(["a/m", "b/m"])], [recovered(["b/m", "a/m"])]), false);
+  assert.equal(confounded([recovered(["a/m", "b/m"], "a/m")], [recovered(["b/m", "a/m"], "b/m")]), true);
+  assert.equal(confounded([said("x", "a/m")], [recovered(["a/m"], "a/m")]), false);
   assert.equal(confounded([recovered(["a/m", "b/m"])], [said("y", null)]), false);
   const candidate = { ...candidateRun, questions: candidateRun.questions.map((q) => (q.question.id === "single-latest-quarter" ? { ...q, turns: [recovered(["fallback/other", "a/m"])] } : q)) };
   assert.equal(paired(7, "2026-10-03T000000", baselineRun, candidate).key.pairs["single-latest-quarter"]!.confounded, true);

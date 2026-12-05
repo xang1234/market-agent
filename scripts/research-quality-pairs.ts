@@ -95,8 +95,9 @@ const gaveAnswer = (turns: ReadonlyArray<TurnFacts>) => turns.length > 0 && turn
 // The models a turn ran on: every step's deployment when usage records them (a tool loop
 // that fell back and recovered still answers as its primary), else the one that answered.
 const turnModels = ({ answeredBy, usage }: TurnFacts & Pick<AnsweredTurn, "usage">) => {
-  const steps = Object.keys(usage?.by_model ?? {});
-  return steps.length > 0 ? steps.sort((a, b) => a.localeCompare(b)).join("\0") : answeredBy;
+  if (answeredBy === undefined || answeredBy === null) return answeredBy;
+  const steps = [...new Set([answeredBy, ...Object.keys(usage?.by_model ?? {})])];
+  return steps.length > 1 ? `${answeredBy}\0${steps.sort((a, b) => a.localeCompare(b)).join("\0")}` : answeredBy;
 };
 
 // A pair both arms answered is confounded when a turn ran on different models in each arm,
