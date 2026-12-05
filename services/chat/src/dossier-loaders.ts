@@ -267,14 +267,16 @@ type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes" | "cov
   supersedes: string | null;
   disclosure_relation: string | null;
   raw_value_text: string;
-  precision_class: string;
+  precision_class: string | null;
   token_proof_hash: string | null;
   derivation: unknown;
   publication: ReadonlyArray<PublicationTiming>;
-  selectable: boolean;
+  active: boolean;
+  eligible: boolean;
 };
 
-type FactAncestryRow = Pick<FactDbRow, "fact_id" | "supersedes" | "disclosure_relation" | "reported_at" | "as_of" | "publication">;
+type DisclosureLink = Pick<FactDbRow, "fact_id" | "supersedes" | "disclosure_relation">;
+type FactAncestryRow = DisclosureLink & Pick<FactDbRow, "reported_at" | "as_of" | "publication">;
 
 const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
 
@@ -360,7 +362,7 @@ function precisionDerivationValid(row: FactDbRow): boolean {
   }) === null;
 }
 
-function disclosureLevel(row: FactAncestryRow, ancestry: ReadonlyMap<string, FactAncestryRow>, seen = new Set<string>()): "original" | "restated" | "unverified" {
+function disclosureLevel(row: DisclosureLink, ancestry: ReadonlyMap<string, DisclosureLink>, seen = new Set<string>()): "original" | "restated" | "unverified" {
   const relation = row.disclosure_relation ?? "original";
   if (relation === "economic_restatement") return "restated";
   if (relation === "unverified_restatement") return "unverified";
@@ -379,17 +381,21 @@ function effectiveFiledAt(row: FactAncestryRow, ancestry: ReadonlyMap<string, Fa
   return Date.parse(pub.status === "eligible" ? pub.upper_bound : iso(row.as_of));
 }
 
-// Mirror select-inputs.ts Rules 4-6 (as_restated): apply extraction corrections,
-// decline groups with an unverified restatement, prefer the latest economic restatement,
-// and decline conflicting values across surviving eligible disclosures.
-function resolveFactGroup<T extends FactDbRow>(active: ReadonlyArray<T>, ancestry: ReadonlyMap<string, FactAncestryRow>, cutoff: string): T | null {
-  if (active.length === 0) return null;
-  const corrected = new Set(
-    active
-      .filter((row) => row.disclosure_relation === "extraction_correction" && row.supersedes !== null)
-      .map((row) => row.supersedes!),
-  );
-  const current = active.filter((row) => !corrected.has(row.fact_id));
+// Mirror select-inputs.ts Rules 4-6 (as_restated) over the eligible rows, superseded or not:
+// an eligible extraction correction replaces every fact its correction chain corrects, a group
+// with an unverified restatement declines, the latest economic restatement wins, and conflicting
+// values decline. A winner superseded by the cutoff has no citable successor, so it declines too.
+function resolveFactGroup<T extends FactDbRow>(eligible: ReadonlyArray<T>, ancestry: ReadonlyMap<string, FactAncestryRow>, cutoff: string): T | null {
+  if (eligible.length === 0) return null;
+  const corrected = new Set<string>();
+  for (const row of eligible) {
+    let link: DisclosureLink | undefined = row;
+    while (link?.disclosure_relation === "extraction_correction" && link.supersedes !== null && !corrected.has(link.supersedes)) {
+      corrected.add(link.supersedes);
+      link = ancestry.get(link.supersedes);
+    }
+  }
+  const current = eligible.filter((row) => !corrected.has(row.fact_id));
   if (current.length === 0) return null;
   if (current.some((row) => disclosureLevel(row, ancestry) === "unverified")) return null;
   const restated = current.filter((row) => disclosureLevel(row, ancestry) === "restated");
@@ -410,17 +416,15 @@ function resolveFactGroup<T extends FactDbRow>(active: ReadonlyArray<T>, ancestr
     if (candidateValue === null || compareRationals(candidateValue, firstValue) !== 0) return null;
     if ((candidate.currency ?? "").trim().toUpperCase() !== firstCurrency) return null;
   }
-  return disclosures[0]!;
+  return disclosures.find((row) => row.active) ?? null;
 }
 
 function partitionVisibleFacts<T extends FactDbRow>(rows: ReadonlyArray<T>, cutoff: string, keyOf: (row: T) => string): { groups: Map<string, T[]>; ancestry: Map<string, FactAncestryRow> } {
   const groups = new Map<string, T[]>();
   const ancestry = new Map<string, FactAncestryRow>();
   for (const row of rows) {
-    const publication = earliestPublicAvailability(row.publication, cutoff).status;
-    if (publication === "not_yet_public") continue;
     ancestry.set(row.fact_id, row);
-    if (row.selectable && publication === "eligible" && precisionDerivationValid(row) && unitMatchesMetric(row.metric_key, row.unit, row.currency)) {
+    if (row.eligible && earliestPublicAvailability(row.publication, cutoff).status === "eligible" && precisionDerivationValid(row) && unitMatchesMetric(row.metric_key, row.unit, row.currency)) {
       const key = keyOf(row);
       const list = groups.get(key) ?? [];
       list.push(row);
@@ -444,7 +448,8 @@ function factRow({
   token_proof_hash: _hash,
   derivation: _deriv,
   publication: _pub,
-  selectable: _sel,
+  active: _active,
+  eligible: _eligible,
   ...row
 }: FactDbRow): FactRow {
   const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" ? [concept_scope] : [];
@@ -465,7 +470,7 @@ function factRow({
  * known by the cutoff, so balance sums never treat an unverified missing component as zero (#792, #602).
  */
 export async function loadBalanceComponentPresence(db: QueryExecutor, read: IssuerRead): Promise<BalanceComponentPresence> {
-  const { rows } = await db.query<{
+  const { rows } = await db.query<DisclosureLink & {
     metric_key: string;
     period_end: string;
     has_value: boolean;
@@ -478,12 +483,13 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
     precision_ok: boolean;
     has_context: boolean;
     dimension_scope: string | null;
-    disclosure_relation: string;
     known_at_cutoff: boolean;
     present_by_cutoff: boolean;
     publication: ReadonlyArray<PublicationTiming>;
   }>(
-    `select m.metric_key,
+    `select f.fact_id::text as fact_id,
+            f.supersedes::text as supersedes,
+            m.metric_key,
             f.period_end::text as period_end,
             f.value_num is not null as has_value,
             f.method::text as method,
@@ -495,7 +501,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
             coalesce((${PRECISION_ELIGIBLE_SQL}), false) and prec.precision_class <> 'derived_from_source_tokens' as precision_ok,
             ctx.fact_id is not null as has_context,
             ctx.dimension_scope as dimension_scope,
-            coalesce(ctx.disclosure_relation, 'original') as disclosure_relation,
+            ctx.disclosure_relation as disclosure_relation,
             ${factKnownAtSql("f", "$4::timestamptz")} as known_at_cutoff,
             (f.reported_at is null or f.reported_at <= $4::timestamptz)
               and f.observed_at <= $4::timestamptz
@@ -516,6 +522,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
         and (s.user_id is null or s.user_id = $3::uuid)`,
     [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.user_id, read.as_of],
   );
+  const ancestry = new Map(rows.map((row) => [row.fact_id, row]));
   const byMetric = new Map<string, { earliest_end: string | null; ineligible: Set<string> }>();
   for (const row of rows) {
     const pub = earliestPublicAvailability(row.publication, read.as_of);
@@ -531,7 +538,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
       && row.precision_ok
       && row.has_context
       && row.dimension_scope === "consolidated"
-      && row.disclosure_relation !== "unverified_restatement"
+      && disclosureLevel(row, ancestry) !== "unverified"
       && unitMatchesMetric(row.metric_key, row.unit, row.currency);
     if (eligible) {
       if (entry.earliest_end === null || row.period_end < entry.earliest_end) entry.earliest_end = row.period_end;
@@ -551,9 +558,9 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
 export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Promise<FactRow[]> {
   const { rows } = await db.query<FactDbRow>(
     `select ${FACT_COLUMNS},
-            coalesce((${factActiveSql("f", "$5::timestamptz")})
-              and (${PRECISION_ELIGIBLE_SQL})
-              and (m.metric_key = 'shares_outstanding' or (ctx.fact_id is not null and ctx.dimension_scope = 'consolidated')), false) as selectable
+            ${factActiveSql("f", "$5::timestamptz")} as active,
+            coalesce((${PRECISION_ELIGIBLE_SQL})
+              and (m.metric_key = 'shares_outstanding' or (ctx.fact_id is not null and ctx.dimension_scope = 'consolidated')), false) as eligible
        from facts f
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
@@ -623,7 +630,8 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
 export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentFactRow[]> {
   const { rows } = await db.query<FactDbRow & { segment_name: string; definition_as_of: Date }>(
     `select ${FACT_COLUMNS}, sg.name as segment_name, sg.definition_as_of,
-            coalesce((${factActiveSql("f", "$3::timestamptz")}) and (${PRECISION_ELIGIBLE_SQL}), false) as selectable
+            ${factActiveSql("f", "$3::timestamptz")} as active,
+            coalesce((${PRECISION_ELIGIBLE_SQL}), false) as eligible
        from segments sg
        join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
        join metrics m on m.metric_id = f.metric_id and m.metric_key = 'revenue'
