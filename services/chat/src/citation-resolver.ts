@@ -45,7 +45,8 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const NUMERIC_TAG = String.raw`\[\s*[FDP]\d+(?:\s*,\s*[FDP]\d+)*\s*\]`;
 const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
 const TAG_ID = /[FDCP]\d+/gu;
-const NEGATION = /\b(?:not|no|never|none|without|cannot)\b|n['’]t\b/iu;
+const ABSENCE = /\b(?:not\s+(?:shown|on\s+file|available|reported|provided|computed|disclosed|derived|known|applicable)|no\s+[\w\s-]{1,32}\bon\s+file|unavailable|missing|absent|omitted|n\/a)\b/iu;
+const EXPECTS_VALUE = /\b(?:of|at|was|is|were|are|to|by|from|versus|vs\.?|against|near|around|about|above|below|under|over|exceeded|reached)\s*$/iu;
 // A number as a writer states one, right before its tag: -$1,234.5M, +5.81%, ($134.5M), **$62.1B**, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
@@ -81,7 +82,7 @@ function exact(text: string): ExactRational | null {
   return parsed.ok ? rationalFromDecimal(parsed.value) : null;
 }
 
-type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean }>;
+type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
 function parseWrittenGroups(groups: Record<string, string | undefined>): Written | null {
   const rawDigits = groups.p_digits ?? groups.digits;
@@ -98,7 +99,7 @@ function parseWrittenGroups(groups: Record<string, string | undefined>): Written
   const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
   const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
   const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
-  return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren) };
+  return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren), dollar };
 }
 
 /** The number a writer put right before a tag, exactly, with half its last written place, or null. */
@@ -112,7 +113,7 @@ export function writtenNumber(before: string): Written | null {
 // or "$130M in FY2025 [F1]"), scan numbers in that same clause, ignoring dates and calendar years.
 type ClauseHit = Readonly<{ start: number; end: number; written: Written }>;
 
-function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null; labelled: boolean; negated: boolean } {
+function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null; labelled: boolean; absent: boolean } {
   const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(". "));
   const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
   const clause = before.slice(clauseStart);
@@ -134,7 +135,7 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
       unmatched = { start, end, written };
     }
   }
-  return { matched, unmatched, labelled, negated: NEGATION.test(clause) };
+  return { matched, unmatched, labelled, absent: ABSENCE.test(clause) && !EXPECTS_VALUE.test(clause) };
 }
 
 function labelStates(written: Written, numeric: ReadonlyArray<Numeric>): boolean {
@@ -195,7 +196,7 @@ const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> 
 /** Whether a written number states the dossier's value: same sign and unit, within half its own last written place. */
 export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>, aside = false): boolean {
   const actual = exact(entry.numeric_value);
-  if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind)) return false;
+  if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind) || (entry.unit === "shares" && written.dollar)) return false;
   const value = aside && written.paren && rationalSign(actual) > 0 ? abs(written.value) : written.value;
   if (rationalSign(value) !== rationalSign(actual)) return false;
   if (compareRationals(abs(subtractRationals(value, actual)!), written.halfUnit) <= 0) return true;
@@ -325,7 +326,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
         numeric.filter((entry) => periodMatchesEntry(before, entry)).forEach(provenance);
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
-      } else if (labelled || clause?.negated) {
+      } else if (labelled || clause?.absent) {
         numeric.forEach(provenance);
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
       } else {

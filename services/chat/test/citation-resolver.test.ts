@@ -283,6 +283,8 @@ test("Step 1.3's garbled readings: a tag run backs one figure, a sentence saying
   assert.deepEqual(read(absent), ["The dossier has no share count for NVDA. Market cap, enterprise value and the reverse DCF are therefore not shown.", []], "was: not shown $178.40");
   assert.deepEqual(resolveDossierCitations(absent, dossier).source_refs, [PERF_SOURCE]);
   assert.deepEqual(read(`The stock last closed at [${close}].`), ["The stock last closed at $178.40.", []], "a tag standing for its figure still shows it");
+  assert.deepEqual(read(`The company is not cheap at a close of [${close}].`), ["The company is not cheap at a close of $178.40.", []], "a negated assessment still substitutes a bare tag");
+  assert.deepEqual(read(`The dossier says: "no share count is on file" [${close}].`), [`The dossier says: "no share count is on file".`, []]);
 
   assert.deepEqual(read(`Jensen Huang sold 100,000 shares at $180 [${trade}], worth $18.0M.`), ["Jensen Huang sold 100,000 shares at $180, worth $18.0M.", []], "was: at $18.00M, worth $18.0M");
   assert.deepEqual(read(`CEO Jensen Huang sold 100,000 shares at $180 for $18.00M [${trade}] on 2026-06-15.`), ["CEO Jensen Huang sold 100,000 shares at $180 for $18.00M on 2026-06-15.", []]);
@@ -292,6 +294,8 @@ test("Step 1.3's garbled readings: a tag run backs one figure, a sentence saying
     ["Vanguard holds 2.10B shares ($378.00B). BlackRock holds 1.80B ($324.00B).", []], "was: 2.10B shares $378.00B");
   assert.deepEqual(read(`- Holders: Vanguard holds 2.10B shares [${vanguard}] and BlackRock 1.80B [${blackrock}].`),
     ["- Holders: Vanguard holds 2.10B shares and BlackRock 1.80B.", []], "was: Vanguard holds $378.00B shares and BlackRock $324.00B");
+  assert.deepEqual(read(`Vanguard's position is worth $2.10B [${vanguard}].`),
+    ["Vanguard's position is worth $378.00B.", [["corrected", vanguard]]], "dollar amounts never match share-count label figures");
   assert.deepEqual(read(`Vanguard holds ($400.00B) [${vanguard}].`)[1], [["corrected", vanguard]], "a parenthesized figure is still checked");
   assert.deepEqual(read(`Operating margin was (47.06%) [${q3}].`), ["Operating margin was 47.06%.", [["corrected", q3]]], "accounting parentheses on a positive non-aside entry are corrected");
   assert.deepEqual(read(`Vanguard holds ($378.00B) [${vanguard}].`), ["Vanguard holds $378.00B.", [["corrected", vanguard]]], "parentheses without a preceding label figure are corrected");
