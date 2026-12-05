@@ -8,9 +8,11 @@ import test from "node:test";
 
 import {
   BLIND_RUNS_DIR,
+  MODEL_PRICING_PER_M,
   RUNS_DIR,
   Refusal,
   blankScores,
+  computeRunMetrics,
   datasetRevision,
   formatChecks,
   questionSetDigest,
@@ -23,6 +25,8 @@ import {
   usageSummary,
   assertionSummary,
   modelLabel,
+  parseSuite,
+  readRunMetrics,
   readRuns,
   renderBlock,
   renderReport,
@@ -31,10 +35,14 @@ import {
   summarize,
   threadTraces,
   traceDirFor,
+  usd,
   type RunRecord,
   type ScoresFile,
 } from "./research-quality-eval.ts";
-import { QUESTIONS, RUBRIC } from "./research-quality-questions.ts";
+import { LEGACY_QUESTIONS, LEGACY_RUBRIC, QUESTIONS, RUBRIC, detectSuiteForScores, getEvalSuite } from "./research-quality-questions.ts";
+
+const LEGACY = getEvalSuite("legacy-v0");
+const rowsOf = (summary: string) => summary.split("\n\n")[1]!.split("\n").slice(1).map((line) => line.split(" | "));
 
 test("blocks render for scoring: cited figures bold, tables as tables, the rest by title and figures", () => {
   assert.equal(
@@ -163,102 +171,175 @@ test("an engine answer's P/E scenarios render each multiple beside its value and
 });
 
 test("the report shows every turn, its expectation, and a failed turn as failed", () => {
-  const question = QUESTIONS.find((q) => q.id === "ticker-page-compare")!;
+  const question = QUESTIONS.find((q) => q.id === "thesis-kill-switches")!;
   const report = renderReport("2026-10-01T1000", "gpt-x", "http://app", [
     { question, threadId: "t1", turns: [{ message: question.turns[0]!.message, outcome: "timeout" as const, blocks: [] }] },
   ]);
-  assert.match(report, /## ticker-page-compare/);
+  assert.match(report, /## thesis-kill-switches/);
   assert.match(report, /Thread: http:\/\/app\/chat\/t1/);
-  assert.match(report, /### Q: Compare with NVDA\. \(opened from the AAPL page\)/);
+  assert.match(report, /### Q: I own this for steady growth and margins\. What numbers would tell me I'm wrong\? \(opened from the AAPL page\)/);
   assert.match(report, /\*\*Turn ended with timeout\.\*\*/);
-  for (const criterion of RUBRIC) assert.match(report, new RegExp(criterion.id));
+  assert.match(report, /Suite: `investor-v1` \(Investor decisions\)\./);
+  for (const criterion of RUBRIC) assert.match(report, new RegExp(`- \\*\\*${criterion.id}\\*\\*`));
+  const legacy = renderReport("r", "m", "http://app", [], undefined, { planned: [], complete: true, suite: "legacy-v0" });
+  for (const criterion of LEGACY_RUBRIC) assert.match(legacy, new RegExp(`- \\*\\*${criterion.id}\\*\\*`));
+  assert.doesNotMatch(legacy, /verdict_and_tradeoff/);
 });
 
-test("blank scores mark not-applicable criteria n/a and leave the rest for the owner", () => {
-  const scores = blankScores("r", "m").scores;
-  assert.deepEqual(Object.keys(scores), QUESTIONS.map((q) => q.id));
-  assert.equal(scores["missing-cash-flow"]!.counterarguments, "n/a");
-  assert.equal(scores["missing-cash-flow"]!.no_invented_numbers, null);
-  assert.equal(scores["peer-two"]!.counterarguments, null);
+test("blank scores name their suite, mark not-applicable criteria n/a and leave the rest for the owner", () => {
+  const file = blankScores("r", "m");
+  assert.equal(file.suite, "investor-v1");
+  assert.deepEqual(Object.keys(file.scores), QUESTIONS.map((q) => q.id));
+  assert.equal(file.scores["missing-data-fcf"]!.falsifiers_and_risks, "n/a");
+  assert.equal(file.scores["missing-data-fcf"]!.fact_and_gap_integrity, null);
+  assert.equal(file.scores["missing-data-fcf"]!.period_and_scope_accuracy, null);
+  assert.equal(file.scores["earnings-quality-comparison"]!.falsifiers_and_risks, null);
+
+  const legacy = blankScores("r", "m", LEGACY);
+  assert.equal(legacy.suite, "legacy-v0");
+  assert.deepEqual(Object.keys(legacy.scores), LEGACY_QUESTIONS.map((q) => q.id));
+  assert.equal(legacy.scores["missing-cash-flow"]!.counterarguments, "n/a");
+  assert.equal(legacy.scores["missing-cash-flow"]!.no_invented_numbers, null);
+  assert.equal(legacy.scores["peer-two"]!.counterarguments, null);
+});
+
+test("legacy-v0 keeps the question set every committed run was made on, so its blind runs still pair", () => {
+  assert.equal(questionSetDigest(LEGACY_QUESTIONS, LEGACY_RUBRIC), "2a1d31d1c7879885029478e0bf8ac208ed14066fced0c39c3be1ba34ec2b5840");
+  const ids = (suite: typeof LEGACY) => [...suite.questions.map((q) => q.id), ...suite.rubric.map((c) => c.id)];
+  assert.deepEqual(ids(getEvalSuite()).filter((id) => ids(LEGACY).includes(id)), [], "no id names both suites");
+});
+
+test("a scores file's suite is its own field, else the suite that knows its ids", () => {
+  const legacy = blankScores("r", "m", LEGACY);
+  delete legacy.suite;
+  assert.equal(detectSuiteForScores(legacy)?.id, "legacy-v0", "a file written before suites");
+  assert.equal(detectSuiteForScores({ suite: "legacy-v0", scores: blankScores("r", "m").scores })?.id, "legacy-v0", "its own field wins");
+  assert.equal(detectSuiteForScores({ scores: {} })?.id, "investor-v1");
+  assert.equal(detectSuiteForScores({ suite: "investor-v9", scores: {} }), undefined);
+  assert.throws(() => summarize([{ ...blankScores("r", "m"), suite: "investor-v9" as never }]), (error) => error instanceof Refusal && error.message === "r: unknown suite 'investor-v9'; use investor-v1 or legacy-v0");
+  assert.equal(parseSuite(undefined).id, "investor-v1");
+  assert.equal(parseSuite("legacy-v0").id, "legacy-v0");
+  assert.throws(() => parseSuite("v2"), (error) => error instanceof Refusal && error.message === "--suite v2 isn't one of investor-v1, legacy-v0");
 });
 
 test("summary totals each run, leaves out n/a and unscored, and flags invented numbers", () => {
-  const scored: ScoresFile = blankScores("2026-10-01T1000", "gpt-x");
+  const scored: ScoresFile = blankScores("2026-10-01T1000", "gpt-x", LEGACY);
   scored.scores["peer-two"] = { ...scored.scores["peer-two"]!, correct_companies: 2, no_invented_numbers: 1 };
   scored.scores["missing-cash-flow"] = { ...scored.scores["missing-cash-flow"]!, correct_companies: 2, no_invented_numbers: 0 };
-  const lines = summarize([scored]).split("\n");
-  // 2+1+2+0 of four scored criteria; four n/a left out; the rest unscored.
-  const [run, model, total, companies, , , , , invented, useful, unscored] = lines[1]!.split(" | ");
-  assert.deepEqual([run, model, total, companies, invented, useful], ["2026-10-01T1000", "gpt-x", "5/8", "4/4", "1/4", "0/0"]);
-  const naCount = QUESTIONS.reduce((n, q) => n + (q.notApplicable?.length ?? 0), 0);
-  assert.equal(Number(unscored), QUESTIONS.length * RUBRIC.length - naCount - 4);
-  assert.match(lines.join("\n"), /0 on no_invented_numbers[^\n]*\n {2}2026-10-01T1000 missing-cash-flow/);
+  const summary = summarize([scored]);
+  assert.match(summary, /^legacy-v0: Research quality \(compliance era\)\n\nrun \| model \| total \| correct_companies \|/u);
+  const [run, model, total, companies, , , , , invented, useful, unscored, p50, cost] = rowsOf(summary)[0]!;
+  assert.deepEqual([run, model, total, companies, invented, useful, p50, cost], ["2026-10-01T1000", "gpt-x", "5/8", "4/4", "1/4", "0/0", "—", "—"]);
+  const naCount = LEGACY_QUESTIONS.reduce((n, q) => n + (q.notApplicable?.length ?? 0), 0);
+  assert.equal(Number(unscored), LEGACY_QUESTIONS.length * LEGACY_RUBRIC.length - naCount - 4);
+  assert.match(summary, /0 on no_invented_numbers[^\n]*\n {2}2026-10-01T1000 missing-cash-flow/);
 
   scored.scores["peer-two"]!.counterarguments = 3 as never;
   assert.throws(() => summarize([scored]), /peer-two\.counterarguments is 3/);
 });
 
+test("an investor-v1 run totals on its own rubric, in its own table, with its run's p50 and cost per turn", () => {
+  const sonnet = MODEL_PRICING_PER_M["claude-sonnet-5-5"]!;
+  const scored = blankScores("2026-12-05T000000", "anthropic/claude-sonnet-5-5");
+  scored.scores["missing-data-fcf"] = { ...scored.scores["missing-data-fcf"]!, period_and_scope_accuracy: 2, fact_and_gap_integrity: 0 };
+  const legacy = blankScores("2026-10-01T1000", "gpt-x", LEGACY);
+  delete legacy.suite;
+  const metrics = computeRunMetrics([{ turns: [
+    { message: "q", outcome: "completed", blocks: [], elapsedMs: 4000, answeredBy: "anthropic/claude-sonnet-5-5", usage: { input_tokens: 1_000_000, output_tokens: 0 } },
+  ] }]);
+  const summary = summarize([legacy, scored], new Map([["2026-12-05T000000", metrics]]));
+  const [legacyTable, investorTable] = summary.split(/\n\n(?=investor-v1: )/u);
+  assert.match(legacyTable!, /^legacy-v0: /u);
+  assert.match(investorTable!, /^investor-v1: Investor decisions\n\nrun \| model \| total \| verdict_and_tradeoff \| valuation_and_base_rates \| earnings_and_capital_quality \| falsifiers_and_risks \| period_and_scope_accuracy \| fact_and_gap_integrity \| unscored \| p50 \| cost\/turn\n/u);
+  assert.equal(rowsOf(investorTable!)[0]!.join(" | "), `2026-12-05T000000 | anthropic/claude-sonnet-5-5 | 2/4 | 0/0 | 0/0 | 0/0 | 0/0 | 2/2 | 0/2 | 50 | 4.0s | ${usd(sonnet.input)}`);
+  assert.match(investorTable!, /0 on fact_and_gap_integrity \(each needs a regression test\):\n {2}2026-12-05T000000 missing-data-fcf$/u);
+});
+
+test("summary reads each run's metrics from the run.json beside its scores", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "eval-metrics-"));
+  const [first] = QUESTIONS;
+  const record: RunRecord = {
+    run: "2026-12-05T000000", model: "anthropic/claude-sonnet-5-5", suite: "investor-v1", blind: false,
+    provenance: { revision: "r", runnerRevision: "r", dirty: false, questionSetDigest: questionSetDigest(), datasetRevision: "d" },
+    planned: [first.id], complete: true,
+    questions: [{ question: first, threadId: "t", turns: [{ message: "q", outcome: "completed", blocks: [], elapsedMs: 2500 }] }],
+  };
+  await writeFile(join(dir, "2026-12-05T000000.run.json"), serializeRun(record));
+  const files = [blankScores("2026-12-05T000000", record.model), blankScores("2026-12-05T000001", record.model)];
+  const metrics = readRunMetrics(dir, files);
+  assert.deepEqual([...metrics.keys()], ["2026-12-05T000000"]);
+  assert.equal(metrics.get("2026-12-05T000000")!.latencyMs.p50, 2500);
+  assert.deepEqual(rowsOf(summarize(files, metrics)).map((row) => row.slice(-2)), [["2.5s", "—"], ["—", "—"]]);
+});
+
 test("summary checks a hand-edited file against the question set before totalling it", () => {
-  const unscoredIn = (file: ScoresFile) => Number(summarize([file]).split("\n")[1]!.split(" | ").at(-1));
-  const complete = blankScores("r", "m");
+  const unscoredIn = (file: ScoresFile) => Number(rowsOf(summarize([file]))[0]![LEGACY_RUBRIC.length + 3]);
+  const complete = blankScores("r", "m", LEGACY);
 
   // A question deleted from the file still counts, as unscored: an incomplete run can't look complete.
-  const missing = blankScores("r", "m");
+  const missing = blankScores("r", "m", LEGACY);
   delete (missing.scores as Record<string, unknown>)["peer-two"];
   assert.equal(unscoredIn(missing), unscoredIn(complete));
   assert.equal(unscoredIn({ ...complete, scores: {} as ScoresFile["scores"] }), unscoredIn(complete));
 
-  const typo = blankScores("r", "m");
+  const typo = blankScores("r", "m", LEGACY);
   (typo.scores as Record<string, unknown>)["peer-tow"] = typo.scores["peer-two"];
   assert.throws(() => summarize([typo]), /unknown question 'peer-tow'/);
+  delete typo.suite;
+  assert.throws(() => summarize([typo]), /unknown question 'peer-tow'/, "a file without its suite is read as the suite that knows the rest of its ids");
 
   // "n/a" only where the question declares it, and only "n/a" there.
-  const hidden = blankScores("r", "m");
+  const hidden = blankScores("r", "m", LEGACY);
   hidden.scores["peer-two"]!.no_invented_numbers = "n/a";
   assert.throws(() => summarize([hidden]), /peer-two\.no_invented_numbers is "n\/a", but it applies/);
-  const overwritten = blankScores("r", "m");
+  const overwritten = blankScores("r", "m", LEGACY);
   overwritten.scores["missing-cash-flow"]!.counterarguments = 2;
   assert.throws(() => summarize([overwritten]), /missing-cash-flow\.counterarguments is 2, but this question declares it N\/A/);
 });
 
 test("a run scored before decision_useful shows it not scored, totals the rest, and says the totals don't compare", () => {
   const sixCriteria = (run: string): ScoresFile => {
-    const file = blankScores(run, "m");
+    const file = blankScores(run, "m", LEGACY);
+    delete file.suite;
     for (const cells of Object.values(file.scores)) {
       delete (cells as Partial<typeof cells>).decision_useful;
       for (const [id, score] of Object.entries(cells)) if (score === null) (cells as Record<string, unknown>)[id] = 2;
     }
     return file;
   };
-  const current = blankScores("2026-11-09T000000", "m");
+  const current = blankScores("2026-11-09T000000", "m", LEGACY);
   for (const cells of Object.values(current.scores)) {
     for (const [id, score] of Object.entries(cells)) if (score === null) (cells as Record<string, unknown>)[id] = id === "decision_useful" ? 1 : 2;
   }
   assert.equal(summarize([sixCriteria("2026-10-01T000000"), sixCriteria("2026-10-02T000000"), current]), [
-    "run | model | total | correct_companies | comparable_periods | figures_match_sources | conclusions_justified | counterarguments | no_invented_numbers | decision_useful | unscored",
-    "2026-10-01T000000 | m | 128/128 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 24/24 | not scored | 0",
-    "2026-10-02T000000 | m | 128/128 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 24/24 | not scored | 0",
-    "2026-11-09T000000 | m | 138/148 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 24/24 | 10/20 | 0",
+    "legacy-v0: Research quality (compliance era)",
+    "",
+    "run | model | total | correct_companies | comparable_periods | figures_match_sources | conclusions_justified | counterarguments | no_invented_numbers | decision_useful | unscored | p50 | cost/turn",
+    "2026-10-01T000000 | m | 128/128 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 24/24 | not scored | 0 | — | —",
+    "2026-10-02T000000 | m | 128/128 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 24/24 | not scored | 0 | — | —",
+    "2026-11-09T000000 | m | 138/148 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 24/24 | 10/20 | 0 | — | —",
     "",
     "decision_useful is not scored in 2 runs (2026-10-01T000000 to 2026-10-02T000000), scored before it was in the rubric. Their totals leave it out, so compare totals only between runs scored on the same criteria.",
   ].join("\n"));
 
   // Left out of one question only, it is unscored there, not dropped.
-  const gap = blankScores("r", "m");
+  const gap = blankScores("r", "m", LEGACY);
   delete (gap.scores["peer-two"] as Partial<ScoresFile["scores"][string]>).decision_useful;
-  assert.equal(summarize([gap]).split("\n")[1]!.split(" | ")[9], "0/0");
+  assert.equal(rowsOf(summarize([gap]))[0]![9], "0/0");
   assert.doesNotMatch(summarize([gap]), /not scored/);
 });
 
 test("a criterion the rubric started with is never not scored: left out of every question, its cells are unscored", () => {
-  const file = blankScores("2026-11-09T000000", "m");
+  const file = blankScores("2026-11-09T000000", "m", LEGACY);
   for (const cells of Object.values(file.scores)) {
     delete (cells as Partial<typeof cells>).no_invented_numbers;
     for (const [id, score] of Object.entries(cells)) if (score === null) (cells as Record<string, unknown>)[id] = 2;
   }
   assert.equal(summarize([file]), [
-    "run | model | total | correct_companies | comparable_periods | figures_match_sources | conclusions_justified | counterarguments | no_invented_numbers | decision_useful | unscored",
-    "2026-11-09T000000 | m | 124/124 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 0/0 | 20/20 | 12",
+    "legacy-v0: Research quality (compliance era)",
+    "",
+    "run | model | total | correct_companies | comparable_periods | figures_match_sources | conclusions_justified | counterarguments | no_invented_numbers | decision_useful | unscored | p50 | cost/turn",
+    "2026-11-09T000000 | m | 124/124 | 24/24 | 20/20 | 20/20 | 20/20 | 20/20 | 0/0 | 20/20 | 12 | — | —",
   ].join("\n"));
 });
 
@@ -368,7 +449,7 @@ test("each turn shows its outcome, time, model and checks; a completed turn no m
 });
 
 test("turns after one that didn't complete are shown as not sent", () => {
-  const question = QUESTIONS.find((q) => q.id === "follow-up-memory")!;
+  const question = QUESTIONS.find((q) => q.id === "multi-turn-thesis-drill")!;
   const report = renderReport("r", "m", "http://app", [{
     question,
     threadId: "t",
@@ -392,6 +473,23 @@ test("the report shows each turn's answer tokens and the run's mean (#181)", () 
   assert.match(report, /Answer tokens: mean 1500 input \/ 300 output per turn \(200 reasoning\) over 2 turns\./);
   assert.match(report, /answered by: `a\/m`; checks: unknown; 1000 input \/ 200 output tokens \(100 reasoning\)\._/);
   assert.equal(usageSummary([]), "not reported");
+});
+
+test("the report heads with latency, cache hits and cost, and each turn shows its cache, calls and cost", () => {
+  const sonnet = MODEL_PRICING_PER_M["claude-sonnet-5-5"]!;
+  const adjusted = usd((10_000 * sonnet.input + 80_000 * sonnet.cacheRead + 10_000 * sonnet.cacheWrite + 2_000 * sonnet.output) / 1e6);
+  const withoutCache = usd((90_000 * sonnet.input + 10_000 * sonnet.cacheWrite + 2_000 * sonnet.output) / 1e6);
+  const rateText = `claude-sonnet-5-5 ($${sonnet.input}/$${sonnet.output} input/output, $${sonnet.cacheRead}/$${sonnet.cacheWrite} cache read/write per 1M tokens)`;
+  const [first, second] = QUESTIONS;
+  const report = renderReport("r", "anthropic/claude-sonnet-5-5", "http://app", [
+    { question: first, threadId: "t1", turns: [{ message: "q1", outcome: "completed" as const, blocks: [], elapsedMs: 10_000, answeredBy: "anthropic/claude-sonnet-5-5", usage: { input_tokens: 100_000, output_tokens: 2_000, cache_read_tokens: 80_000, cache_write_tokens: 10_000, llm_calls: 3 } }] },
+    { question: second, threadId: "t2", turns: [{ message: "q2", outcome: "completed" as const, blocks: [], elapsedMs: 30_000, answeredBy: "opencode-go/qwen3.8-max", usage: { input_tokens: 50_000, output_tokens: 1_000 } }] },
+  ]);
+  assert.match(report, /\nLatency: p50 20\.0s, p90 30\.0s, mean 20\.0s over 2 completed turns\.\n/u);
+  assert.ok(report.includes(`\nCache and cost: 80.0% of input read from cache (1 of 2 turns report it); 3.0 LLM calls per turn; ${adjusted} per turn cache-adjusted, ${withoutCache} with no cache reads, 1 of 2 turns priced at ${rateText}.\n`), report);
+  assert.ok(report.includes(`checks: unknown; 100000 input (80000 cache read, 10000 cache write) / 2000 output tokens; 3 LLM calls; cost ${adjusted} (${withoutCache} with no cache reads)._`), report);
+  assert.match(report, /checks: unknown; 50000 input \/ 1000 output tokens\._/u);
+  assert.match(renderReport("r", "m", "http://app", []), /\nLatency: not recorded\.\n\nCache and cost: not reported\.\n/u);
 });
 
 test("the report shows each turn's assertion check and the run's totals (#208)", () => {

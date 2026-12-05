@@ -17,43 +17,49 @@ import {
   RUNS_DIR,
   Refusal,
   answeredByShown,
+  computeRunMetrics,
   questionSetDigest,
   criteriaIn,
+  percent,
   readCell,
   renderBlock,
   rubricLines,
   runCli,
   runStamp,
+  runSuite,
+  seconds,
   short,
+  usd,
   type AnsweredQuestion,
   type AnsweredTurn,
   type Block,
   type EngineContent,
   type RefSegment,
+  type RunMetrics,
   type RunProvenance,
   type RunRecord,
   type Score,
 } from "./research-quality-eval.ts";
-import { RUBRIC, type CriterionId, type EvalQuestion } from "./research-quality-questions.ts";
+import { getEvalSuite, isEvalSuiteId, type CriterionId, type EvalQuestion, type EvalSuiteId, type FailureLabel } from "./research-quality-questions.ts";
 
 export type Arm = "baseline" | "candidate";
 type Side = "A" | "B";
 const ARMS: ReadonlyArray<Arm> = ["baseline", "candidate"];
 const SIDES: ReadonlyArray<Side> = ["A", "B"];
-export const FAILURE_LABELS = [
-  "wrong_subject", "wrong_period", "unsupported_figure", "invented_figure",
-  "weak_conclusion", "missing_counterpoint", "unstated_gap", "operational_failure",
-] as const;
-export type FailureLabel = (typeof FAILURE_LABELS)[number];
+export type { FailureLabel };
 type TurnFacts = Pick<AnsweredTurn, "outcome" | "answeredBy">;
 // file: the run.json the arm was read from, copied beside the reveal.
 type ArmRun = { run: string; file: string; complete: boolean; provenance: RunProvenance };
 // pairing names one packet, its scores and its key, so a key can only reveal its own.
+// suite and armMetrics are absent from keys made before suites (all legacy-v0). armMetrics
+// stays in the key, never the packet: latency and cost would tell the arms apart.
 export type PairKey = {
   pairing: string;
   seed: number;
+  suite?: EvalSuiteId;
   baseline: ArmRun;
   candidate: ArmRun;
+  armMetrics?: Record<Arm, RunMetrics>;
   // Planned questions an arm never asked (its run stopped early), so they aren't in the packet.
   missing: Record<string, Arm[]>;
   // turns: each arm's per-turn outcome and model, for the reveal.
@@ -170,9 +176,10 @@ export function buildPair(baseline: RunRecord, candidate: RunRecord, seed: numbe
     const [b, c] = [baseline.provenance[field], candidate.provenance[field]];
     if (b !== c) throw new Refusal(`can't pair ${baseline.run} with ${candidate.run}: their ${field} differs (${b} vs ${c}); pair two runs of one question set on one dataset`);
   }
-  const current = questionSetDigest();
+  const suite = runSuite(baseline);
+  const current = questionSetDigest(suite.questions, suite.rubric);
   if (baseline.provenance.questionSetDigest !== current) {
-    throw new Refusal(`can't pair ${baseline.run} with ${candidate.run}: they ran question set ${baseline.provenance.questionSetDigest}, but this runner's is ${current} (its questions or rubric changed since); pair them from the runner revision that ran them`);
+    throw new Refusal(`can't pair ${baseline.run} with ${candidate.run}: they ran question set ${baseline.provenance.questionSetDigest}, but this runner's ${suite.id} is ${current} (its questions or rubric changed since); pair them from the runner revision that ran them`);
   }
   const byArm: Record<Arm, Map<string, AnsweredQuestion>> = {
     baseline: new Map(baseline.questions.map((q) => [q.question.id, q])),
@@ -190,7 +197,16 @@ export function buildPair(baseline: RunRecord, candidate: RunRecord, seed: numbe
     [ids[i], ids[j]] = [ids[j]!, ids[i]!];
   }
   const arm = (record: RunRecord, file: string): ArmRun => ({ run: record.run, file, complete: record.complete, provenance: record.provenance });
-  const key: PairKey = { pairing, seed, baseline: arm(baseline, files.baseline), candidate: arm(candidate, files.candidate), missing, pairs: {} };
+  const key: PairKey = {
+    pairing,
+    seed,
+    suite: suite.id,
+    baseline: arm(baseline, files.baseline),
+    candidate: arm(candidate, files.candidate),
+    armMetrics: { baseline: computeRunMetrics(baseline.questions, baseline.model), candidate: computeRunMetrics(candidate.questions, candidate.model) },
+    missing,
+    pairs: {},
+  };
   const scores: PairScores = { pairing, pairs: {} };
   const lines = [
     `# Blinded answer pairs: ${pairing}`,
@@ -204,9 +220,9 @@ export function buildPair(baseline: RunRecord, candidate: RunRecord, seed: numbe
     "",
     "## Rubric (0 / 1 / 2)",
     "",
-    ...rubricLines(),
+    ...rubricLines(suite.rubric),
     "",
-    `Failure labels: ${FAILURE_LABELS.map((label) => `\`${label}\``).join(", ")}. An answer that wasn't given is labelled`,
+    `Failure labels: ${suite.failureLabels.map((label) => `\`${label}\``).join(", ")}. An answer that wasn't given is labelled`,
     "`operational_failure` at the reveal.",
   ];
   ids.forEach((id, n) => {
@@ -221,7 +237,7 @@ export function buildPair(baseline: RunRecord, candidate: RunRecord, seed: numbe
       notApplicable,
       turns: { baseline: turns("baseline").map(({ outcome, answeredBy }) => ({ outcome, answeredBy })), candidate: turns("candidate").map(({ outcome, answeredBy }) => ({ outcome, answeredBy })) },
     };
-    const blank = (side: Side) => Object.fromEntries(RUBRIC.map((c) => [c.id, notApplicable.includes(c.id) || !gaveAnswer(turns(arms[side])) ? "n/a" : null])) as Record<CriterionId, Score>;
+    const blank = (side: Side) => Object.fromEntries(suite.rubric.map((c) => [c.id, notApplicable.includes(c.id) || !gaveAnswer(turns(arms[side])) ? "n/a" : null])) as Record<CriterionId, Score>;
     scores.pairs[id] = { A: blank("A"), B: blank("B"), labels: { A: [], B: [] }, notes: "" };
     lines.push("", `## ${n + 1}. ${id} (${question.kind})`, "", `**Expect:** ${question.expect}`);
     if (notApplicable.length > 0) lines.push("", `N/A: ${notApplicable.join(", ")}`);
@@ -249,15 +265,15 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
   for (const id of Object.keys(scores.pairs)) {
     if (!key.pairs[id]) throw new Refusal(`pairs.scores.json: unknown question '${id}'`);
   }
+  const { rubric, failureLabels } = getEvalSuite(key.suite ?? "legacy-v0");
   const compared = (id: string) => ARMS.every((arm) => gaveAnswer(key.pairs[id]!.turns[arm]));
   const unscored: string[] = [];
-  // A pairing made before decision_useful joined RUBRIC never showed it to the scorer. Its key
-  // records the question set it ran; any other set, older or newer, is held to all of RUBRIC.
-  const scoredOn = criteriaIn(Object.values(scores.pairs).flatMap((pair) => [pair.A, pair.B]), key.baseline.provenance.questionSetDigest === QUESTION_SET_BEFORE_DECISION_USEFUL);
-  const notScored = RUBRIC.filter((c) => !scoredOn.has(c.id)).map((c) => c.id);
-  const totals = Object.fromEntries(ARMS.map((arm) => [arm, RUBRIC.map(() => ({ total: 0, max: 0 }))])) as Record<Arm, Array<{ total: number; max: number }>>;
-  const attributed = RUBRIC.map((): Sum => ({ sum: 0, pairs: 0 }));
-  const confoundedSums = RUBRIC.map((): Sum => ({ sum: 0, pairs: 0 }));
+  const predatesDecisionUseful = key.baseline.provenance.questionSetDigest === QUESTION_SET_BEFORE_DECISION_USEFUL;
+  const scoredOn = criteriaIn(rubric, Object.values(scores.pairs).flatMap((pair) => [pair.A, pair.B]), predatesDecisionUseful);
+  const notScored = rubric.filter((c) => !scoredOn.has(c.id)).map((c) => c.id);
+  const totals = Object.fromEntries(ARMS.map((arm) => [arm, rubric.map(() => ({ total: 0, max: 0 }))])) as Record<Arm, Array<{ total: number; max: number }>>;
+  const attributed = rubric.map((): Sum => ({ sum: 0, pairs: 0 }));
+  const confoundedSums = rubric.map((): Sum => ({ sum: 0, pairs: 0 }));
   const deltas = new Map<string, Array<number | null>>();
   const labels = new Map<string, Record<Side, FailureLabel[]>>();
   for (const [id, pair] of Object.entries(key.pairs)) {
@@ -267,11 +283,11 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     for (const side of SIDES) {
       const arm = pair[side];
       for (const label of cells?.labels[side] ?? []) {
-        if (!(FAILURE_LABELS as ReadonlyArray<string>).includes(label)) throw new Refusal(`${id}.labels.${side}: unknown failure label '${label}'; use one of ${FAILURE_LABELS.join(", ")}`);
+        if (!failureLabels.includes(label)) throw new Refusal(`${id}.labels.${side}: unknown failure label '${label}'; use one of ${failureLabels.join(", ")}`);
       }
       const derived: FailureLabel[] = gaveAnswer(pair.turns[arm]) ? [] : ["operational_failure"];
-      sideLabels[side] = FAILURE_LABELS.filter((label) => derived.includes(label) || (cells?.labels[side] ?? []).includes(label));
-      RUBRIC.forEach((criterion, i) => {
+      sideLabels[side] = failureLabels.filter((label) => derived.includes(label) || (cells?.labels[side] ?? []).includes(label));
+      rubric.forEach((criterion, i) => {
         if (!scoredOn.has(criterion.id)) return;
         const notApplicable = pair.notApplicable.includes(criterion.id) ? "this question declares it N/A" : gaveAnswer(pair.turns[arm]) ? null : "this answer was not given";
         const score = readCell(`${id}.${side}.${criterion.id}`, cells?.[side]?.[criterion.id], notApplicable);
@@ -284,7 +300,7 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     }
     labels.set(id, sideLabels);
     if (!compared(id)) continue;
-    deltas.set(id, RUBRIC.map((_, i) => {
+    deltas.set(id, rubric.map((_, i) => {
       const [b, c] = [scored.baseline[i], scored.candidate[i]];
       if (b === undefined || c === undefined) return null;
       const into = (pair.confounded ? confoundedSums : attributed)[i]!;
@@ -301,7 +317,7 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
   const deltaRows = (confoundedPairs: boolean) => [...deltas]
     .filter(([id]) => key.pairs[id]!.confounded === confoundedPairs)
     .map(([id, row]) => `| ${id} | ${row.map((d) => (d === null ? "—" : signed(d))).join(" | ")} |`);
-  const criteriaHeader = [`| question | ${RUBRIC.map((c) => c.id).join(" | ")} |`, `|---|${RUBRIC.map(() => "---").join("|")}|`];
+  const criteriaHeader = [`| question | ${rubric.map((c) => c.id).join(" | ")} |`, `|---|${rubric.map(() => "---").join("|")}|`];
   const table = (rows: string[]) => (rows.length > 0 ? [...criteriaHeader, ...rows] : ["None."]);
   const notCompared = [
     ...Object.entries(key.missing).map(([id, arms]) => `- ${id}: ${arms.length === 2 ? "neither run asked it" : `the ${arms[0]} never asked it`} (stopped early).`),
@@ -331,6 +347,10 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     "",
     `Seed: ${key.seed}.`,
     "",
+    "## Latency, cost, and cache",
+    "",
+    ...metricsTable(key.armMetrics),
+    "",
     "## Mapping",
     "",
     "| question | A | B | confounded |",
@@ -346,7 +366,7 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     ...(notScored.length > 0 ? [`Not scored, because this pairing's packet predates ${notScored.length === 1 ? "it" : "them"}: ${notScored.join(", ")}.`, ""] : []),
     "| criterion | baseline (own scored cells) | candidate (own scored cells) | attributed delta | confounded delta |",
     "|---|---|---|---|---|",
-    ...RUBRIC.map((c, i) => !scoredOn.has(c.id) ? `| ${c.id} | not scored | not scored | — | — |` : `| ${c.id} | ${totals.baseline[i]!.total}/${totals.baseline[i]!.max} | ${totals.candidate[i]!.total}/${totals.candidate[i]!.max} | ${showSum(attributed[i]!)} | ${showSum(confoundedSums[i]!)} |`),
+    ...rubric.map((c, i) => !scoredOn.has(c.id) ? `| ${c.id} | not scored | not scored | — | — |` : `| ${c.id} | ${totals.baseline[i]!.total}/${totals.baseline[i]!.max} | ${totals.candidate[i]!.total}/${totals.candidate[i]!.max} | ${showSum(attributed[i]!)} | ${showSum(confoundedSums[i]!)} |`),
     "",
     "## Per-question deltas (candidate minus baseline)",
     "",
@@ -379,7 +399,7 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     "",
     "| label | baseline | candidate |",
     "|---|---|---|",
-    ...FAILURE_LABELS.map((label) => {
+    ...failureLabels.map((label) => {
       const count = (arm: Arm) => Object.entries(key.pairs).filter(([id, pair]) => SIDES.some((side) => pair[side] === arm && labels.get(id)![side].includes(label))).length;
       return `| ${label} | ${count("baseline")} | ${count("candidate")} |`;
     }),
@@ -389,6 +409,25 @@ export function reveal(key: PairKey, scores: PairScores, incomplete = false): { 
     ...(notes.length > 0 ? notes : ["None."]),
   ];
   return { report: `${lines.join("\n")}\n`, complete: unscored.length === 0 };
+}
+
+function metricsTable(armMetrics: PairKey["armMetrics"]): string[] {
+  if (!armMetrics) return ["Not recorded: this pairing's key predates latency and cost tracking."];
+  const or = <T>(value: T | null, show: (value: T) => string) => (value === null ? "—" : show(value));
+  const rates = ARMS.map((arm) => {
+    const cost = armMetrics[arm].costUsd;
+    return cost ? `${arm} at ${cost.rateLabel}` : `${arm}: no turn priced`;
+  });
+  return [
+    "| arm | completed turns | p50 | p90 | mean | cache hit | LLM calls/turn | cost/turn, cache-adjusted | cost/turn, no cache reads |",
+    "|---|---|---|---|---|---|---|---|---|",
+    ...ARMS.map((arm) => {
+      const { completedTurns, totalTurns, latencyMs, usage, costUsd } = armMetrics[arm];
+      return `| ${arm} | ${completedTurns} of ${totalTurns} | ${or(latencyMs.p50, seconds)} | ${or(latencyMs.p90, seconds)} | ${or(latencyMs.mean, seconds)} | ${or(usage.cacheHitRate, percent)} | ${or(usage.meanCallsPerTurn, (n) => n.toFixed(1))} | ${or(costUsd, (c) => usd(c.meanCacheAdjusted))} | ${or(costUsd, (c) => usd(c.meanWithoutCacheReads))} |`;
+    }),
+    "",
+    `Rates: ${rates.join("; ")}.`,
+  ];
 }
 
 // --- files -------------------------------------------------------------------------
@@ -410,7 +449,7 @@ function readJson(path: string, what: string, valid: (value: Record<string, unkn
 }
 
 export const readRun = (path: string) => readJson(path, "a run record (research-quality-eval.ts run writes <run>.run.json)", (run) =>
-  typeof run.run === "string" && isObject(run.provenance) && typeof run.provenance.questionSetDigest === "string"
+  typeof run.run === "string" && (run.suite === undefined || isEvalSuiteId(run.suite)) && isObject(run.provenance) && typeof run.provenance.questionSetDigest === "string"
   && typeof run.provenance.datasetRevision === "string" && Array.isArray(run.planned) && typeof run.complete === "boolean" && Array.isArray(run.questions)) as RunRecord;
 
 const isArmRun = (value: unknown) => isObject(value) && typeof value.run === "string" && typeof value.file === "string" && typeof value.complete === "boolean"
@@ -421,6 +460,8 @@ const isArrayOf = (value: unknown, valid: (item: unknown) => boolean) => Array.i
 
 export const readKey = (path: string) => readJson(path, "a pairing key", (key) =>
   typeof key.pairing === "string" && typeof key.seed === "number" && ARMS.every((arm) => isArmRun(key[arm]))
+  && (key.suite === undefined || isEvalSuiteId(key.suite))
+  && (key.armMetrics === undefined || (isObject(key.armMetrics) && ARMS.every((arm) => isObject((key.armMetrics as Record<string, unknown>)[arm]))))
   && isObject(key.missing) && Object.values(key.missing).every((arms) => Array.isArray(arms) && arms.length >= 1 && arms.every(isArm) && new Set(arms).size === arms.length)
   && isObject(key.pairs) && Object.values(key.pairs).every((pair) => isObject(pair) && isArm(pair.A) && isArm(pair.B) && pair.A !== pair.B
     && typeof pair.confounded === "boolean" && isArrayOf(pair.notApplicable, (id) => typeof id === "string")

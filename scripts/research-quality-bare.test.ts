@@ -17,7 +17,9 @@ import {
 } from "./research-quality-bare.ts";
 import { Refusal, readRunRecord, type RunRecord } from "./research-quality-eval.ts";
 import { buildPair } from "./research-quality-pairs.ts";
-import { QUESTIONS } from "./research-quality-questions.ts";
+import { LEGACY_QUESTIONS, QUESTIONS, getEvalSuite } from "./research-quality-questions.ts";
+
+const sentBefore = (id: string, questions = QUESTIONS) => questions.slice(0, questions.findIndex((q) => q.id === id)).reduce((n, q) => n + q.turns.length, 0);
 
 const brief = dataBrief();
 // A company's section, then one table row in it, split into cells.
@@ -61,13 +63,21 @@ test("the data brief holds the segments, quotes, every daily bar, the filed clai
   assert.ok(brief.startsWith(`# Company data on file as of ${FROZEN_AS_OF.slice(0, 10)}\n`));
 });
 
-test("the system prompt is the brief's instructions, the page it opened from, then the data", () => {
-  const intro = `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. Use only the company data below. It is everything on file as of ${FROZEN_AS_OF.slice(0, 10)}. When the data does not cover something the question asks, say so plainly. Do not add facts or figures from outside the data.`;
-  const plain = QUESTIONS.find((q) => q.id === "single-latest-quarter")!;
-  const fromPage = QUESTIONS.find((q) => q.id === "ticker-page-compare")!;
-  assert.equal(systemPrompt(plain), `${intro}\n\n${brief}`);
-  assert.equal(systemPrompt(fromPage), `${intro}\n\nThe portfolio manager opened this conversation from the AAPL page.\n\n${brief}`);
-  assert.doesNotMatch(systemPrompt(fromPage), /\beval|\btest|\bscor|\bcompar|\bbenchmark|\bgrad/iu);
+test("the system prompt is the suite's instructions, the page it opened from, then the data", () => {
+  const onFile = `Use only the company data below. It is everything on file as of ${FROZEN_AS_OF.slice(0, 10)}. When the data does not cover something the question asks, say so plainly. Do not add facts or figures from outside the data.`;
+  const legacyIntro = `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. ${onFile}`;
+  const plain = LEGACY_QUESTIONS.find((q) => q.id === "single-latest-quarter")!;
+  const fromPage = LEGACY_QUESTIONS.find((q) => q.id === "ticker-page-compare")!;
+  assert.equal(systemPrompt(plain, brief, "legacy-v0"), `${legacyIntro}\n\n${brief}`, "legacy-v0 keeps #781's instructions");
+  assert.equal(systemPrompt(fromPage, brief, "legacy-v0"), `${legacyIntro}\n\nThe portfolio manager opened this conversation from the AAPL page.\n\n${brief}`);
+
+  const investor = systemPrompt(QUESTIONS.find((q) => q.id === "thesis-kill-switches")!);
+  assert.match(investor, /^You are a buy-side equity analyst answering an individual investor deciding what to do with a stock, in chat\. Lead with a clear verdict/u);
+  assert.match(investor, /"Choose A over B if you believe X; choose B if you believe Y\."/u);
+  assert.match(investor, /the concrete metric, margin or filing event that would break each/u);
+  assert.ok(investor.includes(`${onFile}\n\nThe investor opened this conversation from the AAPL page.\n\n${brief}`));
+  assert.ok(systemPrompt(QUESTIONS[0]!).endsWith(`${onFile}\n\n${brief}`));
+  for (const prompt of [investor, systemPrompt(fromPage, brief, "legacy-v0")]) assert.doesNotMatch(prompt.slice(0, prompt.indexOf(brief)), /\beval|\btest|\bscor|\bcompar|\bbenchmark|\bgrad|\brubric/iu);
 });
 
 // The Messages API's stream, as server-sent events.
@@ -103,7 +113,7 @@ test("a streamed answer is read into its blocks, text, stop reason and tokens", 
     content: [{ type: "thinking", thinking: "", signature: "sig" }, { type: "text", text: "NVDA's revenue was $62.1B." }],
     text: "NVDA's revenue was $62.1B.",
     stopReason: "end_turn",
-    usage: { input_tokens: 1000, output_tokens: 42 },
+    usage: { input_tokens: 1000, output_tokens: 42, cache_read_tokens: 100 },
   });
   assert.deepEqual(sent[0]!.body, { model: "claude-sonnet-5-5", max_tokens: 8192, stream: true });
   assert.equal(sent[0]!.headers["x-api-key"], "k");
@@ -198,14 +208,14 @@ test("a bare run is a blind run record the pair tool takes against an app run, a
   const turns = saved.questions.flatMap((q) => q.turns);
   assert.equal(turns.length, QUESTIONS.flatMap((q) => q.turns).length);
   assert.ok(turns.every((turn) => turn.outcome === "completed" && turn.answeredBy === "anthropic/claude-sonnet-5-5" && turn.blocks.length === 1 && turn.blocks[0]!.kind === "rich_text"));
-  assert.ok(turns.every((turn) => typeof turn.elapsedMs === "number" && turn.usage?.output_tokens === 5 && turn.thinkingBlocks === 1));
+  assert.ok(turns.every((turn) => typeof turn.elapsedMs === "number" && turn.usage?.output_tokens === 5 && turn.usage.llm_calls === 1 && turn.thinkingBlocks === 1));
+  assert.equal(saved.suite, "investor-v1");
   // Every request: the model, max_tokens, the system prompt and the conversation so far; nothing else.
   assert.ok(bodies.every((body) => Object.keys(body).sort().join() === "max_tokens,messages,model,system" && body.model === "claude-sonnet-5-5"));
-  const followUp = QUESTIONS.findIndex((q) => q.id === "follow-up-memory");
-  const sentBefore = QUESTIONS.slice(0, followUp).reduce((n, q) => n + q.turns.length, 0);
-  assert.deepEqual(bodies[sentBefore + 2]!.messages.map((m: { role: string }) => m.role), ["user", "assistant", "user", "assistant", "user"]);
-  assert.deepEqual(bodies[sentBefore + 2]!.messages[1].content, (ok(`Answer ${sentBefore + 1}.`) as { content: unknown }).content, "an answer is sent back as it came, thinking included");
-  assert.match(bodies.at(-1)!.system, /opened this conversation from the AAPL page/u);
+  const drill = sentBefore("multi-turn-thesis-drill");
+  assert.deepEqual(bodies[drill + 2]!.messages.map((m: { role: string }) => m.role), ["user", "assistant", "user", "assistant", "user"]);
+  assert.deepEqual(bodies[drill + 2]!.messages[1].content, (ok(`Answer ${drill + 1}.`) as { content: unknown }).content, "an answer is sent back as it came, thinking included");
+  assert.match(bodies[sentBefore("thesis-kill-switches")]!.system, /The investor opened this conversation from the AAPL page/u);
 
   const app: RunRecord = {
     ...saved,
@@ -224,9 +234,8 @@ test("a turn that fails skips the rest of its conversation, and a refused reques
   const dir = await mkdtemp(join(tmpdir(), "bare-"));
   let n = 0;
   const flaky: CallMessages = async () => (++n === 1 ? { ok: false, outcome: "provider_error", error: "HTTP 529", status: 529 } : ok("fine"));
-  const followUp = QUESTIONS.findIndex((q) => q.id === "follow-up-memory");
-  const sentBefore = QUESTIONS.slice(0, followUp).reduce((count, q) => count + q.turns.length, 0);
-  const failOnFollowUp: CallMessages = async (body) => (++n === sentBefore + 1 && (body.messages as unknown[]).length === 1 ? { ok: false, outcome: "timeout", error: "slow" } : ok("fine"));
+  const followUp = QUESTIONS.findIndex((q) => q.id === "multi-turn-thesis-drill");
+  const failOnFollowUp: CallMessages = async (body) => (++n === sentBefore("multi-turn-thesis-drill") + 1 && (body.messages as unknown[]).length === 1 ? { ok: false, outcome: "timeout", error: "slow" } : ok("fine"));
   const first = (await runBare({ call: flaky, dir, now: new Date("2026-11-25T01:00:00Z"), log: () => {} })).record;
   assert.deepEqual(first.questions[0]!.turns.map((t) => [t.outcome, t.answeredBy]), [["provider_error", null]]);
   n = 0;
@@ -238,4 +247,15 @@ test("a turn that fails skips the rest of its conversation, and a refused reques
   assert.deepEqual([stopped.complete, stopped.questions.length], [false, 0]);
   assert.match(readFileSync(join(dir, "2026-11-25T010002.md"), "utf8"), /Incomplete run/u);
   await assert.rejects(runBare({ model: "opencode-go/qwen", call: refused, dir, log: () => {} }), /isn't anthropic\/<model>/u);
+});
+
+test("a legacy-v0 bare run asks the legacy questions with #781's instructions, so it pairs with legacy app runs", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "bare-"));
+  const systems: string[] = [];
+  const { record } = await runBare({ suite: getEvalSuite("legacy-v0"), call: async (body) => (systems.push(body.system as string), ok("Fine.")), dir, now: new Date("2026-11-25T01:00:03Z"), log: () => {} });
+  assert.equal(record.suite, "legacy-v0");
+  assert.deepEqual(record.planned, LEGACY_QUESTIONS.map((q) => q.id));
+  assert.equal(record.provenance.questionSetDigest, "2a1d31d1c7879885029478e0bf8ac208ed14066fced0c39c3be1ba34ec2b5840");
+  assert.ok(systems.every((system) => system.startsWith("You are an equity research analyst at a long-only fund, answering a portfolio manager in chat.")));
+  assert.equal(JSON.parse(readFileSync(join(dir, "2026-11-25T010003.scores.json"), "utf8")).suite, "legacy-v0");
 });
