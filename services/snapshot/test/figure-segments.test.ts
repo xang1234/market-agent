@@ -11,14 +11,7 @@ import { presentationHash, type FinancialAnswerContent } from "../../financial-c
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { extractBlockRefs, verifySnapshotSeal, type SnapshotVerificationInput, type VerifierBlock, type VerifierFact } from "../src/snapshot-verifier.ts";
 
-// NVIDIA's latest-quarter answer on the golden data, recorded from a real stack with
-// DEV_CAPTURE_FILE (services/app/src/dev.ts).
-type Message = { blocks?: Array<{ kind: string; financial?: FinancialAnswerContent }> };
-const REPLAY = JSON.parse(readFileSync(new URL("../../app/fixtures/golden-conversation.replay.json", import.meta.url), "utf8")) as { exchanges: Array<{ body: string }> };
-const ANSWER = REPLAY.exchanges
-  .flatMap(({ body }) => (body.startsWith("{") ? ((JSON.parse(body) as { messages?: Message[] }).messages ?? []) : []))
-  .flatMap((message) => message.blocks ?? [])
-  .find((block) => block.kind === "financial_answer")!.financial!;
+const ANSWER = JSON.parse(readFileSync(new URL("./fixtures/nvda-financial-answer.json", import.meta.url), "utf8")) as FinancialAnswerContent;
 
 const snapshotId = "00000000-0000-4000-8000-000000000001";
 const threadId = "00000000-0000-4000-8000-000000000009";
