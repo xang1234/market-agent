@@ -1,7 +1,7 @@
 import type { ChatTurnEmit } from "./coordinator.ts";
 
 const TAG = /^\[\s*[FDCP]\d+(?:\s*,\s*[FDCP]\d+)*\s*\]$/u;
-const TAG_SO_FAR = /^\[[ \tFDCP\d,]{0,47}$/u;
+const TAG_SO_FAR = /^\[\s*(?:[FDCP]\d+\s*,\s*)*(?:[FDCP](?:\d+\s*)?)?$/u;
 const TRAILING_SPACES = /[ \t]*$/u;
 const NO_SPACE_BEFORE = /^[\s.,;:!?)]/u;
 

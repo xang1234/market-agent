@@ -372,3 +372,19 @@ test('a live answer shows its draft prose before the seal, never a cleared pream
   assert.match(failure, /The answer failed verification\./)
   assert.doesNotMatch(failure, /Revenue was/)
 })
+
+test('a draft shows an image it writes as its alt text, fetching nothing, until its block completes', () => {
+  const html = (status: 'streaming' | 'completed') => {
+    const stream: StreamState = {
+      ...INITIAL_STREAM_STATE,
+      turn_status: 'started',
+      blocks_by_id: new Map([['b1', { block_id: 'b1', kind: 'rich_text', status, segments: [{ type: 'text', text: 'Revenue ![revenue chart](https://img.example/r.png) rose.' }] }]]),
+      block_order: ['b1'],
+    }
+    return renderToStaticMarkup(<PendingTurnView turn={{ phase: 'streaming', run: RUN, origin: OWN, stream, link: LINK, stop: 'none' }} {...handlers} />)
+  }
+  const draft = html('streaming')
+  assert.doesNotMatch(draft, /img\.example/)
+  assert.match(draft, /Revenue revenue chart rose\./)
+  assert.match(html('completed'), /<img src="https:\/\/img\.example\/r\.png" alt="revenue chart"\/>/)
+})

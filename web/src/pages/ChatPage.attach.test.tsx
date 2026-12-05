@@ -368,7 +368,7 @@ test('an attached stream that drops while the run continues reattaches through a
     assert.equal(h.sendable(), false)
     assert.equal(FakeEventSource.instances.length, 2)
     const second = FakeEventSource.instances[1]
-    assert.deepEqual(streamParams(second), { run_id: 'r1', turn_id: 'u1', user_id: USER_ID, attach: '1' })
+    assert.deepEqual(streamParams(second), { run_id: 'r1', turn_id: 'u1', user_id: USER_ID, attach: '1', last_event_id: '1' })
 
     await streamAnswer(h, second)
     await complete(h, second)

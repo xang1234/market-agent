@@ -1005,11 +1005,31 @@ paths:
           name: attach
           required: false
           description: '`1` streams an existing turn found by thread, run and turn id for the
-            caller (the messages GET reports it as `active_run`), replaying from seq 1. It never
-            starts a turn and ignores the other turn inputs. 404 when the turn is unknown.'
+            caller (the messages GET reports it as `active_run`), replaying from seq 1 or after the
+            resume cursor. It never starts a turn and ignores the other turn inputs. 404 when the
+            turn is unknown.'
           schema:
             type: string
             enum: ['1']
+        - in: query
+          name: live_prose
+          required: false
+          description: '`1` makes a turn this request starts stream the analyst''s draft prose
+            before the seal, as `block.delta` text and `reset: true` deltas, then complete that
+            block with `block.completed` `segments` from the seal. Without it the answer streams
+            only after the seal. A turn that already exists keeps how it started.'
+          schema:
+            type: string
+            enum: ['1']
+        - in: query
+          name: last_event_id
+          required: false
+          description: The `Last-Event-ID` cursor, for clients that cannot set headers, such as an
+            EventSource that reattaches. The header wins when both are sent.
+          schema:
+            type: string
+            pattern: '^(0|[1-9][0-9]*)$'
+            maxLength: 16
         - in: header
           name: Last-Event-ID
           required: false

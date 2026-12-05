@@ -169,15 +169,14 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   checkSignal(signal);
   const turn = turnTools(deps, db, { dossier: initial, read, notes }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
-  const prose = liveProse(context.emit, answerBlockId);
+  const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
       router,
       policy: localReads(LOCAL_READS),
       maxSteps: MAX_STEPS,
-      onTextDelta: prose.onTextDelta,
-      onTextReset: prose.onTextReset,
+      ...(prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : {}),
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
         checkSignal(signal);
         const answer = await raceSignal(signal, turn.run(call));
@@ -234,7 +233,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     tool_calls: toolCalls,
     blocks: blocksOf(),
     without: (dropped) => ({ blocks: blocksOf(dropped) }),
-    ...(prose.began() ? { streamed_block_id: answerBlockId } : {}),
+    ...(prose?.began() ? { streamed_block_id: answerBlockId } : {}),
     ...(last ? { answered_by: `${last.channel}/${last.model}` } : {}),
     answer_usage: answerUsage(loop),
     // A peer the model read is carried as an auto-selected one, with no label (research-scope.ts).

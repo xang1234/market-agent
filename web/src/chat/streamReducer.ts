@@ -126,8 +126,7 @@ export function applyChatStreamEvent(state: StreamState, event: ChatSseEvent): S
 
     case 'turn.error':
       return {
-        ...state,
-        ...(isSnapshotSealed(state) ? {} : completedBlocks(state)),
+        ...withoutDrafts(state),
         shown: null,
         turn_status: 'error',
         plan_steps: markRunningPlanStepsError(state.plan_steps),
@@ -214,13 +213,10 @@ function applyBlockDelta(state: StreamState, event: ChatSseEvent): StreamState {
   return withBlock(state, { ...existing, status: 'streaming', segments: [...existing.segments, segment] })
 }
 
-function isSnapshotSealed(state: StreamState): boolean {
-  return state.snapshot_id !== null
-}
-
-function completedBlocks(state: StreamState): Pick<StreamState, 'blocks_by_id' | 'block_order'> {
+export function withoutDrafts(state: StreamState): StreamState {
+  if (state.snapshot_id !== null) return state
   const block_order = state.block_order.filter((id) => state.blocks_by_id.get(id)?.status === 'completed')
-  return { block_order, blocks_by_id: new Map(block_order.map((id) => [id, state.blocks_by_id.get(id)!])) }
+  return { ...state, block_order, blocks_by_id: new Map(block_order.map((id) => [id, state.blocks_by_id.get(id)!])) }
 }
 
 function withBlock(state: StreamState, block: StreamingBlock): StreamState {

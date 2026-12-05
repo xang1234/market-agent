@@ -37,12 +37,23 @@ test("dossier tags never show while the answer streams, however the chunks split
     [["Management said: [C1]\n\nNext"], "Management said:\n\nNext"],
     [["Returns were +5.8% [ P1 ,D12 ]; ", "costs rose."], "Returns were +5.8%; costs rose."],
     [["Growth [F12, F13, D14, D15, P16, P17, C18] slowed."], "Growth slowed."],
+    [["Growth [F1,\n", "D2] slowed."], "Growth slowed."],
+    [["Margins [\nF1", "\n]", " held."], "Margins held."],
+    [["Growth [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12", ", D13] slowed."], "Growth slowed."],
   ];
   for (const [chunks, expected] of cases) assert.equal(streamed(chunks), expected, JSON.stringify(chunks));
 });
 
 test("brackets that are not dossier tags stream verbatim, without waiting for their close", () => {
   assert.equal(streamed(["See [the 10-K](https://www.sec.gov/x) and [note] or [F1 restated]."]), "See [the 10-K](https://www.sec.gov/x) and [note] or [F1 restated].");
+  const { emit: emitEach, shown: shownEach } = recorder();
+  const each = liveProse(emitEach, "answer");
+  assert.deepEqual(["Rates [F ", "1] and [1", "0] and [F1,,", " D2]."].map((chunk) => (each.onTextDelta(chunk), shownEach())), [
+    "Rates [F",
+    "Rates [F 1] and [1",
+    "Rates [F 1] and [10] and [F1,,",
+    "Rates [F 1] and [10] and [F1,, D2].",
+  ]);
   const { emit, shown } = recorder();
   const prose = liveProse(emit, "answer");
   prose.onTextDelta("See [the");

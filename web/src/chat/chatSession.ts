@@ -1,6 +1,6 @@
 import type { ChatMessage, RunRef, RunStatus } from './messageTypes.ts'
 import type { ChatSseEvent } from './sseEventTypes.ts'
-import { INITIAL_STREAM_STATE, applyChatStreamEvent, type StreamState } from './streamReducer.ts'
+import { INITIAL_STREAM_STATE, applyChatStreamEvent, withoutDrafts, type StreamState } from './streamReducer.ts'
 
 export type TurnIds = { runId: string; text: string }
 
@@ -406,7 +406,7 @@ function settled(s: ChatSessionState, read: Read): ChatSessionState {
         return {
           ...s,
           history: requestHistory(s.history),
-          turn: { phase: 'failed', run, origin, stream, error: NOT_SEALED, recovery: 'reload_thread', messageId: status.messageId },
+          turn: { phase: 'failed', run, origin, stream: withoutDrafts(stream), error: NOT_SEALED, recovery: 'reload_thread', messageId: status.messageId },
           endedRuns: withEnded(s, run),
         }
       case 'failed':
@@ -426,7 +426,8 @@ function settled(s: ChatSessionState, read: Read): ChatSessionState {
 }
 
 function failedRun(turn: Extract<TurnState, { phase: 'streaming' }>): TurnState {
-  const { run, origin, stream } = turn
+  const { run, origin } = turn
+  const stream = withoutDrafts(turn.stream)
   return origin.kind === 'own'
     ? { phase: 'failed', run, origin, stream, error: RUN_FAILED, recovery: 'retry_run' }
     : { phase: 'failed', run, origin, stream, error: RUN_FAILED, recovery: 'none' }
@@ -567,7 +568,7 @@ function reduceStreamEvent(s: ChatSessionState, threadId: string, event: ChatSse
 // The one stream the state wants open. A new key means close the old one and open this.
 export type StreamTarget =
   | { threadId: string; run: RunRef; attach: false; userIntent: string }
-  | { threadId: string; run: RunRef; attach: true }
+  | { threadId: string; run: RunRef; attach: true; afterSeq?: number }
 export type WantedStream = StreamTarget & { key: string }
 
 export function wantedStream(s: ChatSessionState): WantedStream | null {
@@ -575,7 +576,7 @@ export function wantedStream(s: ChatSessionState): WantedStream | null {
   if (threadId === null || turn.phase !== 'streaming' || turn.link.kind !== 'open') return null
   const { run, origin, link } = turn
   const key = `${threadId}|${run.runId}|${link.attach ? 'attach' : 'start'}|${link.attempt}`
-  if (link.attach || origin.kind !== 'own') return { key, threadId, run, attach: true }
+  if (link.attach || origin.kind !== 'own') return { key, threadId, run, attach: true, ...(link.seenSeq > 0 ? { afterSeq: link.seenSeq } : {}) }
   return { key, threadId, run, attach: false, userIntent: origin.input.userIntent }
 }
 

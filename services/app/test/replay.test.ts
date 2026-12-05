@@ -42,7 +42,7 @@ const USER = "00000000-0000-4000-8000-000000000001";
 
 const json = (value: unknown) => JSON.stringify(value);
 const intent = "Analyze NVDA";
-const streamQuery = new URLSearchParams({ run_id: RUN, turn_id: USER_MSG, user_intent: intent, user_id: USER }).toString();
+const streamQuery = new URLSearchParams({ run_id: RUN, turn_id: USER_MSG, user_intent: intent, user_id: USER, live_prose: "1" }).toString();
 
 const FIXTURE: ReplayFixture = {
   version: 1,
@@ -86,7 +86,7 @@ test("replay serves a recorded turn, with the client's own ids substituted in", 
   assert.equal(saved.status, 201);
   assert.equal(JSON.parse(saved.text).message_id, myMsg);
 
-  const query = new URLSearchParams({ run_id: myRun, turn_id: myMsg, user_intent: intent, user_id: USER }).toString();
+  const query = new URLSearchParams({ run_id: myRun, turn_id: myMsg, user_intent: intent, user_id: USER, live_prose: "1" }).toString();
   const stream = await call("GET", `/v1/chat/threads/${THREAD}/stream?${query}`);
   assert.equal(stream.type, "text/event-stream");
   assert.match(stream.text, new RegExp(`"turn_id":"${myMsg}"`));
@@ -116,7 +116,7 @@ test("replay starts over when the client starts the recorded flow again (a secon
     const thread = JSON.parse(await call("POST", "/v1/chat/threads", { title: "" })).thread_id as string;
     const before = JSON.parse(await call("GET", `/v1/chat/threads/${thread}/messages`)).messages;
     await call("POST", `/v1/chat/threads/${thread}/messages`, { message_id: msg, content: intent });
-    const query = new URLSearchParams({ run_id: run, turn_id: msg, user_intent: intent, user_id: USER }).toString();
+    const query = new URLSearchParams({ run_id: run, turn_id: msg, user_intent: intent, user_id: USER, live_prose: "1" }).toString();
     const stream = await call("GET", `/v1/chat/threads/${thread}/stream?${query}`);
     const after = JSON.parse(await call("GET", `/v1/chat/threads/${thread}/messages`)).messages;
     return { thread, before, stream, after };
@@ -279,7 +279,7 @@ test("a reload between turns of the golden conversation shows the thread as it s
     const posted = replay({ method: "POST", path: `/v1/chat/threads/${thread}/messages`, query: "", body: json({ content }) });
     assert.equal(posted?.status, 201, content);
     const { message_id } = (JSON.parse(posted!.body) as { message: { message_id: string } }).message;
-    const query = new URLSearchParams({ run_id: randomUUID(), turn_id: message_id, user_intent: content, user_id: USER }).toString();
+    const query = new URLSearchParams({ run_id: randomUUID(), turn_id: message_id, user_intent: content, user_id: USER, live_prose: "1" }).toString();
     const stream = replay({ method: "GET", path: `/v1/chat/threads/${thread}/stream`, query, body: "" });
     assert.match(stream?.body ?? "", new RegExp(`"turn_id":"${message_id}"[^]*event: turn.completed\\n`), content);
     return message_id;

@@ -81,7 +81,7 @@ function createRunStreams(store: SessionStore) {
 
   const open = (target: StreamTarget, live: boolean, starts = 0): RunStream => {
     const { threadId, run } = target
-    const mode = target.attach ? { attach: true as const } : { userIntent: target.userIntent }
+    const mode = target.attach ? { attach: true as const, afterSeq: target.afterSeq } : { userIntent: target.userIntent }
     const stream: RunStream = { source: null as unknown as EventSource, live, reached: false }
     stream.source = openChatTurnStream({ threadId, runId: run.runId, turnId: run.turnId, userId, ...mode }, {
       onOpen: () => {

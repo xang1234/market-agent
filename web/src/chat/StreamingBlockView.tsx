@@ -58,7 +58,7 @@ function StreamingRichTextBlock({ blockId, snapshotId, segments, status }: Strea
   )
   return (
     <div data-testid={`streaming-block-${blockId}`} data-block-status={status}>
-      <RichText block={richTextBlock} />
+      <RichText block={richTextBlock} unverified={status !== 'completed'} />
     </div>
   )
 }

@@ -42,6 +42,7 @@ export type ChatTurnInput = {
   subjectText?: string;
   userIntent?: string;
   userId?: string;
+  liveProse?: boolean;
 };
 
 export type ChatTurnEmit = (
@@ -885,6 +886,7 @@ function normalizeTurnInput(input: ChatTurnInput): NormalizedChatTurnInput {
     ...(subjectText ? { subjectText } : {}),
     ...(userIntent ? { userIntent } : {}),
     ...(input.userId ? { userId: input.userId } : {}),
+    ...(input.liveProse ? { liveProse: true } : {}),
   };
 }
 

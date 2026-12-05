@@ -98,11 +98,11 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     ...extra,
   });
   const resolvedIn = async (question: string) => (await Promise.all(["NVDA", "AMD"].filter((ticker) => question.includes(ticker)).map(resolveMention))) as never;
-  const ask = async (router: ControlledRouter, question: string) => {
+  const ask = async (router: ControlledRouter, question: string, liveProse = false) => {
     logged.length = 0;
     const events: Array<Record<string, unknown>> = [];
     const context: ChatTurnRunContext = {
-      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question),
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question), liveProse,
       emit: (type, payload) => {
         events.push({ type, ...payload });
         return { type } as never;
@@ -243,8 +243,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     }
   });
 
-  await t.test("the answer streams as the model writes it, tags held back and a tool step's preamble cleared, in the block the seal completes", async () => {
-    const router = scripted([
+  await t.test("the answer streams as the model writes it, tags held back and a tool step's preamble cleared, in the block the seal completes, for a client that asks for it", async () => {
+    const script = () => scripted([
       () => ({ chunks: ["Let me add ", "AMD's dossier first."], toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
       (request) => {
         const nvda = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
@@ -252,7 +252,10 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
         return { chunks: [`NVDA's latest quarterly revenue was ${nvda.value} [`, nvda.tag, `] and AMD's was ${amd.value} [${amd.tag}].`] };
       },
     ]);
-    const { result, events } = await ask(router, "Compare NVDA with AMD");
+    const legacy = await ask(script(), "Compare NVDA with AMD");
+    assert.deepEqual(legacy.events.filter((event) => String(event.type).startsWith("block.")), [], "a client that did not ask gets the answer only once it is sealed");
+    assert.equal(legacy.result.streamed_block_id, undefined);
+    const { result, events } = await ask(script(), "Compare NVDA with AMD", true);
     const began = events.filter((event) => event.type === "block.began");
     assert.deepEqual(began.map((event) => [event.block_id, event.kind]), [[result.blocks[0]!.id, "rich_text"]]);
     assert.equal(result.streamed_block_id, result.blocks[0]!.id);
@@ -269,7 +272,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
   await t.test("a loop that spends its five steps on tools says the answer is unfinished, never its last preamble", async () => {
     const reading = () => ({ chunks: ["Let me check the insider trades."], toolCalls: [call("get_insider_trades", { company: "NVDA" })] });
     const router = scripted([reading, reading, reading, reading, reading]);
-    const { result, events } = await ask(router, "How does NVDA look on valuation?");
+    const { result, events } = await ask(router, "How does NVDA look on valuation?", true);
     assert.equal(shownLive(events, result.streamed_block_id), "", "the last preamble streamed is cleared too");
     assert.equal(router.sent.length, 5);
     assert.equal(result.answer_usage?.llm_calls, 5);
@@ -334,7 +337,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       preResolveSubject: runtime.preResolveSubject,
     });
     const turnId = randomUUID();
-    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "How does NVDA look on valuation?" });
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "How does NVDA look on valuation?", liveProse: true });
     await handle.completed;
     const errors = handle.events.filter((event) => event.type === "turn.error");
     assert.deepEqual(errors, []);
