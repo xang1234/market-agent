@@ -85,7 +85,8 @@ is judged only on scope and integrity.
   cache-adjusted cost bills each part at its own rate. The cost "with no cache reads" bills the reads as fresh input,
   so it is the upper bound. Rates come from `MODEL_PRICING_PER_M` (USD per 1M tokens, cache writes at the 5-minute
   TTL). A turn is priced by the model that answered it, else by the run's model, matched after the last `/`, with a
-  dated snapshot priced as its model. A model not in the table has no cost, never an estimate, and the report says
+  dated snapshot priced as its model. When a multi-step tool loop falls back across different models, `answer_usage.by_model`
+  records each model's tokens so every step is priced at its own rate, and any unpriced model leaves the turn unpriced. A model not in the table has no cost, never an estimate, and the report says
   how many turns were priced.
 
 The first scored run is the baseline. Each run records the primary model from the LLM settings, since a model change

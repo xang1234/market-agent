@@ -55,13 +55,16 @@ type Message = { role: string; blocks: Block[]; answered_by?: string | null };
 // As chat reports it on turn.completed (services/chat/src/coordinator.ts answer_usage),
 // summed over the answer's calls. input_tokens already includes the cache reads and
 // writes (services/llm/src/pi-adapter.ts), so the uncached input is what's left of it.
-export type AnswerUsage = {
+export type ModelTokenUsage = {
   input_tokens: number;
   output_tokens: number;
   reasoning_tokens?: number;
   cache_read_tokens?: number;
   cache_write_tokens?: number;
   llm_calls?: number;
+};
+export type AnswerUsage = ModelTokenUsage & {
+  by_model?: Record<string, ModelTokenUsage>;
 };
 export type Score = 0 | 1 | 2 | "n/a" | null;
 // suite is absent from files written before suites (all legacy-v0); detectSuiteForScores reads those by their ids.
@@ -412,7 +415,7 @@ function turnFacts(turn: AnsweredTurn, fallbackModel: string): string {
     : "";
   const tokens = usage ? `; ${usage.input_tokens} input${cached} / ${usage.output_tokens} output tokens${usage.reasoning_tokens === undefined ? "" : ` (${usage.reasoning_tokens} reasoning)`}` : "";
   const calls = usage?.llm_calls === undefined ? "" : `; ${usage.llm_calls} LLM call${usage.llm_calls === 1 ? "" : "s"}`;
-  const cost = usage ? turnCost(usage, modelRates(turn.answeredBy ?? fallbackModel)?.rates) : null;
+  const cost = usage ? priceTurn(usage, turn.answeredBy ?? fallbackModel)?.cost ?? null : null;
   const costText = cost ? `; cost ${usd(cost.cacheAdjusted)} (${usd(cost.withoutCacheReads)} with no cache reads)` : "";
   return `Outcome: ${turn.outcome}; time: ${recorded(turn.elapsedMs, seconds)}; answered by: ${answeredByShown(turn)}; checks: ${recorded(turn.assertions, formatChecks)}${tokens}${calls}${costText}`;
 }
@@ -497,7 +500,7 @@ export function modelRates(label: string | null | undefined): { id: string; rate
 }
 
 // Output is billed as reported (a provider's reasoning tokens are part of it).
-export function turnCost(usage: AnswerUsage, rates: Rates | undefined): { cacheAdjusted: number; withoutCacheReads: number } | null {
+export function turnCost(usage: ModelTokenUsage, rates: Rates | undefined): { cacheAdjusted: number; withoutCacheReads: number } | null {
   if (!rates) return null;
   const read = usage.cache_read_tokens ?? 0;
   const write = usage.cache_write_tokens ?? 0;
@@ -507,6 +510,26 @@ export function turnCost(usage: AnswerUsage, rates: Rates | undefined): { cacheA
     cacheAdjusted: (uncached * rates.input + read * rates.cacheRead + rest) / 1e6,
     withoutCacheReads: ((uncached + read) * rates.input + rest) / 1e6,
   };
+}
+
+function priceTurn(usage: AnswerUsage, fallbackModel: string | null | undefined): { cost: { cacheAdjusted: number; withoutCacheReads: number }; rates: Array<{ id: string; rates: Rates }> } | null {
+  const buckets = usage.by_model ? Object.entries(usage.by_model) : [];
+  if (buckets.length === 0) {
+    const found = modelRates(fallbackModel);
+    return found ? { cost: turnCost(usage, found.rates)!, rates: [found] } : null;
+  }
+  let cacheAdjusted = 0;
+  let withoutCacheReads = 0;
+  const rates: Array<{ id: string; rates: Rates }> = [];
+  for (const [model, bucket] of buckets) {
+    const found = modelRates(model);
+    if (!found) return null;
+    const part = turnCost(bucket, found.rates)!;
+    cacheAdjusted += part.cacheAdjusted;
+    withoutCacheReads += part.withoutCacheReads;
+    rates.push(found);
+  }
+  return { cost: { cacheAdjusted, withoutCacheReads }, rates };
 }
 
 export type RunMetrics = Readonly<{
@@ -553,10 +576,10 @@ export function computeRunMetrics(answered: ReadonlyArray<Pick<AnsweredQuestion,
   const callsReported = used.filter(({ usage }) => usage.llm_calls !== undefined);
   const cacheInput = total(cacheReported, (usage) => usage.input_tokens);
   const priced = used.flatMap(({ usage, model }) => {
-    const found = modelRates(model);
-    return found ? [{ ...found, cost: turnCost(usage, found.rates)! }] : [];
+    const found = priceTurn(usage, model);
+    return found ? [found] : [];
   });
-  const rateLabel = [...new Map(priced.map(({ id, rates }) => [id, rates]))]
+  const rateLabel = [...new Map(priced.flatMap(({ rates }) => rates).map(({ id, rates }) => [id, rates]))]
     .map(([id, r]) => `${id} ($${r.input}/$${r.output} input/output, $${r.cacheRead}/$${r.cacheWrite} cache read/write per 1M tokens)`)
     .join("; ");
   const costs = {

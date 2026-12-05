@@ -15,7 +15,7 @@ import type { ChatSubjectPreResolution } from "../src/subjects.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
-type Reply = { text?: string; toolCalls?: LlmToolCall[] };
+type Reply = { text?: string; toolCalls?: LlmToolCall[]; deployment?: { channel: string; model: string } };
 type Step = (request: LlmChatRequest) => Reply;
 
 const USAGE: LlmUsage = { inputTokens: 12_000, outputTokens: 600, totalTokens: 12_600, cacheReadTokens: 0, cacheWriteTokens: 11_000 };
@@ -30,7 +30,7 @@ function scripted(steps: ReadonlyArray<Step>): ControlledRouter & { sent: LlmCha
       const step = steps[sent.length - 1];
       if (!step) throw new Error(`no reply scripted for call ${sent.length}`);
       const reply = step(request);
-      return { text: reply.text ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: { channel: "anthropic", model: "claude-sonnet-5-5" } };
+      return { text: reply.text ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: reply.deployment ?? { channel: "anthropic", model: "claude-sonnet-5-5" } };
     },
   };
 }
@@ -193,6 +193,29 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(series && chartSeriesRefs(charts).has(series.ref_id!), "the return's chip is a line of a chart the message ships");
     assert.ok(rest.some((block) => block.kind !== "perf_comparison"), "the charts' disclosure ships beside them");
     assert.deepEqual(segmentsOf(card!).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "series", "claim"]);
+  });
+
+  await t.test("mixed-model fallback steps preserve per-model usage in answer_usage.by_model", async () => {
+    const router = scripted([
+      () => ({ toolCalls: [call("get_peer_set", { company: "NVDA" })], deployment: { channel: "anthropic", model: "claude-sonnet-5-5" } }),
+      (request) => {
+        const rev = tagged(system(request), /- Q4 FY2026 \(ended 2026-01-25\): revenue/u);
+        return { text: `NVDA Q4 FY2026 revenue was ${rev.value} [${rev.tag}].`, deployment: { channel: "anthropic", model: "claude-opus-5-5" } };
+      },
+    ]);
+    const { result } = await ask(router, "Analyze NVDA's latest quarter and peers.");
+    assert.equal(result.answered_by, "anthropic/claude-opus-5-5");
+    assert.deepEqual(result.answer_usage, {
+      input_tokens: 25_000,
+      output_tokens: 1_000,
+      cache_read_tokens: 11_000,
+      cache_write_tokens: 12_500,
+      llm_calls: 2,
+      by_model: {
+        "anthropic/claude-sonnet-5-5": { input_tokens: 12_000, output_tokens: 600, cache_read_tokens: 0, cache_write_tokens: 11_000, llm_calls: 1 },
+        "anthropic/claude-opus-5-5": { input_tokens: 13_000, output_tokens: 400, cache_read_tokens: 11_000, cache_write_tokens: 1_500, llm_calls: 1 },
+      },
+    });
   });
 
   await t.test("the analyst's verdict, comparison and conviction reach the reader as written", async () => {

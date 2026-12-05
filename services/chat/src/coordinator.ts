@@ -88,6 +88,14 @@ export type ChatAnalystAnswer = {
     cache_read_tokens?: number;
     cache_write_tokens?: number;
     llm_calls?: number;
+    by_model?: Record<string, {
+      input_tokens: number;
+      output_tokens: number;
+      reasoning_tokens?: number;
+      cache_read_tokens?: number;
+      cache_write_tokens?: number;
+      llm_calls?: number;
+    }>;
   };
 };
 

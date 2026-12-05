@@ -634,8 +634,8 @@ export function shippedCharts(dossier: TurnDossier, drawn: ReadonlyArray<Block>,
   });
 }
 
-function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystAnswer["answer_usage"]> {
-  const usages = loop.steps.flatMap((entry) => (entry.reply.usage ? [entry.reply.usage] : []));
+function summarizeStepUsage(entries: ReadonlyArray<ToolLoopResult["steps"][number]>) {
+  const usages = entries.flatMap((entry) => (entry.reply.usage ? [entry.reply.usage] : []));
   const sum = (key: "inputTokens" | "outputTokens" | "reasoningTokens" | "cacheReadTokens" | "cacheWriteTokens") => usages.reduce((total, usage) => total + (usage[key] ?? 0), 0);
   const reported = (key: "cacheReadTokens" | "cacheWriteTokens") => usages.some((usage) => usage[key] !== undefined);
   const reasoning = sum("reasoningTokens");
@@ -645,6 +645,22 @@ function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystAnswer["answe
     ...(reasoning ? { reasoning_tokens: reasoning } : {}),
     ...(reported("cacheReadTokens") ? { cache_read_tokens: sum("cacheReadTokens") } : {}),
     ...(reported("cacheWriteTokens") ? { cache_write_tokens: sum("cacheWriteTokens") } : {}),
-    llm_calls: loop.steps.length,
+    llm_calls: entries.length,
+  };
+}
+
+function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystAnswer["answer_usage"]> {
+  const groups = new Map<string, Array<ToolLoopResult["steps"][number]>>();
+  for (const step of loop.steps) {
+    const deployment = `${step.reply.deployment.channel}/${step.reply.deployment.model}`;
+    const list = groups.get(deployment) ?? [];
+    list.push(step);
+    groups.set(deployment, list);
+  }
+  return {
+    ...summarizeStepUsage(loop.steps),
+    ...(groups.size > 1
+      ? { by_model: Object.fromEntries([...groups].map(([model, steps]) => [model, summarizeStepUsage(steps)])) }
+      : {}),
   };
 }

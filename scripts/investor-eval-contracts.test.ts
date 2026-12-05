@@ -154,6 +154,45 @@ test("cost prices input_tokens once: cache reads and writes are part of it, neve
   for (const model of ["opencode-go/qwen3.8-max", "anthropic/claude-sonnet-5", "openai/gpt-5-nano", undefined]) assert.equal(priced(model), null, String(model));
   const mixed = computeRunMetrics([{ turns: [turn(1, "completed", { usage: plain, answeredBy: "openai/gpt-5" }), turn(1, "completed", { usage: plain, answeredBy: "opencode-go/qwen3.8-max" })] }]);
   assert.deepEqual([mixed.costUsd!.pricedTurns, mixed.costUsd!.totalUsageTurns, mixed.costUsd!.totalCacheAdjusted], [1, 2, gpt5.input]);
+
+  const opus55 = MODEL_PRICING_PER_M["claude-opus-5-5"]!;
+  const mixedTurn = computeRunMetrics([{
+    turns: [turn(1000, "completed", {
+      answeredBy: "anthropic/claude-opus-5-5",
+      usage: {
+        input_tokens: 1_500_000,
+        output_tokens: 150_000,
+        cache_read_tokens: 500_000,
+        cache_write_tokens: 100_000,
+        llm_calls: 2,
+        by_model: {
+          "anthropic/claude-sonnet-5-5": { input_tokens: 1_000_000, output_tokens: 100_000, cache_read_tokens: 500_000, cache_write_tokens: 100_000, llm_calls: 1 },
+          "anthropic/claude-opus-5-5": { input_tokens: 500_000, output_tokens: 50_000, cache_read_tokens: 0, cache_write_tokens: 0, llm_calls: 1 },
+        },
+      },
+    })],
+  }]);
+  const expectedMixedAdjusted = (400_000 * sonnet55.input + 500_000 * sonnet55.cacheRead + 100_000 * sonnet55.cacheWrite + 100_000 * sonnet55.output + 500_000 * opus55.input + 50_000 * opus55.output) / 1e6;
+  const expectedMixedWithoutCache = (900_000 * sonnet55.input + 100_000 * sonnet55.cacheWrite + 100_000 * sonnet55.output + 500_000 * opus55.input + 50_000 * opus55.output) / 1e6;
+  assert.ok(Math.abs(mixedTurn.costUsd!.totalCacheAdjusted - expectedMixedAdjusted) < 1e-9, String(mixedTurn.costUsd!.totalCacheAdjusted));
+  assert.ok(Math.abs(mixedTurn.costUsd!.totalWithoutCacheReads - expectedMixedWithoutCache) < 1e-9, String(mixedTurn.costUsd!.totalWithoutCacheReads));
+  assert.ok(mixedTurn.costUsd!.rateLabel.includes("claude-sonnet-5-5") && mixedTurn.costUsd!.rateLabel.includes("claude-opus-5-5"), mixedTurn.costUsd!.rateLabel);
+
+  const mixedWithUnknown = computeRunMetrics([{
+    turns: [turn(1000, "completed", {
+      answeredBy: "anthropic/claude-opus-5-5",
+      usage: {
+        input_tokens: 2_000_000,
+        output_tokens: 0,
+        llm_calls: 2,
+        by_model: {
+          "opencode-go/qwen3.8-max": { input_tokens: 1_000_000, output_tokens: 0, llm_calls: 1 },
+          "anthropic/claude-opus-5-5": { input_tokens: 1_000_000, output_tokens: 0, llm_calls: 1 },
+        },
+      },
+    })],
+  }]);
+  assert.equal(mixedWithUnknown.costUsd, null, "a mixed-model turn with any unpriced model is left unpriced");
 });
 
 test("summary reads every committed legacy-v0 run and an investor-v1 run, each in its own table", () => {
