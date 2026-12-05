@@ -63,6 +63,16 @@ test("the markdown is deterministic, tags every value, and gives the same ids wh
   }
 });
 
+test("two cutoffs minutes apart on one UTC date render the same markdown, dated by day, so the cached prompt holds", () => {
+  const read = companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE });
+  const later = buildTurnDossier({ as_of: "2026-09-01T00:07:30.123Z", companies: [read] });
+  const first = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [read] }));
+  assert.equal(renderDossierMarkdown(later), first);
+  assert.ok(first.startsWith("# Company dossier, as of 2026-09-01\n"), first.slice(0, 60));
+  assert.match(first, /^- Market cap, at the 2026-08-31 price: /mu, "the valuation, which reads the cutoff, is in the compared text");
+  assert.equal(later.as_of, "2026-09-01T00:07:30.123Z", "the dossier keeps its full cutoff for the seal");
+});
+
 test("sections not on file fold into one quiet line, and a failed read says nothing about its section", () => {
   const dossier = buildTurnDossier({
     as_of: AS_OF,
