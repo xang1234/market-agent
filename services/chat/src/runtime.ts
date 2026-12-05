@@ -5,8 +5,6 @@ export type ChatRuntimeEnv = {
   CHAT_DATABASE_URL?: string;
   DATABASE_URL?: string;
   CHAT_VERIFICATION_MODE?: string;
-  // "1" answers chat with the analyst agent (cached-analyst.ts) in the financial lane's seat.
-  CHAT_ANALYST_AGENT?: string;
   NODE_ENV?: string;
 };
 
@@ -23,18 +21,14 @@ export async function loadChatServerOptionsFromEnv(
   }
 
   const runtime = await loadRuntime();
-  await runtime.financialRuntime.assertReady();
   return {
     ...options,
     persistAssistantMessage: runtime.persistAssistantMessage,
     saveWorkSummary: runtime.saveWorkSummary,
     preResolveSubject: runtime.preResolveSubject,
     loadPriorSubjects: runtime.loadPriorSubjects,
-    readQuestion: runtime.readQuestion,
     generateThreadTitle: runtime.generateThreadTitle,
-    analystToolRuntime: runtime.analystToolRuntime,
-    financialRuntime: runtime.financialRuntime,
-    ...(env.CHAT_ANALYST_AGENT?.trim() === "1" ? { analystAgent: runtime.analystAgent } : {}),
+    analystAgent: runtime.analystAgent,
   };
 }
 

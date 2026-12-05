@@ -10,8 +10,8 @@
 // "is"/"a" would resolve to single-letter tickers and mis-ground the turn. The
 // tradeoff is that this heuristic does NOT recognise lowercase tickers ("mu"),
 // symbols with dots/digits or share-class suffixes ("BRK.B"), or names ("Micron")
-// — those reach the resolver only via the whole-message attempt. Widening this
-// (e.g. LLM-based extraction) is tracked separately.
+// — those reach the resolver via the whole-message attempt, and a name written
+// with a capital after a message's first word as a name (subjectMentionsIn).
 const TICKER_TOKEN = /^[A-Z]{1,5}$/;
 
 // Finance and calendar acronyms that are written in capitals but never name a
@@ -27,12 +27,53 @@ const NON_SUBJECT_TOKENS = new Set([
  * so this returns all ticker-like mentions.
  */
 export function extractSubjectMentions(text: string | null | undefined): string[] {
-  const mentions: string[] = [];
+  return subjectMentionsIn(text).flatMap((mention) => (mention.name ? [] : [mention.text]));
+}
+
+// A word written with a capital and in lower case after it ("Apple", "McDonald").
+const NAME_WORD = /^\p{Lu}\p{L}*\p{Ll}\p{L}*$/u;
+
+// Days and months date a question, though a company goes by one ("on Monday" is not Monday.com).
+const CALENDAR_WORDS = new Set([
+  "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday",
+  "January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December",
+]);
+
+/**
+ * Every ticker-like token and every name a message writes, in the order
+ * written. A name is a run of capitalized words ("Texas Instruments") after
+ * the message's first word, which a capital marks by grammar alone: "Hello"
+ * opening a message is not Hello Group (#668), but "how is Apple doing" names
+ * Apple. A word in capitals is a ticker's, not a name's.
+ */
+export function subjectMentionsIn(text: string | null | undefined): Array<{ text: string; name: boolean }> {
+  const mentions: Array<{ text: string; name: boolean }> = [];
+  const add = (mention: string, name: boolean) => {
+    if (!mentions.some((seen) => seen.text === mention)) mentions.push({ text: mention, name });
+  };
+  let run: string[] = [];
+  const endRun = () => {
+    if (run.length > 0) add(run.join(" "), true);
+    run = [];
+  };
+  let opening = true;
   // A benchmark index is not a company: "S&P" would split into "S" and "P", and
   // "DOW JONES" into Dow Inc. and "JONES" (#206). Nor is "P/E" two (#444).
-  for (const token of (text ?? "").replace(new RegExp(BENCHMARK.source, "gi"), " ").replace(/\bP\/E\b/giu, " ").split(/[^A-Za-z]+/)) {
-    if (TICKER_TOKEN.test(token) && !NON_SUBJECT_TOKENS.has(token) && !mentions.includes(token)) mentions.push(token);
+  for (const written of (text ?? "").replace(new RegExp(BENCHMARK.source, "gi"), " ").replace(/\bP\/E\b/giu, " ").split(/\s+/u)) {
+    const word = written.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").replace(/['’]s$/u, "");
+    if (!NAME_WORD.test(word) || CALENDAR_WORDS.has(word)) {
+      endRun();
+      for (const token of written.split(/[^A-Za-z]+/)) {
+        if (TICKER_TOKEN.test(token) && !NON_SUBJECT_TOKENS.has(token)) add(token, false);
+      }
+    } else if (!opening) {
+      run.push(word);
+    }
+    // Punctuation or a possessive after a word ends a name ("Apple, Microsoft", "Apple's CEO").
+    if (!written.endsWith(word)) endRun();
+    if (word.length > 0) opening = false;
   }
+  endRun();
   return mentions;
 }
 

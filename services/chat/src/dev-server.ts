@@ -17,6 +17,7 @@ export async function buildChatDevServer(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ server: Server; close: () => Promise<void>; describe: () => string }> {
   for (const warning of removedModeFlagWarnings(env, ["CHAT_FINANCIAL_MODE"])) console.warn(`chat: ${warning}`);
+  if (env.CHAT_ANALYST_AGENT !== undefined) console.warn("chat: CHAT_ANALYST_AGENT is set but no longer read: the analyst agent answers every turn");
   const databaseUrl = env.CHAT_DATABASE_URL ?? env.DATABASE_URL;
   const runActivityAgentId = env.CHAT_RUN_ACTIVITY_AGENT_ID;
   const threadTitleModelModule = env.CHAT_THREAD_TITLE_MODEL_MODULE;

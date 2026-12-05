@@ -443,7 +443,7 @@ test('a golden completion whose rich_text lost its segments shows a notice in th
     assert.deepEqual(notices(h), [[GOLDEN_RICH_TEXT, 'rich_text', NOTICE]])
     const answer = h.said('assistant') ?? ''
     assert.deepEqual(
-      ['All 24 requested results verified', 'NVIDIA Corporation: Revenue', NOTICE].map((text) => answer.includes(text)),
+      ['Price return YTD 2026 (split-adjusted, excluding dividends)', 'Returns are split-adjusted price returns', NOTICE].map((text) => answer.includes(text)),
       [true, true, true],
     )
     assert.equal(errors.calls(), 1)
@@ -464,7 +464,7 @@ test('the same malformed block read by the messages GET shows the notice, and th
     assert.equal(server.gets(`/v1/chat/threads/${GOLDEN_THREAD}/messages`), 1)
     assert.deepEqual(notices(h), [[GOLDEN_RICH_TEXT, 'rich_text', NOTICE]])
     assert.deepEqual(roles(h).slice(0, 2).map(([role]) => role), ['user', 'assistant'])
-    assert.match(h.text(), /NVIDIA Corporation: Revenue/)
+    assert.match(h.text(), /Price return YTD 2026 \(split-adjusted, excluding dividends\)/)
     assert.equal(errors.calls(), 1)
   } finally {
     errors.restore()
@@ -483,7 +483,7 @@ test('a valid golden completion renders every block with no notice', async () =>
     assert.deepEqual(notices(h), [])
     const answer = h.said('assistant') ?? ''
     assert.deepEqual(
-      ["NVDA's revenue rose in every period from Q1 FY2025 (ended Apr 2024) ($26.0B) to Q4 FY2026 (ended Jan 2026) ($62.1B).", 'All 24 requested results verified', 'NVIDIA Corporation: Revenue'].map((text) => answer.includes(text)),
+      ['NVIDIA is growing fast at very high margins.', 'Price return YTD 2026 (split-adjusted, excluding dividends)', 'Returns are split-adjusted price returns'].map((text) => answer.includes(text)),
       [true, true, true],
     )
   } finally {

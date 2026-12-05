@@ -3,9 +3,8 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 
-import { createChatCoordinator, type ChatAnalystToolRuntime, type ChatCoordinator, type ChatTurnRunner } from "../src/coordinator.ts";
+import { createChatCoordinator, type ChatAnalystAgent, type ChatCoordinator, type ChatTurnRunner } from "../src/coordinator.ts";
 import type { ChatReadMessage } from "../src/messages.ts";
-import { financialMessageId } from "../src/chat-ids.ts";
 import { deferred, parseSseEvents, startChatTestServer } from "./sse-helpers.ts";
 import { buildRow, fakeDb, THREAD_ID, USER_ID } from "./threads-fixtures.ts";
 
@@ -45,7 +44,7 @@ function gatedCoordinator() {
 
 const messages = (...ids: string[]) => ids.map((message_id) => ({ message_id }));
 
-const verifiedRuntime: ChatAnalystToolRuntime = async () => ({
+const verifiedRuntime: ChatAnalystAgent = async () => ({
   snapshot_id: "s-1",
   verification: { ok: true, failures: [] },
   blocks: [{ id: "block-1", kind: "rich_text", segments: [{ type: "text", text: "Answer." }] }],
@@ -188,7 +187,7 @@ test("readThread reports a run completed once the read holds its saved answer, b
   const commit = deferred<void>();
   const committed = deferred<void>();
   const coordinator = createChatCoordinator({
-    analystToolRuntime: verifiedRuntime,
+    analystAgent: verifiedRuntime,
     persistAssistantMessage: async (input) => {
       saved.push({ message_id: input.message_id });
       committed.resolve();
@@ -208,29 +207,10 @@ test("readThread reports a run completed once the read holds its saved answer, b
   assert.equal(turn.events.at(-1)?.message_id, saved[0].message_id);
 });
 
-test("a financial turn's in-progress notice is not saved under the id its published answer takes", async () => {
-  const saved: string[] = [];
-  const coordinator = createChatCoordinator({
-    financialRuntime: {
-      take: async () => async () => ({ kind: "gap", reason_code: "run_in_progress", text: "This calculation is already running." }),
-      assertReady: async () => {},
-      everyOfferedChoice: async () => null,
-    },
-    persistAssistantMessage: async (input) => {
-      saved.push(input.message_id);
-      return { message_id: input.message_id, thread_id: input.threadId, role: "assistant", snapshot_id: "s-1", blocks: [] } as unknown as ChatReadMessage;
-    },
-  });
-  await coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userId: U1, userIntent: "NVDA free cash flow" }).completed;
-
-  assert.equal(saved.length, 1);
-  assert.notEqual(saved[0], financialMessageId("thread-1", "run-1"));
-});
-
 test("a retried run of a turn saves its answer under its own id", async () => {
   const saved: string[] = [];
   const coordinator = createChatCoordinator({
-    analystToolRuntime: verifiedRuntime,
+    analystAgent: verifiedRuntime,
     persistAssistantMessage: async (input) => {
       saved.push(input.message_id);
       return { message_id: input.message_id, thread_id: input.threadId, role: "assistant", snapshot_id: "s-1", blocks: [] } as unknown as ChatReadMessage;

@@ -366,9 +366,8 @@ build_database_url() {
     "$DEV_POSTGRES_DB"
 }
 
-# Recorded model replies in place of an LLM: true (the golden test's) or traces.
 no_keys() {
-  [[ "$DEV_NO_KEYS" == "true" || "$DEV_NO_KEYS" == "traces" ]]
+  [[ "$DEV_NO_KEYS" == "true" ]]
 }
 
 configure_runtime_env() {
@@ -389,25 +388,14 @@ configure_runtime_env() {
     # The golden test's recorded replies (services/chat/test/golden), on the same
     # fixture channel it uses. Overrides whatever .env.dev set: the settings file is
     # dropped (it would override the process env) and the Settings UI hidden.
-    # DEV_NO_KEYS=traces answers the answer-lab traces' questions as recorded
-    # (services/chat/test/answer-lab/traces), written to .dev by up.
     export LLM_CHANNELS=fixture LLM_FIXTURE_PROTOCOL=openai LLM_FIXTURE_MODELS=recorded
     export LITELLM_MODEL=fixture/recorded LITELLM_FALLBACK_MODELS="" AGENT_LITELLM_MODEL="" ANALYZE_LITELLM_MODEL="" EXTRACTION_LITELLM_MODEL="" JUDGE_LITELLM_MODEL="" CHECK_LITELLM_MODEL=""
-    # The replies were recorded without the analyst agent.
-    export CHAT_ANALYST_AGENT=""
-    if [[ "$DEV_NO_KEYS" == "traces" ]]; then
-      export LLM_REPLAY_FILE="$ROOT/.dev/trace-replies.json"
-    else
-      export LLM_REPLAY_FILE="$ROOT/services/chat/test/golden/llm-replies.json"
-    fi
+    export LLM_REPLAY_FILE="$ROOT/services/chat/test/golden/llm-replies.json"
     export LLM_SETTINGS_ENV_FILE="" MA_FLAG_LLM_SETTINGS=false VITE_MA_FLAG_LLM_SETTINGS=false
   fi
   if [[ "$DEV_MODE" == "analyst" ]]; then
     # One line per model completion: model, latency, tokens (services/llm).
     export LLM_USAGE_LOG=true
-    # Each answer turn's trace, for services/chat/scripts/answer-lab.ts.
-    # Relative to the repo root, as research-quality-eval.ts reads it: chat runs
-    # from its own directory and would resolve a relative one there.
     CHAT_TRACE_DIR="${CHAT_TRACE_DIR:-.dev/traces}"
     # Trimmed, as chat and the eval trim it.
     CHAT_TRACE_DIR="${CHAT_TRACE_DIR#"${CHAT_TRACE_DIR%%[![:space:]]*}"}"
@@ -556,19 +544,13 @@ stop_parked_processes() {
   done
 }
 
-# `up` leaves running processes alone, but some settings are read only at start:
-# Vite bakes VITE_* into the client (web, or app under chat), and chat/dev-api build
-# their LLM router from LLM_*/LITELLM_* (DEV_NO_KEYS rewrites those), and chat reads
-# CHAT_TRACE_DIR, CHAT_ANALYST_AGENT and CHECK_LITELLM_MODEL. Each such process
-# gets a stamp of that env when it starts; a running one whose stamp differs is
-# restarted. The stamp is a checksum so LLM API keys are not copied into .dev.
 launch_env_pattern() {
   local llm='LLM_|LITELLM_|AGENT_LITELLM_'
   case "$1" in
     web) printf '^VITE_' ;;
     # DEV_MODE switches app between live services and the UI-mode replay.
-    app) printf '^(VITE_|DEV_MODE=|DEV_REPLAY_FILE=|DEV_CAPTURE_FILE=|CHAT_TRACE_DIR=|CHAT_ANALYST_AGENT=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
-    chat) printf '^(CHAT_TRACE_DIR=|CHAT_ANALYST_AGENT=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
+    app) printf '^(VITE_|DEV_MODE=|DEV_REPLAY_FILE=|DEV_CAPTURE_FILE=|CHAT_TRACE_DIR=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
+    chat) printf '^(CHAT_TRACE_DIR=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
     dev-api) printf '^(%s)' "$llm" ;;
     *) return 1 ;;
   esac
@@ -681,10 +663,6 @@ up() {
   COMPOSE_STARTED=0
 
   install_node_packages
-  if [[ "$DEV_NO_KEYS" == "traces" ]]; then
-    mkdir -p "$ROOT/.dev"
-    (cd "$ROOT/services/chat" && node --experimental-strip-types scripts/answer-lab.ts replies test/answer-lab/traces --out "$LLM_REPLAY_FILE")
-  fi
   if [[ "$ENABLE_UNOFFICIAL_DEV_PROVIDERS" == "true" ]]; then
     ensure_python_service_install "$ROOT/services/dev-providers"
   fi

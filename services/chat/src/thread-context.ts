@@ -4,37 +4,12 @@
 
 import { hydrateSubjectRef, type HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
 import type { SubjectRef } from "../../shared/src/subject-ref.ts";
+import { scopeClarificationBlockId } from "./chat-ids.ts";
 import { parseResearchScope, type ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution } from "./subjects.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 
 type Hydrate = (db: QueryExecutor, ref: SubjectRef) => Promise<HydratedSubjectHandoff>;
-
-export type PreviousAnswer = Readonly<{ snapshot_id: string; scenarios: boolean }>;
-
-/**
- * The thread's previous financial answer, for its owner: the latest assistant
- * message, looking past this thread's own price comparison declines and
- * refusals (#224), which their block marks (comparison_gap), so the ask a
- * decline suggests works next. A price comparison stands for the scenario
- * answer it compared: a follow-up to it, a comparison or "make bull 35",
- * follows that answer. `scenarios` says whether the answer presented P/E
- * scenarios. Null when the message is neither.
- */
-export async function previousAnswer(db: QueryExecutor, threadId: string, userId: string): Promise<PreviousAnswer | null> {
-  const { rows } = await db.query<PreviousAnswer>(
-    `select case when m.blocks->0->>'kind' = 'financial_answer' then m.snapshot_id::text
-                 else m.blocks->0->'comparison'->'scenario'->>'snapshot_id' end as snapshot_id,
-            m.blocks->0->>'kind' = 'scenario_price_comparison' or m.blocks->0->'financial'->'presentations' @> '[{"kind": "scenarios"}]'::jsonb as scenarios
-       from (select snapshot_id, blocks from chat_messages
-              where thread_id = $1::uuid and role = 'assistant' and blocks->0->'comparison_gap' is null
-              order by created_at desc, message_id desc limit 1) m
-       join chat_threads t on t.thread_id = $1::uuid and t.user_id = $2::uuid
-      where m.blocks->0->>'kind' in ('financial_answer', 'scenario_price_comparison')`,
-    [threadId, userId],
-  );
-  return rows[0]?.snapshot_id ? rows[0] : null;
-}
 
 // Only companies carry forward; a screen or theme fallback does not.
 const COMPANY_KINDS = new Set(["issuer", "instrument", "listing"]);
@@ -83,6 +58,23 @@ export async function loadPriorSubjects(
     }
   }
   return [...handoffs.values()].map(resolutionFromHandoff);
+}
+
+// Whether the thread's last answer asked which companies to look at (the
+// coordinator's scope clarification), so the companies a reply names replace
+// the previous ones instead of joining them past the cap.
+export async function lastAnswerAskedForCompanies(db: QueryExecutor, input: { threadId: string }): Promise<boolean> {
+  const { rows } = await db.query<{ blocks: unknown }>(
+    `select blocks
+       from chat_messages
+      where thread_id = $1::uuid
+        and role = 'assistant'
+      order by created_at desc
+      limit 1`,
+    [input.threadId],
+  );
+  const [block] = Array.isArray(rows[0]?.blocks) ? rows[0].blocks : [];
+  return typeof block?.snapshot_id === "string" && block.id === scopeClarificationBlockId(block.snapshot_id);
 }
 
 // An engine answer seals its companies as issuers, which hydrate with no
@@ -135,36 +127,6 @@ export async function currentIssuerIds(db: QueryExecutor, ids: ReadonlyArray<str
     [ids],
   );
   return new Map(rows.map((row) => [row.id, row.current]));
-}
-
-// The answer an evidence follow-up in thread $1 re-reads: the latest that
-// saved a scope and is not itself an evidence follow-up, so "Show the
-// evidence" asked twice re-reads the same one.
-export const RE_READ_ANSWER_SQL = `select m.snapshot_id, m.blocks
-               from chat_messages m
-              where m.thread_id = $1::uuid
-                and m.role = 'assistant'
-                and m.snapshot_id is not null
-                and m.research_scope is not null
-                and m.research_scope->>'route' is distinct from 'evidence_followup'
-              order by m.created_at desc
-              limit 1`;
-
-// The claims the answer an evidence follow-up re-reads quoted as the filed
-// cause of its figures (#542), as its child snapshot seals them; none when it
-// quoted none.
-export async function loadPriorCauseClaims(
-  db: QueryExecutor,
-  input: { threadId: string },
-): Promise<ReadonlyArray<string>> {
-  const { rows } = await db.query<{ claim_refs: unknown }>(
-    `select cause.claim_refs
-       from (${RE_READ_ANSWER_SQL}) answer
-       join snapshots cause on cause.parent_snapshot = answer.snapshot_id
-      order by cause.created_at, cause.snapshot_id`,
-    [input.threadId],
-  );
-  return rows.flatMap((row) => Array.isArray(row.claim_refs) ? row.claim_refs.filter((ref): ref is string => typeof ref === "string") : []);
 }
 
 export type ConversationMessage = { role: string; text: string };

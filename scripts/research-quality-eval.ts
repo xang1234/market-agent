@@ -14,7 +14,6 @@ import { join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
 
-import type { Rejection } from "../services/chat/src/assertions.ts";
 import { api, runTurn } from "../services/chat/scripts/golden-live-check.ts";
 import { QUESTIONS, RUBRIC, type Criterion, type CriterionId, type EvalQuestion } from "./research-quality-questions.ts";
 
@@ -84,13 +83,11 @@ export type AnsweredTurn = {
 export type AnsweredQuestion = {
   question: EvalQuestion;
   threadId: string;
-  // The thread's turn traces (services/chat/src/answer-trace.ts), relative to the repo root.
   traces?: string[];
   turns: AnsweredTurn[];
 };
 
-// As chat reports it on turn.completed (services/chat/src/assertions.ts), less the
-// judge's verdicts and repair indices, which a run doesn't keep.
+type Rejection = { index: number; text?: string; check: string; reason: string };
 type AssertionReport = {
   status: "missing" | "malformed" | "checked" | "skipped";
   accepted: Array<{ kind: string; text: string; evidence: string[] }>;

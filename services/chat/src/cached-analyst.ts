@@ -18,8 +18,6 @@ import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "..
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
-import { TurnDeadline, withTurnDeadline } from "./analyst-agent.ts";
-import { CLAIM_PREDICATES } from "./analyst-tools.ts";
 import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
 import { isUuid } from "./chat-ids.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "./citation-resolver.ts";
@@ -27,8 +25,8 @@ import {
   labelList,
   MAX_TURN_SUBJECTS,
   type ChatAnalystAgent,
-  type ChatAnalystToolRuntimeResult,
-  type ChatAnalystToolRuntimeToolCall,
+  type ChatAnalystAnswer,
+  type ChatAnalystToolCall,
   type ChatTurnEmit,
   type ChatTurnRunContext,
   type DroppedClaims,
@@ -46,27 +44,32 @@ import {
   searchIssuerDocuments,
   type IssuerRead,
 } from "./dossier-loaders.ts";
-import { leftOutNotes, requestedSubjects, type ChatFinancialRuntimeDeps } from "./financial-runtime.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures, requestedListingsOf } from "./perf-block.ts";
-import type { ChatResolvedSubjectPreResolution } from "./subjects.ts";
+import type { ResearchScope } from "./research-scope.ts";
+import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
+import type { TurnHydrator } from "./turn-hydration.ts";
+import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
 import { computeValuation, VALUATION_TOOL, type ValuationRequest } from "./valuation-tool.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
   db: () => QueryExecutor;
-  financial: Pick<ChatFinancialRuntimeDeps, "pool" | "resolveMention" | "priorSubjects" | "researchScope" | "hydrate">;
+  resolveMention: (mention: string) => Promise<ChatSubjectPreResolution>;
+  researchScope?: (context: ChatTurnRunContext) => Promise<ResearchScope>;
+  hydrate?: TurnHydrator;
   router: () => Promise<ControlledRouter | null>;
   asOf: () => string;
   // The frozen data modes' prices, charted whatever their age (perf-block.ts).
   frozenPrices?: boolean;
   conversation?: (threadId: string) => Promise<ReadonlyArray<{ role: string; text: string }>>;
-  logToolCalls?: (threadId: string, calls: ReadonlyArray<ChatAnalystToolRuntimeToolCall>) => Promise<void>;
-  deadlines?: Readonly<{ readMs: number; turnMs: number }>;
+  logToolCalls?: (threadId: string, calls: ReadonlyArray<ChatAnalystToolCall>) => Promise<void>;
+  turnMs?: number;
 }>;
 
 const MAX_STEPS = 5;
 const LOCAL_READS = 24;
-const DEADLINES = { readMs: 90_000, turnMs: 90_000 };
+const TURN_MS = 90_000;
+const CLAIM_PREDICATES = ["business.description", "business.products", "business.customers", "business.competition", "risk.factor"];
 // The turn's companies plus the ones the model adds, so a peer read stays bounded.
 const MAX_DOSSIER_COMPANIES = 8;
 const PEERS_SHOWN = 5;
@@ -104,8 +107,7 @@ function checkSignal(signal: AbortSignal): void {
 }
 
 export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
-  // A reading started before the agent spent the turn's time from when it started.
-  return (context) => withTurnDeadline({ deadlines: deps.deadlines ?? DEADLINES }, (signal) => analystTurn(deps, context, signal), context.readingStartedAt?.());
+  return (context) => withTurnDeadline(deps.turnMs ?? TURN_MS, (signal) => analystTurn(deps, context, signal));
 }
 
 async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
@@ -124,27 +126,29 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   if (!context.userId || !isUuid(context.threadId)) return null;
   checkSignal(signal);
   const question = context.userIntent ?? "";
-  const companies = await raceSignal(signal, turnCompanies(deps, context, question));
-  if (companies === "pick_company") return "pick_company";
+  const companies = await raceSignal(signal, turnCompanies(deps, context));
   if (companies.named.length === 0) return null;
   checkSignal(signal);
   const router = await raceSignal(signal, deps.router());
-  if (!router) return null;
-  context.emit("turn.started", { bundle_id: ANALYST_AGENT_BUNDLE_ID });
+  if (!router) throw new Error("no analyst model is configured (AGENT_LITELLM_MODEL, else LITELLM_MODEL)");
 
   const turnId = context.turnId ?? context.runId;
   const listings = requestedListingsOf(companies.resolved);
   const listingIds: Record<string, string> = {};
   for (const [issuerId, entry] of listings) listingIds[issuerId] = entry.listing_id;
-  const loading = deps.financial.hydrate
-    ? await raceSignal(signal, deps.financial.hydrate(companies.named.map((company) => ({ ...company, listing_id: listings.get(company.issuer_id)?.listing_id })), { emit: context.emit, turnId }))
+  const loading = deps.hydrate
+    ? await raceSignal(signal, deps.hydrate(companies.named.map((company) => ({ ...company, listing_id: listings.get(company.issuer_id)?.listing_id })), { emit: context.emit, turnId }))
       .catch((reason: unknown) => {
         if (reason instanceof TurnDeadline || signal.aborted) throw reason;
         console.warn("[chat] fetching a company's filings failed; the analyst answers from what is on file", reason);
         return new Set<string>();
       })
     : new Set<string>();
-  const notes = leftOutNotes({ notFound: companies.notFound, loadingFilings: companies.named.filter((company) => loading.has(company.issuer_id)).map((company) => company.label) });
+  const stillLoading = companies.named.filter((company) => loading.has(company.issuer_id)).map((company) => company.label);
+  const notes = [
+    ...(companies.notFound.length === 0 ? [] : [`No company matched ${labelList(companies.notFound)}.`]),
+    ...(stillLoading.length === 0 ? [] : [`Filings for ${labelList(stillLoading)} are still loading; ask again in a minute.`]),
+  ];
 
   checkSignal(signal);
   const db = deps.db();
@@ -209,12 +213,10 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
 
   checkSignal(signal);
   const named = new Map(companies.named.map((company) => [company.issuer_id, company.label]));
-  // The turn's own reading, if one ran already; none is started for the scope.
-  const reading = context.readingStartedAt?.() !== undefined && context.reading ? context.reading() : Promise.resolve(null);
-  const scope = deps.financial.researchScope
-    ? await raceSignal(signal, deps.financial.researchScope({ ...context, subjectPreResolutions: companies.resolved, subjectPreResolution: companies.resolved[0] }, reading))
+  const scope = deps.researchScope
+    ? await raceSignal(signal, deps.researchScope(context))
       .catch((reason: unknown) => {
-        if (reason instanceof TurnDeadline || signal.aborted) throw reason;
+        if (reason instanceof TurnDeadline || signal.aborted || !isDatabaseError(reason)) throw reason;
         console.warn("[chat] research scope unavailable; saving the analyst's answer without it", reason);
         return undefined;
       })
@@ -236,36 +238,26 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
 
 type TurnCompanies = Readonly<{ named: ReadonlyArray<Named>; resolved: ReadonlyArray<ChatResolvedSubjectPreResolution>; notFound: ReadonlyArray<string> }>;
 
-// The companies a turn names, each by its issuer: the coordinator's when it resolved them, else resolved here, with no model call on a first turn that names them all.
-async function turnCompanies(deps: CachedAnalystDeps, context: ChatTurnRunContext, question: string): Promise<TurnCompanies | "pick_company"> {
+async function turnCompanies(deps: CachedAnalystDeps, context: ChatTurnRunContext): Promise<TurnCompanies> {
   const preset = context.subjectPreResolutions ?? [];
-  if (preset.length > 0) {
-    const named = await Promise.all(preset.map(async (subject) => {
-      const issuer = await issuerOf(deps.db(), subject.subject_ref);
-      return issuer === null ? [] : [{ issuer_id: issuer, label: subject.handoff?.display_labels?.ticker ?? subject.display_label }];
-    }));
-    return { named: distinctIssuers(named.flat()), resolved: preset, notFound: context.unresolvedMentions ?? [] };
-  }
-  const companies = await requestedSubjects(deps.financial, context, question);
-  if (companies.clarify || companies.subjects.some((subject) => subject.resolution.status === "ambiguous")) return "pick_company";
-  return {
-    named: companies.subjects.flatMap((subject) => {
-      if (subject.resolution.status !== "resolved") return [];
-      const issuer = subject.resolution.subject_ref.id.toLowerCase();
-      return [{ issuer_id: issuer, label: companies.labels.get(issuer) ?? subject.mention }];
-    }),
-    resolved: companies.resolved,
-    notFound: [...companies.subjects.flatMap((subject) => (subject.resolution.status === "not_found" ? [subject.mention] : [])), ...companies.notFound],
-  };
+  const named = await Promise.all(preset.map(async (subject) => {
+    const issuer = await issuerOf(deps.db(), subject.subject_ref);
+    return issuer === null ? [] : [{ issuer_id: issuer, label: subject.handoff?.display_labels?.ticker ?? subject.display_label }];
+  }));
+  return { named: distinctIssuers(named.flat()), resolved: preset, notFound: context.unresolvedMentions ?? [] };
 }
+
+// A listing's or an instrument's issuer (an ISIN resolves to its instrument).
+const ISSUER_OF = new Map([
+  ["listing", `select i.issuer_id::text as issuer_id from listings l join instruments i on i.instrument_id = l.instrument_id where l.listing_id = $1::uuid`],
+  ["instrument", `select issuer_id::text as issuer_id from instruments where instrument_id = $1::uuid`],
+]);
 
 async function issuerOf(db: QueryExecutor, ref: Readonly<{ kind: string; id: string }>): Promise<string | null> {
   if (ref.kind === "issuer") return ref.id.toLowerCase();
-  if (ref.kind !== "listing") return null;
-  const { rows } = await db.query<{ issuer_id: string }>(
-    `select i.issuer_id::text as issuer_id from listings l join instruments i on i.instrument_id = l.instrument_id where l.listing_id = $1::uuid`,
-    [ref.id],
-  );
+  const sql = ISSUER_OF.get(ref.kind);
+  if (sql === undefined) return null;
+  const { rows } = await db.query<{ issuer_id: string }>(sql, [ref.id]);
   return rows[0]?.issuer_id.toLowerCase() ?? null;
 }
 
@@ -285,7 +277,7 @@ function localReads(limit: number): ToolLoopPolicy<{ ok: true }> {
 // A step the reader watches: started, then completed with its status, and logged as a tool call.
 // Logged in the order the steps started, never the order they finished in.
 function stepper(emit: ChatTurnEmit) {
-  const slots: Array<ChatAnalystToolRuntimeToolCall | null> = [];
+  const slots: Array<ChatAnalystToolCall | null> = [];
   const step = async <T>(tool: string, label: string, args: JsonValue, run: () => Promise<{ value: T; status: string; result: JsonObject }>): Promise<T> => {
     const shown = { tool_call_id: randomUUID(), tool_name: tool, label };
     const slot = slots.push(null) - 1;
@@ -431,7 +423,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     const held = companyIn(live, name);
     if (held) return { issuer_id: held.issuer_id, label: labelOf(held) };
     if (typeof name !== "string" || name.trim() === "") return null;
-    const resolution = await deps.financial.resolveMention(name.trim());
+    const resolution = await deps.resolveMention(name.trim());
     if (resolution.status !== "resolved") return null;
     const issuer = await issuerOf(db, resolution.subject_ref);
     if (issuer === null) return null;
@@ -642,7 +634,7 @@ export function shippedCharts(dossier: TurnDossier, drawn: ReadonlyArray<Block>,
   });
 }
 
-function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystToolRuntimeResult["answer_usage"]> {
+function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystAnswer["answer_usage"]> {
   const usages = loop.steps.flatMap((entry) => (entry.reply.usage ? [entry.reply.usage] : []));
   const sum = (key: "inputTokens" | "outputTokens" | "reasoningTokens" | "cacheReadTokens" | "cacheWriteTokens") => usages.reduce((total, usage) => total + (usage[key] ?? 0), 0);
   const reported = (key: "cacheReadTokens" | "cacheWriteTokens") => usages.some((usage) => usage[key] !== undefined);

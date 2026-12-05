@@ -25,8 +25,7 @@ async function covered(userIntent: string, prior: string[] = []) {
       observed = context;
       context.emit("turn.completed", { message_id: "m" });
     },
-    readQuestion: async () => null,
-    loadPriorSubjects: async () => prior.map(resolved) as never,
+    loadPriorSubjects: async () => ({ subjects: prior.map(resolved) as never, askedForCompanies: false }),
   }).getOrCreateTurn({ threadId: "thread-1", runId: `run-${Math.random()}`, userIntent });
   await turn.completed;
   const context = observed as ChatTurnRunContext | null;
@@ -37,7 +36,7 @@ test("a ticker written inside a longer token is still a company the message name
   for (const question of ["Compare $NVDA and $AMD", "Compare NVDA/AMD revenue", "Compare **NVDA** and **AMD**", "Compare [NVDA] and [AMD]", "Compare NVDA-AMD", "Compare NYSE:NVDA and AMD", "Compare #NVDA and AMD", "Compare NVDA vs.AMD"]) {
     assert.deepEqual((await covered(question)).tickers, ["NVDA", "AMD"], question);
   }
-  assert.deepEqual((await covered("Compare NVDA/AMD revenue", ["AAPL"])).tickers, [], "after an AAPL answer it asks, never answers AAPL alone");
+  assert.deepEqual((await covered("Compare NVDA/AMD revenue", ["AAPL"])).tickers, ["AAPL", "NVDA", "AMD"], "after an AAPL answer it adds them beside AAPL, never answers AAPL alone");
 });
 
 test("a dotted or ampersand ticker is resolved or noted, never dropped silently", async () => {

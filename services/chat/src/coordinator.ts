@@ -1,6 +1,6 @@
-import { answerMessageId, contentHashForText, financialMessageId, stableUuid } from "./chat-ids.ts";
-import { ANALYST_AGENT_BUNDLE_ID, DEFAULT_BUNDLE_ID, chooseBundleIdForSubjectKind } from "./bundle-routing.ts";
-import { companyKey, extractSubjectMentions } from "./subject-extraction.ts";
+import { answerMessageId, contentHashForText, scopeClarificationBlockId, stableUuid } from "./chat-ids.ts";
+import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
+import { companyKey, subjectMentionsIn } from "./subject-extraction.ts";
 import {
   createChatSseSequencer,
   type ChatSseEvent,
@@ -17,17 +17,7 @@ import type {
   RunActivityStage,
   SubjectRefJson,
 } from "../../observability/src/run-activity.ts";
-import {
-  createTurnToolPolicy,
-  interceptToolCall,
-  loadToolRegistry,
-  type JsonValue,
-  type ToolCallBudgetDecision,
-  type ToolDefinition,
-  type ToolRegistry,
-} from "../../tools/src/index.ts";
-
-import type { ChatClarificationAnswer, ChatFinancialRuntime } from "./financial-runtime.ts";
+import type { JsonValue } from "../../shared/src/json.ts";
 import {
   ChatMessageUnreadError,
   ChatSnapshotSealError,
@@ -36,18 +26,13 @@ import {
   type ChatCommittedMessage,
   type ChatReadMessage,
 } from "./messages.ts";
-import { financialAwareRunner, offeredChoicesRunner } from "./financial-turn.ts";
-import { workSummaryRunner, type ChatWorkSummarySave } from "./work-summary.ts";
-import { companyNameIn, companyWordsIn, type CompanyChange, type ResearchScope, type ScopeProposal } from "./research-scope.ts";
-import type { AssertionReport } from "./assertions.ts";
-import type { BlockProof } from "../../snapshot/src/block-proof.ts";
+import { workSummaryRecorder, type ChatWorkSummarySave } from "./work-summary.ts";
+import { companyNameIn, type ResearchScope } from "./research-scope.ts";
 import { ChatTurnStoppedError, claimAnswerSave, TurnStop } from "./turn-stop.ts";
 
 // The claims an answer quoted that its seal left out, by claim id (#557):
 // withdrawn, no longer citable; unchecked, being changed by another session,
 // so they could not be checked.
-// Here, not in llm-runtime.ts: the engine typecheck reaches this file and must not
-// reach services/llm.
 export type DroppedClaims = Readonly<{ withdrawn: ReadonlyArray<string>; unchecked: ReadonlyArray<string> }>;
 
 export type ChatTurnInput = {
@@ -57,8 +42,6 @@ export type ChatTurnInput = {
   subjectText?: string;
   userIntent?: string;
   userId?: string;
-  /** The user's pick for a financial clarification offered by an earlier turn. */
-  clarificationAnswer?: ChatClarificationAnswer;
 };
 
 export type ChatTurnEmit = (
@@ -71,30 +54,13 @@ export type ChatTurnRunContext = ChatTurnInput & {
   subjectPreResolution?: ChatResolvedSubjectPreResolution;
   // Every company the turn covers, primary first (see resolveTurnSubjects).
   subjectPreResolutions?: ReadonlyArray<ChatResolvedSubjectPreResolution>;
-  // Companies a comparison named that could not be found; the answer says so.
   unresolvedMentions?: ReadonlyArray<string>;
-  // The turn's one reading of its question (scope-proposal.ts), shared by every caller; null when there is none.
-  reading?: (beforeModelCall?: () => void) => Promise<ScopeProposal | null>;
-  // When that reading started (performance.now()), or undefined before any caller started it.
-  readingStartedAt?: () => number | undefined;
-  // Set when the analyst agent hands the financial lane a company to pick, so the lane reads its companies as the agent did.
-  companiesByReading?: true;
-  // Set when the analyst agent hands the turn on because its model failed before it read anything, so an answer with nothing to show says so (#695).
-  modelFailed?: true;
-  // Analyst prompt-template bundle selected for this turn. Derived from the
-  // resolved subject's kind via chooseBundleIdForSubjectKind; falls back to
-  // DEFAULT_BUNDLE_ID when no subject was provided. Same routing function
-  // for ticker, theme, screen, and macro subjects — no per-kind branch
-  // (fra-95e contract).
-  bundleId: string;
   emit: ChatTurnEmit;
 };
 
 export type ChatTurnRunner = (context: ChatTurnRunContext) => Promise<void> | void;
 
-export type ChatAnalystToolRuntimeInput = ChatTurnRunContext;
-
-export type ChatAnalystToolRuntimeToolCall = {
+export type ChatAnalystToolCall = {
   tool_call_id: string;
   tool_name: string;
   status: string;
@@ -105,40 +71,16 @@ export type ChatAnalystToolRuntimeToolCall = {
   pending_action?: JsonValue;
 };
 
-export type ChatAnalystToolRuntimeVerification = {
-  ok: boolean;
-  failures?: ReadonlyArray<Record<string, unknown>>;
-};
-
-export type ChatAnalystToolRuntimeResult = {
+export type ChatAnalystAnswer = {
   snapshot_id: string;
   blocks: ReadonlyArray<Record<string, unknown>>;
-  verification: ChatAnalystToolRuntimeVerification;
-  tool_calls?: ReadonlyArray<ChatAnalystToolRuntimeToolCall>;
-  // The check of the answer's assertion list, which the answer is rendered from (#208).
-  assertion_report?: AssertionReport;
-  // Present while a judge reads the answer's analyst inferences, or one repair
-  // round rewrites those it hid (answer-trace.ts): `blocks` show a line in each
-  // judged one's place. watch calls its listener at once with the blocks as the
-  // verdicts so far leave them, then again as each later verdict settles; done
-  // settles, never rejecting, with the blocks to save and the report of what
-  // the judge left out.
-  judging?: {
-    watch(listener: (blocks: ReadonlyArray<Record<string, unknown>>) => void): void;
-    done: Promise<{ blocks: ReadonlyArray<Record<string, unknown>>; assertion_report?: AssertionReport }>;
-  };
-  // The deployment (channel/model) that wrote the narrative; absent when no
-  // model answered (#183).
+  verification: { ok: boolean; failures?: ReadonlyArray<Record<string, unknown>> };
+  tool_calls?: ReadonlyArray<ChatAnalystToolCall>;
   answered_by?: string;
   // The research scope the answer covered (research-scope.ts), saved with it so
   // a follow-up keeps what it does not change (#206).
   research_scope?: ResearchScope;
-  // The answer without claims its seal left out (#557), rendered again from
-  // what is left: its blocks and, while a judge reads it, its judging.
-  without?: (dropped: DroppedClaims) => Pick<ChatAnalystToolRuntimeResult, "blocks" | "judging">;
-  // The answer call's token usage, reported on turn.completed so evals can
-  // measure it (#181); not saved. A multi-call answer sums its calls, with
-  // the prompt cache's reads and writes when the provider reports them.
+  without?: (dropped: DroppedClaims) => Pick<ChatAnalystAnswer, "blocks">;
   answer_usage?: {
     input_tokens: number;
     output_tokens: number;
@@ -149,23 +91,7 @@ export type ChatAnalystToolRuntimeResult = {
   };
 };
 
-export type ChatAnalystToolRuntime = (
-  input: ChatAnalystToolRuntimeInput,
-) => Promise<ChatAnalystToolRuntimeResult> | ChatAnalystToolRuntimeResult;
-
-// The analyst agent's answer to a turn (analyst-agent.ts); "pick_company" when a company the turn
-// names is still to be picked, which the financial lane asks; null for a turn it reads nothing for,
-// and "model_failed" for one its model failed before it read anything.
-export type ChatAnalystAgent = (context: ChatTurnRunContext) => Promise<ChatAnalystToolRuntimeResult | "pick_company" | "model_failed" | null>;
-
-export type ChatAnalystToolExecutor = (input: {
-  tool: ToolDefinition;
-  bundleId: string;
-  toolCallId: string;
-  toolName: string;
-  arguments: Record<string, JsonValue>;
-  idempotencyKey: string;
-}) => Promise<JsonValue> | JsonValue;
+export type ChatAnalystAgent = (context: ChatTurnRunContext) => Promise<ChatAnalystAnswer | "model_failed" | null>;
 
 export type ChatRunActivityReporter = {
   agentId: string;
@@ -206,7 +132,6 @@ export type ChatSubjectClarificationRenderer = (
 ) => Promise<ChatSubjectClarificationRenderResult> | ChatSubjectClarificationRenderResult;
 
 export type ChatAssistantMessagePersistenceInput = {
-  // Saves the message under this id: answerMessageId, or the financial lane's financialMessageId for a gap.
   message_id: string;
   threadId: string;
   runId: string;
@@ -220,12 +145,6 @@ export type ChatAssistantMessagePersistenceInput = {
   // claims they quote that are no longer citable or cannot be checked (#557).
   // Without it, a seal that would leave one out is refused.
   without?: (dropped: DroppedClaims) => ReadonlyArray<Record<string, unknown>>;
-  // Called once, after a verified seal of `blocks` and before the message is
-  // saved, with the sealed snapshot and its blocks' proofs; the blocks it
-  // returns are saved in place of `blocks`. They may differ from them only in
-  // rich_text text segments, which neither the seal nor a proof reads.
-  reveal?: (sealed: { snapshot_id: string; block_proofs: Readonly<Record<string, BlockProof>> }) =>
-    Promise<{ blocks: ReadonlyArray<Record<string, unknown>>; content_hash: string }>;
 };
 
 // Resolves to the saved message as the thread's messages GET returns it.
@@ -313,7 +232,7 @@ export type ChatCoordinator = {
    * turn.completed or turn.error. A turn that ended during the read is reported
    * in flight only when the read lacks its answer, since the read may predate
    * the answer's commit; attaching replays its outcome. A turn whose saved answer
-   * (answerMessageId or financialMessageId) the read holds is reported completed, though its runner
+   * (answerMessageId) the read holds is reported completed, though its runner
    * has not yet emitted turn.completed.
    */
   readThread<M extends { message_id: string }>(
@@ -329,21 +248,24 @@ export type ChatCoordinator = {
 export type ChatVerificationMode = "strict" | "display_unverified";
 
 // The companies the thread's previous answer covered, re-hydrated, so a
-// follow-up ("compare it with AMD") can refer back to them.
+// follow-up ("compare it with AMD") can refer back to them, and whether the
+// last answer asked which companies to look at, so a reply naming some
+// replaces them.
 export type ChatPriorSubjectsLoader = (input: {
   threadId: string;
   userId?: string;
-}) => Promise<ReadonlyArray<ChatResolvedSubjectPreResolution>>;
+}) => Promise<ChatPriorSubjects>;
+
+export type ChatPriorSubjects = {
+  subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>;
+  askedForCompanies: boolean;
+};
 
 export type ChatCoordinatorOptions = {
   runner?: ChatTurnRunner;
-  loadPriorSubjects?: ChatPriorSubjectsLoader;
-  // What a model reads the question to ask for (scope-proposal.ts proposeScope); absent, no turn has a reading.
-  readQuestion?: (question: string, beforeModelCall?: () => void) => Promise<ScopeProposal | null>;
-  verificationMode?: ChatVerificationMode;
-  financialRuntime?: ChatFinancialRuntime;
   analystAgent?: ChatAnalystAgent;
-  analystToolRuntime?: ChatAnalystToolRuntime;
+  loadPriorSubjects?: ChatPriorSubjectsLoader;
+  verificationMode?: ChatVerificationMode;
   persistAssistantMessage?: ChatAssistantMessagePersistence;
   // Records how a saved answer's turn worked; absent, no answer keeps a "Worked for" line.
   saveWorkSummary?: ChatWorkSummarySave;
@@ -403,37 +325,38 @@ export class ChatTurnInputMismatchError extends Error {
   }
 }
 
+type TurnOptions = {
+  answer: ChatTurnRunner;
+  persistAssistantMessage?: ChatAssistantMessageCommit;
+  preResolveSubject?: ChatSubjectPreResolver;
+  loadPriorSubjects?: ChatPriorSubjectsLoader;
+  renderSubjectClarification?: ChatSubjectClarificationRenderer;
+  runActivity?: ChatRunActivityReporter;
+  generateThreadTitle?: ChatThreadTitleGenerator;
+  onThreadTitleGenerationError?: ChatCoordinatorOptions["onThreadTitleGenerationError"];
+  saveWorkSummary?: ChatWorkSummarySave;
+  now: () => number;
+};
+
 export function createChatCoordinator(
   options: ChatCoordinatorOptions = {},
 ): ChatCoordinator {
   const persistAssistantMessage = options.persistAssistantMessage && committing(options.persistAssistantMessage);
-  const preResolveSubject = options.preResolveSubject;
-  const analystToolRuntime = options.analystToolRuntime;
-  const baseRunner = options.runner ?? (analystToolRuntime
-    ? ((context) => toolBackedAnalystTurnRunner(context, {
-      persistAssistantMessage,
-      runtime: analystToolRuntime,
-      verificationMode: options.verificationMode ?? "strict",
-    }))
-    : missingAnalystToolRuntimeRunner);
-  const subjectAware = subjectAwareRunner(baseRunner, {
+  const verificationMode = options.verificationMode ?? "strict";
+  const { analystAgent } = options;
+  const turn: TurnOptions = {
+    answer: options.runner ?? ((context) => analystAnswer(context, analystAgent, { persistAssistantMessage, verificationMode })),
     persistAssistantMessage,
-    preResolveSubject,
+    preResolveSubject: options.preResolveSubject,
     loadPriorSubjects: options.loadPriorSubjects,
     renderSubjectClarification: options.renderSubjectClarification,
-  });
-  const { financialRuntime } = options;
-  // Without the analyst agent the financial lane takes its turns and hands the rest to subjectAware. With it, every turn
-  // is the agent's, Calls and valuation comparisons included, so no single-ticker ask is taken from it first. A company
-  // the agent leaves to be picked goes to the lane's take, which hands on to subjectAware, never back.
-  const financialLane = financialAwareRunner(subjectAware, { take: financialRuntime?.take, persistAssistantMessage });
-  const seat: ChatTurnRunner = options.analystAgent
-    ? analystAgentSeat({ next: subjectAware, picking: financialLane }, options.analystAgent, { persistAssistantMessage, verificationMode: options.verificationMode ?? "strict" })
-    : financialLane;
-  const runner = workSummaryRunner(threadTitleGenerationRunner(runActivityReportingRunner(offeredChoicesRunner(readingRunner(seat, options.readQuestion), options.financialRuntime), options.runActivity), {
+    runActivity: options.runActivity,
     generateThreadTitle: options.generateThreadTitle,
     onThreadTitleGenerationError: options.onThreadTitleGenerationError,
-  }), { save: options.saveWorkSummary, now: options.now ?? Date.now });
+    saveWorkSummary: options.saveWorkSummary,
+    now: options.now ?? Date.now,
+  };
+  const runner: ChatTurnRunner = (context) => runTurn(context, turn);
   const completedTurnRetentionMs = nonNegativeFiniteNumber(
     options.completedTurnRetentionMs ?? DEFAULT_COMPLETED_TURN_RETENTION_MS,
     "completedTurnRetentionMs",
@@ -596,8 +519,8 @@ export function createChatCoordinator(
 function runStatus(record: TurnRecord, readIds: ReadonlySet<string>): ChatRunStatus {
   const { threadId, runId, turnId } = record.handle.input as NormalizedChatTurnInput;
   const terminal = record.handle.terminal;
-  const answerId = [financialMessageId(threadId, turnId), answerMessageId(threadId, runId, turnId)].find((id) => readIds.has(id));
-  if (terminal === null && answerId !== undefined) return { runId, turnId, status: "completed", messageId: answerId };
+  const answerId = answerMessageId(threadId, runId, turnId);
+  if (terminal === null && readIds.has(answerId)) return { runId, turnId, status: "completed", messageId: answerId };
   if (terminal?.type === "turn.completed") {
     return typeof terminal.message_id === "string"
       ? { runId, turnId, status: "completed", messageId: terminal.message_id }
@@ -608,128 +531,264 @@ function runStatus(record: TurnRecord, readIds: ReadonlySet<string>): ChatRunSta
   return { runId, turnId, status: "in_flight" };
 }
 
-function runActivityReportingRunner(
-  runner: ChatTurnRunner,
-  reporter: ChatRunActivityReporter | undefined,
-): ChatTurnRunner {
-  if (!reporter) return runner;
+async function runTurn(context: ChatTurnRunContext, options: TurnOptions): Promise<void> {
+  const report = activityReporter(context, options.runActivity);
+  const summary = workSummaryRecorder(context.threadId, options.saveWorkSummary, options.now);
+  const title = titleText();
+  const emit: ChatTurnEmit = (type, payload = {}) => {
+    title.observe(type, payload);
+    const event = context.emit(type, summary.record(type, payload));
+    const activity = ACTIVITY[type]?.(payload);
+    if (activity) report(activity[0], activity[1], payload);
+    return event;
+  };
+  try {
+    await answerTurn({ ...context, emit }, options);
+  } catch (error) {
+    report("dismissed", "Dismissed failed run output.", {});
+    throw error;
+  } finally {
+    await summary.saved();
+  }
+  generateTitle(context, title.text(), options);
+}
 
-  return async (context) => {
-    const scope = context.userId ? { userId: context.userId } : null;
-    const report = (
-      stage: RunActivityStage,
-      summary: string,
-      payload: Record<string, unknown>,
-    ) => {
-      if (!scope) return;
-      const input = {
-        agent_id: reporter.agentId,
-        stage,
-        subject_refs: subjectRefsFromPayload(context, payload),
-        source_refs: sourceRefsFromPayload(payload),
-        summary,
-      };
-      try {
-        const result = reporter.report(input, scope);
-        if (result && typeof result.then === "function") {
-          result.catch((error) => {
-            reporter.onError?.(error, input, scope);
-          });
-        }
-      } catch (error) {
-        // Run activity is user-facing telemetry; reporter failures must not
-        // fail the chat turn itself.
-        reporter.onError?.(error, input, scope);
-      }
-    };
-    const emit: ChatTurnEmit = (type, payload = {}) => {
-      const event = context.emit(type, payload);
-      switch (type) {
-        case "turn.started":
-          report("reading", "Reading run inputs.", payload);
-          break;
-        case "tool.started":
-          report("investigating", `Running ${toolNameFromPayload(payload)}.`, payload);
-          break;
-        case "turn.completed":
-          report("found", "Completed run output.", payload);
-          break;
-        case "turn.error":
-          report("dismissed", "Dismissed failed run output.", payload);
-          break;
-        default:
-          break;
-      }
-      return event;
-    };
+async function answerTurn(context: ChatTurnRunContext, options: TurnOptions): Promise<void> {
+  const explicitSubject = nonEmptySubjectText(context.subjectText);
+  if (explicitSubject) {
+    if (!options.preResolveSubject) throw new Error("subject pre-resolver is not configured");
+    const preResolution = await options.preResolveSubject({ text: explicitSubject });
+    if (preResolution.status !== "resolved") return emitSubjectClarificationTurn(context, preResolution, options);
+    return runResolvedSubjectTurn(context, [preResolution], options.answer);
+  }
+  if (options.preResolveSubject) {
+    const turn = await resolveTurnSubjects(context, options.preResolveSubject, options.loadPriorSubjects);
+    if (turn.ambiguous) return emitSubjectClarificationTurn(context, turn.ambiguous, options);
+    if (turn.clarify) return emitClarificationTurn(context, turn.clarify, options.persistAssistantMessage);
+    if (turn.subjects.length > 0) return runResolvedSubjectTurn({ ...context, unresolvedMentions: turn.notFound }, turn.subjects, options.answer);
+  }
+  await options.answer(context);
+}
 
+async function runResolvedSubjectTurn(
+  context: ChatTurnRunContext,
+  subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>,
+  answer: ChatTurnRunner,
+): Promise<void> {
+  const preResolution = subjects[0];
+  context.emit("turn.started", { bundle_id: ANALYST_AGENT_BUNDLE_ID });
+  emitSubjectResolutionToolEvents(context.emit, preResolution, subjectResolutionToolCallId(context));
+  await answer({ ...context, subjectPreResolution: preResolution, subjectPreResolutions: subjects });
+}
+
+const NO_COMPANY = "Name a company to look at, by its ticker (such as NVDA) or its name.";
+
+async function analystAnswer(
+  context: ChatTurnRunContext,
+  agent: ChatAnalystAgent | undefined,
+  options: { persistAssistantMessage?: ChatAssistantMessageCommit; verificationMode: ChatVerificationMode },
+): Promise<void> {
+  const failed = (error_code: string, message: string) => context.emit("turn.error", { error_code, message });
+  if (!agent) {
+    failed("analyst_not_configured", "the analyst agent is not configured");
+    return;
+  }
+  let answer: Awaited<ReturnType<ChatAnalystAgent>>;
+  try {
+    answer = await agent(context);
+  } catch (error) {
+    if (error instanceof ChatTurnStoppedError) throw error;
+    console.error("[chat] the analyst agent failed", error);
+    failed("analyst_agent_failed", "The answer could not be completed.");
+    return;
+  }
+  if (answer === null) await emitClarificationTurn(context, NO_COMPANY, options.persistAssistantMessage);
+  else if (answer === "model_failed") failed("analyst_model_failed", "The answer could not be completed. Ask again in a moment.");
+  else await emitAnalystAnswer(context, answer, options);
+}
+
+async function emitAnalystAnswer(
+  context: ChatTurnRunContext,
+  result: ChatAnalystAnswer,
+  options: { persistAssistantMessage?: ChatAssistantMessageCommit; verificationMode: ChatVerificationMode },
+) {
+  const { emit } = context;
+  const preResolution = context.subjectPreResolution ?? null;
+  const coveredRefs = context.subjectPreResolutions?.map((subject) => subject.subject_ref) ?? [];
+  const subjectRef = {
+    ...(preResolution?.status === "resolved" ? { subject_ref: preResolution.subject_ref } : {}),
+    ...(coveredRefs.length > 0 ? { subject_refs: coveredRefs } : {}),
+  };
+  const turnId = context.turnId ?? context.runId;
+  const freeze = (blocks: ReadonlyArray<Record<string, unknown>>) => Object.freeze(blocks.map((block) => Object.freeze({ ...block })));
+  const blocks = freeze(result.blocks);
+  const saved = { blocks, content_hash: contentHashForText(JSON.stringify(blocks)) };
+  // Which model answered, on the completion and the saved message (#183).
+  const answeredBy = result.answered_by ? { answered_by: result.answered_by } : {};
+  const answerUsage = result.answer_usage ? { answer_usage: result.answer_usage } : {};
+
+  // display_unverified: show what failed verification, labelled, and save nothing.
+  // turn.completed carries the full blocks because there is no message to reload.
+  const showUnverified = (failures: ReadonlyArray<unknown>) => {
+    emit("snapshot.staged", { snapshot_id: result.snapshot_id, status: "staged", verification: { ok: false, failures } });
+    emitAssistantBlocks(emit, saved.blocks, saved.content_hash);
+    emit("turn.completed", {
+      bundle_id: ANALYST_AGENT_BUNDLE_ID,
+      ...subjectRef,
+      ...answeredBy,
+      ...answerUsage,
+      unverified: { persisted: false, failures, blocks: saved.blocks },
+    });
+  };
+
+  if (!result.verification.ok) {
+    const failures = result.verification.failures ?? [];
+    if (options.verificationMode === "display_unverified") return showUnverified(failures);
+    emit("snapshot.staged", { snapshot_id: result.snapshot_id, status: "staged", verification: result.verification });
+    emit("turn.error", { error_code: "snapshot_verification_failed", message: "snapshot verification failed", failures });
+    return;
+  }
+
+  let persisted: ChatCommittedMessage | null = null;
+  if (options.persistAssistantMessage) {
     try {
-      await runner({ ...context, emit });
+      persisted = await options.persistAssistantMessage({
+        threadId: context.threadId,
+        runId: context.runId,
+        turnId,
+        role: "assistant",
+        blocks: saved.blocks,
+        content_hash: saved.content_hash,
+        ...answeredBy,
+        ...(result.research_scope ? { research_scope: result.research_scope } : {}),
+        ...(result.without
+          ? {
+            without: (dropped: DroppedClaims) => {
+              saved.blocks = freeze(result.without!(dropped).blocks);
+              saved.content_hash = contentHashForText(JSON.stringify(saved.blocks));
+              return saved.blocks;
+            },
+          }
+          : {}),
+      });
     } catch (error) {
-      report("dismissed", "Dismissed failed run output.", {});
+      if (options.verificationMode === "display_unverified" && error instanceof ChatSnapshotSealError) return showUnverified(error.failures);
       throw error;
+    }
+  }
+  const snapshotId = persisted?.snapshot_id ?? result.snapshot_id;
+  emit("snapshot.staged", { snapshot_id: snapshotId, status: "staged", verification: result.verification });
+  emit("snapshot.sealed", { snapshot_id: snapshotId, status: "sealed", verification: result.verification });
+  emitAssistantBlocks(emit, saved.blocks, saved.content_hash);
+  emit("turn.completed", {
+    ...sealedCompletion(persisted, stableUuid(`message:${context.threadId}:${context.runId}:${turnId}`)),
+    bundle_id: ANALYST_AGENT_BUNDLE_ID,
+    ...subjectRef,
+    ...answeredBy,
+    ...answerUsage,
+  });
+}
+
+function emitAssistantBlocks(
+  emit: ChatTurnEmit,
+  blocks: ReadonlyArray<Record<string, unknown>>,
+  contentHash: string,
+): void {
+  for (const block of blocks) {
+    const blockId = nonEmptyString((block as { id?: unknown }).id) ?? stableUuid(`block:${contentHash}`);
+    emit("block.began", {
+      block_id: blockId,
+      kind: nonEmptyString((block as { kind?: unknown }).kind) ?? "rich_text",
+    });
+    // Each segment as written: a ref keeps its id and displayed value.
+    for (const segment of Array.isArray(block.segments) ? block.segments : []) {
+      emit("block.delta", { block_id: blockId, delta: { segment } });
+    }
+    emit("block.completed", {
+      block_id: blockId,
+      content_hash: contentHash,
+    });
+  }
+}
+
+function activityReporter(
+  context: ChatTurnRunContext,
+  reporter: ChatRunActivityReporter | undefined,
+): (stage: RunActivityStage, summary: string, payload: Record<string, unknown>) => void {
+  const scope = context.userId ? { userId: context.userId } : null;
+  return (stage, summary, payload) => {
+    if (!reporter || !scope) return;
+    const input = {
+      agent_id: reporter.agentId,
+      stage,
+      subject_refs: subjectRefsFromPayload(context, payload),
+      source_refs: sourceRefsFromPayload(payload),
+      summary,
+    };
+    try {
+      const result = reporter.report(input, scope);
+      if (result && typeof result.then === "function") {
+        result.catch((error) => {
+          reporter.onError?.(error, input, scope);
+        });
+      }
+    } catch (error) {
+      reporter.onError?.(error, input, scope);
     }
   };
 }
 
-function threadTitleGenerationRunner(
-  runner: ChatTurnRunner,
-  options: {
-    generateThreadTitle?: ChatThreadTitleGenerator;
-    onThreadTitleGenerationError?: (
-      error: unknown,
-      input: ChatThreadTitleGenerationInput,
-    ) => void;
-  },
-): ChatTurnRunner {
-  const generateThreadTitle = options.generateThreadTitle;
-  if (!generateThreadTitle) return runner;
+const ACTIVITY: Partial<Record<ChatSseWireEventType, (payload: Record<string, unknown>) => readonly [RunActivityStage, string]>> = {
+  "turn.started": () => ["reading", "Reading run inputs."],
+  "tool.started": (payload) => ["investigating", `Running ${toolNameFromPayload(payload)}.`],
+  "turn.completed": () => ["found", "Completed run output."],
+  "turn.error": () => ["dismissed", "Dismissed failed run output."],
+};
 
-  return async (context) => {
-    const assistantTextParts: string[] = [];
-    let completed = false;
-    let clarification = false;
-    const emit: ChatTurnEmit = (type, payload = {}) => {
+function titleText(): { observe(type: ChatSseWireEventType, payload: Record<string, unknown>): void; text(): string | null } {
+  const parts: string[] = [];
+  let completed = false;
+  let untitled = false;
+  return {
+    observe(type, payload) {
       if (type === "block.delta") {
         const text = textFromBlockDeltaPayload(payload);
-        if (text) assistantTextParts.push(text);
+        if (text) parts.push(text);
       }
       if (type === "turn.completed") {
         completed = true;
-        // Unverified answers (display_unverified mode) are not saved, so they don't title the thread.
-        clarification = payload.clarification === true || payload.unverified !== undefined;
-        // An answer shown before its turn completed (answer.shown) streams
-        // no deltas; its saved message holds its text.
-        if (assistantTextParts.length === 0) assistantTextParts.push(...messageTexts(payload.message));
+        untitled = payload.clarification === true || payload.unverified !== undefined;
+        if (parts.length === 0) parts.push(...messageTexts(payload.message));
       }
-      return context.emit(type, payload);
-    };
-
-    await runner({ ...context, emit });
-
-    const assistantText = assistantTextParts.join("").trim();
-    if (!completed || clarification || assistantText.length === 0) return;
-
-    const input: ChatThreadTitleGenerationInput = {
-      threadId: context.threadId,
-      runId: context.runId,
-      turnId: context.turnId ?? context.runId,
-      ...(context.userId ? { userId: context.userId } : {}),
-      ...(context.userIntent ? { userIntent: context.userIntent } : {}),
-      assistantText,
-    };
-
-    try {
-      const result = generateThreadTitle(input);
-      if (result && typeof result.then === "function") {
-        result.catch((error) => {
-          options.onThreadTitleGenerationError?.(error, input);
-        });
-      }
-    } catch (error) {
-      options.onThreadTitleGenerationError?.(error, input);
-    }
+    },
+    text() {
+      const text = parts.join("").trim();
+      return completed && !untitled && text.length > 0 ? text : null;
+    },
   };
+}
+
+function generateTitle(context: ChatTurnRunContext, assistantText: string | null, options: TurnOptions): void {
+  const generate = options.generateThreadTitle;
+  if (!generate || assistantText === null) return;
+  const input: ChatThreadTitleGenerationInput = {
+    threadId: context.threadId,
+    runId: context.runId,
+    turnId: context.turnId ?? context.runId,
+    ...(context.userId ? { userId: context.userId } : {}),
+    ...(context.userIntent ? { userIntent: context.userIntent } : {}),
+    assistantText,
+  };
+  try {
+    const result = generate(input);
+    if (result && typeof result.then === "function") {
+      result.catch((error) => {
+        options.onThreadTitleGenerationError?.(error, input);
+      });
+    }
+  } catch (error) {
+    options.onThreadTitleGenerationError?.(error, input);
+  }
 }
 
 function textFromBlockDeltaPayload(payload: Record<string, unknown>): string | null {
@@ -805,7 +864,6 @@ function normalizeTurnInput(input: ChatTurnInput): NormalizedChatTurnInput {
     ...(subjectText ? { subjectText } : {}),
     ...(userIntent ? { userIntent } : {}),
     ...(input.userId ? { userId: input.userId } : {}),
-    ...(input.clarificationAnswer ? { clarificationAnswer: { ...input.clarificationAnswer } } : {}),
   };
 }
 
@@ -820,9 +878,7 @@ function assertSameTurnInput(existing: ChatTurnInput, incoming: ChatTurnInput) {
     existing.turnId !== incoming.turnId ||
     existing.subjectText !== incoming.subjectText ||
     existing.userIntent !== incoming.userIntent ||
-    existing.userId !== incoming.userId ||
-    existing.clarificationAnswer?.clarification_id !== incoming.clarificationAnswer?.clarification_id ||
-    existing.clarificationAnswer?.choice_id !== incoming.clarificationAnswer?.choice_id
+    existing.userId !== incoming.userId
   ) {
     throw new ChatTurnInputMismatchError();
   }
@@ -886,10 +942,7 @@ class MutableChatTurnHandle implements ChatTurnHandle {
     try {
       // A turn stopped while queued never starts.
       if (this.#stop.state !== "stopped") {
-        // bundleId is a placeholder here — subjectAwareRunner (always the
-        // outermost wrapper, see createChatCoordinator) overwrites it on
-        // every path before invoking the inner runner.
-        const work = Promise.resolve(this.#stop.run(() => this.#runner({ ...this.input, emit: this.#emit, bundleId: DEFAULT_BUNDLE_ID })));
+        const work = Promise.resolve(this.#stop.run(() => this.#runner({ ...this.input, emit: this.#emit })));
         // A stopped turn's work ends at its next model call, save or fenced write; the thread's next turn waits only for the stop's releases.
         work.catch((error: unknown) => {
           if (this.#stop.state === "stopped" && !(error instanceof ChatTurnStoppedError)) console.error("[chat] a stopped turn's work failed", error);
@@ -990,183 +1043,43 @@ class MutableChatTurnHandle implements ChatTurnHandle {
   }
 }
 
-function subjectAwareRunner(
-  runner: ChatTurnRunner,
-  options: {
-    persistAssistantMessage?: ChatAssistantMessageCommit;
-    preResolveSubject?: ChatSubjectPreResolver;
-    loadPriorSubjects?: ChatPriorSubjectsLoader;
-    renderSubjectClarification?: ChatSubjectClarificationRenderer;
-  } = {},
-): ChatTurnRunner {
-  return async (context) => {
-    const explicitSubject = nonEmptySubjectText(context.subjectText);
-
-    // An explicit subject (e.g. a thread opened from a ticker page) must resolve;
-    // an unresolved one is a clarification, not a silent fallback.
-    if (explicitSubject) {
-      if (!options.preResolveSubject) {
-        throw new Error("subject pre-resolver is not configured");
-      }
-      const preResolution = await options.preResolveSubject({ text: explicitSubject });
-      if (preResolution.status !== "resolved") {
-        await emitSubjectClarificationTurn(context, preResolution, {
-          persistAssistantMessage: options.persistAssistantMessage,
-          renderSubjectClarification: options.renderSubjectClarification,
-        });
-        return;
-      }
-      const added = comparedAdditions(await context.reading?.() ?? null);
-      if (added.length > 0) {
-        const named = await resolveNames(added, options.preResolveSubject);
-        const [ambiguous] = named.ambiguous;
-        if (ambiguous) {
-          await emitSubjectClarificationTurn(context, ambiguous, {
-            persistAssistantMessage: options.persistAssistantMessage,
-            renderSubjectClarification: options.renderSubjectClarification,
-          });
-          return;
-        }
-        const subjects = distinctCompanies([preResolution, ...named.resolved]).slice(0, MAX_TURN_SUBJECTS);
-        await runResolvedSubjectTurn(runner, { ...context, unresolvedMentions: named.notFound }, subjects);
-        return;
-      }
-      await runResolvedSubjectTurn(runner, context, [preResolution]);
-      return;
-    }
-
-    // The chat UI attaches no subject, so ground the turn in the companies the
-    // message names ("compare NVDA and AMD"), or the ones a follow-up refers
-    // back to ("compare it with AMD"). Messages with no company fall through to
-    // the default analyst bundle, without nagging for clarification.
-    if (options.preResolveSubject) {
-      const turn = await resolveTurnSubjects(context, options.preResolveSubject, options.loadPriorSubjects);
-      // A comparison must cover every company it names: ask about an ambiguous one
-      // rather than answering about the rest.
-      if (turn.ambiguous) {
-        await emitSubjectClarificationTurn(context, turn.ambiguous, {
-          persistAssistantMessage: options.persistAssistantMessage,
-          renderSubjectClarification: options.renderSubjectClarification,
-        });
-        return;
-      }
-      if (turn.clarify) {
-        await emitClarificationTurn(context, turn.clarify, options.persistAssistantMessage);
-        return;
-      }
-      if (turn.subjects.length > 0) {
-        await runResolvedSubjectTurn(runner, { ...context, unresolvedMentions: turn.notFound }, turn.subjects);
-        return;
-      }
-    }
-
-    await runner({ ...context, bundleId: DEFAULT_BUNDLE_ID });
-  };
-}
-
 export const MAX_TURN_SUBJECTS = 5;
 
 type Unresolved = Exclude<ChatSubjectPreResolution, ChatResolvedSubjectPreResolution>;
 
-export type TurnSubjects = {
+type TurnSubjects = {
   subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>;
-  // Those carried from the previous answer that the turn does not name.
-  carried?: ReadonlyArray<ChatResolvedSubjectPreResolution>;
-  // A company the turn names to ask about. With named, which lists in the
-  // order written every company it names beside the carried ones, it is asked
-  // about beside them; without, it is a company to drop, asked about alone.
   ambiguous?: Unresolved;
-  named?: ReadonlyArray<ChatSubjectPreResolution>;
   notFound: ReadonlyArray<string>;
-  // A follow-up whose change to the compared companies is unclear: the question
-  // to ask instead of answering (#206).
   clarify?: string;
 };
 
-// What some names resolve to: each company once, the ones to ask about and
-// the ones not found, and the companies and names to ask about as written.
 type Names = {
   resolved: ReadonlyArray<ChatResolvedSubjectPreResolution>;
   ambiguous: ReadonlyArray<Unresolved>;
   notFound: ReadonlyArray<string>;
-  named: ReadonlyArray<ChatSubjectPreResolution>;
 };
 
-// The turn reads its question once, whoever asks first. Its model calls are
-// charged to the first caller that brings a meter, those made before it
-// included, and the time it started is the turn's to count against a deadline.
-function readingRunner(runner: ChatTurnRunner, readQuestion: ChatCoordinatorOptions["readQuestion"]): ChatTurnRunner {
-  return (context) => {
-    let reading: Promise<ScopeProposal | null> | undefined;
-    let startedAt: number | undefined;
-    let meter: (() => void) | undefined;
-    let unmetered = 0;
-    const unread = (reason: unknown) => {
-      console.warn("[chat] no reading of the question; the turn takes it as unread", reason);
-      return null;
-    };
-    const read = (beforeModelCall?: () => void) => {
-      if (beforeModelCall && !meter) {
-        meter = beforeModelCall;
-        try {
-          for (; unmetered > 0; unmetered -= 1) meter();
-        } catch (reason) {
-          // More calls than the caller's meter allows: the reading is unread for it, as when its own call is refused.
-          return Promise.resolve(unread(reason));
-        }
-      }
-      if (reading || !readQuestion) return reading ??= Promise.resolve(null);
-      startedAt = performance.now();
-      return reading = Promise.resolve().then(() => readQuestion(context.userIntent ?? "", () => (meter ? meter() : void (unmetered += 1)))).catch(unread);
-    };
-    return runner({ ...context, reading: read, readingStartedAt: () => startedAt });
-  };
-}
-
-export function comparedAdditions(reading: ScopeProposal | null): ReadonlyArray<string> {
-  return reading?.companies.kind === "compare" ? reading.companies.add : [];
-}
-
-// A follow-up changes the previous answer's companies only as its reading says
-// (#206): adding keeps them, dropping keeps the rest, and naming a new one
-// without saying add or switch ("what about AAPL?") after a comparison asks.
-export async function resolveTurnSubjects(
+async function resolveTurnSubjects(
   context: ChatTurnRunContext,
   preResolve: ChatSubjectPreResolver,
   loadPriorSubjects: ChatPriorSubjectsLoader | undefined,
-  byReading = false,
 ): Promise<TurnSubjects> {
   const text = nonEmptySubjectText(context.userIntent);
   const loadingPrior = loadPriorSubjects
-    ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) }).then(distinctCompanies)
-    : Promise.resolve([]);
-  const [mentioned, prior] = await Promise.all([
-    text ? resolveNamedSubjects(text, preResolve, loadingPrior) : namesOf([]),
+    ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) })
+    : Promise.resolve({ subjects: [], askedForCompanies: false });
+  // A reply to the question of which companies to look at names them; it refers back to none.
+  const referable = loadingPrior.then((prior) => (prior.askedForCompanies ? [] : prior.subjects));
+  const [named, { subjects, askedForCompanies }] = await Promise.all([
+    text ? resolveNamedSubjects(text, preResolve, referable) : namesOf([]),
     loadingPrior,
   ]);
-  // A name written in a sentence ("how is Apple doing") is found only by the
-  // reading, which names only a capitalized word (#686).
-  const readingDecides = byReading || prior.length > 0 || mentioned.ambiguous.length > 0 || mentioned.notFound.length > 0
-    || (mentioned.named.length === 0 && companyWordsIn(text ?? "").length > 0);
-  const change = readingDecides ? (await context.reading?.())?.companies : undefined;
-  if (!change) return unreadChange(mentioned, prior);
-  if (change.kind === "drop") return dropped(prior, change, preResolve);
-  const read = await resolveNames(change.kind === "compare" ? change.add : change.names, preResolve);
-  const names = byReading && prior.length === 0 ? inWrittenOrder(read, mentioned, text ?? "") : read;
-  if (change.kind === "compare" || names.named.length === 0) return listed(prior, names);
-  if (change.kind === "unclear" && prior.length >= 2) {
-    const added = newNames(names, prior);
-    if (added.length > 0) return addOrAlone(added, prior);
-  }
-  return listed([], names);
-}
-
-// With no reading, a follow-up naming no new company keeps the previous ones,
-// and one naming a new company asks whether to add it or switch to it.
-function unreadChange(named: Names, prior: ReadonlyArray<ChatResolvedSubjectPreResolution>): TurnSubjects {
-  if (prior.length === 0) return listed([], named);
-  const added = newNames(named, prior);
-  return added.length > 0 ? addOrAlone(added, prior) : listed(prior, { ...named, resolved: [], named: [] });
+  if (askedForCompanies && named.resolved.length + named.ambiguous.length > 0) return listed([], named);
+  // A peer the analyst added rides in the saved answer's companies after the
+  // ones the turn named; carrying them all past the cap would ask on every turn.
+  const prior = distinctCompanies(subjects).slice(0, MAX_TURN_SUBJECTS);
+  return listed(prior, newNames(named, prior).length > 0 ? named : { ...named, resolved: [] });
 }
 
 // The names that are not the previous answer's companies, as a question writes them.
@@ -1194,85 +1107,9 @@ function listed(prior: ReadonlyArray<ChatResolvedSubjectPreResolution>, names: N
   const [ambiguous] = names.ambiguous;
   return {
     subjects: [...carried, ...names.resolved.slice(0, MAX_TURN_SUBJECTS)],
-    carried,
     notFound: names.notFound,
-    ...(ambiguous ? { ambiguous, named: names.named } : {}),
+    ...(ambiguous ? { ambiguous } : {}),
   };
-}
-
-function addOrAlone(adding: ReadonlyArray<string>, prior: ReadonlyArray<ChatResolvedSubjectPreResolution>): TurnSubjects {
-  const added = labelList(adding);
-  const compared = labelList(prior.map(tickerLabel));
-  return {
-    subjects: [],
-    notFound: [],
-    clarify: `Add ${added} to ${prior.length > 1 ? `the ${compared} comparison` : compared}, or look at ${added} alone? Say "add ${added}" or "just ${added}".`,
-  };
-}
-
-// Only companies the previous answer covered can be dropped, and not all of
-// them unless others are added: otherwise ask, rather than answer about the
-// company named.
-async function dropped(
-  prior: ReadonlyArray<ChatResolvedSubjectPreResolution>,
-  change: Extract<CompanyChange, { kind: "drop" }>,
-  preResolve: ChatSubjectPreResolver,
-): Promise<TurnSubjects> {
-  if (prior.length === 0) {
-    return { subjects: [], notFound: [], clarify: `There is no previous answer to drop ${labelList(change.drop)} from. Name the companies to look at.` };
-  }
-  const [removing, adding] = await Promise.all([resolveNames(change.drop, preResolve), resolveNames(change.add, preResolve)]);
-  const [unclear] = removing.ambiguous;
-  if (unclear) return { subjects: [], ambiguous: unclear, notFound: [] };
-  const compared = labelList(prior.map(tickerLabel));
-  if (removing.notFound.length > 0) {
-    const missing = labelList(removing.notFound);
-    return {
-      subjects: [],
-      notFound: [],
-      clarify: `${missing} ${removing.notFound.length > 1 ? "were" : "was"} not found, so nothing was dropped from the ${compared} comparison.`,
-    };
-  }
-  const priorKeys = new Set(prior.map(companyKey));
-  const absent = removing.resolved.filter((subject) => !priorKeys.has(companyKey(subject)));
-  if (absent.length > 0) {
-    const missing = labelList(absent.map(tickerLabel));
-    return {
-      subjects: [],
-      notFound: [],
-      clarify: `${missing} ${absent.length > 1 ? "are" : "is"} not in the ${compared} comparison, so there is nothing to drop. Say "add ${missing}" to add ${absent.length > 1 ? "them" : "it"}, or "just ${missing}" to look at ${absent.length > 1 ? "them" : "it"} alone.`,
-    };
-  }
-  const removed = new Set(removing.resolved.map(companyKey));
-  const both = adding.resolved.filter((subject) => removed.has(companyKey(subject)));
-  if (both.length > 0) {
-    const named = labelList(both.map(tickerLabel));
-    return { subjects: [], notFound: [], clarify: `${named} ${both.length > 1 ? "are" : "is"} both dropped and added, so nothing was changed. Say "drop ${named}" to drop ${both.length > 1 ? "them" : "it"}.` };
-  }
-  const kept = prior.filter((subject) => !removed.has(companyKey(subject)));
-  if (kept.length === 0 && adding.named.length === 0) {
-    return { subjects: [], notFound: [], clarify: `Dropping ${compared} leaves no company to compare. Name the company to look at.` };
-  }
-  return listed(kept, adding);
-}
-
-function inWrittenOrder(names: Names, written: Names, text: string): Names {
-  const words = new Set(companyWordsIn(text).flatMap((word) => word.split(/[/,]/)));
-  const typed = written.resolved.filter((subject) => words.has(tickerLabel(subject)));
-  const keys = new Set(typed.map(companyKey));
-  const at = (subject: ChatSubjectPreResolution) => {
-    const index = subject.status === "resolved" && keys.has(companyKey(subject))
-      ? text.indexOf(tickerLabel(subject))
-      : text.toLowerCase().indexOf(subject.input_text.toLowerCase());
-    return index < 0 ? Infinity : index;
-  };
-  const merged = <T extends ChatSubjectPreResolution>(list: ReadonlyArray<T>) =>
-    [...typed, ...list.filter((subject) => subject.status !== "resolved" || !keys.has(companyKey(subject)))].sort((a, b) => at(a) - at(b));
-  return { ...names, resolved: merged(names.resolved), named: merged(names.named) };
-}
-
-async function resolveNames(names: ReadonlyArray<string>, preResolve: ChatSubjectPreResolver): Promise<Names> {
-  return namesOf(await Promise.all(names.map((name) => preResolve({ text: name }))));
 }
 
 function namesOf(resolutions: ReadonlyArray<ChatSubjectPreResolution>): Names {
@@ -1281,7 +1118,6 @@ function namesOf(resolutions: ReadonlyArray<ChatSubjectPreResolution>): Names {
     resolved: distinctCompanies(named.filter((resolution) => resolution.status === "resolved")),
     ambiguous: named.filter((resolution) => resolution.status !== "resolved"),
     notFound: resolutions.flatMap((resolution) => resolution.status === "not_found" ? [resolution.input_text] : []),
-    named,
   };
 }
 
@@ -1304,8 +1140,10 @@ async function isReplyAfterCompany(
   whole: ChatResolvedSubjectPreResolution,
   prior: Promise<ReadonlyArray<ChatResolvedSubjectPreResolution>>,
 ): Promise<boolean> {
-  return text === text.toLowerCase() && whole.handoff.display_labels.ticker === text.toUpperCase() && (await prior).length > 0;
+  return text === text.toLowerCase() && matchedAsTicker(text, whole) && (await prior).length > 0;
 }
+
+const matchedAsTicker = (text: string, subject: ChatResolvedSubjectPreResolution) => subject.handoff.display_labels.ticker === text.toUpperCase();
 
 async function resolveNamedSubjects(
   text: string,
@@ -1313,12 +1151,20 @@ async function resolveNamedSubjects(
   prior: Promise<ReadonlyArray<ChatResolvedSubjectPreResolution>>,
 ): Promise<Names> {
   // The whole message first, so a bare ticker, a company name, or a theme
-  // resolves exactly as before; otherwise every ticker it mentions, in order,
-  // but one written only inside a metric's or facet's name ("FREE CASH FLOW").
+  // resolves exactly as before; otherwise every ticker and name it mentions,
+  // in order, but one written only inside a metric's or facet's name ("FREE
+  // CASH FLOW").
   const whole = await preResolve({ text, exactOnly: true });
-  if (whole.status === "resolved" && !(await isReplyAfterCompany(text, whole, prior))) return namesOf([whole]);
+  if (whole.status === "needs_clarification" || (whole.status === "resolved" && !(await isReplyAfterCompany(text, whole, prior)))) return namesOf([whole]);
   const named = companyNameIn(text);
-  return namesOf(await Promise.all(extractSubjectMentions(text).filter((mention) => named(mention)).map((mention) => preResolve({ text: mention, exactOnly: true }))));
+  const mentions = subjectMentionsIn(text).filter((mention) => named(mention.text, { capital: mention.name }));
+  return namesOf((await Promise.all(mentions.map(async (mention) => {
+    if (!mention.name) return [await preResolve({ text: mention.text, exactOnly: true })];
+    // A name matches by the names companies go by ("Apple" is Apple Inc.), but
+    // a capitalized word that matched only as a ticker ("Now", "Key") is prose.
+    const found = await preResolve({ text: mention.text });
+    return found.status === "not_found" || (found.status === "resolved" && matchedAsTicker(mention.text, found)) ? [] : [found];
+  }))).flat());
 }
 
 // One entry per company: two listings of the same issuer collapse.
@@ -1334,39 +1180,13 @@ function distinctCompanies(
   });
 }
 
-
-async function runResolvedSubjectTurn(
-  runner: ChatTurnRunner,
-  context: ChatTurnRunContext,
-  subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>,
-): Promise<void> {
-  const preResolution = subjects[0];
-  const bundleId = chooseBundleIdForSubjectKind(preResolution.subject_ref.kind);
-  // Emit turn.started with the resolved bundle_id BEFORE any tool events. The
-  // runner's emit wrapper auto-fabricates an empty turn.started on the first
-  // non-turn.started emit; if tool events fired first, that fabricated event
-  // would land on the SSE stream without a bundle_id, breaking consumers that
-  // key setup off turn.started.
-  context.emit("turn.started", { bundle_id: bundleId });
-
-  const toolCallId = subjectResolutionToolCallId(context);
-  emitSubjectResolutionToolEvents(context.emit, preResolution, toolCallId);
-
-  await runner({
-    ...context,
-    subjectPreResolution: preResolution,
-    subjectPreResolutions: subjects,
-    bundleId,
-  });
-}
-
 async function emitSubjectClarificationTurn(
   context: ChatTurnRunContext,
   preResolution: Exclude<ChatSubjectPreResolution, ChatResolvedSubjectPreResolution>,
   options: {
     persistAssistantMessage?: ChatAssistantMessageCommit;
     renderSubjectClarification?: ChatSubjectClarificationRenderer;
-  } = {},
+  },
 ) {
   const { emit } = context;
   const turnId = context.turnId ?? context.runId;
@@ -1391,12 +1211,13 @@ async function emitClarificationTurn(
   persistAssistantMessage: ChatAssistantMessageCommit | undefined,
 ) {
   const turnId = context.turnId ?? context.runId;
-  const blockId = stableUuid(`scope-clarification:${context.threadId}:${turnId}`);
+  const snapshotId = stableUuid(`scope-snapshot:${context.threadId}:${turnId}`);
+  const blockId = scopeClarificationBlockId(snapshotId);
   context.emit("turn.started", {});
   await emitClarification(context, {
     blocks: [createRichTextBlock({
       id: blockId,
-      snapshotId: stableUuid(`scope-snapshot:${context.threadId}:${turnId}`),
+      snapshotId,
       text,
       title: "Clarify request",
     })],
@@ -1468,448 +1289,6 @@ function emitSubjectResolutionToolEvents(
     tool_name: "resolve_subjects",
   });
   emit("tool.completed", subjectToolCompletedPayload(preResolution, toolCallId));
-}
-
-function analystAgentSeat(
-  { next, picking }: { next: ChatTurnRunner; picking: ChatTurnRunner },
-  agent: ChatAnalystAgent,
-  options: { persistAssistantMessage?: ChatAssistantMessageCommit; verificationMode: ChatVerificationMode },
-): ChatTurnRunner {
-  return async (context) => {
-    let started = false;
-    const turn = {
-      ...context,
-      bundleId: ANALYST_AGENT_BUNDLE_ID,
-      emit: ((type, payload) => {
-        started ||= type === "turn.started";
-        return context.emit(type, payload);
-      }) satisfies ChatTurnEmit,
-    };
-    let answer: Awaited<ReturnType<ChatAnalystAgent>>;
-    try {
-      answer = await agent(turn);
-    } catch (error) {
-      if (error instanceof ChatTurnStoppedError) throw error;
-      // Nothing about an unfinished turn leaves the server, as in the financial lane's seat.
-      console.error("[chat] the analyst agent failed", error);
-      context.emit("turn.error", { error_code: "analyst_agent_failed", message: "The answer could not be completed." });
-      return;
-    }
-    if (answer === null || answer === "model_failed") {
-      // The agent streamed steps for a turn it gives back: the plan starts over, even
-      // for a lane whose own turn.started is empty and would be dropped as a repeat.
-      if (started) context.emit("turn.started", { bundle_id: context.bundleId });
-      return next(answer === null ? context : { ...context, modelFailed: true });
-    }
-    if (answer === "pick_company") return picking({ ...context, companiesByReading: true });
-    await emitAnalystAnswer(turn, answer, options);
-  };
-}
-
-// The tool runtime answers whole, so its steps are shown once it returns.
-async function toolBackedAnalystTurnRunner(
-  context: ChatTurnRunContext,
-  options: {
-    persistAssistantMessage?: ChatAssistantMessageCommit;
-    runtime: ChatAnalystToolRuntime;
-    verificationMode: ChatVerificationMode;
-  },
-) {
-  const { emit } = context;
-  if (!context.subjectPreResolution) {
-    emit("turn.started", { bundle_id: context.bundleId });
-  }
-
-  const result = await options.runtime(context);
-  for (const toolCall of result.tool_calls ?? []) {
-    emit("tool.started", {
-      tool_call_id: toolCall.tool_call_id,
-      tool_name: toolCall.tool_name,
-      bundle_id: toolCall.bundle_id,
-      ...(toolCall.arguments === undefined ? {} : { arguments: toolCall.arguments }),
-    });
-    emit("tool.completed", {
-      ...toolCall,
-    });
-  }
-  await emitAnalystAnswer(context, result, options);
-}
-
-async function emitAnalystAnswer(
-  context: ChatTurnRunContext,
-  result: ChatAnalystToolRuntimeResult,
-  options: { persistAssistantMessage?: ChatAssistantMessageCommit; verificationMode: ChatVerificationMode },
-) {
-  const { emit } = context;
-  const preResolution = context.subjectPreResolution ?? null;
-  const coveredRefs = context.subjectPreResolutions?.map((subject) => subject.subject_ref) ?? [];
-  const subjectRef = {
-    ...(preResolution?.status === "resolved" ? { subject_ref: preResolution.subject_ref } : {}),
-    ...(coveredRefs.length > 0 ? { subject_refs: coveredRefs } : {}),
-  };
-  const turnId = context.turnId ?? context.runId;
-
-  const freeze = (blocks: ReadonlyArray<Record<string, unknown>>) => Object.freeze(
-    withUnresolvedNote(blocks, context.unresolvedMentions ?? []).map((block) => Object.freeze({ ...block })),
-  );
-  // What the reader is shown first, and what the turn saves: the same blocks,
-  // unless the judge reads the answer's inferences in between (result.judging),
-  // or the seal leaves out claims they quote (result.without).
-  const { judging } = result;
-  let answer: Pick<ChatAnalystToolRuntimeResult, "blocks" | "judging"> = result;
-  const shown = freeze(result.blocks);
-  const saved = {
-    blocks: shown,
-    content_hash: contentHashForText(JSON.stringify(shown)),
-    report: result.assertion_report ? { assertion_report: result.assertion_report } : {},
-  };
-  const judged = async () => {
-    const done = await answer.judging!.done;
-    saved.blocks = freeze(done.blocks);
-    saved.content_hash = contentHashForText(JSON.stringify(saved.blocks));
-    if (done.assertion_report) saved.report = { assertion_report: done.assertion_report };
-  };
-  // Which model answered, on the completion and the saved message (#183).
-  const answeredBy = result.answered_by ? { answered_by: result.answered_by } : {};
-  const answerUsage = result.answer_usage ? { answer_usage: result.answer_usage } : {};
-
-  // display_unverified: show what failed verification, labelled, and save nothing.
-  // turn.completed carries the full blocks because there is no message to reload.
-  // An answer whose inferences the judge reads shows them as they would be saved.
-  const showUnverified = async (failures: ReadonlyArray<unknown>) => {
-    if (judging) await judged();
-    emit("snapshot.staged", {
-      snapshot_id: result.snapshot_id,
-      status: "staged",
-      verification: { ok: false, failures },
-    });
-    emitAssistantBlocks(emit, saved.blocks, saved.content_hash);
-    emit("turn.completed", {
-      bundle_id: context.bundleId,
-      ...subjectRef,
-      ...answeredBy,
-      ...answerUsage,
-      ...saved.report,
-      unverified: { persisted: false, failures, blocks: saved.blocks },
-    });
-  };
-
-  if (!result.verification.ok) {
-    const failures = result.verification.failures ?? [];
-    if (options.verificationMode === "display_unverified") {
-      await showUnverified(failures);
-      return;
-    }
-    emit("snapshot.staged", {
-      snapshot_id: result.snapshot_id,
-      status: "staged",
-      verification: result.verification,
-    });
-    emit("turn.error", {
-      error_code: "snapshot_verification_failed",
-      message: "snapshot verification failed",
-      failures,
-    });
-    return;
-  }
-
-  const emitSealed = (snapshotId: string) => {
-    emit("snapshot.staged", {
-      snapshot_id: snapshotId,
-      status: "staged",
-      verification: result.verification,
-    });
-    emit("snapshot.sealed", {
-      snapshot_id: snapshotId,
-      status: "sealed",
-      verification: result.verification,
-    });
-  };
-  let persisted: ChatCommittedMessage | null = null;
-  // An answer whose inferences the judge reads is sealed and shown as soon as
-  // it is composed, a line in each inference's place; each inference then
-  // shows, or its line goes, as its own verdict settles (#376), and the answer
-  // is saved once the judge is done, with the inferences it shows (#302).
-  // It shows only blocks the seal verified, and is the message a reload reads
-  // once the turn completes.
-  let revealed = false;
-  if (options.persistAssistantMessage) {
-    try {
-      persisted = await options.persistAssistantMessage({
-        threadId: context.threadId,
-        runId: context.runId,
-        turnId,
-        role: "assistant",
-        blocks: shown,
-        content_hash: saved.content_hash,
-        ...answeredBy,
-        ...(result.research_scope ? { research_scope: result.research_scope } : {}),
-        ...(result.without
-          ? {
-            without: (dropped: DroppedClaims) => {
-              answer = result.without!(dropped);
-              saved.blocks = freeze(answer.blocks);
-              saved.content_hash = contentHashForText(JSON.stringify(saved.blocks));
-              return saved.blocks;
-            },
-          }
-          : {}),
-        ...(judging
-          ? {
-            reveal: async ({ snapshot_id, block_proofs }) => {
-              emitSealed(snapshot_id);
-              const message_id = answerMessageId(context.threadId, context.runId, turnId);
-              // A verdict changes only text, which the seal and its proofs do
-              // not read (messages.ts revealed).
-              answer.judging!.watch((blocks) => emit("answer.shown", { message_id, snapshot_id, blocks: freeze(blocks), block_proofs }));
-              revealed = true;
-              await judged();
-              return { blocks: saved.blocks, content_hash: saved.content_hash };
-            },
-          }
-          : {}),
-      });
-    } catch (error) {
-      if (options.verificationMode === "display_unverified" && error instanceof ChatSnapshotSealError) {
-        await showUnverified(error.failures);
-        return;
-      }
-      throw error;
-    }
-  } else if (judging) {
-    await judged();
-  }
-  if (!revealed) {
-    emitSealed(persisted?.snapshot_id ?? result.snapshot_id);
-    emitAssistantBlocks(emit, saved.blocks, saved.content_hash);
-  }
-  emit("turn.completed", {
-    ...sealedCompletion(persisted, stableUuid(`message:${context.threadId}:${context.runId}:${turnId}`)),
-    bundle_id: context.bundleId,
-    ...subjectRef,
-    ...answeredBy,
-    ...answerUsage,
-    ...saved.report,
-  });
-}
-
-// Names the companies a comparison asked for but that could not be found, at
-// the start of the narrative, so a partial answer never looks complete.
-function withUnresolvedNote(
-  blocks: ReadonlyArray<Record<string, unknown>>,
-  mentions: ReadonlyArray<string>,
-): ReadonlyArray<Record<string, unknown>> {
-  if (mentions.length === 0) return blocks;
-  // A paragraph of its own: an answer may open with a quoted inference.
-  const note = `I could not find ${mentions.join(", ")}, so this answer leaves ${mentions.length === 1 ? "it" : "them"} out.\n\n`;
-  const index = blocks.findIndex((block) => block.kind === "rich_text" && Array.isArray(block.segments));
-  if (index === -1) return blocks;
-  const block = blocks[index];
-  const segments = [{ type: "text", text: note }, ...(block.segments as ReadonlyArray<unknown>)];
-  return blocks.map((candidate, i) => (i === index ? { ...block, segments } : candidate));
-}
-
-function emitAssistantBlocks(
-  emit: ChatTurnEmit,
-  blocks: ReadonlyArray<Record<string, unknown>>,
-  contentHash: string,
-): void {
-  for (const block of blocks) {
-    const blockId = nonEmptyString((block as { id?: unknown }).id) ?? stableUuid(`block:${contentHash}`);
-    emit("block.began", {
-      block_id: blockId,
-      kind: nonEmptyString((block as { kind?: unknown }).kind) ?? "rich_text",
-    });
-    // Each segment as written: a ref keeps its id and displayed value.
-    for (const segment of Array.isArray(block.segments) ? block.segments : []) {
-      emit("block.delta", { block_id: blockId, delta: { segment } });
-    }
-    emit("block.completed", {
-      block_id: blockId,
-      content_hash: contentHash,
-    });
-  }
-}
-
-async function missingAnalystToolRuntimeRunner(context: ChatTurnRunContext) {
-  if (!context.subjectPreResolution) {
-    context.emit("turn.started", { bundle_id: context.bundleId });
-  }
-  context.emit("turn.error", {
-    error_code: "analyst_tool_runtime_not_configured",
-    message: "analyst tool runtime is not configured",
-  });
-}
-
-export function createRegistryBackedAnalystToolRuntime(options: {
-  registry?: ToolRegistry;
-  preferredToolName?: string;
-  executeTool?: ChatAnalystToolExecutor;
-} = {}): ChatAnalystToolRuntime {
-  const registry = options.registry ?? loadToolRegistry();
-  return async (context) => {
-    const turnId = context.turnId ?? context.runId;
-    const policy = createTurnToolPolicy({
-      registry,
-      audience: "analyst",
-      classification: {
-        bundle_id: context.bundleId,
-        reason: "chat_coordinator",
-      },
-      resolved_context: context.subjectPreResolution
-        ? context.subjectPreResolution.handoff as JsonValue
-        : undefined,
-      user_turn: context.userIntent,
-    });
-    if (!policy.ok) {
-      throw new Error(policy.message);
-    }
-
-    const selectedTool = options.preferredToolName
-      ? registry.getTool(options.preferredToolName)
-      : policy.selection.tools.find((tool) =>
-        !tool.name.startsWith("resolve_") && tool.read_only && !tool.approval_required
-      )
-        ?? policy.selection.tools[0];
-    if (!selectedTool) {
-      throw new Error(`No analyst tools are registered for bundle "${context.bundleId}"`);
-    }
-
-    const toolArguments = {
-      query: nonEmptyString(context.userIntent) ?? "Start a research thread",
-      ...(context.subjectPreResolution
-        ? { subject_ref: context.subjectPreResolution.subject_ref }
-        : {}),
-    } satisfies Record<string, JsonValue>;
-    const decision = policy.checkToolCall({
-      tool_name: selectedTool.name,
-      arguments: toolArguments,
-    });
-    const toolCallId = stableUuid(`tool:${context.threadId}:${turnId}:${selectedTool.name}`);
-    const toolCall = await runtimeToolCallFromDecision({
-      registry,
-      bundleId: policy.bundle_id,
-      toolCallId,
-      toolName: selectedTool.name,
-      arguments: toolArguments,
-      decision,
-      idempotencyKey: `${context.threadId}:${turnId}:${selectedTool.name}`,
-      executeTool: options.executeTool,
-    });
-    const snapshotId = stableUuid(`snapshot:${context.threadId}:${turnId}:${context.bundleId}:${toolCall.status}`);
-    const noteText = toolCall.status === "pending_approval"
-      ? `Approval is required before ${selectedTool.name} can run.`
-      : toolCall.status === "skipped"
-      ? `${selectedTool.name} was selected for the ${context.bundleId} bundle, but no executor is configured for this registry-backed runtime.`
-      : `${toolArguments.query}. Used ${selectedTool.name} from the ${context.bundleId} bundle and produced snapshot-backed research blocks.`;
-    const verification = toolCall.status === "ok" || toolCall.status === "pending_approval"
-      ? { ok: true, failures: [] }
-      : {
-          ok: false,
-          failures: [
-            {
-              reason_code: "tool_execution_unavailable",
-              tool_name: selectedTool.name,
-              status: toolCall.status,
-            },
-          ],
-        };
-    return {
-      snapshot_id: snapshotId,
-      verification,
-      tool_calls: [toolCall],
-      blocks: [
-        createRichTextBlock({
-          id: stableUuid(`block:${context.threadId}:${turnId}:${selectedTool.name}`),
-          snapshotId,
-          title: policy.selection.prompt_template.bundle_id,
-          text: noteText,
-        }),
-      ],
-    };
-  };
-}
-
-async function runtimeToolCallFromDecision(input: {
-  registry: ToolRegistry;
-  bundleId: string;
-  toolCallId: string;
-  toolName: string;
-  arguments: Record<string, JsonValue>;
-  decision: ToolCallBudgetDecision;
-  idempotencyKey: string;
-  executeTool?: ChatAnalystToolExecutor;
-}): Promise<ChatAnalystToolRuntimeToolCall> {
-  if (!input.decision.ok) {
-    return {
-      tool_call_id: input.toolCallId,
-      tool_name: input.toolName,
-      status: "action" in input.decision && input.decision.action === "partial_answer" ? "skipped" : "rejected",
-      bundle_id: input.bundleId,
-      arguments: input.arguments,
-      result: input.decision as unknown as JsonValue,
-    };
-  }
-
-  const approval = interceptToolCall({
-    registry: input.registry,
-    bundle_id: input.bundleId,
-    audience: "analyst",
-    tool_name: input.toolName,
-    arguments: input.arguments,
-    idempotency_key: input.idempotencyKey,
-  });
-  if (!approval.ok) {
-    return {
-      tool_call_id: input.toolCallId,
-      tool_name: input.toolName,
-      status: "rejected",
-      bundle_id: input.bundleId,
-      arguments: input.arguments,
-      result: approval as unknown as JsonValue,
-    };
-  }
-  if (approval.action === "pending_approval") {
-    return {
-      tool_call_id: input.toolCallId,
-      tool_name: input.toolName,
-      status: "pending_approval",
-      bundle_id: input.bundleId,
-      arguments: input.arguments,
-      approval_required: true,
-      pending_action: approval.pending_action as unknown as JsonValue,
-    };
-  }
-  if (!input.executeTool) {
-    return {
-      tool_call_id: input.toolCallId,
-      tool_name: input.toolName,
-      status: "skipped",
-      bundle_id: input.bundleId,
-      arguments: input.arguments,
-      result: {
-        kind: "tool_execution_unavailable",
-        tool_name: input.toolName,
-        status: "skipped",
-        note: "Tool runtime selected and authorized this call, but no executor was configured.",
-      },
-    };
-  }
-  return {
-    tool_call_id: input.toolCallId,
-    tool_name: input.toolName,
-    status: "ok",
-    bundle_id: input.bundleId,
-    arguments: input.arguments,
-    result: await input.executeTool({
-      tool: approval.tool,
-      bundleId: input.bundleId,
-      toolCallId: input.toolCallId,
-      toolName: input.toolName,
-      arguments: input.arguments,
-      idempotencyKey: input.idempotencyKey,
-    }),
-  };
 }
 
 function subjectToolCompletedPayload(
@@ -2080,3 +1459,4 @@ function deepFreeze<T>(value: T, seen = new Set<object>()): T {
 
   return Object.freeze(value);
 }
+

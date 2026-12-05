@@ -111,10 +111,17 @@ test("the live check asks the golden conversation's three questions, in order", 
   ]);
 });
 
-test("turns 1 and 2 need a completed turn with the engine's answer (#398)", () => {
-  for (const turn of GOLDEN_TURNS.slice(0, 2)) {
-    assert.deepEqual(evaluateGoldenTurn(turn, { outcome: "turn.completed", blocks: blocks("financial_answer", "rich_text") }), { failures: [], notes: [] });
-    assert.match(evaluateGoldenTurn(turn, { outcome: "turn.completed", blocks: blocks("rich_text", "metric_row", "revenue_bars") }).failures.join(" "), /financial_answer/);
+const cited = { id: "b0", kind: "rich_text", segments: [{ type: "text" }, { type: "ref", ref_kind: "fact" }] };
+const uncited = { id: "b0", kind: "rich_text", segments: [{ type: "text" }] };
+const chart = (...names: string[]) => ({ id: "b1", kind: "perf_comparison", series: names.map((name) => ({ name, points: [] })) });
+
+test("turns 1 and 2 need a completed turn whose text cites a fact, and turn 2 a chart of both companies", () => {
+  const [analyze, compare] = GOLDEN_TURNS;
+  assert.deepEqual(evaluateGoldenTurn(analyze!, { outcome: "turn.completed", blocks: [cited] }), { failures: [], notes: [] });
+  assert.deepEqual(evaluateGoldenTurn(compare!, { outcome: "turn.completed", blocks: [cited, chart("NVDA", "AMD")] }), { failures: [], notes: [] });
+  assert.match(evaluateGoldenTurn(compare!, { outcome: "turn.completed", blocks: [cited, chart("NVDA")] }).failures.join(" "), /perf_comparison charting both/);
+  for (const turn of [analyze!, compare!]) {
+    assert.match(evaluateGoldenTurn(turn, { outcome: "turn.completed", blocks: [uncited, chart("NVDA", "AMD")] }).failures.join(" "), /citing a fact/);
     assert.match(evaluateGoldenTurn(turn, { outcome: "turn.error", blocks: [] }).failures.join(" "), /turn\.error/);
   }
 });

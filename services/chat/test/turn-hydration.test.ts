@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { dockerAvailable } from "../../../db/test/docker-pg.ts";
+import { connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import type { Outcome } from "../../shared/src/outcome.ts";
-import { IDS } from "../../financial-engine/test/db-fixtures.ts";
+import { databaseUrl, engineDatabase, IDS } from "../../financial-engine/test/db-fixtures.ts";
 import { createTurnHydrator } from "../src/turn-hydration.ts";
 import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
-import { chatDatabase } from "./financial-fixtures.ts";
+
+async function hydrationDatabase(t: Parameters<typeof engineDatabase>[0], prefix: string) {
+  const db = await engineDatabase(t, prefix);
+  const pool = await connectedPool(t, databaseUrl(db));
+  await db.query(
+    `insert into facts
+     select (jsonb_populate_record(null::facts, to_jsonb(f) || jsonb_build_object('fact_id', gen_random_uuid(), 'subject_id', $1::uuid))).*
+       from facts f where f.fact_id = $2`,
+    [IDS.issuerB, IDS.grossProfit2023],
+  );
+  return { db, pool };
+}
 
 const LIVE = { SEC_EDGAR_USER_AGENT: "test-agent", MARKET_ORIGIN: "http://market.test" };
 // A listed company with no filings or bars on file.
@@ -28,7 +39,7 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     t.skip("Docker is required for turn hydration coverage");
     return;
   }
-  const { db, pool } = await chatDatabase(t, "turn-hydration");
+  const { db, pool } = await hydrationDatabase(t, "turn-hydration");
   await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Zeta Corp.', '9999001')`, [ZETA]);
   await db.query(`insert into instruments (instrument_id, issuer_id, asset_type) values ($1, $1, 'common_stock')`, [ZETA]);
   await db.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, 'XNAS', 'ZETA', 'USD', 'America/New_York')`, [LISTING, ZETA]);
@@ -370,7 +381,7 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
 
   await t.test("a frozen data mode fetches nothing, and without an SEC user agent only prices are fetched", async () => {
     const company = [{ issuer_id: ZETA, label: "ZETA" }];
-    for (const env of [{ ...LIVE, DEV_NO_KEYS: "true" }, { ...LIVE, DEV_NO_KEYS: "traces" }, { ...LIVE, DEV_MODE: "analyst" }]) {
+    for (const env of [{ ...LIVE, DEV_NO_KEYS: "true" }, { ...LIVE, DEV_MODE: "analyst" }]) {
       const fetch = fakes();
       const { events, turn } = recorder();
       await createTurnHydrator({ db: pool, env, ...fetch })(company, turn);

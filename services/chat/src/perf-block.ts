@@ -22,7 +22,7 @@ import { isCurrentEnd, PERIOD_WORDS, periodStart, sessionDate, type PricePeriod,
 import { compileDisclosurePolicy } from "../../snapshot/src/disclosure-policy.ts";
 import type { SnapshotSubjectRef } from "../../snapshot/src/manifest-staging.ts";
 import { noteBlock, stableUuid } from "./chat-ids.ts";
-import type { PacketFigure } from "./evidence-packet.ts";
+import type { Quantity } from "../../financial-core/src/figure-check.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import type { ChatResolvedSubjectPreResolution } from "./subjects.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
@@ -115,10 +115,12 @@ export function perfDisclosureBlocks(...charts: ReadonlyArray<Block>): ReadonlyA
   }).required_disclosure_blocks;
 }
 
+export type PriceFigure = { company?: string; metric: string; period?: string; value: string; quantity?: Quantity; series_ref?: string; source_ids: ReadonlyArray<string> };
+
 // The figures a price chart shows, one return and one close per line, each a
 // series chip the seal checks against the line (#678). The period reads its
 // dates in full, as a week's would read as one month by month and year.
-export function priceFigures(chart: Block, period: PricePeriod): Array<Omit<PacketFigure, "id">> {
+export function priceFigures(chart: Block, period: PricePeriod): PriceFigure[] {
   const lines = chart.series as ReadonlyArray<{ name: string; points: ReadonlyArray<{ y: number }> }>;
   const specs = chart.provenance_series_specs as ReadonlyArray<{ series_ref: string; end_close: number; currency: string; window: { baseline_date: string; end_date: string } }>;
   const sources = chart.source_refs as ReadonlyArray<string>;

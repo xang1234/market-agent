@@ -53,7 +53,6 @@ Each mode reuses the golden conversation's fixtures in `services/chat/test/golde
 |---|---|---|---|---|
 | UI | `DEV_PROFILE=chat DEV_MODE=ui ./scripts/dev-shell.sh up` | replayed | replayed | Block rendering and layout. No database, services, keys, or network. |
 | No keys | `DEV_PROFILE=chat DEV_NO_KEYS=true ./scripts/dev-shell.sh up` | recorded replies | frozen | Offline work and the browser smoke test |
-| Traces | `DEV_PROFILE=chat DEV_NO_KEYS=traces ./scripts/dev-shell.sh up` | recorded answer-lab replies | frozen | UI work on real answers, and the eval loop, with no model |
 | Analyst | `DEV_PROFILE=chat DEV_MODE=analyst ./scripts/dev-shell.sh up` | your live model | frozen | Tuning prompts, block rules, and reasoning |
 | Data | `DEV_MODE=data ./scripts/dev-shell.sh up` | your live model | live providers | Checking the golden conversation against live data |
 
@@ -85,17 +84,6 @@ It uses its own throwaway database, so your dev data is never touched. It starts
 
 The golden conversation works offline. Other questions have no recorded reply and fail. The LLM settings in `.env.dev` are ignored.
 
-### Traces mode
-
-Like no-keys mode, but the replies are the recorded answers to the eval's 12 questions (14 turns) in `services/chat/test/answer-lab/traces`. `up` writes them to `.dev/trace-replies.json`. Ask a traced question word for word, or run all of them in a few seconds:
-
-```bash
-EVAL_MODEL=fixture/recorded node --experimental-strip-types scripts/research-quality-eval.ts run
-cd web && node --experimental-strip-types scripts/inspect-threads.ts [--theme light|dark] <report.md>
-```
-
-The second command screenshots each thread. The replies are as recorded, so they predate later prompt changes.
-
 ### Analyst mode
 
 The frozen data, answered by the model in `.env.dev`. Startup fails fast and prints why unless `LLM_CHANNELS` and `LITELLM_MODEL` name a model it can deploy. See [Configuration](configuration.md#models) for model setup and the `[llm]` log line.
@@ -109,7 +97,7 @@ DEV_MODE=data ./scripts/dev-shell.sh up
 cd services/chat && npm run golden:live [base URL]
 ```
 
-`golden:live` runs the three golden turns against the running stack and checks structure only: every turn completes, and the first two are the financial engine's answers. Live figures and wording vary, so it checks nothing finer.
+`golden:live` runs the three golden turns against the running stack and checks structure only: every turn completes, the first two answer in text that cites a sealed fact, and the second charts both companies' prices. Live figures and wording vary, so it checks nothing finer.
 
 Chat reads persisted facts only, so the check first warms NVDA and AMD. It resolves each ticker through Polygon, then reads its key stats and eight quarterly income statements from SEC, which persists them. Reruns read the persisted data back. The check stops before any turn if a company cannot be warmed.
 

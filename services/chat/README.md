@@ -74,7 +74,7 @@ With `CHAT_DATABASE_URL` or `DATABASE_URL` set, the server takes its hooks from
 financial lane, the subject pre-resolver and prior-subject loader, and the
 thread title generator. Without a database it takes none of them, and a turn
 ends with
-`turn.error { error_code: "analyst_tool_runtime_not_configured" }`.
+`turn.error { error_code: "analyst_not_configured" }`.
 
 `persistAssistantMessage(input)` saves the message under `input.message_id`,
 the turn's one answer id, so a messages read can tell the turn is answered

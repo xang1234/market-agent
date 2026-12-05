@@ -3,21 +3,12 @@ import {
   ChatTurnInputMismatchError,
   ChatTurnUnavailableError,
   createChatCoordinator,
-  type ChatAnalystToolRuntime,
-  type ChatAssistantMessagePersistence,
   type ChatCoordinator,
   type ChatCoordinatorOptions,
-  type ChatPriorSubjectsLoader,
-  type ChatRunActivityReporter,
-  type ChatSubjectClarificationRenderer,
-  type ChatThreadTitleGenerator,
   type ChatTurnInput,
-  type ChatVerificationMode,
 } from "./coordinator.ts";
-import type { ChatClarificationAnswer, ChatFinancialRuntime } from "./financial-runtime.ts";
 import { withLlmConversation } from "../../llm/src/pi-adapter.ts";
 import type { ChatSseEvent } from "./sse.ts";
-import type { ChatSubjectPreResolver } from "./subjects.ts";
 import { isUuid } from "./chat-ids.ts";
 import { tryHandleThreadsRequest } from "./threads-http.ts";
 import {
@@ -52,7 +43,6 @@ type StreamRoute = {
   subjectText: string | null;
   userIntent: string | null;
   userId: string | null;
-  clarificationAnswer: ChatClarificationAnswer | null;
   // attach=1: stream an existing turn found by its ids; never start one.
   attach: boolean;
 };
@@ -71,21 +61,8 @@ type SseFrameEvent = {
 
 const INVALID_STREAM_ROUTE = Symbol("INVALID_STREAM_ROUTE");
 
-export type ChatServerOptions = {
+export type ChatServerOptions = ChatCoordinatorOptions & {
   coordinator?: ChatCoordinator;
-  persistAssistantMessage?: ChatAssistantMessagePersistence;
-  saveWorkSummary?: ChatCoordinatorOptions["saveWorkSummary"];
-  preResolveSubject?: ChatSubjectPreResolver;
-  loadPriorSubjects?: ChatPriorSubjectsLoader;
-  readQuestion?: ChatCoordinatorOptions["readQuestion"];
-  renderSubjectClarification?: ChatSubjectClarificationRenderer;
-  runActivity?: ChatRunActivityReporter;
-  generateThreadTitle?: ChatThreadTitleGenerator;
-  onThreadTitleGenerationError?: ChatCoordinatorOptions["onThreadTitleGenerationError"];
-  analystToolRuntime?: ChatAnalystToolRuntime;
-  financialRuntime?: ChatFinancialRuntime;
-  analystAgent?: ChatCoordinatorOptions["analystAgent"];
-  verificationMode?: ChatVerificationMode;
   runActivityHub?: RunActivityHub;
   auth?: RequestAuthConfig;
   threadsDb?: ChatThreadsDb;
@@ -93,21 +70,7 @@ export type ChatServerOptions = {
 
 export function createChatServer(options: ChatServerOptions = {}): Server {
   const runActivityHub = options.runActivityHub ?? createRunActivityHub();
-  const coordinator = options.coordinator ?? createChatCoordinator({
-    persistAssistantMessage: options.persistAssistantMessage,
-    saveWorkSummary: options.saveWorkSummary,
-    preResolveSubject: options.preResolveSubject,
-    loadPriorSubjects: options.loadPriorSubjects,
-    readQuestion: options.readQuestion,
-    renderSubjectClarification: options.renderSubjectClarification,
-    runActivity: options.runActivity,
-    generateThreadTitle: options.generateThreadTitle,
-    onThreadTitleGenerationError: options.onThreadTitleGenerationError,
-    analystToolRuntime: options.analystToolRuntime,
-    financialRuntime: options.financialRuntime,
-    ...(options.analystAgent ? { analystAgent: options.analystAgent } : {}),
-    verificationMode: options.verificationMode,
-  });
+  const coordinator = options.coordinator ?? createChatCoordinator(options);
   const threadsDb = options.threadsDb;
 
   return createServer(async (req, res) => {
@@ -174,7 +137,6 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
       ...(route.subjectText ? { subjectText: route.subjectText } : {}),
       ...(route.userIntent ? { userIntent: route.userIntent } : {}),
       ...(userId ? { userId } : {}),
-      ...(route.clarificationAnswer ? { clarificationAnswer: route.clarificationAnswer } : {}),
     };
     // Every model call the turn makes (and work it starts) is one conversation: the thread.
     const turn = route.attach
@@ -410,9 +372,6 @@ function matchStreamRoute(method: string, rawUrl: string): StreamRoute | typeof 
   const subjectText = nonEmptyQueryParam(url.searchParams.get("subject"));
   const userIntent = nonEmptyQueryParam(url.searchParams.get("user_intent"));
   const userId = nonEmptyQueryParam(url.searchParams.get("user_id"));
-  const clarificationId = nonEmptyQueryParam(url.searchParams.get("clarification_id"));
-  const choiceId = nonEmptyQueryParam(url.searchParams.get("choice_id"));
-  if ((clarificationId === null) !== (choiceId === null)) return INVALID_STREAM_ROUTE;
   let threadId: string;
   try {
     threadId = decodeURIComponent(match[1]);
@@ -426,7 +385,6 @@ function matchStreamRoute(method: string, rawUrl: string): StreamRoute | typeof 
     subjectText,
     userIntent,
     userId,
-    clarificationAnswer: clarificationId && choiceId ? { clarification_id: clarificationId, choice_id: choiceId } : null,
     attach: url.searchParams.get("attach") === "1",
   };
 }

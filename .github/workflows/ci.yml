@@ -663,9 +663,9 @@ jobs:
         working-directory: db
         run: npm ci
 
-      # The financial lane imports financial-core sources, which resolve their
-      # own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by the chat financial lane)
+      # The dossier's valuation and price reads import financial-core sources, which
+      # resolve their own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
+      - name: Install financial-core deps (imported by the chat dossier)
         working-directory: services/financial-core
         run: npm ci
 

@@ -10,18 +10,25 @@ import { pathToFileURL } from "node:url";
 
 import { warmGoldenLiveData } from "./golden-live-warmup.ts";
 
-type Block = { id?: string; kind?: string };
+type Block = { id?: string; kind?: string; segments?: ReadonlyArray<{ type?: string; ref_kind?: string }>; series?: ReadonlyArray<unknown> };
 type TurnOutcome = "turn.completed" | "turn.error" | "timeout";
-export type GoldenTurn = { question: string; check: (kinds: ReadonlySet<string>) => { failures: string[]; notes: string[] } };
+export type GoldenTurn = { question: string; check: (blocks: ReadonlyArray<Block>) => { failures: string[]; notes: string[] } };
+
+// The analyst's answer: text citing a sealed fact, as golden-conversation.test.ts pins.
+const citedFact = (blocks: ReadonlyArray<Block>) =>
+  blocks.some((block) => block.kind === "rich_text" && block.segments?.some((segment) => segment.ref_kind === "fact")) ? [] : ["expected a rich_text answer citing a fact"];
 
 export const GOLDEN_TURNS: ReadonlyArray<GoldenTurn> = [
-  {
-    question: "Analyze NVDA",
-    check: (kinds) => ({ failures: kinds.has("financial_answer") ? [] : ["expected the engine's financial_answer"], notes: [] }),
-  },
+  { question: "Analyze NVDA", check: (blocks) => ({ failures: citedFact(blocks), notes: [] }) },
   {
     question: "Compare it with AMD",
-    check: (kinds) => ({ failures: kinds.has("financial_answer") ? [] : ["expected the engine's financial_answer"], notes: [] }),
+    check: (blocks) => ({
+      failures: [
+        ...citedFact(blocks),
+        ...(blocks.some((block) => block.kind === "perf_comparison" && block.series?.length === 2) ? [] : ["expected a perf_comparison charting both companies"]),
+      ],
+      notes: [],
+    }),
   },
   { question: "Explain the differences and show the evidence", check: () => ({ failures: [], notes: [] }) },
 ];
@@ -32,7 +39,7 @@ export function evaluateGoldenTurn(
 ): { failures: string[]; notes: string[] } {
   if (result.outcome !== "turn.completed") return { failures: [`turn ended with ${result.outcome}`], notes: [] };
   const kinds = new Set(result.blocks.map((block) => String(block.kind)));
-  const { failures, notes } = turn.check(kinds);
+  const { failures, notes } = turn.check(result.blocks);
   return {
     failures: failures.map((failure) => `${failure}; got [${[...kinds].join(", ")}]`),
     notes,

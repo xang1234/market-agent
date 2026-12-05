@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createChatCoordinator, type ChatAnalystToolRuntime } from "../src/coordinator.ts";
+import { createChatCoordinator, type ChatAnalystAgent } from "../src/coordinator.ts";
 import type { ChatWorkSummarySave } from "../src/work-summary.ts";
 import { readMessage } from "./read-message-fixture.ts";
 
@@ -9,12 +9,13 @@ const MESSAGE_ID = "33333333-3333-4333-a333-333333333333";
 
 function clockedTurn(options: { verified: boolean; save: ChatWorkSummarySave }) {
   let clock = 1_000;
-  const runtime: ChatAnalystToolRuntime = async (context) => {
+  const runtime: ChatAnalystAgent = async (context) => {
     clock += 2_500;
+    context.emit("tool.started", { tool_call_id: "tool-1", tool_name: "get_quote" });
+    context.emit("tool.completed", { tool_call_id: "tool-1", tool_name: "get_quote", status: "ok" });
     return {
       snapshot_id: SNAPSHOT_ID,
       verification: options.verified ? { ok: true, failures: [] } : { ok: false, failures: [{ reason_code: "missing_fact_ref", details: {} }] },
-      tool_calls: [{ tool_call_id: "tool-1", tool_name: "get_quote", status: "ok", bundle_id: context.bundleId, arguments: { symbol: "NVDA" } }],
       blocks: [{
         id: "block-1",
         kind: "rich_text",
@@ -28,7 +29,7 @@ function clockedTurn(options: { verified: boolean; save: ChatWorkSummarySave }) 
   };
   const coordinator = createChatCoordinator({
     now: () => clock,
-    analystToolRuntime: runtime,
+    analystAgent: runtime,
     persistAssistantMessage: async () => {
       clock += 700;
       return readMessage({ snapshot_id: SNAPSHOT_ID, message_id: MESSAGE_ID });
@@ -46,9 +47,9 @@ test("a completed turn saves when each plan event was emitted, by the coordinato
   const work_summary = {
     elapsed_ms: 3_200,
     events: [
-      { type: "turn.started", at_ms: 0, bundle_id: "single_subject_analysis" },
-      { type: "tool.started", at_ms: 2_500, tool_call_id: "tool-1", tool_name: "get_quote", bundle_id: "single_subject_analysis" },
-      { type: "tool.completed", at_ms: 2_500, tool_call_id: "tool-1", tool_name: "get_quote", status: "ok", bundle_id: "single_subject_analysis" },
+      { type: "turn.started", at_ms: 0 },
+      { type: "tool.started", at_ms: 2_500, tool_call_id: "tool-1", tool_name: "get_quote" },
+      { type: "tool.completed", at_ms: 2_500, tool_call_id: "tool-1", tool_name: "get_quote", status: "ok" },
       { type: "snapshot.staged", at_ms: 3_200, snapshot_id: SNAPSHOT_ID, status: "staged" },
       { type: "snapshot.sealed", at_ms: 3_200, snapshot_id: SNAPSHOT_ID, status: "sealed" },
       { type: "block.began", at_ms: 3_200, block_id: "block-1", kind: "rich_text" },

@@ -1,32 +1,3 @@
-// A turn's research scope (#206): which route answers it, the companies it
-// covers, the facets it asks for, and its periods. What the question asks for
-// and turns off (facets, metrics, income items, its period) is a model's
-// reading of it, proposed from closed vocabularies and validated
-// (scope-proposal.ts); with no reading, no period or window is read.
-// Everything else here is derived from those: the route, inheritance, what a
-// turn-off clears. Saved with the answer, so the next follow-up and a reload
-// read the same interpretation.
-//
-// The scope is what the thread is researching, not what one answer drew: a
-// field a turn's blocks cannot show (a single company's answer has no price
-// window) is still kept for the next turn, never erased by it.
-//
-// A follow-up keeps every field it does not change. An inherited YTD window
-// keeps its cutoff, so its baseline and end are the ones already charted, not
-// recomputed from the current date. With no proposal (no model, a failure, a
-// reply outside the vocabularies) a turn asks for nothing new: a follow-up
-// keeps the previous scope whole, and a fresh question gets the plain answer
-// for its companies.
-//
-// A metric the question names that no reader here serves (EBITDA, debt)
-// is a named gap: it is never answered with another metric in its place, so a
-// question asking only for such metrics reads no income-statement facts at all.
-//
-// A follow-up can turn a facet off ("without segments", "drop the YTD
-// window"): it is cleared, not inherited, and stays off until asked for again.
-//
-// A benchmark index (the S&P 500) is a named gap no reader serves; it is kept
-// like any other facet, so a later turn still says it is missing.
 
 const ROUTES = [
   "latest_quarter",
@@ -59,10 +30,6 @@ export type FiscalQuarter = { fiscal_year: number; fiscal_period: (typeof FISCAL
 export type ScopeQuarter = { fiscal_year: number | null; fiscal_period: (typeof FISCAL_PERIODS)[number] };
 export type PeriodType = "quarter" | "fiscal_year";
 
-// A metric a question names: one this chat's readers show, or a named gap. A
-// statement metric with an adjustment or a qualifier ("adjusted EPS", "EPS
-// growth") records the catalog metric it qualifies as its base, so an engine
-// answer can tell whether it computed it (financial-runtime.ts uncoveredAsks).
 export type RequestedMetric = {
   metric_key: string;
   label: string;
@@ -118,7 +85,6 @@ export type ResearchScope = {
   inherited: ReadonlyArray<ScopeField>;
 };
 
-// What a question can ask for beside its metrics (scope-proposal.ts).
 export const SCOPE_FACETS = [
   "peers",
   "segments",
@@ -150,14 +116,9 @@ export type ScopePeriod =
   | { kind: "trailing_twelve_months" }
   | { kind: "range" }
   | { kind: "other" };
-// The income-statement items, in earnings-release terms
-// (sec-earnings-release-extraction.ts), and the operating and net margins,
-// which a release explains by their income (evidence-packet.ts).
 export const INCOME_ITEMS = ["revenue", "gross_margin", "operating_expenses", "operating_income", "operating_margin", "net_income", "net_margin"] as const;
 export type IncomeItem = (typeof INCOME_ITEMS)[number];
 
-// A model's reading of what a question asks for and turns off, every entry
-// from the vocabularies above or the metric catalog (scope-proposal.ts).
 export type ScopeProposal = {
   metrics: ReadonlyArray<RequestedMetric>;
   asks: ReadonlySet<ScopeFacet>;
@@ -210,8 +171,6 @@ function periodOfReading(period: ScopePeriod): NamedPeriod {
     : { quarter: { fiscal_year: period.fiscal_year, fiscal_period: period.fiscal_period } };
 }
 
-// The metrics a question can name. A model proposes from this catalog
-// (scope-proposal.ts); nothing else is accepted.
 export const PROPOSABLE_METRICS: ReadonlyArray<RequestedMetric> = Object.freeze([
   { metric_key: "free_cash_flow", label: "Free cash flow", available: true },
   { metric_key: "financing_cash_flow", label: "Financing cash flow", available: false },
@@ -366,9 +325,6 @@ export function resolveResearchScope(input: {
   served?: boolean;
   // Every auto-selected peer was dropped by name: peers are off (local-runtime).
   peersOff?: boolean;
-  // What a model read the question to ask for and turn off
-  // (scope-proposal.ts). Null: it asks for nothing beyond its companies, and
-  // turns nothing off.
   proposal: ScopeProposal | null;
 }): ResearchScope {
   // A question naming a company the previous answer did not cover is a new
@@ -619,13 +575,6 @@ export function companyNameIn(question: string): (name: string, options?: { capi
     return words.length > 0 && runs.some((start) =>
       (!capital || /\p{Lu}/u.test(written[start]!)) && words.some((_, offset) => !inCatalog[start + offset]));
   };
-}
-
-// The words a question writes that could name a company: with a capital
-// letter, outside the closed catalogs' phrases.
-export function companyWordsIn(question: string): string[] {
-  const named = companyNameIn(question);
-  return wordsOf(question).filter((word) => /\p{Lu}/u.test(word) && named(word));
 }
 
 // A text's words as written: split at whitespace, each without the quotes,

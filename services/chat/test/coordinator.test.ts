@@ -3,14 +3,13 @@ import test from "node:test";
 import {
   ChatTurnInputMismatchError,
   ChatTurnUnavailableError,
-  createRegistryBackedAnalystToolRuntime,
   createChatCoordinator,
-  type ChatAnalystToolRuntime,
+  type ChatAnalystAgent,
+  type ChatAnalystAnswer,
   type ChatTurnRunContext,
   type ChatTurnRunner,
 } from "../src/coordinator.ts";
 import type { ChatResolvedSubjectPreResolution } from "../src/subjects.ts";
-import { DEFAULT_BUNDLE_ID } from "../src/bundle-routing.ts";
 import { readMessage } from "./read-message-fixture.ts";
 
 function deferred<T = void>() {
@@ -23,19 +22,11 @@ function deferred<T = void>() {
   return { promise, resolve, reject };
 }
 
-const successfulRuntime: ChatAnalystToolRuntime = async (context) => {
+const successfulRuntime = async (context: ChatTurnRunContext): Promise<ChatAnalystAnswer> => {
   const snapshotId = "11111111-1111-4111-a111-111111111111";
   return {
     snapshot_id: snapshotId,
     verification: { ok: true, failures: [] },
-    tool_calls: [
-      {
-        tool_call_id: "tool-backed-1",
-        tool_name: "get_quote",
-        status: "ok",
-        bundle_id: context.bundleId,
-      },
-    ],
     blocks: [
       {
         id: "block-tool-backed-1",
@@ -474,23 +465,17 @@ test("per-thread coordinator rejects turn reuse with changed subject input", asy
   );
 });
 
-test("default turn runner calls analyst tool runtime and persists after verification", async () => {
+test("the default turn runner asks the analyst agent and persists after verification", async () => {
   const steps: string[] = [];
   const runtimeCalls: string[] = [];
   const coordinator = createChatCoordinator({
-    analystToolRuntime: async (context) => {
-      runtimeCalls.push(`${context.bundleId}:${context.userIntent ?? ""}`);
+    analystAgent: async (context) => {
+      runtimeCalls.push(context.userIntent ?? "");
+      context.emit("tool.started", { tool_call_id: "tool-backed-1", tool_name: "get_quote" });
+      context.emit("tool.completed", { tool_call_id: "tool-backed-1", tool_name: "get_quote", status: "ok" });
       return {
         snapshot_id: "11111111-1111-4111-a111-111111111111",
         verification: { ok: true, failures: [] },
-        tool_calls: [
-          {
-            tool_call_id: "tool-backed-1",
-            tool_name: "get_quote",
-            status: "ok",
-            bundle_id: context.bundleId,
-          },
-        ],
         blocks: [
           {
             id: "block-tool-backed-1",
@@ -514,7 +499,7 @@ test("default turn runner calls analyst tool runtime and persists after verifica
   const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1" });
   await turn.completed;
 
-  assert.deepEqual(runtimeCalls, ["single_subject_analysis:"]);
+  assert.deepEqual(runtimeCalls, [""]);
   assert.equal(steps.length, 1);
   assert.match(steps[0], /^persist:thread-1:assistant:sha256:[0-9a-f]{64}:1$/);
   assert.deepEqual(
@@ -537,133 +522,6 @@ test("default turn runner calls analyst tool runtime and persists after verifica
   assert.equal(turn.events[1].tool_call_id, "tool-backed-1");
 });
 
-function seats(analystAgent?: (context: ChatTurnRunContext) => Promise<null>) {
-  const calls: string[] = [];
-  const coordinator = createChatCoordinator({
-    financialRuntime: {
-      everyOfferedChoice: async () => {
-        calls.push("offered");
-        return null;
-      },
-      take: async () => {
-        calls.push("financial");
-        return null;
-      },
-      assertReady: async () => {},
-    },
-    ...(analystAgent ? { analystAgent: async (context: ChatTurnRunContext) => {
-      calls.push(`agent:${context.bundleId}`);
-      return analystAgent(context);
-    } } : {}),
-    runner: async (context) => {
-      calls.push(`base:${context.bundleId}`);
-      context.emit("turn.completed", {});
-    },
-  });
-  return { calls, coordinator };
-}
-
-test("without the analyst agent the chain is trunk's: the financial lane holds its seat", async () => {
-  const { calls, coordinator } = seats();
-  await coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userIntent: "AAPL revenue" }).completed;
-  assert.deepEqual(calls, ["offered", "financial", `base:${DEFAULT_BUNDLE_ID}`]);
-});
-
-test("without the analyst agent every wrapper of trunk's chain runs in its place, the financial lane saving its own answer", async () => {
-  const calls: string[] = [];
-  const titled = deferred();
-  const coordinator = createChatCoordinator({
-    readQuestion: async (question) => {
-      calls.push(`read ${question}`);
-      return null;
-    },
-    financialRuntime: {
-      everyOfferedChoice: async (context) => {
-        calls.push(`offered ${context.reading ? "after" : "before"} the reading`);
-        return null;
-      },
-      take: async (context) => {
-        calls.push(`financial ${context.reading ? "with" : "without"} the reading`);
-        await context.reading?.();
-        return async () => ({ kind: "gap", reason_code: "unsupported", text: "That figure is not supported." });
-      },
-      assertReady: async () => {},
-    },
-    persistAssistantMessage: async ({ blocks }) => {
-      calls.push(`saved ${blocks.length}`);
-      return readMessage({ snapshot_id: "22222222-2222-4222-a222-222222222222", message_id: "33333333-3333-4333-a333-333333333333", blocks: JSON.parse(JSON.stringify(blocks)) });
-    },
-    saveWorkSummary: async ({ message_id }) => {
-      calls.push(`work summary ${message_id}`);
-    },
-    generateThreadTitle: async () => {
-      calls.push("title");
-      titled.resolve();
-    },
-    runActivity: {
-      agentId: "agent-1",
-      report: ({ stage }) => {
-        calls.push(`activity ${stage}`);
-      },
-    },
-    runner: () => assert.fail("the financial lane takes the turn"),
-  });
-  const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", userId: "11111111-1111-4111-a111-111111111111", runId: "run-1", userIntent: "AAPL revenue" });
-  await turn.completed;
-  await titled.promise;
-  assert.deepEqual(calls, [
-    "offered before the reading",
-    "financial with the reading",
-    "read AAPL revenue",
-    "activity reading",
-    "saved 1",
-    "work summary 33333333-3333-4333-a333-333333333333",
-    "activity found",
-    "title",
-  ]);
-});
-
-test("with the analyst agent every turn is the agent's first, a Call included, and one it reads nothing for goes on to the base runner", async () => {
-  for (const userIntent of ["AAPL revenue", "Make a Call on AAPL"]) {
-    const { calls, coordinator } = seats(async () => null);
-    await coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userIntent }).completed;
-    assert.deepEqual(calls, ["offered", "agent:analyst_agent", `base:${DEFAULT_BUNDLE_ID}`], userIntent);
-  }
-});
-
-test("a turn the analyst agent gives back after streaming steps starts the plan over, even for a lane whose own start is empty", async () => {
-  const step = { tool_call_id: "agent-call-1", tool_name: "get_claims", label: "Reading AAPL's 10-K" };
-  const run = async (analystAgent: (context: ChatTurnRunContext) => Promise<null>) => {
-    const coordinator = createChatCoordinator({
-      analystAgent,
-      runner: async (context) => {
-        context.emit("turn.started", {});
-        context.emit("turn.completed", {});
-      },
-    });
-    const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userIntent: "AAPL revenue" });
-    await turn.completed;
-    return turn.events.map((event) => [event.type, event.bundle_id ?? null, event.label ?? null]);
-  };
-
-  assert.deepEqual(await run(async (context) => {
-    context.emit("turn.started", { bundle_id: context.bundleId });
-    context.emit("tool.started", step);
-    context.emit("tool.completed", { ...step, status: "error" });
-    return null;
-  }), [
-    ["turn.started", "analyst_agent", null],
-    ["tool.started", null, step.label],
-    ["tool.completed", null, step.label],
-    ["turn.started", DEFAULT_BUNDLE_ID, null],
-    ["turn.completed", null, null],
-  ]);
-  assert.deepEqual(await run(async () => null), [
-    ["turn.started", null, null],
-    ["turn.completed", null, null],
-  ], "an agent that started nothing leaves the next lane's start as it is");
-});
-
 test("the analyst agent's answer is sealed, saved and streamed as an analyst turn, under its own bundle, with the steps it streamed and none replayed", async () => {
   const saved: string[] = [];
   const summaries: Array<{ work_summary: { events: Array<Record<string, unknown>> } }> = [];
@@ -672,7 +530,7 @@ test("the analyst agent's answer is sealed, saved and streamed as an analyst tur
   const coordinator = createChatCoordinator({
     now: () => 0,
     analystAgent: async (context) => {
-      context.emit("turn.started", { bundle_id: context.bundleId });
+      context.emit("turn.started", { bundle_id: "analyst_agent" });
       context.emit("tool.started", profile);
       context.emit("tool.completed", { ...profile, status: "ok" });
       context.emit("tool.started", writing);
@@ -680,7 +538,6 @@ test("the analyst agent's answer is sealed, saved and streamed as an analyst tur
       return {
         snapshot_id: "11111111-1111-4111-a111-111111111111",
         verification: { ok: true },
-        tool_calls: [{ tool_call_id: "agent-call-1", tool_name: "get_company_profile", status: "ok", bundle_id: context.bundleId, arguments: { subject_ref: { kind: "issuer", id: "aapl" } } }],
         blocks: [{
           id: "agent-card", kind: "rich_text", snapshot_id: "11111111-1111-4111-a111-111111111111", data_ref: { kind: "rich_text", id: "agent-card" },
           source_refs: [], as_of: "2026-11-01T00:00:00.000Z", segments: [{ type: "text", text: "According to a source on AAPL: it sells phones." }],
@@ -692,7 +549,6 @@ test("the analyst agent's answer is sealed, saved and streamed as an analyst tur
       return readMessage({ snapshot_id: "22222222-2222-4222-a222-222222222222", message_id: "33333333-3333-4333-a333-333333333333" });
     },
     saveWorkSummary: async (input) => { summaries.push(input as never); },
-    runner: () => assert.fail("the agent answered the turn"),
   });
   const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userIntent: "What does AAPL sell?" });
   await turn.completed;
@@ -719,7 +575,7 @@ test("the analyst agent's answer is sealed, saved and streamed as an analyst tur
   ]);
 });
 
-test("default turn runner fails closed when no analyst tool runtime is configured", async () => {
+test("the default turn runner fails closed when no analyst agent is configured", async () => {
   const coordinator = createChatCoordinator();
 
   const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1" });
@@ -729,26 +585,18 @@ test("default turn runner fails closed when no analyst tool runtime is configure
     turn.events.map((event) => event.type),
     ["turn.started", "turn.error"],
   );
-  assert.equal(turn.events[1].error_code, "analyst_tool_runtime_not_configured");
+  assert.equal(turn.events[1].error_code, "analyst_not_configured");
 });
 
 test("default turn runner gates persistence on successful snapshot verification", async () => {
   let persistCalls = 0;
   const coordinator = createChatCoordinator({
-    analystToolRuntime: async () => ({
+    analystAgent: async () => ({
       snapshot_id: "11111111-1111-4111-a111-111111111111",
       verification: {
         ok: false,
         failures: [{ reason_code: "missing_fact_ref", details: {} }],
       },
-      tool_calls: [
-        {
-          tool_call_id: "tool-backed-1",
-          tool_name: "get_quote",
-          status: "ok",
-          bundle_id: "single_subject_analysis",
-        },
-      ],
       blocks: [],
     }),
     persistAssistantMessage: async () => {
@@ -763,83 +611,15 @@ test("default turn runner gates persistence on successful snapshot verification"
   assert.equal(persistCalls, 0);
   assert.deepEqual(
     turn.events.map((event) => event.type),
-    ["turn.started", "tool.started", "tool.completed", "snapshot.staged", "turn.error"],
+    ["turn.started", "snapshot.staged", "turn.error"],
   );
-  assert.equal(turn.events[4].error_code, "snapshot_verification_failed");
-});
-
-test("registry-backed analyst runtime stages approval-required tools instead of executing writes", async () => {
-  const runtime = createRegistryBackedAnalystToolRuntime({ preferredToolName: "create_agent" });
-
-  const result = await runtime({
-    threadId: "thread-1",
-    runId: "run-1",
-    bundleId: "agent_management",
-    userIntent: "Create an agent to monitor AAPL margin pressure",
-    emit: () => {
-      throw new Error("runtime should not emit directly");
-    },
-  });
-
-  assert.equal(result.verification.ok, true);
-  assert.equal(result.tool_calls?.[0].tool_name, "create_agent");
-  assert.equal(result.tool_calls?.[0].status, "pending_approval");
-  assert.equal(result.tool_calls?.[0].approval_required, true);
-  assert.equal(
-    (result.tool_calls?.[0].pending_action as Record<string, unknown>).tool_name,
-    "create_agent",
-  );
-});
-
-test("registry-backed analyst runtime fails closed when a read tool has no executor", async () => {
-  const runtime = createRegistryBackedAnalystToolRuntime({ preferredToolName: "resolve_period" });
-
-  const result = await runtime({
-    threadId: "thread-1",
-    runId: "run-1",
-    bundleId: "single_subject_analysis",
-    userIntent: "Review the latest quarter",
-    emit: () => {
-      throw new Error("runtime should not emit directly");
-    },
-  });
-
-  assert.equal(result.verification.ok, false);
-  assert.equal(result.tool_calls?.[0].tool_name, "resolve_period");
-  assert.equal(result.tool_calls?.[0].status, "skipped");
-  assert.match(JSON.stringify(result.tool_calls?.[0].result), /tool_execution_unavailable/);
-});
-
-test("registry-backed analyst runtime executes authorized read tools through the supplied executor", async () => {
-  const executed: string[] = [];
-  const runtime = createRegistryBackedAnalystToolRuntime({
-    preferredToolName: "resolve_period",
-    executeTool: async ({ toolName, arguments: args }) => {
-      executed.push(`${toolName}:${String(args.query)}`);
-      return { kind: "tool_result", status: "ok", tool_name: toolName };
-    },
-  });
-
-  const result = await runtime({
-    threadId: "thread-1",
-    runId: "run-1",
-    bundleId: "single_subject_analysis",
-    userIntent: "Review the latest quarter",
-    emit: () => {
-      throw new Error("runtime should not emit directly");
-    },
-  });
-
-  assert.equal(result.verification.ok, true);
-  assert.deepEqual(executed, ["resolve_period:Review the latest quarter"]);
-  assert.equal(result.tool_calls?.[0].status, "ok");
-  assert.match(JSON.stringify(result.tool_calls?.[0].result), /tool_result/);
+  assert.equal(turn.events[2].error_code, "snapshot_verification_failed");
 });
 
 test("default turn runner saves the analyst runtime's strict Block[] content as composed", async () => {
   const persistedBlocks: unknown[] = [];
   const coordinator = createChatCoordinator({
-    analystToolRuntime: async (context) => ({
+    analystAgent: async (context) => ({
       snapshot_id: "11111111-1111-4111-a111-111111111111",
       verification: { ok: true, failures: [] },
       blocks: [
@@ -892,7 +672,7 @@ test("default turn runner saves the analyst runtime's strict Block[] content as 
 
 test("default turn runner emits turn.error when assistant message persistence fails", async () => {
   const coordinator = createChatCoordinator({
-    analystToolRuntime: successfulRuntime,
+    analystAgent: successfulRuntime,
     persistAssistantMessage: async () => {
       throw new Error("snapshot seal failed");
     },
@@ -903,9 +683,9 @@ test("default turn runner emits turn.error when assistant message persistence fa
 
   assert.deepEqual(
     turn.events.map((event) => event.type),
-    ["turn.started", "tool.started", "tool.completed", "turn.error"],
+    ["turn.started", "turn.error"],
   );
-  assert.equal(turn.events[3].error_code, "Error");
+  assert.equal(turn.events[1].error_code, "Error");
 });
 
 test("subject pre-resolution short-circuits ambiguous subjects before custom runners", async () => {
@@ -1060,7 +840,7 @@ test("grounds the turn by extracting a ticker from the message when no subject i
   assert.deepEqual(resolveCalls, ["tell me about MU", "MU"]);
 });
 
-test("falls through to the default bundle when the message has no resolvable subject", async () => {
+test("a message with no resolvable subject reaches the runner with no company and no clarification", async () => {
   let observed = null as ChatTurnRunContext | null;
   const coordinator = createChatCoordinator({
     preResolveSubject: async ({ text }) => ({
@@ -1082,10 +862,7 @@ test("falls through to the default bundle when the message has no resolvable sub
   });
   await turn.completed;
 
-  // No subject resolved → analyst runs on the default bundle, and crucially we do
-  // NOT nag the user with a clarification turn for a subjectless question.
   assert.equal(observed?.subjectPreResolution, undefined);
-  assert.equal(observed?.bundleId, DEFAULT_BUNDLE_ID);
   assert.deepEqual(turn.events.map((event) => event.type), ["turn.started", "turn.completed"]);
 });
 
@@ -1166,125 +943,27 @@ test("subject clarification emits resolver result before renderer failures", asy
   assert.equal(turn.events[3].message, "renderer failed");
 });
 
-test("bundleId is single_subject_analysis when the resolved subject is a ticker (fra-95e contract)", async () => {
-  let observedContext = null as ChatTurnRunContext | null;
-  const coordinator = createChatCoordinator({
-    preResolveSubject: async () => resolvedAaplPreResolution(),
-    runner: (context) => {
-      observedContext = context;
-      context.emit("turn.completed", { message_id: "m" });
-    },
-  });
-  const turn = coordinator.getOrCreateTurn({
-    threadId: "thread-1",
-    runId: "run-1",
-    subjectText: "AAPL",
-  });
-  await turn.completed;
-  assert.equal(observedContext?.bundleId, "single_subject_analysis");
-});
-
-test("bundleId is theme_research when the resolved subject is a theme (fra-95e contract)", async () => {
-  let observedContext = null as ChatTurnRunContext | null;
-  const coordinator = createChatCoordinator({
-    preResolveSubject: async () => resolvedThemePreResolution(),
-    runner: (context) => {
-      observedContext = context;
-      context.emit("turn.completed", { message_id: "m" });
-    },
-  });
-  const turn = coordinator.getOrCreateTurn({
-    threadId: "thread-1",
-    runId: "run-1",
-    subjectText: "AI Chips Alpha",
-  });
-  await turn.completed;
-  assert.equal(observedContext?.bundleId, "theme_research");
-});
-
-test("bundleId falls back to DEFAULT_BUNDLE_ID when the turn has no subjectText (brand-new thread)", async () => {
-  let observedContext = null as ChatTurnRunContext | null;
-  const coordinator = createChatCoordinator({
-    runner: (context) => {
-      observedContext = context;
-      context.emit("turn.completed", { message_id: "m" });
-    },
-  });
-  const turn = coordinator.getOrCreateTurn({
-    threadId: "thread-1",
-    runId: "run-1",
-  });
-  await turn.completed;
-  assert.equal(observedContext?.bundleId, "single_subject_analysis");
-});
-
-test("ticker chat and theme chat traverse the same coordinator path — only the bundleId differs", async () => {
-  // The fra-95e structural contract: there are no per-kind branches in the
-  // coordinator. Two turns that differ only in the resolved subject's kind
-  // must produce the same event sequence (modulo the bundle id and
-  // subject_ref payload fields).
-  const tickerEvents: string[] = [];
-  const themeEvents: string[] = [];
-  const ticker = createChatCoordinator({
-    preResolveSubject: async () => resolvedAaplPreResolution(),
-    analystToolRuntime: successfulRuntime,
-  });
-  const theme = createChatCoordinator({
-    preResolveSubject: async () => resolvedThemePreResolution(),
-    analystToolRuntime: successfulRuntime,
-  });
-  const tickerTurn = ticker.getOrCreateTurn({ threadId: "t", runId: "r", subjectText: "AAPL" });
-  const themeTurn = theme.getOrCreateTurn({ threadId: "t", runId: "r", subjectText: "AI Chips" });
-  await Promise.all([tickerTurn.completed, themeTurn.completed]);
-  for (const event of tickerTurn.events) tickerEvents.push(event.type);
-  for (const event of themeTurn.events) themeEvents.push(event.type);
-  assert.deepEqual(tickerEvents, themeEvents, "ticker and theme must traverse identical event sequences");
-  // The bundle id is the only kind-dependent payload at the coordinator level.
-  const tickerCompleted = tickerTurn.events.at(-1)!;
-  const themeCompleted = themeTurn.events.at(-1)!;
-  assert.equal(tickerCompleted.bundle_id, "single_subject_analysis");
-  assert.equal(themeCompleted.bundle_id, "theme_research");
-});
-
-test("default analyst runner surfaces bundle_id on turn.started for no-subject turns and on turn.completed for resolved turns", async () => {
-  // SSE consumers should be able to discover which analyst bundle drove a
-  // turn without reading the thread row.
-  const noSubject = createChatCoordinator({ analystToolRuntime: successfulRuntime });
-  const noSubjectTurn = noSubject.getOrCreateTurn({ threadId: "t", runId: "r" });
-  await noSubjectTurn.completed;
-  const startedEvent = noSubjectTurn.events.find((e) => e.type === "turn.started")!;
-  assert.equal(startedEvent.bundle_id, "single_subject_analysis");
-
-  const themed = createChatCoordinator({
-    preResolveSubject: async () => resolvedThemePreResolution(),
-    analystToolRuntime: successfulRuntime,
-  });
+test("every turn's bundle is the analyst agent's, whatever its subject's kind, and a turn naming none is asked to name one", async () => {
+  const themed = createChatCoordinator({ preResolveSubject: async () => resolvedThemePreResolution(), analystAgent: successfulRuntime });
   const themedTurn = themed.getOrCreateTurn({ threadId: "t", runId: "r", subjectText: "AI Chips" });
   await themedTurn.completed;
-  const completedEvent = themedTurn.events.at(-1)!;
-  assert.equal(completedEvent.type, "turn.completed");
-  assert.equal(completedEvent.bundle_id, "theme_research");
-});
+  assert.deepEqual(themedTurn.events.filter((event) => event.bundle_id !== undefined).map((event) => [event.type, event.bundle_id]), [
+    ["turn.started", "analyst_agent"],
+    ["turn.completed", "analyst_agent"],
+  ]);
 
-test("turn.completed reports the shadow assertion check when the answer had one (#208)", async () => {
-  const report = { status: "checked" as const, accepted: [], rejected: [{ index: 0, check: "reference" as const, reason: 'unknown evidence id "F9"' }] };
-  const checked = createChatCoordinator({
-    analystToolRuntime: async (context) => ({ ...(await successfulRuntime(context)), assertion_report: report }),
-  });
-  const turn = checked.getOrCreateTurn({ threadId: "t", runId: "r" });
-  await turn.completed;
-  assert.deepEqual(turn.events.at(-1)!.assertion_report, report);
-
-  const clean = createChatCoordinator({ analystToolRuntime: successfulRuntime });
-  const cleanTurn = clean.getOrCreateTurn({ threadId: "t", runId: "r" });
-  await cleanTurn.completed;
-  assert.equal("assertion_report" in cleanTurn.events.at(-1)!, false);
+  const unread = createChatCoordinator({ analystAgent: async () => null });
+  const unreadTurn = unread.getOrCreateTurn({ threadId: "t", runId: "r", userIntent: "What is a P/E ratio?" });
+  await unreadTurn.completed;
+  const asked = unreadTurn.events.at(-1)!;
+  assert.deepEqual([asked.type, asked.clarification], ["turn.completed", true]);
+  assert.match(JSON.stringify(unreadTurn.events), /Name a company to look at/);
 });
 
 test("the answering model is reported on turn.completed and saved with the message, only when one answered (#183)", async () => {
   const saved: Array<string | undefined> = [];
   const answered = createChatCoordinator({
-    analystToolRuntime: async (context) => ({ ...(await successfulRuntime(context)), answered_by: "opencode-go/qwen3.8-max" }),
+    analystAgent: async (context) => ({ ...(await successfulRuntime(context)), answered_by: "opencode-go/qwen3.8-max" }),
     persistAssistantMessage: async ({ threadId, answered_by }) => {
       saved.push(answered_by);
       return readMessage({ snapshot_id: "00000000-0000-4000-8000-000000000099", message_id: "00000000-0000-4000-8000-000000000098", thread_id: threadId });
@@ -1296,7 +975,7 @@ test("the answering model is reported on turn.completed and saved with the messa
   assert.equal("answer_usage" in turn.events.at(-1)!, false, "no usage reported, none emitted");
   assert.deepEqual(saved, ["opencode-go/qwen3.8-max"]);
 
-  const unanswered = createChatCoordinator({ analystToolRuntime: successfulRuntime });
+  const unanswered = createChatCoordinator({ analystAgent: successfulRuntime });
   const quiet = unanswered.getOrCreateTurn({ threadId: "t", runId: "r" });
   await quiet.completed;
   assert.equal("answered_by" in quiet.events.at(-1)!, false);
@@ -1305,7 +984,7 @@ test("the answering model is reported on turn.completed and saved with the messa
 test("turn.completed carries the answer call's token usage for evals (#181)", async () => {
   const usage = { input_tokens: 900, output_tokens: 120, reasoning_tokens: 80 };
   const coordinator = createChatCoordinator({
-    analystToolRuntime: async (context) => ({ ...(await successfulRuntime(context)), answer_usage: usage }),
+    analystAgent: async (context) => ({ ...(await successfulRuntime(context)), answer_usage: usage }),
   });
   const turn = coordinator.getOrCreateTurn({ threadId: "t", runId: "r" });
   await turn.completed;
@@ -1322,12 +1001,12 @@ test("subject-aware runner emits bundle_id on turn.started before any tool event
   const turn = themed.getOrCreateTurn({ threadId: "t", runId: "r", subjectText: "AI Chips" });
   await turn.completed;
   const firstStarted = turn.events.find((e) => e.type === "turn.started")!;
-  assert.equal(firstStarted.bundle_id, "theme_research");
+  assert.equal(firstStarted.bundle_id, "analyst_agent");
   // turn.started must be the first event on the wire — tool events
   // come after.
   const firstEvent = turn.events[0];
   assert.equal(firstEvent.type, "turn.started");
-  assert.equal(firstEvent.bundle_id, "theme_research");
+  assert.equal(firstEvent.bundle_id, "analyst_agent");
 });
 
 type ChatTurnEventMutation = {

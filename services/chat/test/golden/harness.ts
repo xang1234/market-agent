@@ -1,8 +1,5 @@
 // Drives the chat server over HTTP on the frozen golden dataset, as the web
 // client does, for suites that run whole turns (#221).
-// ponytail: golden-conversation.test.ts keeps its own copies of these helpers
-// (unchanged here to avoid conflicts with open work); move it onto this module
-// when next touched.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
@@ -25,8 +22,6 @@ export const GOLDEN_ENV: Record<string, string> = {
   LLM_REPLAY_FILE: join(import.meta.dirname, "llm-replies.json"),
   CHAT_VERIFICATION_MODE: "strict",
   DEV_NO_KEYS: "true",
-  // The replies were recorded with the financial lane answering, so a developer's agent flag stays off (#782).
-  CHAT_ANALYST_AGENT: "",
 };
 
 export type Block = Record<string, unknown> & { id?: string; kind?: string; title?: string };
@@ -93,19 +88,6 @@ export async function latestAssistantMessage(base: string, threadId: string): Pr
   const answer = messages.filter((message) => message.role === "assistant").at(-1);
   assert.ok(answer, "no assistant message in the thread");
   return answer;
-}
-
-// A recorded conversation records each turn's scope proposal
-// (scope-proposal.ts): a turn answered without one fails the test instead of
-// quietly asking for nothing new.
-export function requireRecordedScopes(t: TestContext): void {
-  const warn = console.warn;
-  let missing = 0;
-  t.mock.method(console, "warn", (...args: unknown[]) => {
-    if (String(args[0]).startsWith("[chat] no scope proposal")) missing += 1;
-    warn(...args);
-  });
-  registerLifoCleanup(t, () => assert.equal(missing, 0, "a turn had no recorded scope proposal; its warning is logged above"));
 }
 
 export function withEnv(t: TestContext, values: Record<string, string>): void {
