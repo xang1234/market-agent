@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
 const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
@@ -524,14 +524,15 @@ test("a stale cached bar declines valuation in live mode, while frozen-data mode
   assert.equal(conflictedVal.data.reverse_dcf.reason_code, "conflicting_evidence");
 });
 
-const peerRead = (name: string, scale: bigint) => companyRead(
-  [...QUARTERS, ...YEARS].map((row) => ({
+const peerRead = (name: string, scale: bigint, rows: ReadonlyArray<FactRow> = [...QUARTERS, ...YEARS], price = PRICE) => companyRead(
+  rows.map((row) => ({
     ...row,
     fact_id: stableUuid(`${name}:${row.fact_id}`),
     value: row.metric_key === "operating_income" ? String((BigInt(row.value) * scale) / 100n) : row.value,
   })),
-  { issuer_id: stableUuid(`dossier-test:${name}`), company: name, price: PRICE, splits: SPLITS_NONE },
+  { issuer_id: stableUuid(`dossier-test:${name}`), company: name, price, splits: SPLITS_NONE },
 );
+const continuingOcf = (rows: ReadonlyArray<FactRow>) => rows.map((row) => (row.metric_key === "operating_cash_flow" ? { ...row, concept_scopes: ["continuing_operations_ocf" as const] } : row));
 
 test("a comparison mints each pair's spreads once, larger minus smaller, keeps their ids when a company is added, and shows only for two to five companies", () => {
   const two = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }), peerRead("PEER", 50n)] });
@@ -578,4 +579,53 @@ test("10-K claims and earnings-release commentary are listed apart, each line na
   });
   const markdown = renderDossierMarkdown(dossier);
   assert.match(markdown, /\n### 10-K claims\n- 10-K filed 2026-02-25: "We depend on foundries\." \[C1\]\n\n### Earnings-release commentary \(8-K Item 2\.02 exhibits, not the 10-K\)\n- earnings release, quarter ended 2026-07-26: "Data Center revenue grew on Blackwell demand\." \[C2\]\n/u);
+});
+
+test("a comparison keeps each company's FCF definition and growth hurdle in its cells, and spreads FCF multiples only on one definition", () => {
+  const halfPrice = ok({ value: "89.20", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+  const mixed = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, undefined, halfPrice)] });
+  const labels = mixed.comparison!.spreads[0]!.ids.map((id) => derived(mixed, id).label);
+  assert.ok(!labels.some((label) => label.startsWith("EV/FCF spread")), "continuing-operations FCF against FCF gives no EV/FCF spread");
+  assert.ok(labels.some((label) => label.startsWith("EV/EBIT spread")));
+  const same = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, continuingOcf([...QUARTERS, ...YEARS]), halfPrice)] });
+  assert.ok(same.comparison!.spreads[0]!.ids.some((id) => derived(same, id).label.startsWith("EV/FCF spread")), "one FCF definition on both sides still spreads");
+
+  const markdown = renderDossierMarkdown(mixed);
+  const row = (name: string) => markdown.split("\n").find((line) => line.startsWith(`| ${name} |`));
+  assert.match(row("Latest FY FCF") ?? "", /^\| Latest FY FCF \| \$80\.00B \[D\d+\] \(Free cash flow \(continuing-operations OCF less PP&E cash capex\)\) \| \$80\.00B \[D\d+\] \|$/u);
+  assert.match(row("EV/FCF") ?? "", /^\| EV\/FCF \| \d+\.\d\dx \[D\d+\] \(Free cash flow \(continuing-operations OCF less PP&E cash capex\)\) \| \d+\.\d\dx \[D\d+\] \|$/u);
+
+  assert.equal(row("Base rate (5Y FCF growth)"), undefined);
+  const cells = mixed.companies.map((company) => {
+    const reverse = company.valuation.status === "ok" ? company.valuation.data.reverse_dcf : null;
+    assert.ok(reverse?.kind === "value" && reverse.base_rate !== null);
+    const base = derived(mixed, reverse.base_rate);
+    assert.match(base.label, new RegExp(`^Share of \\d+ five-year windows \\(revenue_\\w+\\) whose FCF grew at least ${entry(mixed, reverse.required_growth).value_text.replace(".", "\\.")} a year$`, "u"));
+    return { hurdle: entry(mixed, reverse.required_growth).value_text, cell: `${base.label}: ${base.value_text} [${base.id}]` };
+  });
+  assert.notEqual(cells[0]!.hurdle, cells[1]!.hurdle, "half the price needs less growth");
+  assert.equal(row("Historical windows meeting implied growth"), `| Historical windows meeting implied growth | ${cells.map(({ cell }) => cell).join(" | ")} |`);
+});
+
+test("a YTD return spread needs both returns on one window and split basis, and keeps the series it rests on", () => {
+  const [acme, peer] = ["e4444444-4444-4444-8444-444444444444", "e5555555-5555-4555-8555-555555555555"];
+  const spec = (series_ref: string, changed: Partial<YtdSpec> = {}): YtdSpec => ({ series_ref, baseline_date: "2025-12-31", end_date: "2026-08-31", adjustment_basis: "split_adjusted", ...changed });
+  const spreadOf = (dossier: TurnDossier) => [...dossier.entries.values()].find((held): held is DerivedEntry => held.kind === "derived" && held.label.startsWith("YTD return spread"));
+  const later = (changed: Partial<YtdSpec>, charted = true) => extendTurnDossier(
+    buildTurnDossier({ as_of: AS_OF, companies: [ytdCompany("ACME", acme, "12.5", [ytdChart([spec(acme)])])] }),
+    { companies: [ytdCompany("PEER", peer, "5", charted ? [ytdChart([spec(peer, changed)])] : [])] },
+  ).dossier;
+
+  const combined = buildTurnDossier({ as_of: AS_OF, companies: [ytdCompany("ACME", acme, "12.5", [ytdChart([spec(acme), spec(peer)])]), ytdCompany("PEER", peer, "5", [])] });
+  const spread = spreadOf(combined);
+  assert.ok(spread, "the second line of one combined chart is read from that chart");
+  assert.equal(spread.label, "YTD return spread (ACME minus PEER)");
+  assert.equal(spread.numeric_value, "7.5");
+  assert.deepEqual(spread.series_refs, [acme, peer]);
+  assert.equal(spreadOf(later({}))?.numeric_value, "7.5", "a company read mid-turn on the same window and basis");
+
+  assert.equal(spreadOf(later({ end_date: "2026-08-28" })), undefined, "returns ending on different sessions");
+  assert.equal(spreadOf(later({ baseline_date: "2026-01-02" })), undefined, "returns from different baseline closes");
+  assert.equal(spreadOf(later({ adjustment_basis: "split_and_div_adjusted" })), undefined, "a price return against a total return");
+  assert.equal(spreadOf(later({}, false)), undefined, "a return whose chart is not on file");
 });

@@ -293,7 +293,7 @@ test("Step 1.3's garbled readings: a tag run backs one figure, a sentence saying
   assert.deepEqual(read(`Vanguard holds 2.10B shares ($378.00B) [${vanguard}]. BlackRock holds 1.80B ($324.00B) [${blackrock}].`),
     ["Vanguard holds 2.10B shares ($378.00B). BlackRock holds 1.80B ($324.00B).", []], "was: 2.10B shares $378.00B");
   assert.deepEqual(read(`- Holders: Vanguard holds 2.10B shares [${vanguard}] and BlackRock 1.80B [${blackrock}].`),
-    ["- Holders: Vanguard holds 2.10B shares and BlackRock 1.80B.", []], "was: Vanguard holds $378.00B shares and BlackRock $324.00B");
+    ["- Holders: Vanguard holds 2.10B shares and BlackRock $324.00B.", [["corrected", blackrock]]], "a share count with no share word or holding verb beside it reads as the position's value");
   assert.deepEqual(read(`Vanguard's position is worth $2.10B [${vanguard}].`),
     ["Vanguard's position is worth $378.00B.", [["corrected", vanguard]]], "dollar amounts never match share-count label figures");
   assert.deepEqual(read(`Vanguard holds ($400.00B) [${vanguard}].`)[1], [["corrected", vanguard]], "a parenthesized figure is still checked");
@@ -301,4 +301,43 @@ test("Step 1.3's garbled readings: a tag run backs one figure, a sentence saying
   assert.deepEqual(read(`Vanguard holds ($378.00B) [${vanguard}].`), ["Vanguard holds $378.00B.", [["corrected", vanguard]]], "parentheses without a preceding label figure are corrected");
   const loss = resolveDossierCitations("An operating loss of ($134M) [D3].", DOSSIER);
   assert.deepEqual([plain(loss.segments), loss.warnings], ["An operating loss of ($134M).", []], "accounting parentheses still state a loss");
+});
+
+test("a label figure counts only beside its unit's words, an aside qualifies only the figure right before it, an absence binds to its own phrase, and bare adjacent tags each show their value", () => {
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([], {
+      insiders: ok([{ insider_name: "Jensen Huang", insider_role: "President and CEO", transaction_date: "2026-06-15", transaction_type: "sell", shares: "100000", price: "180", value: "18000000", source_id: FILED_SOURCE }]),
+      holders: ok([{ filer_name: "Vanguard Group", shares: "2094900000", value_usd: "378000000000", filing_period: "2026-06-30", filing_date: "2026-08-14", source_id: FILED_SOURCE }]),
+      perf: ok({
+        chart_blocks: [],
+        figures: [{ metric: "Last close", period: "the Aug 31, 2026 session", value: "$178.40", quantity: { kind: "amount", value: 178.4 }, series_ref: "e3333333-3333-4333-8333-333333333333", source_ids: [PERF_SOURCE] }],
+        gap: null,
+        one_year: null,
+      }),
+    })],
+  });
+  const id = (label: string) => [...dossier.entries.values()].find((entry) => entry.kind !== "claim" && entry.label === label)!.id;
+  const vanguard = id("Vanguard Group: 2.09B shares");
+  const trade = id("Jensen Huang (President and CEO) sold 100,000 shares at $180");
+  const close = id("Last close");
+  const read = (markdown: string) => {
+    const resolved = resolveDossierCitations(markdown, dossier);
+    return [plain(resolved.segments), resolved.warnings.map((warning) => [warning.kind, warning.id])] as const;
+  };
+
+  assert.deepEqual(read(`Vanguard's position is worth 2.0949B [${vanguard}].`), ["Vanguard's position is worth $378.00B.", [["corrected", vanguard]]], "was: worth 2.0949B, unchecked");
+  assert.deepEqual(read(`Vanguard holds 2.0949B shares ($378.00B) [${vanguard}].`), ["Vanguard holds 2.0949B shares ($378.00B).", []]);
+  assert.deepEqual(read(`Jensen Huang sold 100k shares at $180 [${trade}].`), ["Jensen Huang sold 100k shares at $180.", []]);
+  assert.deepEqual(read(`He sold at $180 per share [${trade}].`), ["He sold at $180 per share.", []]);
+  assert.deepEqual(read(`The trade was worth $180 [${trade}].`), ["The trade was worth $18.00M.", [["corrected", trade]]], "a price needs per-share words beside it");
+
+  assert.deepEqual(read(`Vanguard reported 2.09B shares, but position value was ($378.00B) [${vanguard}].`),
+    ["Vanguard reported 2.09B shares, but position value was $378.00B.", [["corrected", vanguard]]], "was: ($378.00B), unchecked");
+
+  assert.deepEqual(read(`With forecasts unavailable, the last close: [${close}].`), ["With forecasts unavailable, the last close: $178.40.", []], "was: the last close:.");
+
+  const bare = resolveDossierCitations("Revenue and gross profit: [F1] [F2].", DOSSIER);
+  assert.deepEqual([plain(bare.segments), bare.warnings], ["Revenue and gross profit: {$62.10B} {$46.20B}.", []], "was: {$62.10B}.");
+  assert.deepEqual(bare.provenance_fact_refs, [FACT_ID, OTHER_FACT]);
 });

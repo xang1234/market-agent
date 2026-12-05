@@ -93,6 +93,8 @@ export type DerivedEntry = Readonly<{
   source_ids: ReadonlyArray<string>;
   bindings: ReadonlyArray<FactBinding>;
   label_figures?: ReadonlyArray<LabelFigure>;
+  concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
+  series_refs?: ReadonlyArray<string>;
 }>;
 
 export type LabelFigure = Readonly<{ numeric_value: string; unit: DossierUnit }>;
@@ -480,8 +482,9 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         ...(row.currency ? { currency: row.currency } : {}),
       });
     },
-    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) =>
-      add({
+    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) => {
+      const scopes = conceptScopesOf(input.operands);
+      return add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
         value_text: displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
@@ -490,16 +493,21 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         source_ids: [...new Set([...input.operands.map((row) => row.source_id), ...(input.sources ?? [])])],
         bindings: input.operands.map(factBinding),
         ...(input.label_figures ? { label_figures: input.label_figures } : {}),
-      }),
-    spread: (input: { company: Company; label: string; period: string; value: ExactRational; unit: DossierUnit; formula: string; operands: ReadonlyArray<NumericEntry> }) =>
-      add({
+        ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
+      });
+    },
+    spread: (input: { company: Company; label: string; period: string; value: ExactRational; unit: DossierUnit; formula: string; operands: ReadonlyArray<NumericEntry> }) => {
+      const seriesRefs = input.operands.flatMap((entry) => (entry.kind === "series" ? [entry.series_ref] : []));
+      return add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         value_text: displayValue(input.value, input.unit), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
         primary_fact_id: null,
         operand_fact_ids: [...new Set(input.operands.flatMap((entry) => (entry.kind === "fact" ? [entry.fact_id] : entry.kind === "derived" ? entry.operand_fact_ids : [])))],
         source_ids: [...new Set(input.operands.flatMap((entry) => (entry.kind === "fact" ? [entry.source_id] : entry.source_ids)))],
         bindings: [...new Map(input.operands.flatMap((entry) => (entry.kind === "fact" ? [entry.binding] : entry.kind === "derived" ? entry.bindings : [])).map((binding) => [binding.fact_id, binding])).values()],
-      }),
+        ...(seriesRefs.length > 0 ? { series_refs: seriesRefs } : {}),
+      });
+    },
     claim: (row: ClaimRow, company: Company, category: string) =>
       add({
         kind: "claim", claim_id: row.claim_id, source_id: row.source_id, ...(row.document_source_id ? { document_source_id: row.document_source_id } : {}), document_id: row.document_id, category, company: company.label,
@@ -533,7 +541,8 @@ export function extendTurnDossier(
 ): { dossier: TurnDossier; claims: string[]; series: string[] } {
   const book = entryBook(prior.entries);
   const reads = more.companies ?? [];
-  const companies = [...prior.companies, ...reads.map((read) => companyDossier(read, book, prior.as_of))];
+  const charts = reads.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : []));
+  const companies = [...prior.companies, ...reads.map((read) => companyDossier(read, book, prior.as_of, charts))];
   const comparison = comparisonSection(companies, prior.comparison, book);
   const claims = (more.claims ?? []).map(({ row, company, category }) => book.claim(row, company, category));
   const series = (more.series ?? []).map(book.series);
@@ -542,7 +551,7 @@ export function extendTurnDossier(
       as_of: prior.as_of,
       companies,
       entries: book.entries,
-      chart_blocks: [...prior.chart_blocks, ...reads.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : []))],
+      chart_blocks: [...prior.chart_blocks, ...charts],
       ...(comparison ? { comparison } : {}),
     },
     claims,
@@ -550,7 +559,7 @@ export function extendTurnDossier(
   };
 }
 
-function companyDossier(read: CompanyRead, book: Book, asOf: string): CompanyDossier {
+function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: ReadonlyArray<Record<string, unknown>>): CompanyDossier {
   const company = { issuer_id: read.issuer_id, label: read.company };
   const facts = read.facts;
   const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence) : null;
@@ -562,7 +571,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string): CompanyDos
     annual_financials: periods ? nonEmpty(periods.years) : passThrough(facts),
     valuation: facts.status === "ok" ? valuationSection(read, facts.data, company, book, asOf) : passThrough(facts),
     segments: read.segments.status === "ok" ? segmentsSection(read.segments.data, facts.status === "ok" ? facts.data : [], company, book) : passThrough(read.segments),
-    price_performance: read.perf.status === "ok" ? performanceSection(read.perf.data, company, book) : passThrough(read.perf),
+    price_performance: read.perf.status === "ok" ? performanceSection(read.perf.data, company, book, charts) : passThrough(read.perf),
     guidance_record: read.guidance.status === "ok" ? guidanceSection(read.guidance.data, company, book) : passThrough(read.guidance),
     non_gaap: read.non_gaap.status === "ok" ? nonGaapSection(read.non_gaap.data, company, book) : passThrough(read.non_gaap),
     insiders: mapRows(read.insiders, (row) => insiderEntry(row, company, book)),
@@ -1031,7 +1040,7 @@ function reverseDcfSection(result: ReverseDcf, company: Company, book: Book, ope
     todays_multiple: entry("Today's EV / FCF (reverse DCF)", result.todays_multiple, "multiple", "(price × shares − net cash) / free cash flow"),
     required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price"),
     base_rate: result.base_rate.kind === "value"
-      ? book.derived({ company, label: `Share of ${result.base_rate.n} five-year windows (${result.base_rate.bucket}) whose FCF grew at least as fast`, period: "SEC filers' history", value: percentOf(rational(String(result.base_rate.at_or_above))!, rational(String(result.base_rate.n))!)!, unit: "percent", formula: `${result.base_rate.at_or_above} of ${result.base_rate.n} windows`, primary: null, operands: [] })
+      ? book.derived({ company, label: `Share of ${result.base_rate.n} five-year windows (${result.base_rate.bucket}) whose FCF grew at least ${result.base_rate.growth} a year`, period: "SEC filers' history", value: percentOf(rational(String(result.base_rate.at_or_above))!, rational(String(result.base_rate.n))!)!, unit: "percent", formula: `${result.base_rate.at_or_above} of ${result.base_rate.n} windows`, primary: null, operands: [] })
       : null,
     base_rate_note: result.base_rate.kind === "value" ? `${result.base_rate.at_or_above} of ${result.base_rate.n} five-year windows at this revenue scale grew FCF at least that fast` : result.base_rate.text,
   };
@@ -1116,11 +1125,11 @@ function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: Readon
   };
 }
 
-function performanceSection(read: PerfRead, company: Company, book: Book): SectionStatus<PerformanceData> {
+function performanceSection(read: PerfRead, company: Company, book: Book, charts: ReadonlyArray<Record<string, unknown>>): SectionStatus<PerformanceData> {
   const series = (metric: string) => {
     const figure = read.figures.find((entry) => entry.metric === metric);
     if (!figure?.series_ref) return null;
-    const spec = specOf(read.chart_blocks, figure.series_ref);
+    const spec = specOf(charts, figure.series_ref);
     return book.series({
       kind: "series", series_ref: figure.series_ref, source_ids: figure.source_ids, series_spec: spec ?? {}, company: company.label, issuer_id: company.issuer_id,
       label: metric === "Price return" ? "Year-to-date price return" : "Last close", period: figure.period ?? "year to date", value_text: figure.value,
@@ -1252,11 +1261,18 @@ const YEAR_COMPARED: ReadonlyArray<readonly [PeriodMetric, string]> = [
   ["free_cash_flow", "FCF"], ["fcf_conversion", "FCF conversion"], ["sbc_share_of_fcf", "SBC/FCF"], ["net_cash", "net cash"], ["total_debt", "total debt"],
 ];
 const QUARTER_COMPARED: ReadonlyArray<readonly [PeriodMetric, string]> = [["revenue", "revenue"], ["revenue_growth_yoy", "revenue YoY"], ["gross_margin", "gross margin"], ["operating_margin", "operating margin"]];
-const VALUE_COMPARED: ReadonlyArray<readonly [string, Picker]> = [
+const VALUE_COMPARED: ReadonlyArray<readonly [name: string, pick: Picker, named?: true]> = [
   ["Market cap", valued("market_cap")], ["Enterprise value", valued("enterprise_value")], ["EV/FCF", valued("ev_to_fcf")], ["EV/EBIT", valued("ev_to_ebit")], ["P/E", valued("pe")],
-  ["Reverse DCF implied FCF growth", reversed("required_growth")], ["Base rate (5Y FCF growth)", reversed("base_rate")],
+  ["Reverse DCF implied FCF growth", reversed("required_growth")], ["Historical windows meeting implied growth", reversed("base_rate"), true],
   ["YTD return", performed("ytd_return")], ["1Y return", performed("one_year_return")],
 ];
+
+const comparableBasis = (entry: NumericEntry): string | null => {
+  if (entry.kind !== "series") return entry.kind === "derived" ? (entry.concept_scopes ?? []).join(" ") : "";
+  const window = entry.series_spec.window as Readonly<Record<string, unknown>> | undefined;
+  const basis = [window?.baseline_date, window?.end_date, entry.series_spec.adjustment_basis];
+  return basis.every((part) => typeof part === "string") ? basis.join(" ") : null;
+};
 
 const SPREADS: ReadonlyArray<readonly [name: string, scope: string | null, unit: DossierUnit, pick: Picker]> = [
   ["Operating margin spread", "latest FY", "percentage_points", yearly("operating_margin")],
@@ -1283,12 +1299,12 @@ function spreadsOf(base: CompanyDossier, other: CompanyDossier, book: Book): str
     const entry = id === undefined ? undefined : book.entries.get(id);
     if (entry === undefined || entry.kind === "claim") return null;
     const value = rational(entry.numeric_value);
-    return value === null ? null : { company: company.company, entry, value };
+    return value === null ? null : { company: company.company, entry, value, basis: comparableBasis(entry) };
   };
   return SPREADS.flatMap(([name, scope, unit, pick]) => {
     const first = readSide(base, pick);
     const second = readSide(other, pick);
-    if (first === null || second === null) return [];
+    if (first === null || second === null || first.basis === null || first.basis !== second.basis) return [];
     const [high, low] = compareRationals(first.value, second.value) >= 0 ? [first, second] : [second, first];
     const periodOf = (side: typeof high) => {
       const end = side.entry.kind === "series" ? undefined : side.entry.period_end;
@@ -1320,9 +1336,13 @@ function calendarWarning(companies: ReadonlyArray<CompanyDossier>): string | nul
 }
 
 function comparisonMarkdown(companies: ReadonlyArray<CompanyDossier>, comparison: ComparisonSection, entries: ReadonlyMap<string, DossierEntry>, tagged: (id: string) => string | null): string[] {
-  const idCell = (pick: Picker) => (company: CompanyDossier) => {
+  const idCell = (pick: Picker, named?: true) => (company: CompanyDossier) => {
     const id = pick(company);
-    return id === undefined ? null : tagged(id);
+    if (id === undefined) return null;
+    const entry = entries.get(id);
+    const scopes = entry?.kind === "derived" ? entry.concept_scopes : undefined;
+    const shown = scopes ? `${tagged(id)} (${figureLabel("free_cash_flow", scopes)})` : tagged(id);
+    return named && entry?.kind === "derived" ? `${entry.label}: ${shown}` : shown;
   };
   const periodCell = (row: PeriodRow | undefined) => (row === undefined ? null : `${row.period} (${row.period_end})`);
   const rows: ReadonlyArray<readonly [string, (company: CompanyDossier) => string | null]> = [
@@ -1330,7 +1350,7 @@ function comparisonMarkdown(companies: ReadonlyArray<CompanyDossier>, comparison
     ...YEAR_COMPARED.map(([metric, name]) => [`Latest FY ${name}`, idCell(yearly(metric))] as const),
     ["Latest quarter", (company) => periodCell(latestQuarter(company))],
     ...QUARTER_COMPARED.map(([metric, name]) => [`Latest quarter ${name}`, idCell(quarterly(metric))] as const),
-    ...VALUE_COMPARED.map(([name, pick]) => [name, idCell(pick)] as const),
+    ...VALUE_COMPARED.map(([name, pick, named]) => [name, idCell(pick, named)] as const),
   ];
   const table = rows.flatMap(([name, cell]) => {
     const cells = companies.map(cell);

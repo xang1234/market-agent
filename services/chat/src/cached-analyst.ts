@@ -623,7 +623,7 @@ export function shippedCharts(dossier: TurnDossier, drawn: ReadonlyArray<Block>,
   const cited = new Set([...markdown.matchAll(TAG)].flatMap((match) => match[1]!.split(",").map((id) => id.trim())));
   const citedSeries = new Set([...cited].flatMap((id) => {
     const entry = dossier.entries.get(id);
-    return entry?.kind === "series" ? [entry.series_ref] : [];
+    return entry?.kind === "series" ? [entry.series_ref] : entry?.kind === "derived" ? entry.series_refs ?? [] : [];
   }));
   const asked = ASKS_PRICE.test(question);
   const own = dossier.chart_blocks.filter((block) => block.kind === "perf_comparison" && ((asked && drawn.length === 0) || [...chartSeriesRefs([block])].some((ref) => citedSeries.has(ref))));

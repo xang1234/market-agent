@@ -56,6 +56,16 @@ const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
 const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?![\w%]|-[A-Za-z])(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
 const NUMBER_ANY = new RegExp(NUMBER_CORE, "gu");
+const ASIDE_HOST = new RegExp(`${NUMBER_CORE}(?<rest>\\s*(?:shares?|sh)\\b)?\\s*$`, "u");
+const BRACKET = /\[[^\]]*\]/gu;
+const SHARE_WORD = /^\s*(?:shares?|sh)\b/iu;
+const HOLDING_VERB = /\b(?:holds?|holding|held|owns?|owned|owning)\s+$/iu;
+const PER_SHARE_WORD = /^\s*(?:\/\s*sh(?:are)?|per\s+share|a\s+share)\b/iu;
+const PRICE_AT = /\bat\s+$/iu;
+const LABEL_CONTEXT: Readonly<Partial<Record<DossierUnit, (lead: string, rest: string) => boolean>>> = {
+  shares: (lead, rest) => SHARE_WORD.test(rest) || HOLDING_VERB.test(lead),
+  per_share: (lead, rest) => PER_SHARE_WORD.test(rest) || PRICE_AT.test(lead),
+};
 const MONTH = String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)`;
 const DATE_OR_PERIOD_CORE = String.raw`(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4})|\b${MONTH}\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\b${MONTH}\.?\s+\d{4}|\b\d{1,2}\s+${MONTH}\.?\s+\d{4})`;
 const DATE_OR_PERIOD_ANY = new RegExp(DATE_OR_PERIOD_CORE, "giu");
@@ -130,29 +140,31 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
     if (!written || isUnmatchedCalendarYear(written, numeric)) continue;
     const entry = numeric.find((candidate) => writtenMatches(written, candidate, isParentheticalAside(before.slice(0, end), written, candidate)));
     if (entry) matched = { start, end, written, entry };
-    else if (labelStates(written, numeric)) labelled = true;
+    else if (labelStates(written, numeric, before.slice(0, start), before.slice(end))) labelled = true;
     else if (written.kind !== "plain" || written.token.includes(".") || written.token.includes(",") || numeric.some((candidate) => candidate.unit === "number")) {
       unmatched = { start, end, written };
     }
   }
-  return { matched, unmatched, labelled, absent: ABSENCE.test(clause) && !EXPECTS_VALUE.test(clause) };
+  const phrase = clause.slice(clause.lastIndexOf(",") + 1);
+  return { matched, unmatched, labelled, absent: ABSENCE.test(phrase) && !EXPECTS_VALUE.test(phrase) };
 }
 
-function labelStates(written: Written, numeric: ReadonlyArray<Numeric>): boolean {
-  return numeric.some((entry) => entry.kind === "derived" && (entry.label_figures ?? []).some((figure) => writtenMatches(written, figure)));
+function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: string, rest: string): boolean {
+  return numeric.some((entry) => entry.kind === "derived" && (entry.label_figures ?? []).some((figure) =>
+    writtenMatches(written, figure) && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true));
+}
+
+function leadOf(before: string, written: Written): string {
+  return before.trimEnd().slice(0, -(written.token.length + written.trail.length));
 }
 
 function isParentheticalAside(before: string, written: Written, entry: Numeric): boolean {
   if (!written.paren || entry.kind !== "derived" || !entry.label_figures?.length) return false;
-  const trimmedEnd = before.length - before.trimEnd().length;
-  const prefix = before.slice(0, Math.max(0, before.length - written.token.length - written.trail.length - trimmedEnd));
-  const boundary = Math.max(prefix.lastIndexOf("\n"), prefix.lastIndexOf("|"), prefix.lastIndexOf(";"), prefix.lastIndexOf(". "));
-  const clause = prefix.slice(Math.max(boundary === -1 ? 0 : boundary + 1, prefix.length - 80));
-  for (const match of clause.matchAll(NUMBER_ANY)) {
-    const earlier = match.groups ? parseWrittenGroups(match.groups) : null;
-    if (earlier && entry.label_figures.some((figure) => writtenMatches(earlier, figure))) return true;
-  }
-  return false;
+  const prefix = leadOf(before, written);
+  const host = ASIDE_HOST.exec(prefix);
+  if (!host?.groups) return false;
+  const figure = parseWrittenGroups(host.groups);
+  return figure !== null && labelStates(figure, [entry], prefix.slice(0, host.index), host.groups.rest ?? "");
 }
 
 const MONTH_INDEX: Readonly<Record<string, string>> = {
@@ -264,6 +276,9 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       // A series chip shows exactly the chart's label for it (snapshot-verifier.ts verifySeriesRefFormats).
       return { type: "ref", ref_kind: "series", ref_id: entry.series_ref, format: entry.value_text };
     }
+    if (entry.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(entry.series_ref)) {
+      warnings.push({ kind: "unsealable", id: entry.id, detail: "its chart is not in this message, so it is shown as plain text" });
+    }
     return { type: "text", text: shown };
   };
 
@@ -290,17 +305,14 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       const matchesAtTag = (entry: Numeric) => written !== null && writtenMatches(written, entry, isParentheticalAside(before, written, entry));
       const labelled = clause !== null
         ? clause.labelled
-        : written !== null && !numeric.some(matchesAtTag) && labelStates(written, numeric);
+        : written !== null && !numeric.some(matchesAtTag) && labelStates(written, numeric, leadOf(before, written), "");
+      const brackets = match[0].match(BRACKET)!;
       if (inline !== null) {
         const prefix = before.slice(0, inline.start);
         const tail = before.slice(inline.end);
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
-        const segment = numericSegment(inline.entry, inline.written.token.trim());
-        if (segment.type === "text" && inline.entry.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(inline.entry.series_ref)) {
-          warnings.push({ kind: "unsealable", id: inline.entry.id, detail: "its chart is not in this message, so it is shown as plain text" });
-        }
         before = prefix;
-        out.push(segment);
+        out.push(numericSegment(inline.entry, inline.written.token.trim()));
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
@@ -313,12 +325,8 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
-        const segment = numericSegment(owner, owner.value_text);
-        if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
-          warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
-        }
         before = prefix;
-        out.push(segment);
+        out.push(numericSegment(owner, owner.value_text));
         if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== owner).forEach(provenance);
@@ -329,19 +337,23 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       } else if (labelled || clause?.absent) {
         numeric.forEach(provenance);
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+      } else if (written === null && brackets.length > 1) {
+        for (const bracket of brackets) {
+          const [owner, ...rest] = numeric.filter((entry) => bracket.match(TAG_ID)!.includes(entry.id));
+          if (owner === undefined) continue;
+          if (out.length > 0) out.push({ type: "text", text: " " });
+          out.push(numericSegment(owner, owner.value_text));
+          rest.forEach(provenance);
+        }
       } else {
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
         const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
         const holds = matchesAtTag(owner);
-        if (written) before = before.slice(0, before.length - written.token.length - written.trail.length - (before.length - before.trimEnd().length));
+        if (written) before = leadOf(before, written);
         if (written && !holds) {
           warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
         }
-        const segment = numericSegment(owner, holds ? written!.token.trim() : owner.value_text);
-        if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
-          warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
-        }
-        out.push(segment);
+        out.push(numericSegment(owner, holds ? written!.token.trim() : owner.value_text));
         if (written && written.trail !== "") out.push({ type: "text", text: written.trail });
         // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
         numeric.filter((entry) => entry !== owner).forEach(provenance);
