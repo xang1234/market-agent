@@ -955,8 +955,8 @@ class MutableChatTurnHandle implements ChatTurnHandle {
     if (this.#terminal !== null) return this.#terminal.type === "turn.stopped" ? "stopped" : "ended";
     if (this.#stop.stop() === "saving") return "saving";
     this.#emit("turn.stopped");
-    // A stopped turn holds nothing its stop must free (TurnStop.released), so the thread's next turn can start at once.
-    void this.#stop.released.then(() => this.#stopped.resolve());
+    // A stopped turn holds nothing its stop must free, so the thread's next turn can start at once.
+    this.#stopped.resolve();
     return "stopped";
   }
 
