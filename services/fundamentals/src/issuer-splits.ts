@@ -1,9 +1,9 @@
 // Merges each issuer that holds a company's listing apart from the issuer
-// holding the company's SEC identity onto that issuer (#597). The weekly
-// reference import carries no CIK, so it makes one issuer per name, GOOG's
+// holding the company's SEC identity onto that issuer (#597). The retired weekly
+// reference import carried no CIK, so it made one issuer per name, GOOG's
 // "Alphabet Inc" apart from GOOGL's "Alphabet Inc. Class A Common Stock". The
-// CIK fill then gives the CIK to one of them. Each run follows that fill
-// (scripts/dev-shell.sh reference-import). A golden issuer that alone lists
+// CIK fill then gives the CIK to one of them, and each run follows that fill.
+// A golden issuer that alone lists
 // its own ticker, once the frozen dataset is partly live, first moves the
 // listing onto a new issuer and then merges into it (#716). --census lists
 // the merges and writes nothing.

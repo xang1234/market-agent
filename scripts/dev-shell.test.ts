@@ -1088,7 +1088,7 @@ test("usage lists recapture", async () => {
   const result = await runBash("./scripts/dev-shell.sh", fixture.root);
   await rm(fixture.root, { recursive: true, force: true });
   assert.equal(result.code, 1);
-  assert.match(result.stderr, /^Usage: .*<up\|down\|status\|install\|recapture\|reference-import/m);
+  assert.match(result.stderr, /^Usage: .*<up\|down\|status\|install\|recapture\|daily-releases>/m);
 });
 
 // A port nothing listens on right now.
