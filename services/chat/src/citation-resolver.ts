@@ -134,13 +134,16 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
     .map((hit) => hit.index)
     .filter((index) => !dateSpans.some(([spanStart, spanEnd]) => clauseStart + index >= spanStart && clauseStart + index < spanEnd))
     .at(-1) ?? -1;
-  const phrase = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? clause : clause.slice(comma + 1);
-  if (ABSENCE.test(phrase)) return { matched: null, unmatched: null, labelled: false, absent: true };
+  const phraseOffset = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? 0 : comma + 1;
+  const phrase = clause.slice(phraseOffset);
+  const phraseAbsent = ABSENCE.test(phrase);
+  const scanStart = phraseAbsent ? clauseStart + phraseOffset : clauseStart;
+  const scanText = phraseAbsent ? phrase : clause;
   let matched: (ClauseHit & { entry: Numeric }) | null = null;
   let unmatched: ClauseHit | null = null;
   let labelled = false;
-  for (const match of clause.matchAll(NUMBER_ANY)) {
-    const start = clauseStart + match.index;
+  for (const match of scanText.matchAll(NUMBER_ANY)) {
+    const start = scanStart + match.index;
     const end = start + match[0].length;
     if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
     if (ENDS_WITH_DATE_OR_PERIOD.test(before.slice(0, end))) continue;
@@ -153,7 +156,7 @@ function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched:
       unmatched = { start, end, written };
     }
   }
-  return { matched, unmatched, labelled, absent: false };
+  return { matched, unmatched, labelled, absent: phraseAbsent && matched === null && unmatched === null && !labelled };
 }
 
 function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: string, rest: string): boolean {

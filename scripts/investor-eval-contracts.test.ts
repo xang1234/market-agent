@@ -85,7 +85,8 @@ test("NVDA vs AMD: the comparison follows both sections, so NVDA's prompt prefix
   const spread = entry(pair, (e) => e.kind === "derived" && e.label === "Operating margin spread (NVDA minus AMD, latest FY)") as Extract<DossierEntry, { kind: "derived" }>;
   assert.equal(spread.numeric_value, "50.4263227456", "60.2102795947 − 9.7839568491, the two recorded margins, exactly");
   assert.equal(spread.period, "NVDA FY2026 (ended 2026-01-25) vs AMD FY2025 (ended 2025-12-27)");
-  assert.match(comparison, new RegExp(`\\n- Operating margin spread \\(NVDA minus AMD, latest FY\\): 50\\.43 pp \\[${spread.id}\\]\\n`, "u"));
+  assert.match(comparison, new RegExp(`\\n- Operating margin spread \\(NVDA minus AMD, latest FY\\): 50\\.43 pp \\[${spread.id}\\] \\(NVDA FY2026 \\(ended 2026-01-25\\) vs AMD FY2025 \\(ended 2025-12-27\\)\\)\\n`, "u"));
+  assert.doesNotMatch(comparison, /latest quarter\):/u, "quarters five months apart do not emit a spread");
   const operands = ["NVDA.2026.FY.operating_income", "NVDA.2026.FY.revenue", "AMD.2025.FY.operating_income", "AMD.2025.FY.revenue"].map((key) => stableUuid(`investor-eval:${key}`));
   assert.deepEqual(new Set(spread.bindings.map((binding) => binding.fact_id)), new Set(operands));
   const { block, warnings } = buildDossierRichTextBlock({ snapshot_id: "snapshot", as_of: GOLDEN_AS_OF, markdown: `NVDA's operating margin is 50.4 pp [${spread.id}] above AMD's.`, dossier: pair });

@@ -604,7 +604,7 @@ test("a comparison mints each pair's spreads once, larger minus smaller, keeps t
   assert.ok(markdown.indexOf("## Side-by-side comparison") > markdown.indexOf("## THIRD"), "the comparison follows every company's section");
   assert.match(markdown, /\n\| Metric \| ACME \| PEER \| THIRD \|\n/u);
   assert.match(markdown, /\n\| Latest FY operating margin \| 60\.00% \[D\d+\] \| 30\.00% \[D\d+\] \| 45\.00% \[D\d+\] \|\n/u);
-  assert.match(markdown, /\n- Operating margin spread \(ACME minus PEER, latest FY\): 30\.00 pp \[D\d+\]\n/u);
+  assert.match(markdown, /\n- Operating margin spread \(ACME minus PEER, latest FY\): 30\.00 pp \[D\d+\] \(FY2026 \(ended 2026-01-25\)\)\n/u);
   assert.match(markdown, /\n\| Latest FY total debt \| \$8\.00B \[F\d+\] \|/u);
   assert.doesNotMatch(markdown, /\| (YTD return|1Y return) \|/u, "a metric no company has on file takes no row");
   assert.doesNotMatch(markdown, /Fiscal calendars differ/u, "one calendar, no warning");
@@ -679,6 +679,37 @@ test("a YTD return spread needs both returns on one window and split basis, and 
   assert.equal(spreadOf(later({ baseline_date: "2026-01-02" })), undefined, "returns from different baseline closes");
   assert.equal(spreadOf(later({ adjustment_basis: "split_and_div_adjusted" })), undefined, "a price return against a total return");
   assert.equal(spreadOf(later({}, false)), undefined, "a return whose chart is not on file");
+});
+
+test("spreads skip fiscal periods ending more than 45 days apart and print their period context", () => {
+  const shiftDate = (iso: string, days: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+  const shiftRows = (rows: ReadonlyArray<FactRow>, yearDays: number, quarterDays: number) => rows.map((row) => {
+    const days = row.period_kind === "fiscal_q" ? quarterDays : row.fiscal_period === "FY" ? yearDays : 0;
+    if (days === 0 || row.period_end === null) return row;
+    return { ...row, period_end: shiftDate(row.period_end, days), ...(row.period_start ? { period_start: shiftDate(row.period_start, days) } : {}) };
+  });
+  const offsetQuarter = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }),
+      peerRead("OFFSETQ", 50n, shiftRows([...QUARTERS, ...YEARS], -29, -86)),
+    ],
+  });
+  const offsetQLabels = offsetQuarter.comparison!.spreads[0]!.ids.map((id) => derived(offsetQuarter, id).label);
+  assert.ok(offsetQLabels.includes("Operating margin spread (ACME minus OFFSETQ, latest FY)"), "29 days apart still spreads FY");
+  assert.ok(!offsetQLabels.some((label) => label.includes("latest quarter")), "86 days apart skips latest-quarter spread");
+  assert.match(renderDossierMarkdown(offsetQuarter), /- Operating margin spread \(ACME minus OFFSETQ, latest FY\): 30\.00 pp \[D\d+\] \(ACME FY2026 \(ended 2026-01-25\) vs OFFSETQ FY2026 \(ended 2025-12-27\)\)/u);
+
+  const offsetYear = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }),
+      peerRead("OFFSETY", 50n, shiftRows([...QUARTERS, ...YEARS], -209, 0)),
+    ],
+  });
+  const offsetYLabels = offsetYear.comparison!.spreads[0]!.ids.map((id) => derived(offsetYear, id).label);
+  assert.ok(!offsetYLabels.some((label) => label.includes("latest FY") || label.startsWith("EV/") || label.startsWith("P/E")), "FYs 209 days apart skip FY and FY-multiple spreads");
+  assert.ok(offsetYLabels.includes("Operating margin spread (ACME minus OFFSETY, latest quarter)"), "aligned quarters still spread");
 });
 
 test("mixed-currency or conflicting balance lines withhold debt, net cash, and EV with specific reasons", () => {

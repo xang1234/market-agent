@@ -350,6 +350,10 @@ test("a label figure counts only beside its unit's words, an aside qualifies onl
   assert.deepEqual([plain(colonAttr.segments), colonAttr.warnings.map((w) => [w.kind, w.id])], ["Revenue was {$62.10B} (source: FY2026 filing).", [["corrected", "F1"]]]);
   const absentAfterComma = resolveDossierCitations("Revenue reached $62.1B, gross profit: unavailable [F2].", DOSSIER);
   assert.deepEqual([plain(absentAfterComma.segments), absentAfterComma.warnings], ["Revenue reached $62.1B, gross profit: unavailable.", []]);
+  const wrongWithAbsence = resolveDossierCitations("Revenue of $71.4B was not reported by segment [F1].", DOSSIER);
+  assert.deepEqual([plain(wrongWithAbsence.segments), wrongWithAbsence.warnings.map((w) => [w.kind, w.id])], ["Revenue of {$62.10B} was not reported by segment.", [["corrected", "F1"]]]);
+  const rightWithAbsence = resolveDossierCitations("Revenue of $62.1B was not reported by segment [F1].", DOSSIER);
+  assert.deepEqual([plain(rightWithAbsence.segments), rightWithAbsence.warnings], ["Revenue of {$62.1B} was not reported by segment.", []]);
 
   const bare = resolveDossierCitations("Revenue and gross profit: [F1] [F2].", DOSSIER);
   assert.deepEqual([plain(bare.segments), bare.warnings], ["Revenue and gross profit: {$62.10B} {$46.20B}.", []], "was: {$62.10B}.");

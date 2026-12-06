@@ -1313,16 +1313,21 @@ function spreadsOf(base: CompanyDossier, other: CompanyDossier, book: Book): str
     const entry = id === undefined ? undefined : book.entries.get(id);
     if (entry === undefined || entry.kind === "claim") return null;
     const value = rational(entry.numeric_value);
-    return value === null ? null : { company: company.company, entry, value, basis: comparableBasis(entry) };
+    return value === null ? null : { company: company.company, year: latestYear(company), entry, value, basis: comparableBasis(entry) };
   };
   return SPREADS.flatMap(([name, scope, unit, pick]) => {
     const first = readSide(base, pick);
     const second = readSide(other, pick);
     if (first === null || second === null || first.basis === null || first.basis !== second.basis) return [];
+    const endOf = (side: typeof first) => (side.entry.kind === "series" ? undefined : side.entry.period_end ?? (scope === null ? side.year?.period_end : undefined));
+    const firstEnd = endOf(first);
+    const secondEnd = endOf(second);
+    if (firstEnd != null && secondEnd != null && Math.abs(dayNumber(firstEnd) - dayNumber(secondEnd)) > CALENDAR_DAYS_APART) return [];
     const [high, low] = compareRationals(first.value, second.value) >= 0 ? [first, second] : [second, first];
     const periodOf = (side: typeof high) => {
-      const end = side.entry.kind === "series" ? undefined : side.entry.period_end;
-      return end ? `${side.entry.period} (ended ${end})` : side.entry.period;
+      if (side.entry.kind === "series") return side.entry.period;
+      if (side.entry.period_end) return `${side.entry.period} (ended ${side.entry.period_end})`;
+      return side.year ? `${side.entry.period}, ${side.year.period} ended ${side.year.period_end}` : side.entry.period;
     };
     return [book.spread({
       company: { issuer_id: base.issuer_id, label: `${high.company} vs ${low.company}` },
@@ -1375,7 +1380,8 @@ function comparisonMarkdown(companies: ReadonlyArray<CompanyDossier>, comparison
     const entry = entries.get(id);
     if (entry?.kind !== "derived") return [];
     const scope = entry.concept_scopes ? ` (${figureLabel("free_cash_flow", entry.concept_scopes)})` : "";
-    return [`- ${entry.label}${scope}: ${tagged(id)}`];
+    const period = entry.period ? ` (${entry.period})` : "";
+    return [`- ${entry.label}${scope}: ${tagged(id)}${period}`];
   });
   return [
     "## Side-by-side comparison",
