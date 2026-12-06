@@ -1,5 +1,5 @@
 import type { SubjectRef } from "../../shared/src/subject-ref.ts";
-import type { JsonObject } from "../../tools/src/registry.ts";
+import type { JsonObject } from "../../shared/src/json.ts";
 import type { ClaimInput } from "./claim-repo.ts";
 import type { EventInput } from "./event-repo.ts";
 import type { IrDocumentAssetRow } from "./issuer-ir-registry.ts";

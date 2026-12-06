@@ -11,10 +11,11 @@ import {
   GDELT_ROUTED_READER_TOOL_NAMES,
   buildGdeltSubjectArticleQuery,
   ingestGdeltArticleDiscoveries,
+  type GdeltReaderToolInput,
+  type GdeltReaderToolOutput,
 } from "../src/gdelt-ingest.ts";
 import type { GdeltArticleDiscovery } from "../src/providers/gdelt.ts";
 import type { QueryExecutor } from "../src/types.ts";
-import type { ReaderToolInput, ReaderToolOutput } from "../../tools/src/reader-tool-dispatcher.ts";
 import { RecordingObjectStore } from "./recording-object-store.ts";
 import { fakeRows } from "./fakes.ts";
 
@@ -236,11 +237,11 @@ test("ingestGdeltArticleDiscoveries stores metadata-only GDELT articles and rout
   const { db, queries } = recordingDb();
   const objectStore = new RecordingObjectStore();
   const requests: unknown[] = [];
-  const routed: Array<{ toolName: string; input: ReaderToolInput }> = [];
+  const routed: Array<{ toolName: string; input: GdeltReaderToolInput }> = [];
   const readerTools = Object.fromEntries(
     GDELT_ROUTED_READER_TOOL_NAMES.map((toolName) => [
       toolName,
-      async (input: ReaderToolInput): Promise<ReaderToolOutput> => {
+      async (input: GdeltReaderToolInput): Promise<GdeltReaderToolOutput> => {
         routed.push({ toolName, input });
         return { items: [], source_ids: [SOURCE_ID] };
       },
@@ -376,7 +377,7 @@ test("ingestGdeltArticleDiscoveries is idempotent by GDELT canonical article URL
   const readerTools = Object.fromEntries(
     GDELT_ROUTED_READER_TOOL_NAMES.map((toolName) => [
       toolName,
-      async (): Promise<ReaderToolOutput> => {
+      async (): Promise<GdeltReaderToolOutput> => {
         routed.push(toolName);
         return { items: [], source_ids: [SOURCE_ID] };
       },

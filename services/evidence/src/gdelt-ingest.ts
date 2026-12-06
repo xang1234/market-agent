@@ -1,10 +1,5 @@
 import { assertSubjectRef, type SubjectRef } from "../../shared/src/subject-ref.ts";
-import type {
-  ReaderExtractionToolName,
-  ReaderToolHandler,
-  ReaderToolOutput,
-} from "../../tools/src/reader-tool-dispatcher.ts";
-import type { JsonObject } from "../../tools/src/registry.ts";
+import type { JsonObject } from "../../shared/src/json.ts";
 import {
   GDELT_ARTICLE_DISCOVERY_PROVIDER,
   GDELT_DISCOVERY_LICENSE_CLASS,
@@ -38,7 +33,7 @@ export const GDELT_ROUTED_READER_TOOL_NAMES = Object.freeze([
   "extract_claims",
   "extract_events",
   "classify_sentiment",
-] as const satisfies ReadonlyArray<ReaderExtractionToolName>);
+] as const);
 
 export type GdeltRoutedReaderToolName = (typeof GDELT_ROUTED_READER_TOOL_NAMES)[number];
 
@@ -53,7 +48,11 @@ export type GdeltSubject = {
   aliases?: ReadonlyArray<string>;
 };
 
-export type GdeltReaderToolMap = Partial<Record<GdeltRoutedReaderToolName, ReaderToolHandler>>;
+export type GdeltReaderToolInput = { document_id: string; schema_hint: JsonObject };
+export type GdeltReaderToolOutput = { items: ReadonlyArray<JsonObject>; source_ids: ReadonlyArray<string> };
+export type GdeltReaderToolMap = Partial<
+  Record<GdeltRoutedReaderToolName, (input: GdeltReaderToolInput) => Promise<GdeltReaderToolOutput>>
+>;
 
 export type IngestGdeltArticleDiscoveriesDeps = {
   db: QueryExecutor;
@@ -77,7 +76,7 @@ export type GdeltReaderToolRun =
   | Readonly<{
       toolName: GdeltRoutedReaderToolName;
       ok: true;
-      output: ReaderToolOutput;
+      output: GdeltReaderToolOutput;
     }>
   | Readonly<{
       toolName: GdeltRoutedReaderToolName;
