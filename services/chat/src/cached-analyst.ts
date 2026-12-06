@@ -18,10 +18,10 @@ import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "..
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
-import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
 import { isUuid } from "./chat-ids.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId } from "./citation-resolver.ts";
 import {
+  ANALYST_AGENT_BUNDLE_ID,
   labelList,
   MAX_TURN_SUBJECTS,
   type ChatAnalystAgent,

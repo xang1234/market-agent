@@ -1,5 +1,4 @@
 import { answerMessageId, contentHashForText, scopeClarificationBlockId, stableUuid } from "./chat-ids.ts";
-import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
 import { companyKey, subjectMentionsIn } from "./subject-extraction.ts";
 import {
   createChatSseSequencer,
@@ -1066,6 +1065,8 @@ class MutableChatTurnHandle implements ChatTurnHandle {
   }
 }
 
+// The bundle_id every chat turn reports on its events and tool calls.
+export const ANALYST_AGENT_BUNDLE_ID = "analyst_agent";
 export const MAX_TURN_SUBJECTS = 5;
 
 type Unresolved = Exclude<ChatSubjectPreResolution, ChatResolvedSubjectPreResolution>;
