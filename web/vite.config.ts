@@ -20,14 +20,6 @@ export default defineConfig(({ mode }) => ({
         target: process.env.CHAT_ORIGIN ?? 'http://127.0.0.1:4310',
         changeOrigin: true,
       },
-      '/v1/agents': {
-        target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
-        changeOrigin: true,
-      },
-      '/v1/financial': {
-        target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
-        changeOrigin: true,
-      },
       '/v1/dev': {
         target: process.env.DEV_API_ORIGIN ?? 'http://127.0.0.1:4312',
         changeOrigin: true,
@@ -42,18 +34,6 @@ export default defineConfig(({ mode }) => ({
       },
       '/v1/fundamentals': {
         target: process.env.FUNDAMENTALS_ORIGIN ?? 'http://127.0.0.1:4322',
-        changeOrigin: true,
-      },
-      '/v1/screener': {
-        target: process.env.SCREENER_ORIGIN ?? 'http://127.0.0.1:4323',
-        changeOrigin: true,
-      },
-      '/v1/portfolios': {
-        target: process.env.PORTFOLIO_ORIGIN ?? 'http://127.0.0.1:4333',
-        changeOrigin: true,
-      },
-      '/v1/home': {
-        target: process.env.HOME_ORIGIN ?? 'http://127.0.0.1:4334',
         changeOrigin: true,
       },
       // dev-api serves citation inspection; the evidence service is only the review

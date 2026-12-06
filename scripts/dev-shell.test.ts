@@ -34,9 +34,6 @@ async function createShellFixture(envOverrides: Record<string, string> = {}) {
     WATCHLISTS_PORT: "4313",
     MARKET_PORT: "4321",
     FUNDAMENTALS_PORT: "4322",
-    SCREENER_PORT: "4323",
-    PORTFOLIO_PORT: "4333",
-    HOME_PORT: "4334",
     EVIDENCE_PORT: "4335",
     DEV_PROVIDERS_PORT: "4336",
     ENABLE_UNOFFICIAL_DEV_PROVIDERS: "false",
@@ -170,7 +167,7 @@ test("up rolls back already-started services when a later readiness check fails"
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/evidence" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "assert_port_available(){ :; }",
@@ -209,7 +206,7 @@ test("up rolls back when postgres never accepts TCP, even if its socket is ready
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/agents" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/evidence" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "assert_port_available(){ :; }",
@@ -681,7 +678,7 @@ test("up starts the unofficial dev provider sidecar only when explicitly enabled
     [
       "MARKET_AGENT_DEV_SHELL_SOURCE_ONLY=1 source ./scripts/dev-shell.sh",
       `TRACE_FILE="${traceFile}"`,
-      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/screener" "$ROOT/services/portfolio" "$ROOT/services/home" "$ROOT/services/evidence" "$ROOT/services/dev-providers" "$ROOT/services/agents" "$ROOT/services/artifact" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
+      'mkdir -p "$ROOT/db" "$ROOT/web" "$ROOT/services/chat" "$ROOT/services/resolver" "$ROOT/services/dev-api" "$ROOT/services/watchlists" "$ROOT/services/market" "$ROOT/services/fundamentals" "$ROOT/services/evidence" "$ROOT/services/dev-providers" "$ROOT/services/observability" "$ROOT/services/snapshot" "$ROOT/services/summary" "$ROOT/services/tools" "$ROOT/services/llm"',
       "ensure_command(){ :; }",
       "ensure_install(){ :; }",
       "ensure_python_service_install(){ printf \"python-install:%s\\n\" \"$1\" >> \"$TRACE_FILE\"; }",
@@ -834,8 +831,7 @@ async function traceUp(envOverrides: Record<string, string> = {}, preamble: stri
 }
 
 const FULL_SERVICES = [
-  "web", "chat", "resolver", "dev-api", "watchlists", "market", "fundamentals",
-  "screener", "portfolio", "home", "evidence",
+  "web", "chat", "resolver", "dev-api", "watchlists", "market", "fundamentals", "evidence",
 ];
 // DEV_PROFILE=chat runs one process (services/app) serving web, chat, resolver,
 // dev-api, watchlists, market and fundamentals on the web port (#122).
@@ -1065,7 +1061,7 @@ test("status shows the one app process, the services it hosts, and parked servic
   for (const hosted of ["web", "chat", "resolver", "dev-api", "watchlists", "market", "fundamentals"]) {
     assert.match(result.stdout, new RegExp(`^${hosted}\\s+in app`, "m"), hosted);
   }
-  for (const parked of ["screener", "portfolio", "home", "evidence"]) {
+  for (const parked of ["evidence"]) {
     assert.match(result.stdout, new RegExp(`^${parked}\\s+parked`, "m"), parked);
   }
 });

@@ -3,7 +3,7 @@
 Tracking beads: `fra-6al.8.4`, `fra-6al.8.5`.
 
 This package provides the local BFF routes used by the dev shell, including
-Analyze/Agents adapters and local-only LLM settings endpoints.
+evidence inspection, dev service discovery, and local-only LLM settings endpoints.
 
 ## LLM Settings
 
@@ -19,5 +19,4 @@ models from `{baseUrl}/models`.
 cd services/dev-api
 npm test
 npm run dev
-npm run certify:screener-universe [-- --as-of <iso>]  # certifies the screener's market cap and P/E (DATABASE_URL)
 ```

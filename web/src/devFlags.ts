@@ -31,15 +31,10 @@ export function readWebDevFlags(env: ViteEnv): WebDevFlags {
 }
 
 // Their /v1 services are parked under DEV_PROFILE=chat and answer 503 (services/app/src/routes.ts).
-const CHAT_PROFILE_PARKED_PAGES = new Set(["/home", "/review", "/screener"]);
+const CHAT_PROFILE_PARKED_PAGES = new Set(["/review"]);
 
 export function pageAvailable(flags: WebDevFlags, path: string): boolean {
   return !(flags.chatProfile && CHAT_PROFILE_PARKED_PAGES.has(path));
-}
-
-// The demo has recordings only for Chat, and the chat profile parks Home, so both land on Chat.
-export function landingPath(flags: WebDevFlags): string {
-  return flags.demo || flags.chatProfile ? "/chat" : "/home";
 }
 
 const importMetaEnv = (import.meta as ImportMeta & { env?: ViteEnv }).env ?? {};

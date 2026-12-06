@@ -2,53 +2,32 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import test, { type TestContext } from "node:test";
-import pg from "pg";
+import test from "node:test";
 
-import { bootstrapDatabase, dockerAvailable, registerLifoCleanup } from "../../../db/test/docker-pg.ts";
-import { createDevApiRuntimeFromEnv, recoveryParents } from "../src/runtime.ts";
+import { createDevApiRuntimeFromEnv } from "../src/runtime.ts";
 
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../../..");
+// The local runtime opens its pool on the first inspection, so building adapters needs no database.
+const DATABASE_URL = "postgres://postgres@127.0.0.1:1/market_agent";
 
-/** A database the runtime can start on. The runtime keeps its pool private, so the pools it queries are ended before the container stops. */
-async function runtimeDatabase(t: TestContext, prefix: string): Promise<string> {
-  const { databaseUrl } = await bootstrapDatabase(t, prefix);
-  const pools = new Set<pg.Pool>();
-  const query = pg.Pool.prototype.query;
-  t.mock.method(pg.Pool.prototype, "query", function (this: pg.Pool, ...args: unknown[]) {
-    pools.add(this);
-    return (query as (...values: unknown[]) => unknown).apply(this, args);
-  } as never);
-  registerLifoCleanup(t, async () => { await Promise.all([...pools].map((pool) => pool.end())); });
-  return databaseUrl;
-}
-
-test("dev-api wires the in-repo durable adapter runtime when only DATABASE_URL is configured and the worker is off", { skip: !dockerAvailable(), timeout: 120_000 }, async (t) => {
-  const { adapters, worker, scheduler } = await createDevApiRuntimeFromEnv({ DATABASE_URL: await runtimeDatabase(t, "dev-api-runtime"), FINANCIAL_WORKER_ENABLED: "false" });
-  t.after(() => scheduler?.stop());
-  assert.equal(worker, null);
-  assert.equal(typeof scheduler?.tick, "function");
-
-  assert.equal(typeof adapters?.agents.run, "function");
+test("dev-api serves no durable adapter without a database", async () => {
+  assert.equal(await createDevApiRuntimeFromEnv({}), undefined);
 });
 
-test("even with the worker off, startup checks financial readiness for thesis, so an unreachable database stops it", async () => {
-  await assert.rejects(createDevApiRuntimeFromEnv({ DATABASE_URL: "postgres://postgres@127.0.0.1:1/market_agent", FINANCIAL_WORKER_ENABLED: "false" }), /ECONNREFUSED/u);
+test("dev-api wires the in-repo evidence inspector when only DATABASE_URL is configured", async () => {
+  const adapters = await createDevApiRuntimeFromEnv({ DATABASE_URL });
+
+  assert.equal(typeof adapters?.evidence.inspect, "function");
 });
 
-test("dev-api default runtime module resolves when loader cwd is the repo root", { skip: !dockerAvailable(), timeout: 120_000 }, async (t) => {
-  const { adapters } = await createDevApiRuntimeFromEnv({ DATABASE_URL: await runtimeDatabase(t, "dev-api-runtime-root"), FINANCIAL_WORKER_ENABLED: "false", AGENT_SCHEDULER_INTERVAL_MS: "0" }, repoRoot);
+test("dev-api default runtime module resolves when loader cwd is the repo root", async () => {
+  const adapters = await createDevApiRuntimeFromEnv({ DATABASE_URL }, repoRoot);
 
-  assert.equal(typeof adapters?.agents.run, "function");
-});
-
-test("the worker recovers screener valuation runs", () => {
-  const db = { query: async () => assert.fail("building the parents runs no query"), connect: async () => assert.fail("building the parents takes no client") };
-  assert.deepEqual(Object.keys(recoveryParents(db)), ["screener_valuation_run"]);
+  assert.equal(typeof adapters?.evidence.inspect, "function");
 });
 
 test("dev-api imports evidence inspector without evaluating evidence's optional object-store deps", () => {
-  const source = readFileSync(resolve(repoRoot, "services/dev-api/src/http.ts"), "utf8");
+  const source = readFileSync(resolve(repoRoot, "services/dev-api/src/local-runtime.ts"), "utf8");
 
   assert.doesNotMatch(source, /\.\.\/\.\.\/evidence\/src\/index\.ts/);
   assert.match(source, /\.\.\/\.\.\/evidence\/src\/inspector\.ts/);

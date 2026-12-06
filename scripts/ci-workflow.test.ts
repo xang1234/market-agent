@@ -12,13 +12,10 @@ const CI_WORKFLOW = join(REPO_ROOT, ".github", "workflows", "ci.yml");
 const MIN_NODE_VERSION = "22.19.0";
 const DB_HARNESS_SERVICE_DIRS = [
   "services/chat",
-  "services/dev-api",
   "services/evidence",
   "services/market",
   "services/observability",
-  "services/portfolio",
   "services/resolver",
-  "services/screener",
   "services/screener-artifacts",
   "services/watchlists",
 ];

@@ -11,9 +11,6 @@ const REPO_ROOT = dirname(dirname(new URL(import.meta.url).pathname));
 const OPENAPI_PATH = join(REPO_ROOT, "spec", "finance_research_openapi.yaml");
 
 const FRONTEND_V1_ROUTES = [
-  "/v1/agents",
-  "/v1/agents/{agentId}",
-  "/v1/agents/{agentId}/runs",
   "/v1/chat/threads",
   "/v1/chat/threads/{threadId}/messages",
   "/v1/chat/threads/{threadId}/stream",
@@ -30,18 +27,9 @@ const FRONTEND_V1_ROUTES = [
   "/v1/fundamentals/segments",
   "/v1/fundamentals/statements",
   "/v1/fundamentals/stats",
-  "/v1/home/summary",
   "/v1/market/quote",
   "/v1/market/series",
-  "/v1/portfolios",
-  "/v1/portfolios/{portfolioId}",
-  "/v1/portfolios/{portfolioId}/holdings",
-  "/v1/portfolios/{portfolioId}/holdings/{holdingId}",
-  "/v1/portfolios/overlays",
   "/v1/run-activities/stream",
-  "/v1/screener/screens",
-  "/v1/screener/screens/{screenId}",
-  "/v1/screener/search",
   "/v1/subjects/resolve",
   "/v1/watchlists",
   "/v1/watchlists/{watchlist_id}",
@@ -57,16 +45,10 @@ const IMPLEMENTED_SERVICE_V1_ROUTES = [
   "/v1/financial/results/{resultId}",
   "/v1/financial/runs/{runId}",
   "/v1/financial/runs/{runId}/replays",
-  "/v1/home/healthz",
   "/v1/market/cache-audit",
 ] as const;
 
 const FRONTEND_V1_OPERATIONS = [
-  ["get", "/v1/agents"],
-  ["post", "/v1/agents"],
-  ["patch", "/v1/agents/{agentId}"],
-  ["delete", "/v1/agents/{agentId}"],
-  ["post", "/v1/agents/{agentId}/runs"],
   ["get", "/v1/chat/threads/{threadId}/messages"],
   ["post", "/v1/chat/threads/{threadId}/messages"],
   ["post", "/v1/chat/threads/{threadId}/runs/{runId}/stop"],
@@ -89,7 +71,7 @@ test("OpenAPI route inventory documents implemented service /v1 routes", async (
   }
 });
 
-test("OpenAPI includes frontend-used HTTP methods for mutable agent routes", async () => {
+test("OpenAPI includes frontend-used HTTP methods for mutable routes", async () => {
   const spec = await readFile(OPENAPI_PATH, "utf8");
 
   assert.deepEqual(

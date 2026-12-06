@@ -235,28 +235,6 @@ jobs:
         working-directory: services/market
         run: npm test
 
-  home:
-    name: home (typecheck, tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: services/home
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: services/home/package-lock.json
-
-      - run: npm ci
-
-      - run: npm run typecheck
-
-      - run: npm test
-
   resolver:
     name: resolver (typecheck, integration tests)
     runs-on: ubuntu-latest
@@ -326,9 +304,9 @@ jobs:
         run: npm test
 
   dev-api:
-    name: dev-api (typecheck, integration tests)
+    name: dev-api (typecheck, tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: services/dev-api
@@ -340,28 +318,8 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: |
-            db/package-lock.json
             services/dev-api/package-lock.json
-            services/fundamentals/package-lock.json
-            services/financial-core/package-lock.json
             services/llm/package-lock.json
-
-      # Dev-api tests import the shared db/test Docker harness and invoke
-      # `npm run apply:schema` inside db/, so db dependencies must be present.
-      - name: Install db deps (needed by dev-api integration harness)
-        working-directory: db
-        run: npm ci
-
-      # The dev runtime imports the SEC fetch boundary (lossless-json).
-      - name: Install fundamentals deps (imported by the dev runtime)
-        working-directory: services/fundamentals
-        run: npm ci
-
-      # The financial routes import financial-core sources, which resolve their
-      # own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by the financial routes)
-        working-directory: services/financial-core
-        run: npm ci
 
       # Typechecking follows the dev runtime's imports into llm, whose provider
       # SDK types resolve from services/llm/node_modules.
@@ -569,64 +527,6 @@ jobs:
         working-directory: services/evidence
         run: npm test
 
-  agents:
-    name: agents (typecheck, tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/agents/package-lock.json
-            services/financial-core/package-lock.json
-
-      - name: Install db deps (needed by agents integration harness)
-        working-directory: db
-        run: npm ci
-
-      # Numerical thesis conditions import financial-core sources, which resolve
-      # their own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by verified thesis conditions)
-        working-directory: services/financial-core
-        run: npm ci
-
-      - name: Install agents deps
-        working-directory: services/agents
-        run: npm ci
-
-      - name: Typecheck agents
-        working-directory: services/agents
-        run: npm run typecheck
-
-      - name: Run agents tests
-        working-directory: services/agents
-        run: npm test
-
-  artifact:
-    name: artifact (typecheck, tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: services/artifact
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-
-      - run: npm ci
-
-      - run: npm run typecheck
-
-      - run: npm test
-
   shared:
     name: shared (typecheck, tests)
     runs-on: ubuntu-latest
@@ -739,68 +639,6 @@ jobs:
       - name: Run fundamentals tests
         working-directory: services/fundamentals
         run: npm test
-
-  portfolio:
-    name: portfolio (typecheck, integration tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/portfolio/package-lock.json
-
-      # Portfolio integration tests import the shared db/test Docker harness.
-      - name: Install db deps (needed by portfolio integration harness)
-        working-directory: db
-        run: npm ci
-
-      - name: Install portfolio deps
-        working-directory: services/portfolio
-        run: npm ci
-
-      - name: Typecheck portfolio
-        working-directory: services/portfolio
-        run: npm run typecheck
-
-      - name: Run portfolio tests
-        working-directory: services/portfolio
-        run: npm test
-
-  screener:
-    name: screener (typecheck, tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: services/screener
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/screener/package-lock.json
-
-      # The Postgres screen repository test imports the shared db/test Docker
-      # harness and invokes `npm run apply:schema` inside db/.
-      - name: Install db deps (needed by screener integration harness)
-        working-directory: db
-        run: npm ci
-
-      - run: npm ci
-
-      - run: npm run typecheck
-
-      - run: npm test
 
   summary:
     name: summary (typecheck, tests)

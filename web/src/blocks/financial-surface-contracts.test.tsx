@@ -4,7 +4,6 @@ import test from 'node:test'
 
 import { renderToStaticMarkup } from 'react-dom/server'
 
-import { AssessmentHistory } from '../agents/ThesisHistory.tsx'
 import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from '../evidence/evidenceInspectorContext.ts'
 import { BlockRegistryProvider, BlockView, createDefaultBlockRegistry } from './index.ts'
 import { financialAnswerFixture, financialAnswerV1Fixture, richTextFixture } from './fixtures.ts'
@@ -70,27 +69,4 @@ test('an old client meeting a newer answer format shows legacy output and no val
   const html = withInspector(<BlockView block={newer as Block} />)
   assert.ok(html.includes('Legacy output') && !html.includes('Verified calculation'))
   assert.ok(!html.includes('data-inspect-result='))
-})
-
-test('thesis: each condition is labelled by how it was assessed', () => {
-  const conditionId = (n: number) => `00000000-0000-4000-8000-00000000000${n}`
-  const html = withInspector(
-    <AssessmentHistory
-      history={{
-        thesis: null,
-        versions: [],
-        metrics: [],
-        assessments: [{
-          assessment_id: 'a', thesis_version_id: 'v', run_id: 'r', snapshot_id: 's', input_hash: 'h', model_version: null, prompt_version: 'p', assessed_at: '2026-09-25T00:00:00.000Z',
-          results: [
-            { condition_id: conditionId(1), status: 'supported', reason: 'Meets the saved threshold.', claim_refs: [], fact_refs: [], method: 'metric', financial: { run_id: 'r', unit_id: 'condition', snapshot_id: 's', certificate_digest: 'd'.repeat(64), result_hash: 'e'.repeat(64) } },
-            { condition_id: conditionId(2), status: 'challenged', reason: 'Cited evidence disagrees.', claim_refs: [], fact_refs: [], method: 'model' },
-            { condition_id: conditionId(3), status: 'supported', reason: 'Stored fact meets it.', claim_refs: [], fact_refs: [], method: 'metric' },
-          ],
-        }],
-      }}
-    />,
-  )
-  assert.deepEqual(['Verified calculation', 'Source-linked narrative', 'Legacy output'].map((text) => count(html, text)), [1, 1, 1])
-  assert.ok(html.includes('certificate dddddddddddd'))
 })

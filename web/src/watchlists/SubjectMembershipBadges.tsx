@@ -1,46 +1,22 @@
-// Subject-detail header membership badges. Reports watchlisted and held
-// independently — a subject that is both shows two distinct badges, never
-// a combined "saved" indicator. The badges are read-only; actions live
-// alongside (Save-to-watchlist button).
+// Subject-detail header membership badge. Read-only; the Save-to-watchlist
+// button beside it is the action.
 
 import type { SubjectRef } from '../symbol/search'
-import { useSubjectHeld } from '../portfolio/useSubjectHeld'
 import { useWatchlist } from './watchlistContext'
 import { isSubjectWatchlisted } from './subjectMembership'
 
-type Props = {
-  subjectRef: SubjectRef
-  userId: string
-}
-
-export function SubjectMembershipBadges({ subjectRef, userId }: Props) {
+export function SubjectMembershipBadges({ subjectRef }: { subjectRef: SubjectRef }) {
   const { members } = useWatchlist()
-  const heldState = useSubjectHeld(subjectRef, userId)
-
-  const watchlisted = isSubjectWatchlisted(subjectRef, members)
-  const held = heldState.status === 'ready' && heldState.data
-  if (!watchlisted && !held) return null
+  if (!isSubjectWatchlisted(subjectRef, members)) return null
 
   return (
     <div data-testid="subject-membership-badges" className="mt-3 flex items-center gap-2">
-      {watchlisted ? <Badge label="Watchlisted" tone="watchlist" /> : null}
-      {held ? <Badge label="Held" tone="held" /> : null}
+      <span
+        data-testid="badge-watchlist"
+        className="inline-flex items-center rounded-md bg-warning-soft px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-warning"
+      >
+        Watchlisted
+      </span>
     </div>
   )
-}
-
-function Badge({ label, tone }: { label: string; tone: 'watchlist' | 'held' }) {
-  return (
-    <span
-      data-testid={`badge-${tone}`}
-      className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide ${TONE_CLASS[tone]}`}
-    >
-      {label}
-    </span>
-  )
-}
-
-const TONE_CLASS: Readonly<Record<'watchlist' | 'held', string>> = {
-  watchlist: 'bg-warning-soft text-warning',
-  held: 'bg-accent-soft text-accent-ink',
 }

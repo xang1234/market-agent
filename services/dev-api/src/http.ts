@@ -1,24 +1,5 @@
-import { createThesisAdapter, assertLegacyThesisEditAllowed, type ThesisAdapter } from "./thesis-adapter.ts";
-import { withTransaction } from "../../evidence/src/transaction.ts";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
-import { randomUUID } from "node:crypto";
-import {
-  claimAgentRun,
-  createAgent,
-  finishClaimedAgentRun,
-  getAgent,
-  listAgentsByUser,
-  runAgentLoop,
-  updateAgent,
-  type AgentLoopStages,
-  type AgentRow,
-  type AgentRunRow,
-  type AgentUniverse,
-  type AgentWatermarkClientPool,
-  type QueryExecutor,
-} from "../../agents/src/index.ts";
-import type { JsonObject, JsonValue } from "../../observability/src/types.ts";
-import { isSubjectRef, isUuid } from "../../shared/src/subject-ref.ts";
+import { isUuid } from "../../shared/src/subject-ref.ts";
 import { readDevFlags } from "../../shared/src/devFlags.ts";
 import {
   authenticatedUserRequiredMessage,
@@ -26,16 +7,6 @@ import {
   resolveAuthMode,
   type RequestAuthConfig,
 } from "../../shared/src/request-auth.ts";
-import {
-  DevApiHttpError,
-  nonEmptyString,
-  readRequiredUuidValue,
-  stableUuid,
-} from "./dev-api-shared.ts";
-import {
-  createFinancialDevApiAdapter,
-  type DevApiFinancialAdapter,
-} from "./financial-wiring.ts";
 import {
   EVIDENCE_INSPECTION_REF_KINDS,
   EvidenceInspectionError,
@@ -50,72 +21,15 @@ import {
 } from "./llm-settings-http.ts";
 import { isRecord, respondJson } from "../../shared/src/http.ts";
 
-type DevAgent = {
-  agent_id: string;
-  user_id: string;
-  name: string;
-  thesis: string;
-  cadence: string;
-  universe: AgentUniverse;
-  alert_rules: JsonValue;
-  enabled: boolean;
-  updated_at: string;
-};
+class DevApiHttpError extends Error {
+  readonly status: number;
 
-type DevAgentRun = {
-  agent_run_log_id: string;
-  agent_id: string;
-  status: "running" | "completed" | "failed";
-  started_at: string;
-  ended_at: string | null;
-  error: string | null;
-};
-
-type DevAgentFinding = {
-  finding_id: string;
-  agent_id: string;
-  snapshot_id: string;
-  headline: string;
-  severity: string;
-  subject_refs: JsonValue;
-  claim_cluster_ids: JsonValue;
-  summary_blocks: JsonValue;
-  created_at: string;
-};
-
-type DevAgentActivity = {
-  run_activity_id: string;
-  agent_id: string;
-  stage: string;
-  subject_refs: JsonValue;
-  source_refs: JsonValue;
-  summary: string;
-  ts: string;
-};
-
-export type DevApiAgentsAdapter = {
-  list(input: { userId: string }): Promise<{
-    agents: DevAgent[];
-    runs: DevAgentRun[];
-  }>;
-  create(input: {
-    userId: string;
-    body: Record<string, unknown>;
-  }): Promise<DevAgent>;
-  update(input: {
-    userId: string;
-    agentId: string;
-    body: Record<string, unknown>;
-  }): Promise<DevAgent | null>;
-  delete(input: { userId: string; agentId: string }): Promise<boolean>;
-  run(input: { userId: string; agentId: string }): Promise<DevAgentRun | null>;
-  listFindings(input: { userId: string; agentId: string }): Promise<{
-    findings: DevAgentFinding[];
-  } | null>;
-  listActivity(input: { userId: string; agentId: string }): Promise<{
-    activity: DevAgentActivity[];
-  } | null>;
-};
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "DevApiHttpError";
+    this.status = status;
+  }
+}
 
 export type DevApiEvidenceAdapter = {
   inspect(input: {
@@ -126,22 +40,8 @@ export type DevApiEvidenceAdapter = {
 };
 
 export type DevApiAdapters = {
-  theses?: ThesisAdapter;
-  financial?: DevApiFinancialAdapter;
-  agents: DevApiAgentsAdapter;
   evidence: DevApiEvidenceAdapter;
 };
-
-export type DevApiAgentLoopStageFactoryInput = {
-  userId: string;
-  runId: string;
-  agent: AgentRow;
-  trigger?: "manual" | "scheduled";
-};
-
-export type DevApiAgentLoopStageFactory = (
-  input: DevApiAgentLoopStageFactoryInput,
-) => AgentLoopStages | Promise<AgentLoopStages>;
 
 export type DevApiServerOptions = {
   adapters?: DevApiAdapters;
@@ -171,37 +71,16 @@ export function createDevApiServer(
       }
 
       respondJson(res, 200, {
-        placeholders: ["home-feed", "agents-feed"],
+        placeholders: [],
       });
       return;
     }
 
     const url = new URL(req.url ?? "/", "http://localhost");
 
-    if (adapters?.financial && await adapters.financial.handle(req, res, auth)) return;
-
-    const thesisMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/thesis(\/draft)?$/);
-    if (thesisMatch) {
-      res.setHeader("cache-control", "no-store");
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const agentId = decodeURIComponent(thesisMatch[1]);
-      if (!isUuid(agentId)) { respondJson(res, 400, { error: "agent id must be a UUID" }); return; }
-      if (!adapters?.theses) { respondJson(res, 503, { error: "thesis monitoring is unavailable" }); return; }
-      if (!thesisMatch[2] && req.method === "GET") {
-        respondJson(res, 200, await adapters.theses.get({ userId, agentId })); return;
-      }
-      if ((!thesisMatch[2] && req.method === "PUT") || (thesisMatch[2] && req.method === "POST")) {
-        const body = await readJson(req).catch(() => BAD_JSON);
-        if (body === BAD_JSON || !isRecord(body)) { respondJson(res, 400, { error: "request body must be a JSON object" }); return; }
-        respondJson(res, 200, await (thesisMatch[2] ? adapters.theses.draft : adapters.theses.save)({ userId, agentId, body })); return;
-      }
-      respondJson(res, 405, { error: "method not allowed" }); return;
-    }
-
     if (req.method === "GET" && url.pathname === "/v1/dev/services") {
       respondJson(res, 200, {
-        services: serviceCatalog(env, Boolean(adapters)),
+        services: serviceCatalog(env),
       });
       return;
     }
@@ -240,130 +119,6 @@ export function createDevApiServer(
       return;
     }
 
-    if (req.method === "GET" && url.pathname === "/v1/agents") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      respondJson(res, 200, await adapters.agents.list({ userId }));
-      return;
-    }
-
-    if (req.method === "POST" && url.pathname === "/v1/agents") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const body = await readJson(req).catch(() => BAD_JSON);
-      if (body === BAD_JSON) {
-        respondJson(res, 400, { error: "request body must be valid JSON" });
-        return;
-      }
-      const input = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      respondJson(res, 201, await adapters.agents.create({ userId, body: input }));
-      return;
-    }
-
-    const agentMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)$/);
-    if (agentMatch && req.method === "PATCH") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const agentId = decodeURIComponent(agentMatch[1]);
-      const body = await readJson(req).catch(() => BAD_JSON);
-      if (body === BAD_JSON) {
-        respondJson(res, 400, { error: "request body must be valid JSON" });
-        return;
-      }
-      const input = typeof body === "object" && body !== null ? body as Record<string, unknown> : {};
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      const next = await adapters.agents.update({ userId, agentId, body: input });
-      if (next === null) {
-        respondJson(res, 404, { error: "agent not found" });
-        return;
-      }
-      respondJson(res, 200, next);
-      return;
-    }
-
-    if (agentMatch && req.method === "DELETE") {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const agentId = decodeURIComponent(agentMatch[1]);
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      const deleted = await adapters.agents.delete({ userId, agentId });
-      if (!deleted) {
-        respondJson(res, 404, { error: "agent not found" });
-        return;
-      }
-      res.statusCode = 204;
-      res.end();
-      return;
-    }
-
-    const findingsMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/findings$/);
-    if (req.method === "GET" && findingsMatch) {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const agentId = decodeURIComponent(findingsMatch[1]);
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      const findings = await adapters.agents.listFindings({ userId, agentId });
-      if (findings === null) {
-        respondJson(res, 404, { error: "agent not found" });
-        return;
-      }
-      respondJson(res, 200, findings);
-      return;
-    }
-
-    const activityMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/activity$/);
-    if (req.method === "GET" && activityMatch) {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const agentId = decodeURIComponent(activityMatch[1]);
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      const activity = await adapters.agents.listActivity({ userId, agentId });
-      if (activity === null) {
-        respondJson(res, 404, { error: "agent not found" });
-        return;
-      }
-      respondJson(res, 200, activity);
-      return;
-    }
-
-    const runMatch = url.pathname.match(/^\/v1\/agents\/([^/]+)\/runs$/);
-    if (req.method === "POST" && runMatch) {
-      const userId = requireUserId(req, res, auth);
-      if (userId === null) return;
-      const agentId = decodeURIComponent(runMatch[1]);
-      if (!adapters) {
-        respondJson(res, 503, { error: "durable agents adapter is not configured" });
-        return;
-      }
-      const run = await adapters.agents.run({ userId, agentId });
-      if (run === null) {
-        respondJson(res, 404, { error: "agent not found" });
-        return;
-      }
-      respondJson(res, 201, run);
-      return;
-    }
-
     respondJson(res, 404, { error: "not found" });
     } catch (error) {
       if (res.headersSent) {
@@ -371,10 +126,7 @@ export function createDevApiServer(
         return;
       }
       if (error instanceof DevApiHttpError) {
-        respondJson(res, error.status, {
-          error: error.message,
-          ...(error.details === undefined ? {} : { details: error.details }),
-        });
+        respondJson(res, error.status, { error: error.message });
         return;
       }
       respondJson(res, 500, { error: error instanceof Error ? error.message : "internal server error" });
@@ -383,103 +135,7 @@ export function createDevApiServer(
 }
 
 export function createFixtureDevApiAdapters(): DevApiAdapters {
-  const agents = new Map<string, DevAgent>();
-  const agentRuns: DevAgentRun[] = [];
-  const seedAgent = {
-    agent_id: "11111111-1111-4111-8111-111111111111",
-    user_id: "00000000-0000-4000-8000-000000000001",
-    name: "Quality monitor",
-    thesis: "Find margin, cash conversion, guidance, and source-backed claim changes.",
-    cadence: "daily",
-    universe: { mode: "static", subject_refs: [{ kind: "issuer", id: "99999999-9999-4999-8999-999999999999" }] },
-    alert_rules: [
-      {
-        rule_id: "demo-margin",
-        severity_at_least: "critical",
-        headline_contains: "margin",
-        channels: ["email"],
-      },
-    ],
-    enabled: true,
-    updated_at: "2026-05-06T00:00:00.000Z",
-  } satisfies DevAgent;
-  agents.set(seedAgent.agent_id, seedAgent);
-
   return {
-    agents: {
-      async list({ userId }) {
-        const visibleAgentIds = new Set(
-          [...agents.values()]
-            .filter((agent) => agent.user_id === userId)
-            .map((agent) => agent.agent_id),
-        );
-        return {
-          agents: [...agents.values()].filter((agent) => agent.user_id === userId),
-          runs: agentRuns.filter((run) => visibleAgentIds.has(run.agent_id)),
-        };
-      },
-      async create({ userId, body }) {
-        const agent: DevAgent = {
-          agent_id: stableUuid(`agent:${userId}:${String(body.name ?? "")}:${agents.size}`),
-          user_id: userId,
-          name: nonEmptyString(body.name) ?? "Untitled agent",
-          thesis: nonEmptyString(body.thesis) ?? "Monitor source-backed changes.",
-          cadence: nonEmptyString(body.cadence) ?? "daily",
-          universe: readUniverse(body.universe),
-          alert_rules: readAlertRules(body.alert_rules),
-          enabled: true,
-          updated_at: new Date().toISOString(),
-        };
-        agents.set(agent.agent_id, agent);
-        return agent;
-      },
-      async update({ userId, agentId, body }) {
-        const existing = agents.get(agentId);
-        if (!existing || existing.user_id !== userId) return null;
-        const next: DevAgent = {
-          ...existing,
-          enabled: typeof body.enabled === "boolean" ? body.enabled : existing.enabled,
-          name: nonEmptyString(body.name) ?? existing.name,
-          thesis: nonEmptyString(body.thesis) ?? existing.thesis,
-          cadence: nonEmptyString(body.cadence) ?? existing.cadence,
-          universe: body.universe === undefined ? existing.universe : readUniverse(body.universe),
-          alert_rules: body.alert_rules === undefined ? existing.alert_rules : readAlertRules(body.alert_rules),
-          updated_at: new Date().toISOString(),
-        };
-        agents.set(agentId, next);
-        return next;
-      },
-      async delete({ userId, agentId }) {
-        const existing = agents.get(agentId);
-        if (!existing || existing.user_id !== userId) return false;
-        agents.delete(agentId);
-        return true;
-      },
-      async run({ userId, agentId }) {
-        const agent = agents.get(agentId);
-        if (!agent || agent.user_id !== userId) return null;
-        const run: DevAgentRun = {
-          agent_run_log_id: stableUuid(`run:${agentId}:${agentRuns.length}`),
-          agent_id: agentId,
-          status: "completed",
-          started_at: new Date().toISOString(),
-          ended_at: new Date().toISOString(),
-          error: null,
-        };
-        agentRuns.unshift(run);
-        return run;
-      },
-      async listFindings({ userId, agentId }) {
-        const agent = agents.get(agentId);
-        if (!agent || agent.user_id !== userId) return null;
-        return { findings: [] };
-      },
-      async listActivity({ userId, agentId }) {
-        const agent = agents.get(agentId);
-        if (!agent || agent.user_id !== userId) return null;
-        return { activity: [] };
-      },
-    },
     evidence: {
       async inspect({ snapshotId, ref }) {
         return {
@@ -499,9 +155,6 @@ export function createFixtureDevApiAdapters(): DevApiAdapters {
 }
 
 export type DevApiServiceAdapterDeps = {
-  // The agent loop takes the same pool for its watermark transaction.
-  db: QueryExecutor & AgentWatermarkClientPool;
-  createAgentLoopStages?: DevApiAgentLoopStageFactory;
   inspectEvidence?(input: {
     userId: string;
     snapshotId: string;
@@ -511,115 +164,6 @@ export type DevApiServiceAdapterDeps = {
 
 export function createServiceDevApiAdapters(deps: DevApiServiceAdapterDeps): DevApiAdapters {
   return {
-    financial: createFinancialDevApiAdapter({ db: deps.db }),
-    theses: createThesisAdapter(deps.db),
-    agents: {
-      async list({ userId }) {
-        const rows = await listAgentsByUser(deps.db, userId);
-        return {
-          agents: rows.map(toDevAgent),
-          runs: await listRunsForAgents(deps.db, rows.map((row) => row.agent_id)),
-        };
-      },
-      async create({ userId, body }) {
-        const row = await createAgent(deps.db, {
-          user_id: userId,
-          name: nonEmptyString(body.name) ?? "Untitled agent",
-          thesis: nonEmptyString(body.thesis) ?? "Monitor source-backed changes.",
-          cadence: nonEmptyString(body.cadence) ?? "daily",
-          universe: readUniverse(body.universe),
-          alert_rules: readAlertRules(body.alert_rules),
-          prompt_template: nonEmptyString(body.prompt_template) ?? undefined,
-        });
-        return toDevAgent(row);
-      },
-      async update({ userId, agentId, body }) {
-        return withTransaction(deps.db, async ({ db }) => {
-          await db.query("select agent_id from agents where agent_id = $1::uuid and user_id = $2::uuid for update", [agentId, userId]);
-          const existing = await getAgent(db, agentId);
-          if (existing === null || existing.user_id !== userId) return null;
-          await assertLegacyThesisEditAllowed(db, agentId, body);
-          const row = await updateAgent(db, agentId, {
-            enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
-            name: nonEmptyString(body.name) ?? undefined,
-            thesis: nonEmptyString(body.thesis) ?? undefined,
-            cadence: nonEmptyString(body.cadence) ?? undefined,
-            universe: body.universe === undefined ? undefined : readUniverse(body.universe),
-            alert_rules: body.alert_rules === undefined ? undefined : readAlertRules(body.alert_rules),
-            prompt_template: nonEmptyString(body.prompt_template) ?? undefined,
-          });
-          return toDevAgent(row);
-        });
-      },
-      async delete({ userId, agentId }) {
-        const result = await deps.db.query(
-          `delete from agents
-            where agent_id = $1::uuid
-              and user_id = $2::uuid`,
-          [agentId, userId],
-        );
-        return (result.rowCount ?? 0) > 0;
-      },
-      async listFindings({ userId, agentId }) {
-        const existing = await getAgent(deps.db, agentId);
-        if (existing === null || existing.user_id !== userId) return null;
-        return { findings: await listFindingsForAgent(deps.db, agentId) };
-      },
-      async listActivity({ userId, agentId }) {
-        const existing = await getAgent(deps.db, agentId);
-        if (existing === null || existing.user_id !== userId) return null;
-        return { activity: await listActivityForAgent(deps.db, agentId) };
-      },
-      async run({ userId, agentId }) {
-        const existing = await getAgent(deps.db, agentId);
-        if (existing === null || existing.user_id !== userId) return null;
-        if (!deps.createAgentLoopStages) {
-          throw new DevApiHttpError(503, "durable agent loop stages are not configured");
-        }
-        const runId = randomUUID();
-        let loopAgent = null as Awaited<ReturnType<typeof getAgent>>;
-        const claimed = await claimAgentRun(deps.db, {
-          run_id: runId,
-          agent_id: agentId,
-          inputs_watermark: { trigger: "manual" },
-          admit: async (tx) => {
-            loopAgent = await getAgent(tx, agentId);
-            return loopAgent?.user_id === userId;
-          },
-        });
-        if (!claimed.claimed) return claimed.reason === "not_admitted" ? null : toDevAgentRun(claimed.row);
-        const createAgentLoopStages = deps.createAgentLoopStages;
-        const finished = await finishClaimedAgentRun(deps.db, runId, {
-          async execute() {
-            if (loopAgent === null) throw new Error("an admitted run claim read no agent");
-            const loopResult = await runAgentLoop({
-              pool: deps.db,
-              agent_id: agentId,
-              run_id: runId,
-              current_watermarks: loopAgent.watermarks,
-              alert_rules: Array.isArray(loopAgent.alert_rules) ? loopAgent.alert_rules : [],
-              stages: await createAgentLoopStages({
-                userId,
-                runId,
-                agent: loopAgent,
-                trigger: "manual",
-              }),
-            });
-            return {
-              trigger: "manual",
-              status: "completed",
-              ...jsonObjectOrEmpty(loopResult.outputs_summary),
-              next_watermarks: loopResult.next_watermarks,
-            };
-          },
-          failed_outputs_summary: { trigger: "manual", status: "failed" },
-        });
-        if (finished.status === "superseded" && finished.error !== null) {
-          console.warn(`agents: agent ${agentId} run ${runId} superseded after it failed: ${finished.error}`);
-        }
-        return toDevAgentRun(finished.run);
-      },
-    },
     evidence: {
       async inspect(input) {
         if (!deps.inspectEvidence) {
@@ -655,190 +199,11 @@ function readEvidenceInspectionRefValue(value: unknown): EvidenceInspectionRef {
   return { kind: kind as EvidenceInspectionRefKind, id };
 }
 
-function readUniverse(value: unknown): AgentUniverse {
-  if (value === undefined || value === null) return { mode: "static", subject_refs: [] };
-  if (typeof value !== "object" || Array.isArray(value)) {
-    throw new DevApiHttpError(400, "universe is invalid");
+function readRequiredUuidValue(value: unknown, label: string): string {
+  if (typeof value !== "string" || !isUuid(value)) {
+    throw new DevApiHttpError(400, `${label} must be a UUID`);
   }
-  const universe = value as Record<string, unknown>;
-  if (universe.mode === "static") {
-    const subjectRefs = universe.subject_refs;
-    if (!Array.isArray(subjectRefs) || !subjectRefs.every(isSubjectRef)) {
-      throw new DevApiHttpError(400, "universe.subject_refs is invalid");
-    }
-    return {
-      mode: "static",
-      subject_refs: Object.freeze(subjectRefs.map((ref) => Object.freeze({ kind: ref.kind, id: ref.id }))),
-    };
-  }
-  if (universe.mode === "screen") return readDynamicUniverse(universe, "screen_id");
-  if (universe.mode === "theme") return readDynamicUniverse(universe, "theme_id");
-  if (universe.mode === "watchlist") return readDynamicUniverse(universe, "watchlist_id");
-  if (universe.mode === "portfolio") return readDynamicUniverse(universe, "portfolio_id");
-  if (universe.mode === "agent") return readDynamicUniverse(universe, "agent_id");
-  throw new DevApiHttpError(400, "universe.mode is invalid");
-}
-
-function readDynamicUniverse<T extends "screen_id" | "theme_id" | "watchlist_id" | "portfolio_id" | "agent_id">(
-  universe: Record<string, unknown>,
-  key: T,
-): Extract<AgentUniverse, Record<T, string>> {
-  const id = universe[key];
-  if (!isUuid(id)) {
-    throw new DevApiHttpError(400, `universe.${key} is invalid`);
-  }
-  return Object.freeze({ mode: key.slice(0, -3), [key]: id }) as Extract<AgentUniverse, Record<T, string>>;
-}
-
-function readAlertRules(value: unknown): JsonValue {
-  if (value === undefined || value === null) return [];
-  if (!Array.isArray(value)) {
-    throw new DevApiHttpError(400, "alert_rules must be an array");
-  }
-  return value as JsonValue;
-}
-
-function jsonObjectOrEmpty(value: JsonValue | null | undefined): JsonObject {
-  return value !== null && value !== undefined && typeof value === "object" && !isJsonArray(value)
-    ? value
-    : {};
-}
-
-// Array.isArray does not narrow a readonly array out of a union.
-function isJsonArray(value: JsonValue): value is ReadonlyArray<JsonValue> {
-  return Array.isArray(value);
-}
-
-function jsonArrayOrEmpty(value: JsonValue | null | undefined): JsonValue {
-  return Array.isArray(value) ? value : [];
-}
-
-async function listRunsForAgents(db: QueryExecutor, agentIds: string[]): Promise<DevAgentRun[]> {
-  if (agentIds.length === 0) return [];
-  const { rows } = await db.query<{
-    agent_run_log_id: string;
-    agent_id: string | null;
-    status: "running" | "completed" | "failed";
-    started_at: Date | string;
-    ended_at: Date | string | null;
-    error: string | null;
-  }>(
-    `select agent_run_log_id::text as agent_run_log_id,
-            agent_id::text as agent_id,
-            status,
-            started_at,
-            ended_at,
-            error
-       from agent_run_logs
-      where agent_id = any($1::uuid[])
-      order by started_at desc, agent_run_log_id asc`,
-    [agentIds],
-  );
-  return rows.map((row) => ({
-    agent_run_log_id: row.agent_run_log_id,
-    agent_id: row.agent_id ?? "",
-    status: row.status,
-    started_at: new Date(row.started_at).toISOString(),
-    ended_at: row.ended_at === null ? null : new Date(row.ended_at).toISOString(),
-    error: row.error,
-  }));
-}
-
-async function listFindingsForAgent(db: QueryExecutor, agentId: string): Promise<DevAgentFinding[]> {
-  const { rows } = await db.query<{
-    finding_id: string;
-    agent_id: string;
-    snapshot_id: string;
-    headline: string;
-    severity: string;
-    subject_refs: JsonValue | null;
-    claim_cluster_ids: JsonValue | null;
-    summary_blocks: JsonValue | null;
-    created_at: Date | string;
-  }>(
-    `select finding_id::text as finding_id,
-            agent_id::text as agent_id,
-            snapshot_id::text as snapshot_id,
-            headline,
-            severity::text as severity,
-            subject_refs,
-            claim_cluster_ids,
-            summary_blocks,
-            created_at
-       from findings
-      where agent_id = $1::uuid
-      order by created_at desc, finding_id asc`,
-    [agentId],
-  );
-  return rows.map((row) => ({
-    finding_id: row.finding_id,
-    agent_id: row.agent_id,
-    snapshot_id: row.snapshot_id,
-    headline: row.headline,
-    severity: row.severity,
-    subject_refs: jsonArrayOrEmpty(row.subject_refs),
-    claim_cluster_ids: jsonArrayOrEmpty(row.claim_cluster_ids),
-    summary_blocks: jsonArrayOrEmpty(row.summary_blocks),
-    created_at: new Date(row.created_at).toISOString(),
-  }));
-}
-
-async function listActivityForAgent(db: QueryExecutor, agentId: string): Promise<DevAgentActivity[]> {
-  const { rows } = await db.query<{
-    run_activity_id: string;
-    agent_id: string;
-    stage: string;
-    subject_refs: JsonValue | null;
-    source_refs: JsonValue | null;
-    summary: string;
-    ts: Date | string;
-  }>(
-    `select run_activity_id::text as run_activity_id,
-            agent_id::text as agent_id,
-            stage::text as stage,
-            subject_refs,
-            source_refs,
-            summary,
-            ts
-       from run_activities
-      where agent_id = $1::uuid
-      order by ts desc, run_activity_id asc`,
-    [agentId],
-  );
-  return rows.map((row) => ({
-    run_activity_id: row.run_activity_id,
-    agent_id: row.agent_id,
-    stage: row.stage,
-    subject_refs: jsonArrayOrEmpty(row.subject_refs),
-    source_refs: jsonArrayOrEmpty(row.source_refs),
-    summary: row.summary,
-    ts: new Date(row.ts).toISOString(),
-  }));
-}
-
-function toDevAgent(row: AgentRow): DevAgent {
-  return {
-    agent_id: row.agent_id,
-    user_id: row.user_id,
-    name: row.name,
-    thesis: row.thesis,
-    cadence: row.cadence,
-    universe: row.universe,
-    alert_rules: row.alert_rules,
-    enabled: row.enabled,
-    updated_at: row.updated_at,
-  };
-}
-
-function toDevAgentRun(row: AgentRunRow): DevAgentRun {
-  return {
-    agent_run_log_id: row.agent_run_log_id,
-    agent_id: row.agent_id,
-    status: row.status,
-    started_at: row.started_at,
-    ended_at: row.ended_at,
-    error: row.error,
-  };
+  return value;
 }
 
 const BAD_JSON = Symbol("BAD_JSON");
@@ -859,22 +224,17 @@ function requireUserId(req: IncomingMessage, res: ServerResponse, auth: RequestA
   return userId;
 }
 
-function serviceCatalog(env: Record<string, string | undefined>, hasAdapters: boolean) {
-  const bffStatus = hasAdapters ? "bff_durable_adapter" : "bff_unavailable";
+function serviceCatalog(env: Record<string, string | undefined>) {
   return [
     { name: "chat", status: "vite_proxy", origin: env.CHAT_ORIGIN ?? "http://127.0.0.1:4310" },
     { name: "resolver", status: "vite_proxy", origin: env.RESOLVER_ORIGIN ?? "http://127.0.0.1:4311" },
     { name: "watchlists", status: "vite_proxy", origin: env.WATCHLISTS_ORIGIN ?? "http://127.0.0.1:4313" },
     { name: "market", status: "vite_proxy", origin: env.MARKET_ORIGIN ?? "http://127.0.0.1:4321" },
     { name: "fundamentals", status: "vite_proxy", origin: env.FUNDAMENTALS_ORIGIN ?? "http://127.0.0.1:4322" },
-    { name: "screener", status: "vite_proxy", origin: env.SCREENER_ORIGIN ?? "http://127.0.0.1:4323" },
-    { name: "portfolio", status: "vite_proxy", origin: env.PORTFOLIO_ORIGIN ?? "http://127.0.0.1:4333" },
-    { name: "home", status: "vite_proxy", origin: env.HOME_ORIGIN ?? "http://127.0.0.1:4334" },
     { name: "evidence", status: "vite_proxy", origin: env.EVIDENCE_ORIGIN ?? "http://127.0.0.1:4335" },
-    { name: "agents", status: bffStatus, origin: env.DEV_API_ORIGIN ?? "http://127.0.0.1:4312" },
     { name: "snapshot", status: "library", note: "used by chat persistence paths; no standalone dev HTTP server" },
     { name: "tools", status: "library", note: "analyst tool registry package; no standalone dev HTTP server" },
-    { name: "observability", status: "library", note: "run activity primitives exposed through chat/home routes" },
+    { name: "observability", status: "library", note: "run activity primitives exposed through chat routes" },
     { name: "summary", status: "library", note: "summary package; no standalone dev HTTP server" },
   ];
 }

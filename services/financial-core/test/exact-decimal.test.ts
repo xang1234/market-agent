@@ -1,46 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import * as legacy from "../../agents/src/exact-decimal.ts";
 import { canonicalDecimalString, parseFinancialDecimal, type ExactDecimal } from "../src/exact-decimal.ts";
-
-// ---------------------------------------------------------------------------
-// Compatibility: the agents facade keeps its threshold-write contract.
-
-test("legacy threshold writes stay strict: decimal text or safe-integer numbers only", () => {
-  for (const accepted of ["0.1", "0.1000000000000000000001", "9007199254740993", "-12.50", "0", 5, Number.MAX_SAFE_INTEGER]) {
-    assert.equal(legacy.isExactThresholdInput(accepted), true, String(accepted));
-  }
-  for (const rejected of [0.5, 9007199254740993, "1e3", "+1", ".5", "1.", " 1", "NaN", `1.${"1".repeat(101)}`, Number.NaN]) {
-    assert.equal(legacy.isExactThresholdInput(rejected), false, String(rejected));
-  }
-});
-
-test("legacy parse, multiply, and compare keep their semantics", () => {
-  assert.deepEqual(legacy.parseExactDecimal("0.1000000000000000000001"), { coefficient: 1000000000000000000001n, scale: 22 });
-  assert.deepEqual(legacy.parseExactDecimal("1000"), { coefficient: 1n, scale: -3 });
-  assert.deepEqual(legacy.parseExactDecimal("-0"), { coefficient: 0n, scale: 0 });
-  assert.deepEqual(legacy.parseExactDecimal(0.5), { coefficient: 5n, scale: 1 });
-  assert.equal(legacy.parseExactDecimal(9007199254740993), null);
-  assert.equal(legacy.parseExactDecimal("1e3"), null);
-
-  const small = legacy.parseExactDecimal("0.1")!;
-  const larger = legacy.parseExactDecimal("0.1000000000000000000001")!;
-  assert.equal(legacy.compareExactDecimals(larger, small), 1);
-  assert.equal(legacy.compareExactDecimals(small, legacy.parseExactDecimal("0.10")!), 0);
-
-  assert.deepEqual(legacy.multiplyExactDecimals(legacy.parseExactDecimal("1.5")!, legacy.parseExactDecimal("1000")!), { coefficient: 15n, scale: -2 });
-  const tiny = legacy.parseExactDecimal(`0.${"0".repeat(98)}1`)!;
-  assert.deepEqual(tiny, { coefficient: 1n, scale: 99 });
-  assert.equal(legacy.multiplyExactDecimals(tiny, legacy.multiplyExactDecimals(tiny, tiny) ?? tiny), null);
-  assert.equal(legacy.exactDecimalNumericToken(legacy.parseExactDecimal("-1.25")!), "number:-125e-2");
-});
-
-test("legacy stored fractional thresholds normalize to canonical text", () => {
-  assert.equal(legacy.normalizeLegacyExactThreshold(0.0000001), "0.0000001");
-  assert.equal(legacy.normalizeLegacyExactThreshold(0.1), "0.1");
-  assert.equal(legacy.normalizeLegacyExactThreshold("+.3"), "0.3");
-  assert.equal(legacy.normalizeLegacyExactThreshold(Number.MAX_SAFE_INTEGER + 2), null);
-});
 
 // ---------------------------------------------------------------------------
 // Financial decimals: source tokens preserved exactly.
