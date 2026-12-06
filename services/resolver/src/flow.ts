@@ -20,9 +20,10 @@ import {
   resolveByTicker,
   type QueryExecutor,
 } from "./lookup.ts";
-import { upsertDiscoveredListing, type TickerDiscoveryProvider } from "./discovery.ts";
+import { upsertDiscoveredListing, type DiscoveredListing, type TickerDiscoveryProvider } from "./discovery.ts";
+import type { CompanyNameDirectory, SecCompany } from "./company-names.ts";
 import { writeToolCallLog } from "../../observability/src/tool-call.ts";
-import { normalize } from "./normalize.ts";
+import { normalize, normalizeCik } from "./normalize.ts";
 import type { SubjectKind, SubjectRef } from "./subject-ref.ts";
 
 export type ResolutionPath = "auto_advanced" | "explicit_choice" | "direct_ref";
@@ -59,6 +60,10 @@ export type SearchToSubjectRequest = {
 
 export type SearchToSubjectOptions = {
   tickerDiscoveryProvider?: TickerDiscoveryProvider;
+  // SEC's registrants by name, for a name no issuer on file goes by
+  // ("Costco" on an empty database). Each company it names is resolved by its
+  // ticker, with discovery as above.
+  companyNames?: CompanyNameDirectory;
   discoveryLogger?: Pick<Console, "warn">;
   // When each ticker last ran discovery within the cooldown: a ticker-shaped
   // string no listing holds, or a ticker held only by issuers without a CIK.
@@ -315,6 +320,10 @@ export async function searchSubjectCandidates(
   if (n.name_candidate && !exactOnly) {
     const envelope = await resolveByShortName(db, n.name_candidate);
     if (!isNotFound(envelope)) return { normalized_input: normalizedInputForFlow(n), envelope };
+    if (options.companyNames) {
+      const named = await resolveNameWithDiscovery(db, n.name_candidate, options.companyNames, options);
+      if (!isNotFound(named)) return { normalized_input: normalizedInputForFlow(n), envelope: named };
+    }
   }
 
   if (identifierEnvelope) {
@@ -330,10 +339,39 @@ export async function searchSubjectCandidates(
   };
 }
 
+// At most this many companies one name names are resolved, each a discovery
+// at worst. SEC has no name more than three companies go by.
+const NAME_CANDIDATES_LIMIT = 3;
+
+async function resolveNameWithDiscovery(
+  db: QueryExecutor,
+  name: string,
+  companyNames: CompanyNameDirectory,
+  options: SearchToSubjectOptions,
+): Promise<ResolverEnvelope> {
+  const none = notFound({ normalized_input: name, reason: "no_candidates" });
+  let companies: SecCompany[];
+  try {
+    companies = (await companyNames(name)).slice(0, NAME_CANDIDATES_LIMIT);
+  } catch (error) {
+    (options.discoveryLogger ?? console).warn("company name lookup failed", error);
+    return none;
+  }
+  const found: ResolverEnvelope[] = [];
+  for (const company of companies) {
+    const envelope = await resolveTickerWithDiscovery(db, company.ticker, options, company.cik);
+    if (!isNotFound(envelope)) found.push(envelope);
+  }
+  // The one company found of several a name names would be a guess.
+  if (found.length === 0 || (companies.length > 1 && found.length < 2)) return none;
+  return mergeCandidateEnvelopes(found);
+}
+
 async function resolveTickerWithDiscovery(
   db: QueryExecutor,
   ticker: string,
   options: SearchToSubjectOptions,
+  cik?: string,
 ): Promise<ResolverEnvelope> {
   const initial = await resolveByTicker(db, ticker);
   if (!options.tickerDiscoveryProvider) return initial;
@@ -346,7 +384,7 @@ async function resolveTickerWithDiscovery(
   }
 
   try {
-    const discovered = await options.tickerDiscoveryProvider.discoverTicker(ticker);
+    const discovered = ofCik(await options.tickerDiscoveryProvider.discoverTicker(ticker), cik);
     for (const listing of discovered) {
       await upsertDiscoveredListing(db, listing);
     }
@@ -357,6 +395,14 @@ async function resolveTickerWithDiscovery(
     logger.warn("ticker discovery failed", error);
     return initial;
   }
+}
+
+// A listing found for an SEC company's ticker is that company's: SEC's CIK
+// fills a provider's missing one (Nasdaq Trader lists none), and a listing a
+// provider gives another CIK is another company's.
+function ofCik(listings: DiscoveredListing[], cik: string | undefined): DiscoveredListing[] {
+  if (!cik) return listings;
+  return listings.flatMap((listing) => !listing.cik ? [{ ...listing, cik }] : normalizeCik(listing.cik) === cik ? [listing] : []);
 }
 
 const DISCOVERY_COOLDOWN_MS = 60_000;

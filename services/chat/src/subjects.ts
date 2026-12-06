@@ -9,6 +9,7 @@ import type {
   NotFoundReason,
   ResolverCandidate,
 } from "../../resolver/src/envelope.ts";
+import type { CompanyNameDirectory } from "../../resolver/src/company-names.ts";
 import type { TickerDiscoveryProvider } from "../../resolver/src/discovery.ts";
 import type { QueryExecutor } from "../../resolver/src/lookup.ts";
 import type { SubjectKind, SubjectRef } from "../../shared/src/subject-ref.ts";
@@ -80,13 +81,15 @@ export async function preResolveChatSubject(
  * Chat's subject resolver: the resolver's flow, in-process. A ticker no
  * listing holds, or one held only by issuers without a CIK, runs `discovery`
  * at most once a minute (flow.ts claimDiscovery), so a first question about a
- * company the weekly import missed or left without a CIK can fill it.
+ * company the weekly import missed or left without a CIK can fill it. A name
+ * no issuer on file goes by is looked up in `companyNames` (#852).
  */
 export function createChatSubjectPreResolver(
   db: () => QueryExecutor,
   discovery: TickerDiscoveryProvider,
+  companyNames?: CompanyNameDirectory,
 ): ChatSubjectPreResolver {
-  const options = { tickerDiscoveryProvider: discovery, discoveryAttempts: new Map<string, number>() };
+  const options = { tickerDiscoveryProvider: discovery, companyNames, discoveryAttempts: new Map<string, number>() };
   return (request) => preResolveChatSubject({
     ...request,
     resolveSubject: (resolverRequest) => runSearchToSubjectFlow(db(), resolverRequest, options),
