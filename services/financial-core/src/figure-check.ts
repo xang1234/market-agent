@@ -328,18 +328,6 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
   return past[worst]! <= place / 100 + 1e-9 * Math.max(Math.abs(bound), place) ? { kind: "derived_ok" } : { kind: "wrong", expected: values[worst]! };
 }
 
-// The data a wrong figure gets as its correction: at its own precision, or for a floor or a
-// ceiling, the operand that breaks it, signed as the bound compared it and at a hundredth of
-// its last place, where it shows the break ("52.80%" under "above 53%"; "-15.20 percentage
-// points" under "above 10%" over a spread).
-export const correctionOf = (numeral: Numeral, expected: Quantity, label: FigureLabel<unknown>): string =>
-  isBound(label) ? atPrecisionOf(numeral, expected, label, 2, true) : atPrecisionOf(numeral, expected, label);
-
-// Whether a wrong figure is a bound an operand breaks, rather than a value or points shown
-// as a percent, whose correction names points.
-export const breaksBound = (numeral: Numeral, label: FigureLabel<unknown>, expected: Quantity): label is Bound<unknown> =>
-  isBound(label) && !(expected.kind === "points" && numeral.unit === "percent");
-
 // The data's value as the figure would have written it, for a request to correct it: at
 // the figure's precision, with its currency sign, scale and unit ("34%" for an answer's
 // "41%", not "34.45%"), a round figure rounded as verdictFor reads it ("$70B" for "$60B",
@@ -389,8 +377,3 @@ export function linkedVerdict(figure: LinkedFigure, valueOf: ValueOf<number>): V
   if (operands === undefined) return { kind: "not_checkable", reason: "a derivation without operands" };
   return verdictFor(numerals[0]!, { basis: "derived", derivation, operands, sign: null, scale: null }, valueOf);
 }
-
-// Whether a verdict lets a figure show as verified: equal at its precision, or near
-// (a last digit off, or hedged) when the figure says so.
-export const linksAs = (figure: Pick<LinkedFigure, "near">, verdict: Verdict) =>
-  verdict.kind === "matched" || verdict.kind === "derived_ok" || (verdict.kind === "near" && figure.near === true);
