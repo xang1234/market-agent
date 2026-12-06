@@ -21,7 +21,7 @@ What exists in the repo today, and what doesn't:
 - **A result is exact or a named gap.** Arithmetic uses exact rationals; division keeps 50 significant digits, rounded half-even (`services/financial-core/src/numeric-policy.ts:17-22`). A failed computation is a gap with a reason code such as `missing_input`, `stale_input`, `incompatible_period`, `incompatible_currency`, `non_positive_base` or `numeric_limit_exceeded` (`services/financial-core/src/contracts.ts:86-142`).
 - **Debt and cash are reported as components.** `sec-edgar.ts` maps the four debt parts and five cash and securities parts, and defers total debt to "a reviewed debt definition (#226)" (`services/fundamentals/src/sec-edgar.ts:290-292`).
 - **Balances certify only from a 10-K** (`sec-facts-repository.ts:1306-1311`).
-- **Shares** are the newest cover count; a count past the age limit is `stale_input` (`SHARE_COUNT_MAX_AGE_DAYS`, `services/financial-engine/src/select-inputs.ts:87`).
+- **Shares** are the newest cover count; a count past the age limit is `stale_input` (`SHARE_COUNT_MAX_AGE_DAYS`, `services/financial-core/src/split-adjustment.ts`).
 
 The hand-worked Calls of 2026-11-09 (`.audit/hand-calls-2026-11-09/`, not in git) used a seven-driver model: revenue growth, margin path, tax rate, cash conversion, share change, exit multiple and discount rate. Their audit found that the stance turned on the exit multiple and the bear case, and that the part that held up was the reverse solve at today's multiple, which used only reported inputs.
 

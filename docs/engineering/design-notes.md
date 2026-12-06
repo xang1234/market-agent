@@ -300,7 +300,7 @@ its own stored observation and its own bound-input variant. `market_cap` and `pe
   split basis of its own trade date, so it is divided by the splits after that date and on or before R. Core checks
   the token against the value, the adjustment against its own splits and anchor, and that the price was known between
   its trade and the cutoff.
-- **Selection** (`services/financial-engine/src/select-price.ts`, `price-at-cutoff-selection.v2`): the subject's one
+- **Selection** (`services/market/src/select-price.ts`, `price-at-cutoff-selection.v2`): the subject's one
   common-stock listing at the cutoff decides, as for EPS. Each source's observations with its newest trade time known
   by the cutoff are read. Only those whose class the run was granted are evidence, and they are filtered before the
   newest is picked, so a newer price from another source never hides an allowed one. Of those, the newest trade time
