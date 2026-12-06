@@ -3,10 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
-import { createRuntimeAuthority, type ReportedMetricNode } from "../../financial-core/src/index.ts";
-import { createEvidenceFinancialPort } from "../../financial-engine/src/evidence-adapter.ts";
-import type { InputCandidate } from "../../financial-engine/src/ports.ts";
-import { selectInput, sharedLatestPeriods, type SelectionPolicy } from "../../financial-engine/src/select-inputs.ts";
+import { listFinancialInputCandidates, type FinancialInputCandidate } from "../../evidence/src/financial-input-repo.ts";
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
 import { secCompanyFetcher } from "./fakes.ts";
 
@@ -70,29 +67,10 @@ function companyFacts(cik: number, filed: ReadonlyArray<string>, quirks: Quirks)
   };
 }
 
-const latestQuarter = (metric: string, offset: number): ReportedMetricNode => ({
-  node_id: `${metric}_${offset}`,
-  operation: "reported_metric",
-  operation_version: "reported_metric.v1",
-  subject_slot: "a",
-  metric_key: metric,
-  period: { kind: "latest", period_type: "quarterly", offset },
-});
-
-const named = (metric: string, fiscal_year: number, fiscal_period: "Q1" | "Q2" | "Q3" | "Q4"): ReportedMetricNode =>
-  ({ ...latestQuarter(metric, 0), period: { kind: "fiscal_period", fiscal_year, fiscal_period } });
 
 const UNPROVEN = "sec_edgar derived value left unproven";
 
-const POLICY: SelectionPolicy = { knowledge_cutoff: "2026-10-02T00:00:00.000Z", reporting_basis: "as_reported", max_age_days: null, allowed_source_classes: ["sec_filing"] };
-
-function landed(result: ReturnType<typeof selectInput>): string {
-  if (result.status === "gap") return `gap ${result.reason_code}`;
-  const { fiscal_period, fiscal_year } = result.input.candidate.period;
-  return `${fiscal_period === "FY" ? "" : `${fiscal_period} `}FY${fiscal_year} ${result.input.numeric.native_value}`;
-}
-
-function terms(candidate: InputCandidate | undefined): string[] {
+function terms(candidate: FinancialInputCandidate | undefined): string[] {
   return (candidate?.precision?.derivation?.terms ?? []).map((term) =>
     `${term.sign} ${term.span} ${term.fiscal_period} FY${term.fiscal_year} ${term.start}..${term.end} ${term.raw_token} ${term.source.form} filed ${term.source.filed}`);
 }
@@ -109,46 +87,41 @@ async function secIssuer(db: Awaited<ReturnType<typeof connectedPool>>, id: stri
       assert.ok(await repository.find({ issuer_id: id, family: "income", basis: "as_reported", fiscal_year: fiscalYear, fiscal_period: fiscalPeriod }), `${fiscalPeriod} FY${fiscalYear}`);
     }
   };
-  const candidates = async (metric: string): Promise<ReadonlyArray<InputCandidate>> => {
-    const page = await createEvidenceFinancialPort(db).listInputCandidates({
-      authority: createRuntimeAuthority({
-        owner_user_id: OWNER,
-        egress_channel: "chat",
-        parent: { kind: "chat_thread", id: OWNER, version: "1" },
-        allowed_source_classes: ["sec_filing"],
-        feature: { surface: "chat", capability: "financial-answer", mode: "enforce" },
-        approval_state: "not_required",
-        lease: null,
-      }),
+  // Every public candidate the evidence repository lists for a metric, as stored.
+  const candidates = async (metric: string): Promise<ReadonlyArray<FinancialInputCandidate>> => {
+    const page = await listFinancialInputCandidates(db, {
+      user_id: OWNER,
+      channel: "app",
+      scope: "public_information",
       subject: { kind: "issuer", id },
       metric_key: metric,
       fiscal_year: null,
       fiscal_period: null,
       limit: 100,
     });
-    assert.ok(page.status === "ok" && !page.truncated);
-    return page.status === "ok" ? page.candidates : [];
+    assert.ok(!page.truncated);
+    return page.candidates;
   };
   const backfill = () =>
     backfillSecCompanionStatements(db, { issuerId: id, fetcher: secCompanyFetcher(() => companyFacts(cik, filed, quirks)), sourceId: FALLBACK_SOURCE_ID, logger: { warn: () => {} } });
   return { ingest, candidates, backfill, warnings };
 }
 
-test("latest quarterly offsets on SEC-ingested statements", { timeout: 300_000 }, async (t) => {
+test("derived quarters on SEC-ingested statements", { timeout: 300_000 }, async (t) => {
   if (!dockerAvailable()) {
     t.skip("Docker is required for SEC quarter offset coverage");
     return;
   }
-  const { databaseUrl } = await bootstrapDatabase(t, "fin-sec-quarter-offsets");
+  const { databaseUrl } = await bootstrapDatabase(t, "fin-sec-derived-quarters");
   const db = await connectedPool(t, databaseUrl);
   await db.query(await readFile(join(workspaceRoot, "db", "seed", "metrics.sql"), "utf8"));
   const { ingest, candidates } = await secIssuer(db, ISSUER, CIK);
 
-  await t.test("tokened filings certify each derived Q4 with its derivation, so offsets 0 to 7 land on consecutive fiscal quarters (#481)", async () => {
+  await t.test("tokened filings certify each derived Q4 with its derivation (#481)", async () => {
     await ingest(2023, ["Q1", "Q2", "Q3", "FY", "Q4"]);
     await ingest(2024, ["Q1", "Q2", "Q3", "FY", "Q4"]);
     const revenue = await candidates("revenue");
-    const fourth = revenue.filter((candidate) => candidate.period.fiscal_period === "Q4");
+    const fourth = revenue.filter((candidate) => candidate.fiscal_period === "Q4");
     assert.deepEqual(fourth.map((candidate) => [candidate.value_text, candidate.precision?.precision_class, candidate.precision?.raw_token, candidate.context?.disclosure_relation]), [
       ["130", "derived_from_source_tokens", "130", "original"],
       ["170", "derived_from_source_tokens", "170", "original"],
@@ -163,89 +136,43 @@ test("latest quarterly offsets on SEC-ingested statements", { timeout: 300_000 }
     assert.equal(own.source.source_id, fourth[1]!.source_id, "the 10-K's year is the Q4 fact's own input");
     assert.match(own.source.locator, /^sec_edgar:companyfacts:CIK0001234567#Revenues\|USD\|0001234567-24-000004\|2024-01-01\.\.2024-12-31$/u);
     assert.equal(fourth[1]!.precision!.source_locator, "sec_edgar:derivation:CIK0001234567#Revenues|USD|0001234567-24-000004|2024-10-01..2024-12-31");
-    assert.deepEqual([0, 1, 2, 3, 4, 5, 6, 7].map((offset) => landed(selectInput(latestQuarter("revenue", offset), revenue, POLICY))), [
-      "Q4 FY2024 170",
-      "Q3 FY2024 160",
-      "Q2 FY2024 150",
-      "Q1 FY2024 140",
-      "Q4 FY2023 130",
-      "Q3 FY2023 120",
-      "Q2 FY2023 110",
-      "Q1 FY2023 100",
-    ]);
     const eps = await candidates("eps_diluted");
-    assert.deepEqual([0, 1].map((offset) => landed(selectInput(latestQuarter("eps_diluted", offset), eps, POLICY))), [
-      "gap missing_input",
-      "Q3 FY2024 0.16",
-    ], "no EPS Q4 is derived, and the FY2024 10-K still reports the fourth quarter");
+    assert.deepEqual(eps.filter((candidate) => candidate.fiscal_period === "Q4"), [], "no EPS Q4 is derived");
   });
 
   await t.test("a cash-flow quarter certifies from the year-to-date values it is derived from (#481)", async () => {
     const cash = await candidates("operating_cash_flow");
-    assert.deepEqual([named("operating_cash_flow", 2024, "Q1"), named("operating_cash_flow", 2024, "Q2"), named("operating_cash_flow", 2024, "Q3"), named("operating_cash_flow", 2024, "Q4")]
-      .map((node) => landed(selectInput(node, cash, POLICY))), ["Q1 FY2024 40", "Q2 FY2024 45", "Q3 FY2024 50", "Q4 FY2024 55"]);
-    assert.deepEqual(terms(cash.find((candidate) => candidate.period.fiscal_year === 2024 && candidate.period.fiscal_period === "Q3")), [
+    assert.deepEqual(cash.filter((candidate) => candidate.fiscal_year === 2024 && candidate.fiscal_period !== "FY").map((candidate) => [candidate.fiscal_period, candidate.value_text, candidate.precision?.precision_class]), [
+      ["Q1", "40", "source_token_preserved"],
+      ["Q2", "45", "derived_from_source_tokens"],
+      ["Q3", "50", "derived_from_source_tokens"],
+      ["Q4", "55", "derived_from_source_tokens"],
+    ]);
+    assert.deepEqual(terms(cash.find((candidate) => candidate.fiscal_year === 2024 && candidate.fiscal_period === "Q3")), [
       "+ year_to_date Q3 FY2024 2024-01-01..2024-09-30 135 10-Q filed 2024-11-01",
       "- year_to_date Q2 FY2024 2024-01-01..2024-06-30 85 10-Q filed 2024-08-01",
     ]);
   });
 
-  await t.test("after the next Q1, one quarter back is the prior year's Q4 and four back is the prior Q1", async () => {
+  await t.test("the next Q1 10-Q's balance is stored as FY2025 without a context", async () => {
     await ingest(2025, ["Q1"]);
-    const revenue = await candidates("revenue");
-    assert.deepEqual([0, 1, 4].map((offset) => landed(selectInput(latestQuarter("revenue", offset), revenue, POLICY))), [
-      "Q1 FY2025 180",
-      "Q4 FY2024 170",
-      "Q1 FY2024 140",
-    ]);
+    assert.ok((await candidates("total_assets")).some((candidate) => candidate.fiscal_year === 2025 && candidate.context === null));
   });
 
-  await t.test("the Q1 10-Q's balance, stored as FY2025 without a context, leaves FY2024 the latest fiscal year", async () => {
-    const latestYear = (metric: string): ReportedMetricNode => ({ ...latestQuarter(metric, 0), period: { kind: "latest", period_type: "annual", offset: 0 } });
-    const slots = [
-      { node: latestYear("total_assets"), candidates: await candidates("total_assets") },
-      { node: latestYear("revenue"), candidates: await candidates("revenue") },
-    ];
-    assert.ok(slots[0]!.candidates.some((candidate) => candidate.period.fiscal_year === 2025 && candidate.context === null));
-    const periods = sharedLatestPeriods(slots, POLICY);
-    assert.deepEqual(slots.map(({ node, candidates }) => landed(selectInput(node, candidates, POLICY, { truncated: false }, periods.get(node.node_id)!))), [
-      "FY2024 1100",
-      "FY2024 620",
-    ]);
-  });
-
-  await t.test("a margin's numerator and denominator share the latest quarter", async () => {
-    const slots = [
-      { node: latestQuarter("net_income", 1), candidates: await candidates("net_income") },
-      { node: latestQuarter("revenue", 1), candidates: await candidates("revenue") },
-      { node: latestQuarter("net_income", 0), candidates: await candidates("net_income") },
-      { node: latestQuarter("revenue", 0), candidates: await candidates("revenue") },
-    ];
-    const periods = sharedLatestPeriods(slots, POLICY);
-    assert.deepEqual(slots.map(({ node, candidates }) => landed(selectInput(node, candidates, POLICY, { truncated: false }, periods.get(node.node_id)!))), [
-      "Q4 FY2024 17",
-      "Q4 FY2024 170",
-      "Q1 FY2025 18",
-      "Q1 FY2025 180",
-    ]);
-  });
-
-  await t.test("a Q4 derived from an input without its lossless token is stored unproven, so it is a gap (#481)", async () => {
+  await t.test("a Q4 derived from an input without its lossless token is stored unproven (#481)", async () => {
     const issuer = await secIssuer(db, "46900000-0000-4000-8000-000000000002", 2234567, { untokened: "Q2 FY2024" });
     await issuer.ingest(2024, ["Q1", "Q2", "Q3", "FY", "Q4"]);
     const revenue = await issuer.candidates("revenue");
-    assert.deepEqual(revenue.filter((candidate) => candidate.period.fiscal_period === "Q4").map((candidate) => [candidate.value_text, candidate.precision]), [["170", null]]);
-    assert.equal(landed(selectInput(named("revenue", 2024, "Q4"), revenue, POLICY)), "gap precision_unverified");
+    assert.deepEqual(revenue.filter((candidate) => candidate.fiscal_period === "Q4").map((candidate) => [candidate.value_text, candidate.precision]), [["170", null]]);
     assert.deepEqual(issuer.warnings.filter(([message]) => message === UNPROVEN), [], "an input without its token is not a refused proof");
   });
 
-  await t.test("a Q4 whose Q3 10-Q was filed after the 10-K is stored unproven, so it is a gap (#481)", async () => {
+  await t.test("a Q4 whose Q3 10-Q was filed after the 10-K is stored unproven (#481)", async () => {
     const issuer = await secIssuer(db, "46900000-0000-4000-8000-000000000003", 3234567, { filed: { "Q3 FY2024": "2025-03-01" } });
     await issuer.ingest(2024, ["Q1", "Q2", "Q3", "FY", "Q4"]);
     const revenue = await issuer.candidates("revenue");
-    assert.deepEqual(revenue.filter((candidate) => candidate.period.fiscal_period === "Q4").map((candidate) => [candidate.value_text, candidate.precision, candidate.context]), [["170", null, null]]);
-    assert.equal(landed(selectInput(named("revenue", 2024, "Q4"), revenue, POLICY)), "gap precision_unverified");
-    assert.equal(landed(selectInput(named("revenue", 2024, "Q3"), revenue, POLICY)), "Q3 FY2024 160", "the late 10-Q's own quarter is unaffected");
+    assert.deepEqual(revenue.filter((candidate) => candidate.fiscal_period === "Q4").map((candidate) => [candidate.value_text, candidate.precision, candidate.context]), [["170", null, null]]);
+    assert.deepEqual(revenue.filter((candidate) => candidate.fiscal_period === "Q3" && candidate.fiscal_year === 2024).map((candidate) => [candidate.value_text, candidate.precision?.precision_class]), [["160", "source_token_preserved"]], "the late 10-Q's own quarter is unaffected");
     const refused = { issuer_id: "46900000-0000-4000-8000-000000000003", accession: "0003234567-24-000004", period_start: "2024-10-01", period_end: "2024-12-31", reason: "own_term_not_last_filed" };
     assert.deepEqual(
       issuer.warnings.filter(([message]) => message === UNPROVEN),
@@ -256,7 +183,7 @@ test("latest quarterly offsets on SEC-ingested statements", { timeout: 300_000 }
   await t.test("rerunning the SEC backfill proves a Q4 stored before #481 in place, and replaces one its derivation contradicts (#481)", async () => {
     const issuer = await secIssuer(db, "46900000-0000-4000-8000-000000000005", 5234567);
     await issuer.ingest(2024, ["Q1", "Q2", "Q3", "FY", "Q4"]);
-    const fourth = async (metric: string) => (await issuer.candidates(metric)).filter((candidate) => candidate.period.fiscal_period === "Q4");
+    const fourth = async (metric: string) => (await issuer.candidates(metric)).filter((candidate) => candidate.fiscal_period === "Q4");
     const [revenue] = await fourth("revenue");
     const [netIncome] = await fourth("net_income");
     await db.query(`delete from fact_precision_attestations where fact_id = any($1::uuid[])`, [[revenue!.fact_id, netIncome!.fact_id]]);
@@ -271,15 +198,5 @@ test("latest quarterly offsets on SEC-ingested statements", { timeout: 300_000 }
     assert.deepEqual(replaced.map((candidate) => [candidate.fact_id === netIncome!.fact_id, candidate.value_text, candidate.precision?.precision_class]), [[false, "17", "derived_from_source_tokens"]]);
     assert.deepEqual((await db.query(`select invalidated_at is not null as invalidated, superseded_by::text from facts where fact_id = $1`, [netIncome!.fact_id])).rows,
       [{ invalidated: true, superseded_by: replaced[0]!.fact_id }]);
-  });
-
-  await t.test("before the 10-K is public its Q4 is not reported, so the latest quarter is Q3 (#481)", async () => {
-    const issuer = await secIssuer(db, "46900000-0000-4000-8000-000000000004", 4234567);
-    await issuer.ingest(2024, ["Q1", "Q2", "Q3"], "2024-11-15T15:00:00.000Z");
-    await issuer.ingest(2024, ["FY", "Q4"], "2025-02-20T15:00:00.000Z");
-    const revenue = await issuer.candidates("revenue");
-    const at = (cutoff: string) => [0, 1].map((offset) => landed(selectInput(latestQuarter("revenue", offset), revenue, { ...POLICY, knowledge_cutoff: cutoff })));
-    assert.deepEqual(at("2025-01-01T00:00:00.000Z"), ["Q3 FY2024 160", "Q2 FY2024 150"]);
-    assert.deepEqual(at("2025-03-01T00:00:00.000Z"), ["Q4 FY2024 170", "Q3 FY2024 160"]);
   });
 });

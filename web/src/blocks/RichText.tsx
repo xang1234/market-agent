@@ -1,6 +1,5 @@
 import { Fragment, useContext, type ReactElement } from 'react'
 import { InspectableRef } from '../evidence/InspectableRef.tsx'
-import { InspectableResult } from '../evidence/InspectableResult.tsx'
 import { LinkedFigure, REF_CLASS, SourceLink } from '../evidence/SourceLink.tsx'
 import type { CitationRef, CommentaryPart, RefSegment, RichTextBlock, RichTextSegment, StruckSegment, TextSegmentTone } from './types.ts'
 import { citationNumbers, citesQuoteBefore, commentaryCard, isCitationRef, isRefSegment, refSegmentText, sourceLabel, sourceText, textBefore, type Takeaway } from './richText.ts'
@@ -43,18 +42,7 @@ export function RichText({ block, unverified }: RichTextProps): ReactElement {
 function markdownParts(block: RichTextBlock, segments: ReadonlyArray<RichTextSegment>, numbers: ReadonlyMap<string, number>, key = '') {
   return segments.map((segment, index) => {
     if (isRefSegment(segment)) {
-      if (segment.ref_kind === 'result') {
-        const shown = refSegmentText(segment)
-        return (
-          <InspectableResult
-            resultId={segment.ref_id}
-            label={segment.period ? `${shown}, ${segment.period}` : shown}
-            shown={{ subject: null, measure: null, period: segment.period ?? null, value: shown }}
-          >
-            {shown}
-          </InspectableResult>
-        )
-      }
+      if (segment.ref_kind === 'result') return refSegmentText(segment)
       if (isCitationRef(segment)) {
         return (
           <>

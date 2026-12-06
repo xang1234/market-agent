@@ -3,6 +3,7 @@ import { LineChart } from './LineChart.tsx'
 import { MentionVolume } from './MentionVolume.tsx'
 import { MetricsComparison } from './MetricsComparison.tsx'
 import { PerfComparison } from './PerfComparison.tsx'
+import { ScenarioPriceComparison } from './ScenarioPriceComparison.tsx'
 import { RevenueBars } from './RevenueBars.tsx'
 import { SegmentDonut } from './SegmentDonut.tsx'
 import { SegmentTrajectory } from './SegmentTrajectory.tsx'
@@ -18,4 +19,5 @@ export function registerChartBlockRenderers(registry: BlockRegistry): void {
   registry.register('metrics_comparison', MetricsComparison, 'legacy')
   registry.register('sentiment_trend', SentimentTrend)
   registry.register('mention_volume', MentionVolume)
+  registry.register('scenario_price_comparison', ScenarioPriceComparison)
 }

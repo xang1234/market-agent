@@ -421,14 +421,10 @@ const commentaryBlock: RichTextBlock = {
   analyst_commentary: true,
 }
 
-test('analyst commentary is labelled as such, and a result in it opens the verified calculation it cites', async () => {
-  const opened: string[] = []
+test('analyst commentary is labelled as such, and a result in it reads as plain text', async () => {
   const inspector: EvidenceInspectorContextValue = {
     openInspection() {},
     openBlockInspection() {},
-    openFinancialResult(resultId) {
-      opened.push(resultId)
-    },
     closeInspection() {},
   }
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
@@ -447,46 +443,13 @@ test('analyst commentary is labelled as such, and a result in it opens the verif
       [true, 'Analyst commentary'],
       [false, "AAPL's revenue was USD 391,035,000,000.00 in FY2023."],
     ])
-    const chip = doc.querySelector<HTMLButtonElement>(`[data-inspect-result="${RESULT}"]`)!
-    assert.equal(chip.getAttribute('aria-label'), 'Inspect the verified calculation for USD 391,035,000,000.00, FY2023')
-    await act(async () => chip.click())
-    assert.deepEqual(opened, [RESULT])
+    assert.equal(doc.querySelector('button'), null, 'nothing serves a result\'s calculation to open')
     await act(async () => root.unmount())
   } finally {
     restoreGlobals()
   }
   const plain = await renderDocument(interleavedBlock)
   assert.equal(plain.querySelector('[data-analyst-commentary]'), null)
-})
-
-test('a result in commentary hands the inspector the value and period it shows', async () => {
-  const opened: unknown[] = []
-  const inspector: EvidenceInspectorContextValue = {
-    openInspection() {},
-    openBlockInspection() {},
-    openFinancialResult(resultId, shown) { opened.push([resultId, shown]) },
-    closeInspection() {},
-  }
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
-  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
-  try {
-    const root = createRoot(dom.window.document.getElementById('root')!)
-    await act(async () => {
-      root.render(
-        <EvidenceInspectorContext.Provider value={inspector}>
-          <RichText block={richTextBlock('rt-result', [
-            { type: 'text', text: 'Revenue reached ' },
-            { type: 'ref', ref_kind: 'result', ref_id: FACT_A, format: '$54.2B', period: 'Q4 FY2026' },
-          ])} />
-        </EvidenceInspectorContext.Provider>,
-      )
-    })
-    await act(async () => (dom.window.document.querySelector(`[data-inspect-result="${FACT_A}"]`) as HTMLElement).click())
-    assert.deepEqual(opened, [[FACT_A, { subject: null, measure: null, period: 'Q4 FY2026', value: '$54.2B' }]])
-    await act(async () => root.unmount())
-  } finally {
-    restoreGlobals()
-  }
 })
 
 // The MU commentary as its text and its parts, the parts in the order the
@@ -510,11 +473,9 @@ const partsBlock: RichTextBlock = {
 }
 
 test('commentary with parts reads as one card: badged takeaways first, plain words, then its figures and notes', async () => {
-  const opened: string[] = []
   const inspector: EvidenceInspectorContextValue = {
     openInspection() {},
     openBlockInspection() {},
-    openFinancialResult(resultId) { opened.push(resultId) },
     closeInspection() {},
   }
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
@@ -547,8 +508,6 @@ test('commentary with parts reads as one card: badged takeaways first, plain wor
     assert.deepEqual([...figures.parentElement!.querySelectorAll('li')].map((item) => item.textContent), ['By revenue, highest first: MU $133.2B.'])
     assert.equal(card.lastElementChild!.textContent, 'More sources matched than are shown here.')
     assert.equal(card.querySelectorAll('blockquote, em, i, [class*="italic"]').length, 0, 'nothing is italic or quoted')
-    await act(async () => card.querySelector<HTMLButtonElement>(`[data-inspect-result="${RESULT}"]`)!.click())
-    assert.deepEqual(opened, [RESULT])
     await act(async () => root.unmount())
   } finally {
     restoreGlobals()
@@ -727,7 +686,6 @@ function recordingInspector(opened: Opened): EvidenceInspectorContextValue {
   return {
     openInspection(input) { opened.push(['evidence', input]) },
     openBlockInspection() {},
-    openFinancialResult(resultId, shown) { opened.push(['result', [resultId, shown]]) },
     openFigure(input) { opened.push(['figure', input]) },
     closeInspection() {},
   }
@@ -777,10 +735,9 @@ test('a linked figure reads as the answer wrote it and opens the inspector on it
     { type: 'text', text: '.' },
   ])
   assert.deepEqual(validateBlock(block).valid, true)
-  const text = await clickThrough(block, recordingInspector(opened), [`[data-inspect-result="${RESULT}"]`, `[data-inspection-kind="claim"][data-inspection-id="${FACT_A}"]`])
+  const text = await clickThrough(block, recordingInspector(opened), [`[data-inspection-kind="claim"][data-inspection-id="${FACT_A}"]`])
   assert.equal(text, 'Revenue was ≈$62.2B, data center $51.2B.', 'a near figure shows "≈" (#816)')
   assert.deepEqual(opened, [
-    ['result', [RESULT, { subject: null, measure: null, period: 'Q4 FY2026', value: '≈$62.2B' }]],
     ['evidence', { snapshotId: SNAPSHOT_ID, ref: { kind: 'claim', id: FACT_A }, shownAs: '$51.2B' }],
   ])
 })
@@ -809,9 +766,9 @@ test('a struck figure renders deleted, its reason read after it and linked to th
     { type: 'struck', text: 'doubled', reason: 'the filing says they rose 4 points' },
     { type: 'text', text: '.' },
   ])
-  const text = await clickThrough(block, recordingInspector(opened), [`[data-inspect-result="${RESULT}"]`])
+  const text = await clickThrough(block, recordingInspector(opened), [])
   assert.equal(text, 'Revenue was struck: $72.1B (the sources give $62.1B), and margins struck: doubled (the filing says they rose 4 points).')
-  assert.deepEqual(opened, [['result', [RESULT, { subject: null, measure: null, period: 'Q4 FY2026', value: '$62.1B' }]]], 'the inspector shows the value its source gives, not the sentence (#813)')
+  assert.deepEqual(opened, [], 'a result source is text, with no calculation to open')
   const doc = await renderDocument(block)
   assert.deepEqual([...doc.querySelectorAll('del')].map((del) => [del.textContent, del.querySelector('.sr-only')?.textContent]), [
     ['struck: $72.1B', 'struck: '],
@@ -827,18 +784,11 @@ test('a struck figure cites each of several sources plainly, never as a calculat
   const block = richTextBlock('rt-struck-cited', [
     { type: 'struck', text: '68%', reason: 'the sources give 58%', sources: [YEAR_AGO_SOURCE, REVENUE_SOURCE] },
   ])
-  const text = await clickThrough(block, recordingInspector(opened), [`[data-inspect-result="${FACT_B}"]`, `[data-inspect-result="${RESULT}"]`])
+  const text = await clickThrough(block, recordingInspector(opened), [])
   assert.equal(text, 'struck: 68% (the sources give 58% [1] [2])')
-  assert.deepEqual(opened, [
-    ['result', [FACT_B, { subject: null, measure: null, period: 'Q4 FY2025', value: '$39.3B' }]],
-    ['result', [RESULT, { subject: null, measure: null, period: 'Q4 FY2026', value: '$62.1B' }]],
-  ])
+  assert.deepEqual(opened, [])
   const doc = await renderDocument(block, recordingInspector([]))
   assert.equal(doc.querySelector('[data-inspect-figure]'), null)
-  assert.deepEqual([...doc.querySelectorAll('[data-inspect-result]')].map((button) => button.getAttribute('aria-label')), [
-    'Inspect the verified calculation for $39.3B, Q4 FY2025',
-    'Inspect the verified calculation for $62.1B, Q4 FY2026',
-  ])
   const claim = { ref_kind: 'claim', ref_id: FACT_A, format: 'Revenue rose 58% from a year ago.', numeral: 1 } as const
   const cited = await renderDocument(richTextBlock('rt-struck-claim', [{ type: 'struck', text: '68%', reason: 'the sources give 58%', sources: [REVENUE_SOURCE, claim] }]), recordingInspector([]))
   assert.equal(cited.querySelector('[data-inspection-kind="claim"]')!.getAttribute('aria-label'), 'Source 2: Revenue rose 58% from a year ago.', 'a citation number is named by what it opens')

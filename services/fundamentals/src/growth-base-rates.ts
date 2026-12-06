@@ -12,7 +12,7 @@
 // archive's date. Each year's figure is the one its own 10-K reports: the
 // earliest-filed 10-K stating that annual period (350 to 380 days, dated by the
 // period, never by the `fy` label, which some filers mislabel: #617). Its year
-// is the year the period ends in, a week early, as fcf-backtest.ts counts it.
+// is the year the period ends in, a week early.
 // A fact whose period ends after its 10-K was filed is a forward schedule
 // (future lease payments, amortization), never a reported figure, and is read
 // nowhere: not as a year's figure and not to date a 10-K.

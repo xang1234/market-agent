@@ -1,5 +1,5 @@
 // The Call contract (#604): what assembleCall produces, in its block,
-// satisfies the canonical block schema, and the web's fixture is this output.
+// satisfies the canonical block schema, and block-fixtures/call.fixture.json is this output.
 // Regenerate it with `UPDATE_FIXTURES=1 node --experimental-strip-types
 // --test test/call-contract.test.ts`.
 
@@ -10,11 +10,11 @@ import Ajv2020 from "ajv/dist/2020.js";
 import { assembleCall, assembleCallV1, assembleCallV2, type CallContent, type CallContentV1, type CallContentV2, type CallEvidenceV2 } from "../src/index.ts";
 
 const SCHEMA = JSON.parse(readFileSync(new URL("../../../spec/finance_research_block_schema.json", import.meta.url), "utf8"));
-const WEB_FIXTURE = new URL("../../../web/src/blocks/call.fixture.json", import.meta.url);
-// main's web fixture at de724754, byte for byte: the two Calls #604 generated before the exit multiple was anchored (#605).
-const V1_FIXTURE = new URL("../../../web/src/blocks/call.v1.fixture.json", import.meta.url);
-// main's web fixture at 72a64ec6, byte for byte: the three Calls #605 generated before the base rate.
-const V2_FIXTURE = new URL("../../../web/src/blocks/call.v2.fixture.json", import.meta.url);
+const WEB_FIXTURE = new URL("./block-fixtures/call.fixture.json", import.meta.url);
+// main's web fixture at de724754 (now block-fixtures/), byte for byte: the two Calls #604 generated before the exit multiple was anchored (#605).
+const V1_FIXTURE = new URL("./block-fixtures/call.v1.fixture.json", import.meta.url);
+// main's web fixture at 72a64ec6 (now block-fixtures/), byte for byte: the three Calls #605 generated before the base rate.
+const V2_FIXTURE = new URL("./block-fixtures/call.v2.fixture.json", import.meta.url);
 
 import { AAPL, PRICE_SOURCE, TEN_K } from "./call-fixtures.ts";
 

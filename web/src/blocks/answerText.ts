@@ -1,15 +1,12 @@
 // An answer as Markdown, for pasting into notes: prose verbatim, figures as the
 // answer shows them, tables as Markdown tables. A chart or other visual names
 // itself rather than vanishing, so the reader knows the note leaves it out.
-import { labelText, resultLabel, resultsById, supportedFinancialContent } from './financialAnswer.ts'
 import { citationNumbers, citesQuoteBefore, commentaryCard, isCitationRef, isRefSegment, refSegmentText, textBefore } from './richText.ts'
 import { figureText } from '../evidence/readable.ts'
 import { formatTableCell } from './table.ts'
 import type {
   Block,
   DisclosureBlock,
-  FinancialAnswerBlock,
-  FinancialPresentedResult,
   FindingCardBlock,
   CommentaryPart,
   RichTextBlock,
@@ -28,55 +25,6 @@ const literal = (text: string) => text.replace(/[\\`*_~[\]<>]/g, '\\$&')
 function markdownTable(header: ReadonlyArray<string>, rows: ReadonlyArray<ReadonlyArray<string>>): string {
   const line = (cells: ReadonlyArray<string>) => `| ${cells.map((cell) => literal(cell).replaceAll('|', '\\|').replaceAll('\n', ' ')).join(' | ')} |`
   return [line(header), line(header.map(() => '---')), ...rows.map(line)].join('\n')
-}
-
-function shown(result: FinancialPresentedResult | undefined): string {
-  return result ? literal(result.presented.text) : ''
-}
-
-function financialAnswerText(block: FinancialAnswerBlock): string {
-  const content = supportedFinancialContent(block)
-  if (content === null) return ''
-  const results = resultsById(content)
-  return content.presentations
-    .map((presentation) => {
-      if (presentation.kind === 'table') {
-        const header = ['Company', ...presentation.columns.map((column) => {
-          const measure = labelText(content, column.measure_label_id)
-          return column.period_label_id === null ? measure : `${measure}, ${labelText(content, column.period_label_id)}`
-        })]
-        const rows = presentation.rows.map((row) => [
-          labelText(content, row.subject_label_id),
-          ...row.cells.map((id, index) => {
-            const result = id == null ? undefined : results.get(id)
-            const ownPeriod = presentation.columns[index]?.period_label_id === null && result ? ` (${labelText(content, result.period_label_id)})` : ''
-            return shown(result) + ownPeriod
-          }),
-        ])
-        return [presentation.caption, markdownTable(header, rows)].filter(Boolean).join('\n\n')
-      }
-      if (presentation.kind === 'series') {
-        const heading = `${labelText(content, presentation.subject_label_id)}: ${labelText(content, presentation.measure_label_id)}`
-        const rows = presentation.points.map((point) => [labelText(content, point.period_label_id), shown(results.get(point.result_id))])
-        return `${heading}\n\n${markdownTable(['Period', 'Value'], rows)}`
-      }
-      if (presentation.kind === 'scenarios') {
-        const earnings = presentation.earnings_result_id === null ? undefined : results.get(presentation.earnings_result_id)
-        const rows = presentation.rows.map((row) => [`${row.scenario[0]!.toUpperCase()}${row.scenario.slice(1)}`, `${row.multiple_text} (${row.attribution_text})`, shown(results.get(row.result_id))])
-        return [
-          earnings ? `${resultLabel(content, earnings)}: ${shown(earnings)}` : '',
-          markdownTable(['Scenario', 'P/E (your assumption)', 'Value per share'], rows),
-          presentation.disclosure,
-        ].filter(Boolean).join('\n\n')
-      }
-      const result = results.get(presentation.result_id)
-      if (!result) return ''
-      return result.presented.kind === 'value' || result.presented.kind === 'gap'
-        ? `${resultLabel(content, result)}: ${shown(result)}`
-        : shown(result)
-    })
-    .filter(Boolean)
-    .join('\n\n')
 }
 
 // Plain runs are the answer's Markdown source; refs and toned runs render
@@ -128,7 +76,6 @@ function commentaryText(parts: ReadonlyArray<CommentaryPart>): string {
 
 type TextBlocks = {
   rich_text: RichTextBlock
-  financial_answer: FinancialAnswerBlock
   table: TableBlock
   section: SectionBlock
   finding_card: FindingCardBlock
@@ -143,7 +90,6 @@ const BLOCK_TEXT: { readonly [K in keyof TextBlocks]: (block: TextBlocks[K]) => 
     const choices = clarification_choices?.map((choice) => `- ${literal(choice)}`) ?? []
     return [analyst_commentary && !commentary ? `Analyst commentary\n\n${text}` : text, choices.join('\n')].filter(Boolean).join('\n\n')
   },
-  financial_answer: financialAnswerText,
   table: ({ title, columns, rows }) => {
     const table = markdownTable(columns, rows.map((row) => row.map(formatTableCell)))
     return title ? `${title}\n\n${table}` : table

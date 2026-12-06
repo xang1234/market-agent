@@ -305,7 +305,7 @@ const FACT_COLUMNS = `f.fact_id::text as fact_id, f.source_id::text as source_id
             coalesce(pub.publication, '[]'::jsonb) as publication,
             jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf")')->>'kind' as concept_scope`;
 
-// Mirror select-inputs.ts::eligibility precision checks: require a current non-legacy_unverified
+// A fact is precise when it has a current non-legacy_unverified
 // precision attestation whose raw token, proof hash, and attested value/scale match the stored fact.
 const PRECISION_ELIGIBLE_SQL = `prec.precision_attestation_id is not null
         and prec.precision_class <> 'legacy_unverified'
@@ -382,7 +382,7 @@ function effectiveFiledAt(row: FactAncestryRow, ancestry: ReadonlyMap<string, Fa
   return Date.parse(pub.status === "eligible" ? pub.upper_bound : iso(row.as_of));
 }
 
-// Mirror select-inputs.ts Rules 4-6 (as_restated) over the eligible rows, superseded or not:
+// The as_restated choice over the eligible rows, superseded or not:
 // an eligible extraction correction replaces every fact its correction chain corrects, a group
 // with an unverified restatement declines, the latest economic restatement wins, and conflicting
 // values decline. A winner superseded by the cutoff has no citable successor, so it declines too.

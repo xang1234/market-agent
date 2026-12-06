@@ -248,8 +248,7 @@ test("every CI job whose service reaches financial-core's dependencies installs 
     for (const file of files) {
       for (const [, specifier] of (await read(file)).matchAll(IMPORT)) {
         const target = resolve(REPO_ROOT, dirname(file), specifier!).slice(REPO_ROOT.length + 1);
-        // The engine's entry points import the core index.
-        if (needs.has(target) || target.startsWith("services/financial-engine/src/")) reaches = true;
+        if (needs.has(target)) reaches = true;
       }
     }
     if (!reaches) continue;

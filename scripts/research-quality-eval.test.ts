@@ -168,7 +168,7 @@ test("an engine answer renders its figures with labels and periods, its gaps wit
 });
 
 test("an engine answer's P/E scenarios render each multiple beside its value and the disclosure", () => {
-  const block = JSON.parse(readFileSync(new URL("../web/src/blocks/financialAnswer.scenarios.fixture.json", import.meta.url), "utf8"));
+  const block = JSON.parse(readFileSync(new URL("../services/financial-core/test/block-fixtures/financialAnswer.scenarios.fixture.json", import.meta.url), "utf8"));
   assert.equal(renderBlock(block), [
     "*Engine answer: all 4 requested results verified*",
     "",

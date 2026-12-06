@@ -1,5 +1,5 @@
 // The presentation contract: everything presentFinancialUnit can produce must
-// satisfy the canonical block schema, and the web's v2, v3 and v4 financial_answer fixtures
+// satisfy the canonical block schema, and the v2, v3 and v4 financial_answer fixtures in block-fixtures/
 // are this generator's output, not hand-maintained copies. Regenerate the fixtures
 // with `UPDATE_FIXTURES=1 node --experimental-strip-types --test
 // test/presentation-contract.test.ts` after an intentional change.
@@ -13,11 +13,11 @@ import { presentationHash, presentFinancialUnit, type CommittedResult, type Fina
 import { mutable, OVERVIEW_LINES, overviewComparisonPlan, planFixture, quarterBack, reportedAt, scenarioPlanFixture } from "./fixtures.ts";
 
 const SCHEMA = JSON.parse(readFileSync(new URL("../../../spec/finance_research_block_schema.json", import.meta.url), "utf8"));
-const WEB_FIXTURE = new URL("../../../web/src/blocks/financialAnswer.fixture.json", import.meta.url);
-const WEB_FISCAL_CALENDARS_FIXTURE = new URL("../../../web/src/blocks/financialAnswer.fiscalCalendars.fixture.json", import.meta.url);
-const WEB_V1_FIXTURE = new URL("../../../web/src/blocks/financialAnswer.v1.fixture.json", import.meta.url);
-const WEB_SCENARIOS_FIXTURE = new URL("../../../web/src/blocks/financialAnswer.scenarios.fixture.json", import.meta.url);
-const WEB_PRODUCTIVE_ASSETS_FIXTURE = new URL("../../../web/src/blocks/financialAnswer.productiveAssets.fixture.json", import.meta.url);
+const WEB_FIXTURE = new URL("./block-fixtures/financialAnswer.fixture.json", import.meta.url);
+const WEB_FISCAL_CALENDARS_FIXTURE = new URL("./block-fixtures/financialAnswer.fiscalCalendars.fixture.json", import.meta.url);
+const WEB_V1_FIXTURE = new URL("./block-fixtures/financialAnswer.v1.fixture.json", import.meta.url);
+const WEB_SCENARIOS_FIXTURE = new URL("./block-fixtures/financialAnswer.scenarios.fixture.json", import.meta.url);
+const WEB_PRODUCTIVE_ASSETS_FIXTURE = new URL("./block-fixtures/financialAnswer.productiveAssets.fixture.json", import.meta.url);
 const HASH = "a".repeat(64);
 const RUN_ID = "99999999-9999-4999-9999-999999999999";
 const SNAPSHOT_ID = "11111111-1111-4111-9111-111111111111";

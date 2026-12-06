@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url'
 
 import blockSchema from './blockSchema.json' with { type: 'json' }
 import {
-  FINANCIAL_LANE_BLOCK_KINDS,
   CHART_COMPARISON_BLOCK_KINDS,
   NARRATIVE_LAYOUT_BLOCK_KINDS,
   RESEARCH_EVIDENCE_BLOCK_KINDS,
@@ -24,8 +23,11 @@ const ALL_CATALOG_KINDS = [
   ...CHART_COMPARISON_BLOCK_KINDS,
   ...RESEARCH_EVIDENCE_BLOCK_KINDS,
   ...TRUST_PROVENANCE_BLOCK_KINDS,
-  ...FINANCIAL_LANE_BLOCK_KINDS,
 ]
+
+// Kinds the schema still accepts that nothing renders: financial-core's contract
+// tests validate them against the schema until financial-core drops them.
+const UNRENDERED_SCHEMA_KINDS = ['financial_answer', 'call']
 
 type BlockSchemaShape = {
   $defs: Record<string, { allOf?: Array<{ properties?: { kind?: { const?: string } } }> }> & {
@@ -54,7 +56,7 @@ function extractRegisteredKinds(filename: string): string[] {
 
 test('typed kind-group constants match the canonical schema enum exactly', () => {
   assert.deepEqual(
-    [...ALL_CATALOG_KINDS].sort(),
+    [...ALL_CATALOG_KINDS, ...UNRENDERED_SCHEMA_KINDS].sort(),
     schemaBlockKinds().sort(),
     'typed kind groups in types.ts must equal the schema enum — schema/types drift',
   )
@@ -73,11 +75,6 @@ test('each register*Blocks helper covers exactly the kinds in its typed group', 
       filename: 'registerTrustProvenanceBlocks.ts',
       expected: TRUST_PROVENANCE_BLOCK_KINDS,
       label: 'trust_provenance',
-    },
-    {
-      filename: 'registerCertifiedFinancialBlocks.ts',
-      expected: FINANCIAL_LANE_BLOCK_KINDS,
-      label: 'certified_financial',
     },
   ]
 
@@ -101,7 +98,6 @@ test('defaultBlockRegistry composer invokes every register*Blocks helper', () =>
     'registerChartBlockRenderers',
     'registerResearchEvidenceBlockRenderers',
     'registerTrustProvenanceBlockRenderers',
-    'registerCertifiedFinancialBlockRenderers',
   ]) {
     assert.ok(
       composer.includes(`${helper}(registry)`),

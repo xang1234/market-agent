@@ -1,8 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { fiscalPeriodText } from '../blocks/financialInspection.ts'
-import { isIdentifier, readableDate, readableText, shortId, valueText } from './readable.ts'
+import { isIdentifier, readableDate, readableText, shortId } from './readable.ts'
 
 test('dates read in words, a timestamp in the given time zone, anything else as given', () => {
   assert.equal(readableDate('2026-10-09'), 'Oct 9, 2026')
@@ -22,8 +21,6 @@ test('a day-precision instant reads as its day, in the zone that day belongs to,
 test('a date with no such month is shown as written, never as "undefined"', () => {
   assert.equal(readableDate('2026-13-01'), '2026-13-01')
   assert.equal(readableDate('2026-00-01'), '2026-00-01')
-  assert.equal(fiscalPeriodText({ fiscal_year: 2026, fiscal_period: 'Q4', end: '2026-13-03' }), 'Q4 FY2026')
-  assert.equal(fiscalPeriodText({ fiscal_year: 2026, fiscal_period: 'Q4', end: '2026-09-03' }), 'Q4 FY2026 · ended Sep 2026')
 })
 
 test('identifiers shorten to scan: a UUID to its first eight characters, a long reference to its head and tail', () => {
@@ -45,14 +42,4 @@ test('server prose keeps its words with each UUID shortened and each timestamp i
     readableText('Subjects: MU · XNAS — Micron Technology Inc (issuer:b6f1d101-ad99-4fce-96d7-ab694e32a0fb). Information public by 2026-11-14T01:50:04.131Z (UTC).', { timeZone: 'UTC' }),
     'Subjects: MU · XNAS — Micron Technology Inc (issuer:b6f1d101…). Information public by Nov 14, 2026, 01:50.',
   )
-})
-
-test('a certified value reads as the answer prints it, and in full', () => {
-  assert.deepEqual(valueText('54229000000', { kind: 'currency', currency: 'USD' }), { text: '$54.2B', full_text: 'USD 54229000000' })
-  assert.deepEqual(valueText('0.86756', { kind: 'ratio' }), { text: '86.76%', full_text: '86.756%' })
-  assert.deepEqual(valueText('0.3', { kind: 'ratio' }, true), { text: '0.30x', full_text: '0.3x' }, 'a ratio the answer prints as a multiple')
-  assert.deepEqual(valueText('0.3', { kind: 'ratio' }), { text: '30.00%', full_text: '30%' })
-  assert.deepEqual(valueText('11.78', { kind: 'percentage_points' }), { text: '11.78 pp', full_text: '11.78 pp' })
-  assert.equal(valueText('1e5', { kind: 'count' }), null, 'a value that is not a canonical decimal is not reformatted')
-  assert.equal(valueText('5', { kind: 'furlongs' }), null, 'nor is a unit this client does not know')
 })

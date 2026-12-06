@@ -143,11 +143,7 @@ npm test         # contract + AAPL FY2024 income statement verification
   leaves another figure or scope standing. A derived quarter that no later
   filing stands on yet is unverified by any two filings on one date. Ingest
   does this in `recordSecRestatements`, which reads each such date in every
-  order (`opposed` in `src/sec-facts-repository.ts`). as_restated growth from a
-  year restated this way to a year in the reviewed concept computes, and the
-  FCF backtest counts such a window only when every restatement of the start
-  public by its end states it as that equal figure without the scope
-  (`growth` and `laterStatements` in `src/fcf-backtest.ts`). A
+  order (`opposed` in `src/sec-facts-repository.ts`). A
   discontinuation changes which businesses that line covers under the same
   concept, so a quarter derived from another filing's year to date stays
   uncertified. Net income is

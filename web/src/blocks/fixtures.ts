@@ -3,7 +3,6 @@ import type {
   DisclosureBlock,
   EpsSurpriseBlock,
   FilingsListBlock,
-  FinancialAnswerBlock,
   FindingCardBlock,
   LineChartBlock,
   MentionVolumeBlock,
@@ -18,18 +17,12 @@ import type {
   SegmentDonutBlock,
   SegmentTrajectoryBlock,
   ScenarioPriceComparisonBlock,
-  CallBlock,
   SentimentTrendBlock,
   SourcesBlock,
   TableBlock,
 } from './types.ts'
 
-import financialAnswerFixtureJson from './financialAnswer.fixture.json' with { type: 'json' }
-import financialAnswerFiscalCalendarsFixtureJson from './financialAnswer.fiscalCalendars.fixture.json' with { type: 'json' }
-import financialAnswerScenariosFixtureJson from './financialAnswer.scenarios.fixture.json' with { type: 'json' }
-import financialAnswerV1FixtureJson from './financialAnswer.v1.fixture.json' with { type: 'json' }
 import scenarioPriceComparisonFixtureJson from './scenarioPriceComparison.fixture.json' with { type: 'json' }
-import callFixtureJson from './call.fixture.json' with { type: 'json' }
 
 const FIXTURE_SNAPSHOT_ID = '11111111-1111-4111-9111-111111111111'
 const FIXTURE_AS_OF = '2026-04-22T16:00:00.000Z'
@@ -507,16 +500,8 @@ export const disclosureFixture: DisclosureBlock = {
   ],
 }
 
-// services/financial-core/test/presentation-contract.test.ts writes the v2 and v3 fixtures from the real generator and fails if they drift; the v1 fixture is a stored answer, never regenerated.
-export const financialAnswerFixture = financialAnswerFixtureJson as FinancialAnswerBlock
-export const financialAnswerFiscalCalendarsFixture = financialAnswerFiscalCalendarsFixtureJson as FinancialAnswerBlock
-export const financialAnswerScenariosFixture = financialAnswerScenariosFixtureJson as FinancialAnswerBlock
-
 // The server's own output (services/financial-core/test/scenario-price-comparison-contract.test.ts).
 export const scenarioPriceComparisonFixture = scenarioPriceComparisonFixtureJson[0] as ScenarioPriceComparisonBlock
-// The server's own output (services/financial-core/test/call-contract.test.ts).
-export const callFixture = callFixtureJson[0] as CallBlock
-export const financialAnswerV1Fixture = financialAnswerV1FixtureJson as FinancialAnswerBlock
 
 export const ALL_BLOCK_FIXTURES = [
   richTextFixture,
@@ -539,7 +524,5 @@ export const ALL_BLOCK_FIXTURES = [
   findingCardFixture,
   sourcesFixture,
   disclosureFixture,
-  financialAnswerFixture,
   scenarioPriceComparisonFixture,
-  callFixture,
 ] as const

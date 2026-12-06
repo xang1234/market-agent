@@ -7,7 +7,6 @@ const ROOT = resolve(import.meta.dirname, "..");
 
 const ALLOWED_CHECKOUTS = new Map([
   ["services/shared/src/pool-client.ts", 1],
-  ["services/financial-engine/src/transaction.ts", 1],
   ["services/chat/src/local-runtime.ts", 1],
 ]);
 
