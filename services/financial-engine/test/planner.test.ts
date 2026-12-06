@@ -14,6 +14,8 @@ import {
   type PlanningModel,
   type RequestedSubject,
 } from "../src/planner.ts";
+import { CASH, DEBT } from "../../financial-core/test/balance-fixtures.ts";
+import planSchema from "../../../spec/financial_plan_schema.json" with { type: "json" };
 
 const IDS = ["51111111-1111-4111-8111-111111111111", "52222222-2222-4222-8222-222222222222", "53333333-3333-4333-8333-333333333333", "54444444-4444-4444-8444-444444444444"];
 const NAMES = ["Apple", "Microsoft", "Alphabet", "Amazon"];
@@ -350,8 +352,7 @@ test("OCF published in another unit is still published beside free cash flow in 
 
 test("net cash and total debt always publish every balance they read, each once, before the results (#602)", () => {
   const period = { kind: "latest", period_type: "annual", offset: 0 };
-  const cash = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-  const debt = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
+  const [cash, debt] = [CASH, DEBT];
   const wired = (keys: string[]) => Object.fromEntries(keys.map((key) => [key, key]));
   const draft = {
     subjects: [{ slot_id: "a", mention: "Apple" }],
@@ -454,6 +455,16 @@ test("the model is told a change in a margin or a percent change, and a threshol
   const model = scripted(revenueProposal([0]));
   await planFinancialRequest(context({ requested_subjects: [resolved(0)] }), "Did Apple's gross margin fall by more than 2 points in FY2023?", model);
   assert.match(model.calls[0]![0]!, /^An absolute_change of a margin or of a percent_change_positive_base is in percentage points, and so is a threshold on it, with unit \{"kind":"percentage_points"\}\. Its value is in points, not a fraction: a 2-point fall is \{"value":"-2","unit":\{"kind":"percentage_points"\}\}, never -0\.02\.$/mu);
+});
+
+test("the model is told every balance field a net_cash or total_debt node requires (#809)", async () => {
+  const model = scripted(revenueProposal([0]));
+  await planFinancialRequest(context({ requested_subjects: [resolved(0)] }), "Apple's revenue in FY2023", model);
+  const nodeFields = new Set(["node_id", "operation", "operation_version"]);
+  for (const [operation, node] of [["net_cash", "NetCashNode"], ["total_debt", "TotalDebtNode"]] as const) {
+    const offered = new RegExp(`\\b${operation} \\{([^}]*)\\}`, "u").exec(model.calls[0]![0]!)?.[1]?.split(", ");
+    assert.deepEqual(new Set(offered), new Set(planSchema.$defs[node].required.filter((field) => !nodeFields.has(field))), operation);
+  }
 });
 
 test("a margin that fell 1.5 points did not fall by more than 2 points, when the model writes the threshold in points (#539)", async () => {

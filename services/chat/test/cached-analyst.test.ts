@@ -17,7 +17,7 @@ import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtu
 import { AS_OF, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
-type Reply = { text?: string; toolCalls?: LlmToolCall[]; deployment?: { channel: string; model: string } };
+type Reply = { text?: string; chunks?: string[]; toolCalls?: LlmToolCall[]; deployment?: { channel: string; model: string } };
 type Step = (request: LlmChatRequest) => Reply;
 
 const USAGE: LlmUsage = { inputTokens: 12_000, outputTokens: 600, totalTokens: 12_600, cacheReadTokens: 0, cacheWriteTokens: 11_000 };
@@ -27,12 +27,13 @@ function scripted(steps: ReadonlyArray<Step>): ControlledRouter & { sent: LlmCha
   const sent: LlmChatRequest[] = [];
   return {
     sent,
-    complete: async (request) => {
+    complete: async (request, controls) => {
       sent.push(request);
       const step = steps[sent.length - 1];
       if (!step) throw new Error(`no reply scripted for call ${sent.length}`);
       const reply = step(request);
-      return { text: reply.text ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: reply.deployment ?? { channel: "anthropic", model: "claude-sonnet-5-5" } };
+      for (const chunk of reply.chunks ?? []) controls?.onTextDelta?.(chunk);
+      return { text: reply.text ?? reply.chunks?.join("") ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: reply.deployment ?? { channel: "anthropic", model: "claude-sonnet-5-5" } };
     },
   };
 }
@@ -60,6 +61,12 @@ const maxId = (text: string, prefix: string) => Math.max(0, ...[...text.matchAll
 type Segment = { type: string; text?: string; ref_kind?: string; ref_id?: string; format?: string };
 const segmentsOf = (block: Record<string, unknown>) => block.segments as Segment[];
 const prose = (block: Record<string, unknown>) => segmentsOf(block).map((segment) => segment.text ?? segment.format ?? "").join("");
+const shownLive = (events: ReadonlyArray<Record<string, unknown>>, blockId: unknown) => events
+  .filter((event) => event.type === "block.delta" && event.block_id === blockId)
+  .reduce((text, event) => {
+    const delta = event.delta as { reset?: true; segment?: { text: string } };
+    return delta.reset ? "" : text + delta.segment!.text;
+  }, "");
 
 const resolved = (mention: string, id: string, ticker: string) => ({
   status: "resolved", input_text: mention, subject_ref: { kind: "issuer", id }, display_label: ticker, handoff: { display_labels: { ticker } },
@@ -93,11 +100,11 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     ...extra,
   });
   const resolvedIn = async (question: string) => (await Promise.all(["NVDA", "AMD"].filter((ticker) => question.includes(ticker)).map(resolveMention))) as never;
-  const ask = async (router: ControlledRouter, question: string) => {
+  const ask = async (router: ControlledRouter, question: string, liveProse = false) => {
     logged.length = 0;
     const events: Array<Record<string, unknown>> = [];
     const context: ChatTurnRunContext = {
-      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question),
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question), liveProse,
       emit: (type, payload) => {
         events.push({ type, ...payload });
         return { type } as never;
@@ -141,6 +148,34 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       ["tool.started", "load_company_dossier", null],
       ["tool.completed", "load_company_dossier", "ok"],
     ]);
+  });
+
+  await t.test("a follow-up 30 seconds later with a note of its own sends the first turn's system prompt and tools byte for byte", async () => {
+    const answer = (request: LlmChatRequest): Reply => {
+      const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      return { text: `Revenue was ${revenue.value} [${revenue.tag}].` };
+    };
+    const [first, second] = [scripted([answer]), scripted([answer])];
+    const [opening, followUp] = ["How does NVDA look on valuation?", "And NVDA versus ZZZQ?"];
+    const threadId = randomUUID();
+    const turn = async (question: string): Promise<ChatTurnRunContext> => ({
+      threadId, runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, subjectPreResolutions: await resolvedIn(question),
+      emit: () => ({ type: "noop" } as never),
+    });
+    const at = (ms: number) => () => new Date(Date.parse(GOLDEN_AS_OF) + ms).toISOString();
+    await agentOf(first, { asOf: at(0) })(await turn(opening));
+    const earlier = [{ role: "user", text: opening }, { role: "assistant", text: "Revenue was up." }, { role: "user", text: followUp }];
+    await agentOf(second, { asOf: at(30_000), conversation: async () => earlier })({ ...await turn(followUp), unresolvedMentions: ["ZZZQ"] });
+
+    const [one, two] = [first.sent[0]!, second.sent[0]!];
+    assert.equal(system(two), system(one), "the same system prompt, so the provider's cache holds");
+    assert.deepEqual(two.tools, one.tools);
+    assert.equal(two.cacheRetention, "short");
+    assert.deepEqual(two.messages.slice(1), [
+      { role: "user", content: opening },
+      { role: "assistant", content: "Revenue was up." },
+      { role: "user", content: `${followUp}\n\nNote for this turn: No company matched ZZZQ.` },
+    ], "the turn's note rides on its own question, which is sent once");
   });
 
   await t.test("tools add a peer, a valuation and a chart over several cached steps, the same prefix each time, ids never reused", async () => {
@@ -244,10 +279,37 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     }
   });
 
+  await t.test("the answer streams as the model writes it, tags held back and a tool step's preamble cleared, in the block the seal completes, for a client that asks for it", async () => {
+    const script = () => scripted([
+      () => ({ chunks: ["Let me add ", "AMD's dossier first."], toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
+      (request) => {
+        const nvda = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+        const amd = tagged(toolResult(request, "get_company_dossier"), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+        return { chunks: [`NVDA's latest quarterly revenue was ${nvda.value} [`, nvda.tag, `] and AMD's was ${amd.value} [${amd.tag}].`] };
+      },
+    ]);
+    const legacy = await ask(script(), "Compare NVDA with AMD");
+    assert.deepEqual(legacy.events.filter((event) => String(event.type).startsWith("block.")), [], "a client that did not ask gets the answer only once it is sealed");
+    assert.equal(legacy.result.streamed_block_id, undefined);
+    const { result, events } = await ask(script(), "Compare NVDA with AMD", true);
+    const began = events.filter((event) => event.type === "block.began");
+    assert.deepEqual(began.map((event) => [event.block_id, event.kind]), [[result.blocks[0]!.id, "rich_text"]]);
+    assert.equal(result.streamed_block_id, result.blocks[0]!.id);
+    const resetAt = events.findIndex((event) => event.type === "block.delta" && (event.delta as { reset?: true }).reset);
+    const peerReadAt = events.findIndex((event) => event.type === "tool.started" && event.tool_name === "get_company_dossier");
+    assert.ok(resetAt !== -1 && resetAt < peerReadAt, "the preamble is cleared before the step's tools run");
+    assert.equal(shownLive(events.slice(0, resetAt), result.streamed_block_id), "Let me add AMD's dossier first.");
+    const shown = shownLive(events, result.streamed_block_id);
+    assert.doesNotMatch(shown, /\[/u, "no raw tag flashes");
+    assert.match(shown, /^NVDA's latest quarterly revenue was \$[\d.]+[BMT]? and AMD's was \$[\d.]+[BMT]?\.$/u);
+    assert.deepEqual(segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "fact"], "the sealed block carries the chips");
+  });
+
   await t.test("a loop that spends its five steps on tools says the answer is unfinished, never its last preamble", async () => {
-    const reading = () => ({ text: "Let me check the insider trades.", toolCalls: [call("get_insider_trades", { company: "NVDA" })] });
+    const reading = () => ({ chunks: ["Let me check the insider trades."], toolCalls: [call("get_insider_trades", { company: "NVDA" })] });
     const router = scripted([reading, reading, reading, reading, reading]);
-    const { result } = await ask(router, "How does NVDA look on valuation?");
+    const { result, events } = await ask(router, "How does NVDA look on valuation?", true);
+    assert.equal(shownLive(events, result.streamed_block_id), "", "the last preamble streamed is cleared too");
     assert.equal(router.sent.length, 5);
     assert.equal(result.answer_usage?.llm_calls, 5);
     const text = prose(result.blocks[0]!);
@@ -303,7 +365,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       const evFcf = tagged(prompt, /EV \/ FY\d{4} FCF/u);
       const ytd = tagged(prompt, /Year-to-date price return/u);
       const competition = quoted(prompt, "We compete with AMD");
-      return { text: `**Verdict / Trade-off:** revenue was ${revenue.value} [${revenue.tag}] at ${evFcf.value} [${evFcf.tag}] FCF, and the stock is ${ytd.value} [${ytd.tag}] this year. Its 10-K says: [${competition}]` };
+      return { chunks: [`**Verdict / Trade-off:** revenue was ${revenue.value} [${revenue.tag}] at ${evFcf.value} [`, `${evFcf.tag}] FCF, and the stock is ${ytd.value} [${ytd.tag}] this year. `, `Its 10-K says: [${competition}]`] };
     }]);
     const coordinator = createChatCoordinator({
       analystAgent: agentOf(router, { researchScope: runtime.researchScope, logToolCalls: runtime.writeLocalToolCallLogs }),
@@ -311,7 +373,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       preResolveSubject: runtime.preResolveSubject,
     });
     const turnId = randomUUID();
-    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "How does NVDA look on valuation?" });
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "How does NVDA look on valuation?", liveProse: true });
     await handle.completed;
     const errors = handle.events.filter((event) => event.type === "turn.error");
     assert.deepEqual(errors, []);
@@ -319,6 +381,13 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.deepEqual(handle.events.find((event) => event.type === "tool.completed")?.tool_name, "resolve_subjects", "the coordinator resolved NVDA before the agent read it");
     const sealed = handle.events.find((event) => event.type === "snapshot.sealed");
     assert.deepEqual((sealed?.verification as { ok?: boolean } | undefined)?.ok, true);
+    const answerBegan = handle.events.filter((event) => event.type === "block.began" && event.kind === "rich_text");
+    assert.equal(answerBegan.length, 1, "the streamed answer begins once");
+    assert.ok(answerBegan[0]!.seq < sealed!.seq, "the answer shows before the seal");
+    assert.doesNotMatch(shownLive(handle.events, answerBegan[0]!.block_id), /\[/u);
+    const answerDone = handle.events.find((event) => event.type === "block.completed" && event.block_id === answerBegan[0]!.block_id)!;
+    assert.ok(answerDone.seq > sealed!.seq);
+    assert.deepEqual((answerDone.segments as Segment[]).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "series", "claim"], "the seal swaps the draft for the verified chips");
     const done = handle.events.find((event) => event.type === "turn.completed")!;
     assert.equal(done.bundle_id, "analyst_agent");
     assert.deepEqual(done.answer_usage, { input_tokens: 12_000, output_tokens: 600, cache_read_tokens: 0, cache_write_tokens: 11_000, llm_calls: 1 });

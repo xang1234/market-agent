@@ -22,6 +22,12 @@ const BALANCES = [
   "marketable_securities_noncurrent",
   "debt_securities_current",
   "short_term_investments",
+  "marketable_securities",
+  "other_short_term_investments",
+  "other_short_term_borrowings",
+  "long_term_debt_and_lease_current",
+  "long_term_debt_and_lease_noncurrent",
+  "debt_current",
   "remaining_performance_obligations",
 ];
 const alias = (metricKey: string) => `AliasOf_${metricKey}`;

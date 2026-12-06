@@ -425,7 +425,7 @@ test('a reconnecting own run follows the status the load reports for it, never t
   const reconnecting = reduceChatSession(streamingT1(), drop)
 
   const attached = reduceChatSession(reconnecting, read(2, [U0, U1, A0], [{ run: { runId: 'run-0', turnId: 'u0' }, status: 'completed', messageId: 'a0' }, IN_FLIGHT]))
-  assert.deepEqual(wantedStream(attached), { key: 'T1|run-1|attach|1', threadId: 'T1', run: R1, attach: true })
+  assert.deepEqual(wantedStream(attached), { key: 'T1|run-1|attach|1', threadId: 'T1', run: R1, attach: true, afterSeq: 4 })
   assert.deepEqual([ids(attached), selectThreadView(attached).canAsk], [['u0', 'u1', 'a0'], false])
 
   const answered = reduceChatSession(reconnecting, read(2, [U1, A1_SEALED], [{ run: R1, status: 'completed', messageId: 'a1' }]))
@@ -444,6 +444,48 @@ test('a reconnecting own run follows the status the load reports for it, never t
     const unknown = reduceChatSession(reconnecting, read(2, messages, []))
     assert.deepEqual([unknown.turn.phase, ids(unknown), unknown.sealedTurns, selectThreadView(unknown).canAsk, wantedStream(unknown)], ['idle', messages.map((m) => m.message_id), 0, true, null])
   }
+})
+
+test('a run the load reports failed, or saved but not yet read, after its stream dropped mid-draft shows none of the unverified draft', () => {
+  const drafting = run(INITIAL_CHAT_SESSION, [
+    { type: 'thread.opened', threadId: 'T1' },
+    loaded(1, []),
+    { type: 'ask.started', turn: TURN },
+    { type: 'message.persisted', threadId: 'T1', message: U1 },
+    streamEvent(sse('turn.started', 1)),
+    streamEvent(sse('block.began', 2, { block_id: 'b1', kind: 'rich_text' })),
+    streamEvent(sse('block.delta', 3, { block_id: 'b1', delta: { segment: { type: 'text', text: 'Revenue fell 40%' } } })),
+    drop,
+  ])
+  assert.equal(streamedText(drafting.turn), 'Revenue fell 40%')
+  const ended: ReadonlyArray<RunStatus> = [{ run: R1, status: 'failed' }, { run: R1, status: 'completed', messageId: 'a1' }]
+  for (const status of ended) {
+    const settled = reduceChatSession(drafting, read(2, [U1], [status]))
+    assert.deepEqual([settled.turn.phase, streamedText(settled.turn)], ['failed', ''], status.status)
+  }
+  const offline = reduceChatSession(drafting, { type: 'history.failed', threadId: 'T1', gen: 2, message: 'offline' })
+  assert.deepEqual([linkOf(offline)?.kind, streamedText(offline.turn), linkOf(offline)?.seenSeq], ['offline', '', 0])
+
+  const exhausted = run(drafting, [
+    read(2, [U1], [IN_FLIGHT]), drop,
+    read(3, [U1], [IN_FLIGHT]), drop,
+    read(4, [U1], [IN_FLIGHT]), drop,
+  ])
+  assert.deepEqual([linkOf(exhausted)?.kind, streamedText(exhausted.turn), linkOf(exhausted)?.seenSeq], ['offline', '', 0])
+
+  const sealedBeforeBlockCompleted = run(INITIAL_CHAT_SESSION, [
+    { type: 'thread.opened', threadId: 'T1' },
+    loaded(1, []),
+    { type: 'ask.started', turn: TURN },
+    { type: 'message.persisted', threadId: 'T1', message: U1 },
+    streamEvent(sse('turn.started', 1)),
+    streamEvent(sse('block.began', 2, { block_id: 'b1', kind: 'rich_text' })),
+    streamEvent(sse('block.delta', 3, { block_id: 'b1', delta: { segment: { type: 'text', text: 'Unverified draft' } } })),
+    streamEvent(sse('snapshot.sealed', 4, { snapshot_id: 'snap-1' })),
+    drop,
+  ])
+  const uncompleted = reduceChatSession(sealedBeforeBlockCompleted, read(2, [U1], [{ run: R1, status: 'completed', messageId: 'a1' }]))
+  assert.deepEqual([uncompleted.turn.phase, streamedText(uncompleted.turn)], ['failed', ''])
 })
 
 test('a dropped adopted stream asks the server again: reattach while the run is in flight, settle when it is gone', () => {

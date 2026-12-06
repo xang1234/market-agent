@@ -219,7 +219,7 @@ test('ask first under StrictMode creates the thread, posts the question and open
     assert.match(FakeEventSource.instances[0].url, /^\/v1\/chat\/threads\/T1\/stream\?/)
     assert.match(FakeEventSource.instances[0].url, /user_intent=Analyze\+NVDA/)
     assert.equal(FakeEventSource.instances[0].params.get('turn_id'), [...server.posted.keys()][0], "the turn is the saved message's")
-    assert.deepEqual([...FakeEventSource.instances[0].params.keys()], ['run_id', 'turn_id', 'user_intent', 'user_id'])
+    assert.deepEqual([...FakeEventSource.instances[0].params.keys()], ['run_id', 'turn_id', 'user_intent', 'user_id', 'live_prose'])
     assert.equal(h.path(), '/chat/T1')
     assert.equal(h.query('[data-testid="thread-name"]')?.textContent, 'Analyze NVDA')
     assert.equal(h.said('user'), 'Analyze NVDA')

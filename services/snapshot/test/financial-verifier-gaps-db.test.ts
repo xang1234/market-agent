@@ -23,11 +23,10 @@ import { verifyFinancialSeal, type FinancialSealContext } from "../src/financial
 import { buildFinancialSealInput } from "../src/seal-input.ts";
 import { verifySnapshotSeal } from "../src/snapshot-verifier.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
+import { CASH, DEBT, NET_CASH_VERSION, TOTAL_DEBT_VERSION } from "../../financial-core/test/balance-fixtures.ts";
 
 const SNAPSHOT = "6f000000-0000-4000-8000-0000000000f2";
 const AAPL = randomUUID();
-const CASH = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-const DEBT = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
 
 type PeriodSelector = Readonly<{ kind: "latest"; period_type: "annual"; offset: 0 } | { kind: "fiscal_period"; fiscal_year: number; fiscal_period: "FY" }>;
 const LATEST: PeriodSelector = { kind: "latest", period_type: "annual", offset: 0 };
@@ -48,8 +47,8 @@ function aaplBalancePlan(period: PeriodSelector = LATEST, maxCandidates?: number
         node_id: key, operation: "reported_metric", operation_version: "reported_metric.v1", subject_slot: "aapl", metric_key: key,
         period,
       })),
-      { node_id: "net_cash", operation: "net_cash", operation_version: "net_cash.v1", ...Object.fromEntries([...CASH, ...DEBT].map((key) => [key, key])) },
-      { node_id: "total_debt", operation: "total_debt", operation_version: "total_debt.v1", ...Object.fromEntries(DEBT.map((key) => [key, key])) },
+      { node_id: "net_cash", operation: "net_cash", operation_version: NET_CASH_VERSION, ...Object.fromEntries([...CASH, ...DEBT].map((key) => [key, key])) },
+      { node_id: "total_debt", operation: "total_debt", operation_version: TOTAL_DEBT_VERSION, ...Object.fromEntries(DEBT.map((key) => [key, key])) },
     ],
     outputs: ["net_cash", "total_debt"].map((figure) => ({ output_id: figure, node_id: figure, unit_id: "aapl" })),
     publication_units: [{ unit_id: "aapl", kind: "chat_section" }],
@@ -183,9 +182,10 @@ test("a missing_input gap a sum leaves out is proven at the seal", { timeout: 30
       if (source !== null) await db.query(`delete from sources where source_id = $1`, [source]);
     }
   };
-  const TOLERATED = ["debt_securities_current:missing_input", "short_term_borrowings:missing_input", "short_term_investments:missing_input"];
+  const AAPL_REPORTS = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "commercial_paper", "long_term_debt_current", "long_term_debt_noncurrent"];
+  const TOLERATED = [...CASH, ...DEBT].filter((key) => !AAPL_REPORTS.includes(key)).map((key) => `${key}:missing_input`).sort();
 
-  await t.test("AAPL's 10-K reports no short-term borrowings, investments or current debt securities: those gaps verify", async () => {
+  await t.test("AAPL's 10-K omits the remaining optional balance lines: those gaps verify", async () => {
     const { gaps, outcome } = await seal(createEvidenceFinancialPort);
     assert.deepEqual(gaps, TOLERATED);
     assert.ok(outcome.ok, JSON.stringify(!outcome.ok && outcome.failures));
@@ -220,7 +220,7 @@ test("a missing_input gap a sum leaves out is proven at the seal", { timeout: 30
     for (const plan of [aaplBalancePlan(), aaplBalancePlan(FY2026)]) {
       for (const earlier of EARLIER_10KS) {
         const { gaps, outcome } = await withBalances([earlier], () => seal(createEvidenceFinancialPort, plan), { form: "10-K" });
-        assert.deepEqual(gaps, ["debt_securities_current:missing_input", "short_term_borrowings:absence_unverified", "short_term_investments:missing_input"], `FY${earlier[0]}`);
+        assert.deepEqual(gaps, TOLERATED.map((gap) => gap === "short_term_borrowings:missing_input" ? "short_term_borrowings:absence_unverified" : gap), `FY${earlier[0]}`);
         assert.ok(outcome.ok, JSON.stringify(!outcome.ok && outcome.failures));
         assert.deepEqual(outcome.block.financial.results.map((result) => [result.output_id, result.disposition, result.presented.kind === "gap" && result.presented.reason_code]), [
           ["net_cash", "blocked_dependency", "blocked_by_dependency"],
@@ -319,7 +319,7 @@ test("a missing_input gap a sum leaves out is proven at the seal", { timeout: 30
     const { gaps, outcome } = await seal(createEvidenceFinancialPort, validated.value, counting);
     assert.deepEqual(gaps, ["borrowings_alone:missing_input", "borrowings_in_unit:missing_input", ...TOLERATED]);
     assert.ok(outcome.ok, JSON.stringify(!outcome.ok && outcome.failures));
-    assert.equal(rereads, 3, "only net cash's and total debt's three gaps are reread, not a gap under no sum in this unit or another");
+    assert.equal(rereads, TOLERATED.length, "only the gaps net cash and total debt leave out are reread, not a gap under no sum in this unit or another");
   });
 
   /** `db`, with the gap reread's candidate query replaced by `replacement`. */

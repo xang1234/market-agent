@@ -1062,6 +1062,76 @@ test("stream route rejects malformed Last-Event-ID values", async (t) => {
   }
 });
 
+function completedTurn(threadId: string, deltas: ReadonlyArray<string>) {
+  const coordinator = createChatCoordinator({
+    runner: ({ emit }) => {
+      emit("block.began", { block_id: "b1", kind: "rich_text" });
+      for (const text of deltas) emit("block.delta", { block_id: "b1", delta: { segment: { type: "text", text } } });
+      emit("turn.completed", { message_id: "message-1" });
+    },
+  });
+  const handle = coordinator.getOrCreateTurn({ threadId, runId: "run-1" });
+  return { coordinator, handle };
+}
+
+test("an attach replays a long answer whole and in order to a client that starts reading late", async (t) => {
+  const { coordinator, handle } = completedTurn("thread-backlog", Array.from({ length: 200 }, () => "x".repeat(16_384)));
+  await handle.completed;
+  const base = await startServer(t, { coordinator });
+
+  const transcript = await new Promise<string>((resolve, reject) => {
+    http.get(`${base}/v1/chat/threads/thread-backlog/stream?run_id=run-1&attach=1`, (res) => {
+      res.pause();
+      res.setEncoding("utf8");
+      let body = "";
+      res.on("data", (chunk: string) => {
+        body += chunk;
+        if (/event: turn\.completed\ndata: [^\n]*\n\n/u.test(body)) {
+          res.destroy();
+          resolve(body);
+        }
+      });
+      res.on("error", () => resolve(body));
+      res.on("close", () => resolve(body));
+      setTimeout(() => res.resume(), 100);
+    }).on("error", reject);
+  });
+
+  const events = parseSseEvents(transcript.slice(0, transcript.lastIndexOf("\n\n") + 2)).filter((event) => event.event !== "heartbeat");
+  assert.deepEqual(events.map((event) => Number(event.id)), handle.events.map((event) => event.seq));
+  assert.equal(events.filter((event) => event.event === "block.delta").length, 200);
+});
+
+test("an attach with last_event_id resumes after the deltas the client already holds", async (t) => {
+  const { coordinator, handle } = completedTurn("thread-cursor", ["d0", "d1", "d2", "d3", "d4"]);
+  await handle.completed;
+  const base = await startServer(t, { coordinator });
+  const held = handle.events.filter((event) => event.type === "block.delta")[2]!.seq;
+
+  const response = await fetch(`${base}/v1/chat/threads/thread-cursor/stream?run_id=run-1&attach=1&last_event_id=${held}`);
+  assert.equal(response.status, 200);
+  const events = await readSseEvents(response, 3);
+  assert.deepEqual(
+    events.map((event) => [event.event, (event.data.delta as { segment?: { text: string } } | undefined)?.segment?.text ?? null]),
+    [["block.delta", "d3"], ["block.delta", "d4"], ["turn.completed", null]],
+  );
+});
+
+test("only a stream that asks for live prose starts a turn that streams it", async (t) => {
+  const asked: Array<boolean | undefined> = [];
+  const base = await startServer(t, {
+    runner: ({ liveProse, emit }) => {
+      asked.push(liveProse);
+      emit("turn.completed", { message_id: "message-1" });
+    },
+  });
+  for (const query of ["run_id=run-legacy", "run_id=run-live&live_prose=1"]) {
+    const response = await fetch(`${base}/v1/chat/threads/thread-123/stream?${query}`);
+    await readSseEventsMatching(response, 1, (event) => event.event === "turn.completed");
+  }
+  assert.deepEqual(asked, [undefined, true]);
+});
+
 test("stream route stays open long enough to emit a heartbeat", async (t) => {
   const base = await startServer(t);
 

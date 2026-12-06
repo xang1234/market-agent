@@ -9,7 +9,7 @@
 import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
 import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS, figureLabel, type MetricValueKind } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, figureLabel, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
@@ -762,7 +762,8 @@ function periodRow(
 
 type BalanceSumResult =
   | Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[] }>
-  | Readonly<{ status: "unverified" | "missing" }>;
+  | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" | "missing" }>
+  | Readonly<{ status: "missing" }>;
 
 function balanceSum(
   balances: ReadonlyMap<string, FactRow>,
@@ -771,32 +772,33 @@ function balanceSum(
   end: IsoDate,
   balancePresence?: SectionStatus<BalanceComponentPresence>,
 ): BalanceSumResult {
-  if (balancePresence?.status === "read_failed") return { status: "unverified" };
-  const sideComponents = BALANCE_COMPONENTS.filter((component) => component.side === side);
-  const present = new Map<string, FactRow>();
-  for (const component of sideComponents) {
-    if (!balances.has(component.metric_key)) continue;
-    if ("excludes" in component && component.excludes.some((key) => balances.has(key))) continue;
-    present.set(component.metric_key, balances.get(component.metric_key)!);
-  }
+  if (balancePresence?.status === "read_failed") return { status: "unverified", reason: "missing" };
+  const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
+  const reported = sideComponents
+    .filter((component) => balances.has(component.metric_key))
+    .map((component) => {
+      const row = balances.get(component.metric_key)!;
+      return { component, row, value: rational(row.value) };
+    });
+  if (new Set(reported.map(({ row }) => row.currency ?? "USD")).size > 1) return { status: "unverified", reason: "mixed_currency" };
+  const selection = selectBalanceComponents(
+    reported,
+    (parts, total) => {
+      const sum = parts.reduce<ExactRational | null>((acc, part) => add(acc, part.value), rational("0"));
+      return sum !== null && total.value !== null && compareRationals(sum, total.value) > 0;
+    },
+  );
+  if (!selection.ok) return { status: "unverified", reason: "conflict" };
+  const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
   if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
-  // Mirror bound-evaluation.ts unverifiedAbsences (Rule 12) and select-inputs.ts Rule 11:
-  // never treat a missing optional component as zero if the issuer reported it on or before this balance-sheet date
-  // or if an ineligible row exists for it on this date, unless an equivalent bound component excludes it.
   const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
   for (const component of sideComponents) {
-    if (component.required || present.has(component.metric_key)) continue;
-    const explainedByOther = sideComponents.some((other) => {
-      if (!present.has(other.metric_key)) return false;
-      const otherExcludes = "excludes" in other && (other.excludes as ReadonlyArray<string>).includes(component.metric_key);
-      const selfExcludes = "excludes" in component && (component.excludes as ReadonlyArray<string>).includes(other.metric_key);
-      return otherExcludes || selfExcludes;
-    });
-    if (explainedByOther) continue;
+    if (component.required || balances.has(component.metric_key)) continue;
+    if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
-    if (record?.ineligible_ends.includes(end)) return { status: "unverified" };
+    if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
     if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
-      return { status: "unverified" };
+      return { status: "unverified", reason: "missing" };
     }
     const reportedEarlier = allRows.some(
       (row) => row.metric_key === component.metric_key
@@ -804,7 +806,7 @@ function balanceSum(
         && row.period_end !== null
         && row.period_end <= end,
     );
-    if (reportedEarlier) return { status: "unverified" };
+    if (reportedEarlier) return { status: "unverified", reason: "missing" };
   }
   const rows = [...present.values()];
   const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
@@ -973,7 +975,14 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     } else if (cash && debt) {
       notes.push(`Enterprise value is not shown: price is in ${priceCurrency} while balance-sheet figures are in another currency.`);
     } else if (cashSum.status === "unverified" || debtSum.status === "unverified") {
-      notes.push("Enterprise value is not shown: a previously reported cash or debt balance component is missing or ineligible for the latest fiscal year, so it cannot be treated as zero.");
+      const reasons = [cashSum, debtSum].flatMap((sum) => (sum.status === "unverified" ? [sum.reason] : []));
+      if (reasons.includes("mixed_currency")) {
+        notes.push("Enterprise value is not shown: latest fiscal year cash or debt balance lines are reported in different currencies.");
+      } else if (reasons.includes("conflict")) {
+        notes.push("Enterprise value is not shown: latest fiscal year cash or debt balance lines conflict or overlap, so they cannot be summed safely.");
+      } else {
+        notes.push("Enterprise value is not shown: a previously reported cash or debt balance component is missing or ineligible for the latest fiscal year, so it cannot be treated as zero.");
+      }
     } else {
       notes.push("Enterprise value is not shown: the latest fiscal year's cash or debt balances are not on file.");
     }
@@ -1416,7 +1425,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     const entry = dossier.entries.get(id)!;
     return entry.kind === "claim" ? tagged(id)! : `${entry.label}, ${entry.period}: ${tagged(id)}`;
   };
-  const out = [`# Company dossier, as of ${dossier.as_of}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; quote a claim by its tag alone, as `[C1]`."];
+  const out = [`# Company dossier, as of ${dossier.as_of.slice(0, 10)}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; quote a claim by its tag alone, as `[C1]`."];
   for (const company of dossier.companies) {
     out.push("", `## ${company.company}`);
     const sections = company as unknown as Record<string, SectionStatus<unknown>>;

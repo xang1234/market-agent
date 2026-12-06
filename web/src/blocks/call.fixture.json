@@ -63,7 +63,7 @@
           "id": "net_cash",
           "label": "Net cash",
           "kind": "deterministic_result",
-          "basis": "net_cash.v1: cash and securities less debt, from the same 10-K's balance sheet",
+          "basis": "net_cash.v2: cash and securities less debt, from the same 10-K's balance sheet",
           "figure": {
             "kind": "value",
             "text": "USD 56,824,000,000"
@@ -522,7 +522,7 @@
           "id": "net_cash",
           "label": "Net cash",
           "kind": "deterministic_result",
-          "basis": "net_cash.v1: cash and securities less debt, from the same 10-K's balance sheet",
+          "basis": "net_cash.v2: cash and securities less debt, from the same 10-K's balance sheet",
           "figure": {
             "kind": "value",
             "text": "USD 56,824,000,000"
@@ -877,7 +877,7 @@
           "id": "net_cash",
           "label": "Net cash",
           "kind": "deterministic_result",
-          "basis": "net_cash.v1: cash and securities less debt, from the same 10-K's balance sheet",
+          "basis": "net_cash.v2: cash and securities less debt, from the same 10-K's balance sheet",
           "figure": {
             "kind": "value",
             "text": "USD 56,824,000,000"

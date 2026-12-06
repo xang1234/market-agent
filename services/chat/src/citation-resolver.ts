@@ -462,7 +462,7 @@ export function buildDossierRichTextBlock(input: DossierBlockInput): { block: Re
     ...(input.dropped ? { dropped: input.dropped } : {}),
     ...(input.includeSeriesRefs ? { includeSeriesRefs: input.includeSeriesRefs } : {}),
   });
-  const id = stableUuid(`block:${input.snapshot_id}:dossier-answer`);
+  const id = dossierAnswerBlockId(input.snapshot_id);
   const block = {
     id,
     kind: "rich_text",
@@ -480,6 +480,8 @@ export function buildDossierRichTextBlock(input: DossierBlockInput): { block: Re
   };
   return { block, warnings: resolved.warnings };
 }
+
+export const dossierAnswerBlockId = (snapshotId: string): string => stableUuid(`block:${snapshotId}:dossier-answer`);
 
 /** The series refs the given chart blocks draw, for includeSeriesRefs. */
 export function chartSeriesRefs(blocks: ReadonlyArray<Record<string, unknown>>): Set<string> {

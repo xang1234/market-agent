@@ -33,7 +33,7 @@ export async function analystAgentRouter(
   options: { createClient?: () => Promise<LlmChatClient> | LlmChatClient } = {},
 ): Promise<ControlledRouter | null> {
   const router = await createLlmRouterFromEnv(env, { purpose: "agent", ...options });
-  return router && { complete: (request) => router.complete(request, withDeadlines(ANSWER_DEADLINES)) };
+  return router && { complete: (request, controls) => router.complete(request, { ...controls, ...withDeadlines(ANSWER_DEADLINES) }) };
 }
 
 export async function withTurnDeadline<T>(turnMs: number, run: (signal: AbortSignal) => Promise<T>): Promise<T> {

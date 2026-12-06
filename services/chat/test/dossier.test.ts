@@ -63,6 +63,16 @@ test("the markdown is deterministic, tags every value, and gives the same ids wh
   }
 });
 
+test("two cutoffs minutes apart on one UTC date render the same markdown, dated by day, so the cached prompt holds", () => {
+  const read = companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE });
+  const later = buildTurnDossier({ as_of: "2026-09-01T00:07:30.123Z", companies: [read] });
+  const first = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [read] }));
+  assert.equal(renderDossierMarkdown(later), first);
+  assert.ok(first.startsWith("# Company dossier, as of 2026-09-01\n"), first.slice(0, 60));
+  assert.match(first, /^- Market cap, at the 2026-08-31 price: /mu, "the valuation, which reads the cutoff, is in the compared text");
+  assert.equal(later.as_of, "2026-09-01T00:07:30.123Z", "the dossier keeps its full cutoff for the seal");
+});
+
 test("sections not on file fold into one quiet line, and a failed read says nothing about its section", () => {
   const dossier = buildTurnDossier({
     as_of: AS_OF,
@@ -269,6 +279,44 @@ test("a previously reported or ineligible balance component cannot be treated as
   const priorSti = fact("short_term_investments", "point", "2025-01-26", "4000000000", { fiscal_year: 2025, fiscal_period: "FY" });
   const explained = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, mktCurr, priorSti], { price: PRICE, splits: SPLITS_NONE })] });
   assert.equal(explained.companies[0]!.annual_financials.status === "ok" && entry(explained, explained.companies[0]!.annual_financials.data[0]!.values.cash).numeric_value, "45000000000");
+});
+
+test("a debt line beside the total that includes it is counted once, as the engine counts it (#809)", () => {
+  const fy = (metric: string, value: string) => fact(metric, "point", "2026-01-25", value, { fiscal_year: 2026, fiscal_period: "FY" });
+  const lines = [fy("debt_current", "10161000000"), fy("long_term_debt_current", "3500000000")];
+  const priorPaper = fact("commercial_paper", "point", "2025-01-26", "0", { fiscal_year: 2025, fiscal_period: "FY" });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...lines, priorPaper])] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.equal(entry(dossier, annual.data[0]!.values.total_debt).numeric_value, "18161000000");
+  assert.equal(entry(dossier, annual.data[0]!.values.net_cash).numeric_value, "21839000000");
+
+  const larger = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("debt_current", "1000000000"), fy("long_term_debt_current", "3500000000")])] });
+  assert.equal(larger.companies[0]!.annual_financials.status === "ok" && larger.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
+
+  const overlapping = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("marketable_securities", "1934000000"), fy("short_term_investments", "500000000")])] });
+  assert.equal(overlapping.companies[0]!.annual_financials.status === "ok" && overlapping.companies[0]!.annual_financials.data[0]!.values.cash, undefined);
+  assert.equal(overlapping.companies[0]!.annual_financials.status === "ok" && overlapping.companies[0]!.annual_financials.data[0]!.values.net_cash, undefined);
+
+  const summed = (debtCurrent: string) => {
+    const read = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, fy("debt_current", debtCurrent), fy("long_term_debt_current", "3500000000"), fy("short_term_borrowings", "6661000000")])] });
+    const values = read.companies[0]!.annual_financials.status === "ok" ? read.companies[0]!.annual_financials.data[0]!.values : {};
+    return values.total_debt === undefined ? undefined : entry(read, values.total_debt).numeric_value;
+  };
+  assert.equal(summed("10161000000"), "18161000000");
+  assert.equal(summed("10000000000"), undefined);
+});
+
+test("a bound DebtCurrent explains a missing LongTermDebtCurrent, but a bound LongTermDebtCurrent never explains a missing DebtCurrent (#809)", () => {
+  const fy = (metric: string, value: string) => fact(metric, "point", "2026-01-25", value, { fiscal_year: 2026, fiscal_period: "FY" });
+  const prior = (metric: string, value: string) => fact(metric, "point", "2025-01-26", value, { fiscal_year: 2025, fiscal_period: "FY" });
+  const totalDebt = (rows: ReturnType<typeof fact>[]) => {
+    const read = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...rows])] });
+    const values = read.companies[0]!.annual_financials.status === "ok" ? read.companies[0]!.annual_financials.data[0]!.values : {};
+    return values.total_debt === undefined ? undefined : entry(read, values.total_debt).numeric_value;
+  };
+  assert.equal(totalDebt([prior("long_term_debt_current", "1750000000"), fy("debt_current", "10161000000")]), "18161000000");
+  assert.equal(totalDebt([prior("debt_current", "5232000000"), fy("long_term_debt_current", "3500000000")]), undefined);
 });
 
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
@@ -631,4 +679,38 @@ test("a YTD return spread needs both returns on one window and split basis, and 
   assert.equal(spreadOf(later({ baseline_date: "2026-01-02" })), undefined, "returns from different baseline closes");
   assert.equal(spreadOf(later({ adjustment_basis: "split_and_div_adjusted" })), undefined, "a price return against a total return");
   assert.equal(spreadOf(later({}, false)), undefined, "a return whose chart is not on file");
+});
+
+test("mixed-currency or conflicting balance lines withhold debt, net cash, and EV with specific reasons", () => {
+  const withoutDebt = YEARS.filter((row) => row.metric_key !== "long_term_debt" && row.metric_key !== "short_term_debt");
+  const mixed = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([
+      ...QUARTERS,
+      ...withoutDebt,
+      fact("debt_current", "point", "2026-01-25", "100000000", { fiscal_year: 2026, fiscal_period: "FY", currency: "USD" }),
+      fact("long_term_debt_current", "point", "2026-01-25", "90000000", { fiscal_year: 2026, fiscal_period: "FY", currency: "EUR" }),
+    ], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(mixed.companies[0]!.annual_financials.status, "ok");
+  assert.equal(mixed.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
+  assert.equal(mixed.companies[0]!.annual_financials.data[0]!.values.net_cash, undefined);
+  assert.equal(mixed.companies[0]!.valuation.status, "ok");
+  assert.equal(mixed.companies[0]!.valuation.data.values.enterprise_value, undefined);
+  assert.ok(mixed.companies[0]!.valuation.data.notes.some((note) => note.includes("different currencies")));
+
+  const partsExceed = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([
+      ...QUARTERS,
+      ...withoutDebt,
+      fact("debt_current", "point", "2026-01-25", "60000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+      fact("long_term_debt_current", "point", "2026-01-25", "40000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+      fact("short_term_borrowings", "point", "2026-01-25", "30000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+    ], { price: PRICE, splits: SPLITS_NONE })],
+  });
+  assert.equal(partsExceed.companies[0]!.valuation.status, "ok");
+  assert.equal(partsExceed.companies[0]!.valuation.data.values.enterprise_value, undefined);
+  assert.ok(partsExceed.companies[0]!.valuation.data.notes.some((note) => note.includes("conflict or overlap")));
+  assert.ok(!partsExceed.companies[0]!.valuation.data.notes.some((note) => note.includes("missing or ineligible")));
 });

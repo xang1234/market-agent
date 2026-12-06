@@ -49,7 +49,7 @@
     {
       "method": "GET",
       "path": "/v1/chat/threads/c249a8c6-06b4-4e7a-a784-dd588174ce25/stream",
-      "query": "run_id=898f3f93-b2b1-4e11-b5ff-c93a72140fda&turn_id=8f553e3e-5073-495b-a79f-cc50e2f2d1a0&user_intent=Analyze+NVDA&user_id=00000000-0000-4000-8000-000000000001",
+      "query": "run_id=898f3f93-b2b1-4e11-b5ff-c93a72140fda&turn_id=8f553e3e-5073-495b-a79f-cc50e2f2d1a0&user_intent=Analyze+NVDA&user_id=00000000-0000-4000-8000-000000000001&live_prose=1",
       "requestBody": "",
       "status": 200,
       "contentType": "text/event-stream",
@@ -175,7 +175,7 @@
     {
       "method": "GET",
       "path": "/v1/chat/threads/c249a8c6-06b4-4e7a-a784-dd588174ce25/stream",
-      "query": "run_id=484fa3d2-8045-4bad-b038-47fb3dd77410&turn_id=1ebfd310-7294-4062-9f3a-f8cf90838e56&user_intent=Compare+it+with+AMD+YTD&user_id=00000000-0000-4000-8000-000000000001",
+      "query": "run_id=484fa3d2-8045-4bad-b038-47fb3dd77410&turn_id=1ebfd310-7294-4062-9f3a-f8cf90838e56&user_intent=Compare+it+with+AMD+YTD&user_id=00000000-0000-4000-8000-000000000001&live_prose=1",
       "requestBody": "",
       "status": 200,
       "contentType": "text/event-stream",
@@ -301,7 +301,7 @@
     {
       "method": "GET",
       "path": "/v1/chat/threads/c249a8c6-06b4-4e7a-a784-dd588174ce25/stream",
-      "query": "run_id=b91f45a5-0292-4018-af83-d4a22215a414&turn_id=27f1ce5c-9aff-4e7a-b92d-fb42807fb9ed&user_intent=Explain+the+differences+and+show+the+evidence&user_id=00000000-0000-4000-8000-000000000001",
+      "query": "run_id=b91f45a5-0292-4018-af83-d4a22215a414&turn_id=27f1ce5c-9aff-4e7a-b92d-fb42807fb9ed&user_intent=Explain+the+differences+and+show+the+evidence&user_id=00000000-0000-4000-8000-000000000001&live_prose=1",
       "requestBody": "",
       "status": 200,
       "contentType": "text/event-stream",

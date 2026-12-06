@@ -128,18 +128,35 @@ function fcfCase(id: string, category: GoldenCategory, rule: string, ocf: string
   };
 }
 
-const CASH_SIDE = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-const DEBT_SIDE = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
+const CASH_SIDE = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current", "marketable_securities", "other_short_term_investments"];
+const DEBT_SIDE = [
+  "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings",
+  "other_short_term_borrowings", "long_term_debt_and_lease_current", "long_term_debt_and_lease_noncurrent", "debt_current",
+];
+const INSIDE: Readonly<Record<string, ReadonlyArray<string>>> = {
+  marketable_securities: ["marketable_securities_current", "marketable_securities_noncurrent"],
+  short_term_investments: ["other_short_term_investments"],
+  short_term_borrowings: ["other_short_term_borrowings"],
+  long_term_debt_and_lease_current: ["long_term_debt_current"],
+  long_term_debt_and_lease_noncurrent: ["long_term_debt_noncurrent"],
+  debt_current: ["long_term_debt_current", "commercial_paper", "short_term_borrowings", "other_short_term_borrowings", "long_term_debt_and_lease_current"],
+};
 const AAPL_FY2026_BALANCES: Readonly<Record<string, string>> = {
   cash_and_equivalents: "36305000000", marketable_securities_current: "20417000000", marketable_securities_noncurrent: "80213000000",
   commercial_paper: "1997000000", long_term_debt_current: "9906000000", long_term_debt_noncurrent: "68208000000",
+};
+
+const CISCO_FY2026_BALANCES: Readonly<Record<string, string>> = {
+  cash_and_equivalents: "7218000000", short_term_investments: "8700000000",
+  debt_current: "10161000000", long_term_debt_current: "3500000000", long_term_debt_noncurrent: "19372000000",
 };
 
 const AAPL_WITHOUT_NONCURRENT = Object.fromEntries(Object.entries(AAPL_FY2026_BALANCES).filter(([key]) => key !== "marketable_securities_noncurrent"));
 
 /** Cash and securities less debt (ADR 0006), from the balances reported; a key not given is unreported. */
 function oracleNetCash(balances: Readonly<Record<string, string>>): { net_cash: Rational; total_debt: Rational } {
-  const sum = (keys: string[]) => keys.filter((key) => key in balances).reduce((total, key) => addRational(total, rational(balances[key]!)), rational("0"));
+  const counted = (key: string) => key in balances && !Object.entries(INSIDE).some(([total, lines]) => total in balances && lines.includes(key));
+  const sum = (keys: string[]) => keys.filter(counted).reduce((total, key) => addRational(total, rational(balances[key]!)), rational("0"));
   return { net_cash: subtractRational(sum(CASH_SIDE), sum(DEBT_SIDE)), total_debt: sum(DEBT_SIDE) };
 }
 
@@ -150,8 +167,8 @@ function balanceSumCase(id: string, category: GoldenCategory, rule: string, bala
     id, category, rule,
     plan: plan([
       ...[...CASH_SIDE, ...DEBT_SIDE].map((key) => reported(key, "a", key)),
-      { node_id: "net_cash", operation: "net_cash", ...wired([...CASH_SIDE, ...DEBT_SIDE]) },
-      { node_id: "total_debt", operation: "total_debt", ...wired(DEBT_SIDE) },
+      { node_id: "net_cash", operation: "net_cash", operation_version: "net_cash.v2", ...wired([...CASH_SIDE, ...DEBT_SIDE]) },
+      { node_id: "total_debt", operation: "total_debt", operation_version: "total_debt.v2", ...wired(DEBT_SIDE) },
     ], ["net_cash", "total_debt"], [], ["a"]),
     bindings: new Map([...CASH_SIDE, ...DEBT_SIDE].map((key) => key in balances ? bound(key, { metric: key, value: balances[key]!, ...yearEnd }) : gapBinding(key, "missing_input"))),
     expected,
@@ -282,6 +299,11 @@ export const COMPUTATION_CASES: ReadonlyArray<ComputationCase> = [
   balanceSumCase("net-cash-overlap", "exact_source_token", "Short-term investments beside current marketable securities may be one line, so net cash is conflicting evidence, not a sum.",
     { cash_and_equivalents: "100", marketable_securities_current: "20", short_term_investments: "20", commercial_paper: "5" },
     { out_net_cash: { kind: "gap", reason_code: "conflicting_evidence" }, out_total_debt: value("5") }),
+  balanceSumCase("net-cash-nested-line", "exact_source_token", "A line beside the total that includes it counts once, in the total: Cisco's FY2026 total debt is 10,161,000,000 of current debt plus 19,372,000,000, not 3,500,000,000 more.",
+    CISCO_FY2026_BALANCES, balanceValues(CISCO_FY2026_BALANCES)),
+  balanceSumCase("net-cash-line-above-total", "exact_source_token", "A line larger than the total that would include it is not inside it, so both are conflicting evidence, not a sum.",
+    { ...CISCO_FY2026_BALANCES, long_term_debt_current: "11000000000" },
+    { out_net_cash: { kind: "gap", reason_code: "conflicting_evidence" }, out_total_debt: { kind: "gap", reason_code: "conflicting_evidence" } }),
   ...([
     ["cash-conversion", "operating_cash_flow_to_net_income", "operating_cash_flow", "net_income_consolidated", "120", "100", false],
     ["liabilities-to-assets", "liabilities_to_assets", "total_liabilities", "total_assets", "300", "600", true],

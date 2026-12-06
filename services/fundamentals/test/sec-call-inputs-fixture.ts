@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { parseFinancialJson } from "../src/lossless-financial-json.ts";
 
-/** Companyfacts trimmed to the Call-input tags (#594), by ticker: each value real, but not every tag the filer reports. */
+/** Companyfacts trimmed to the Call-input tags (#594, #809), by ticker: each value real, but not every tag the filer reports. */
 export function callInputsCompanyFacts(): Record<string, unknown> {
   return parseFinancialJson(readFileSync(new URL("./sec-call-inputs.companyfacts.json", import.meta.url), "utf8")) as Record<string, unknown>;
 }
@@ -17,7 +17,7 @@ export function aaplHistoryCompanyFacts(): unknown {
   return parseFinancialJson(readFileSync(new URL("./aapl-history.companyfacts.json", import.meta.url), "utf8"));
 }
 
-// The fixture holds no cash and equivalents for any filer. This one is not
+// The fixture holds no cash and equivalents for the #594 filers. This one is not
 // from companyfacts: it is the value ADR 0006's hand audit read off AAPL's
 // FY2026 10-K (accession 0000320193-26-000026), USD 36,305M at 2026-09-26,
 // injected in companyfacts form.

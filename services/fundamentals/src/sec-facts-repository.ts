@@ -1374,6 +1374,12 @@ const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   marketable_securities_noncurrent: "MarketableSecuritiesNoncurrent",
   debt_securities_current: "DebtSecuritiesCurrent",
   short_term_investments: "ShortTermInvestments",
+  marketable_securities: "MarketableSecurities",
+  other_short_term_investments: "OtherShortTermInvestments",
+  other_short_term_borrowings: "OtherShortTermBorrowings",
+  long_term_debt_and_lease_current: "LongTermDebtAndCapitalLeaseObligationsCurrent",
+  long_term_debt_and_lease_noncurrent: "LongTermDebtAndCapitalLeaseObligations",
+  debt_current: "DebtCurrent",
   remaining_performance_obligations: "RevenueRemainingPerformanceObligation",
 };
 

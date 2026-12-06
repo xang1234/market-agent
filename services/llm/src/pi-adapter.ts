@@ -115,6 +115,7 @@ type PiCompleteOptions = {
   cacheRetention?: LlmChatRequest["cacheRetention"];
   /** Anthropic: session affinity for the prompt cache (sent as a header by OpenRouter-style endpoints). */
   sessionId?: string;
+  onTextDelta?: (delta: string) => void;
 };
 
 // Providers see this app by name, not the SDK's generic user agent; OpenCode Go
@@ -153,14 +154,22 @@ export async function createDefaultPiLlmChatClient(): Promise<LlmChatClient> {
     import("@earendil-works/pi-ai/api/anthropic-messages"),
     import("@earendil-works/pi-ai/providers/all"),
   ]);
-  type StreamSimple = (model: unknown, context: unknown, options: unknown) => { result(): Promise<PiAssistantMessage> };
+  type StreamSimple = (model: unknown, context: unknown, options: unknown) =>
+    AsyncIterable<{ type: string; delta?: unknown }> & { result(): Promise<PiAssistantMessage> };
   const streams: Record<LlmApi, StreamSimple> = {
     "openai-completions": completions.streamSimple as unknown as StreamSimple,
     "anthropic-messages": anthropic.streamSimple as unknown as StreamSimple,
   };
   return createPiLlmChatClient({
-    complete: (model, context, options) =>
-      streams[model.api](model, pi.normalizeContext(context as never), options).result(),
+    complete: async (model, context, { onTextDelta, ...options }) => {
+      const stream = streams[model.api](model, pi.normalizeContext(context as never), options);
+      if (onTextDelta) {
+        for await (const event of stream) {
+          if (event.type === "text_delta" && typeof event.delta === "string") onTextDelta(event.delta);
+        }
+      }
+      return stream.result();
+    },
     catalogModel: createCatalogLookup(
       builtins.getBuiltinProviders().flatMap((provider) => builtins.getBuiltinModels(provider) as PiCatalogEntry[]),
     ),
@@ -372,6 +381,7 @@ function optionsFromDeployment(
     ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
     ...(request.maxTokens === undefined ? {} : { maxTokens: request.maxTokens }),
     ...(execution.signal === undefined ? {} : { signal: execution.signal }),
+    ...(execution.onTextDelta === undefined ? {} : { onTextDelta: execution.onTextDelta }),
   });
 }
 
