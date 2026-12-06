@@ -260,6 +260,124 @@ test("Coca-Cola FY2025: debt lines last reported two and three years back block 
   });
 });
 
+const KO_FY2025 = balanceSheet(2025, "2025-12-31", {
+  cash_and_equivalents: "10270000000",
+  other_short_term_investments: "3602000000",
+  marketable_securities: "1934000000",
+  commercial_paper: "1495000000",
+  other_short_term_borrowings: "56000000",
+  long_term_debt_and_lease_current: "1822000000",
+  long_term_debt_and_lease_noncurrent: "42119000000",
+}, { publishedLocalDate: "2026-02-20" });
+
+test("Coca-Cola FY2025: the totals it tags explain the parts its earlier 10-Ks tagged, so both figures form (#809)", async () => {
+  const rows = [
+    ...balanceSheet(2020, "2020-12-31", { marketable_securities_current: "2348000000" }, { publishedLocalDate: "2021-02-25" }),
+    ...balanceSheet(2023, "2023-12-31", { long_term_debt_current: "1960000000", long_term_debt_noncurrent: "35547000000" }, { publishedLocalDate: "2024-02-20" }),
+    ...KO_FY2025,
+  ];
+  assert.deepEqual(await figuresOf(["marketable_securities_current", "long_term_debt_current", "long_term_debt_noncurrent"], rows, 2025), {
+    marketable_securities_current: "missing_input",
+    long_term_debt_current: "missing_input",
+    long_term_debt_noncurrent: "missing_input",
+    net_cash: "-29686000000",
+    total_debt: "45492000000",
+  });
+});
+
+test("Coca-Cola FY2025: its other short-term borrowings never explain the ShortTermBorrowings total of FY2022, which blocks both figures (#809)", async () => {
+  const rows = [...balanceSheet(2022, "2022-12-31", { short_term_borrowings: "2373000000" }, { publishedLocalDate: "2023-02-21" }), ...KO_FY2025];
+  assert.deepEqual(await figuresOf(["short_term_borrowings", "other_short_term_borrowings"], rows, 2025), {
+    short_term_borrowings: "absence_unverified", other_short_term_borrowings: "bound", net_cash: BLOCKED, total_debt: BLOCKED,
+  });
+});
+
+test("a DebtCurrent an earlier 10-K reported blocks both figures beside a bound LongTermDebtCurrent, and a bound DebtCurrent explains a missing LongTermDebtCurrent (#809)", async () => {
+  const cash = { cash_and_equivalents: "7218000000", long_term_debt_noncurrent: "19372000000" };
+  const partOnly = [
+    ...balanceSheet(2025, "2025-07-26", { debt_current: "5232000000" }, { publishedLocalDate: "2025-09-04" }),
+    ...balanceSheet(2026, "2026-07-25", { ...cash, long_term_debt_current: "3500000000" }, { publishedLocalDate: "2026-09-02" }),
+  ];
+  assert.deepEqual(await figuresOf(["debt_current", "long_term_debt_current"], partOnly), {
+    debt_current: "absence_unverified", long_term_debt_current: "bound", net_cash: BLOCKED, total_debt: BLOCKED,
+  });
+  const totalOnly = [
+    ...balanceSheet(2025, "2025-07-26", { long_term_debt_current: "1750000000" }, { publishedLocalDate: "2025-09-04" }),
+    ...balanceSheet(2026, "2026-07-25", { ...cash, debt_current: "10161000000" }, { publishedLocalDate: "2026-09-02" }),
+  ];
+  assert.deepEqual(await figuresOf(["debt_current", "long_term_debt_current"], totalOnly), {
+    debt_current: "bound", long_term_debt_current: "missing_input", net_cash: "-22315000000", total_debt: "29533000000",
+  });
+});
+
+test("current debt lines that add up to more than the DebtCurrent beside them are conflicting evidence; up to it, they count once in it (#809)", async () => {
+  const sheet = (debtCurrent: string) => balanceSheet(2026, "2026-07-25", {
+    cash_and_equivalents: "7218000000", debt_current: debtCurrent, long_term_debt_current: "3500000000", short_term_borrowings: "6661000000", long_term_debt_noncurrent: "19372000000",
+  }, { publishedLocalDate: "2026-09-02" });
+  assert.deepEqual(await figuresOf([], sheet("10161000000")), { net_cash: "-22315000000", total_debt: "29533000000" });
+  const conflicting = ["incompatible", "conflicting_evidence"];
+  assert.deepEqual(await figuresOf([], sheet("10000000000")), { net_cash: conflicting, total_debt: conflicting });
+});
+
+test("Cisco FY2026: DebtCurrent counts its current long-term debt once and explains the commercial paper it now holds (#809)", async () => {
+  const rows = [
+    ...balanceSheet(2016, "2016-07-30", { commercial_paper: "0" }, { publishedLocalDate: "2016-09-08" }),
+    ...balanceSheet(2026, "2026-07-25", {
+      cash_and_equivalents: "7218000000",
+      short_term_investments: "8700000000",
+      debt_current: "10161000000",
+      long_term_debt_current: "3500000000",
+      long_term_debt_noncurrent: "19372000000",
+    }, { publishedLocalDate: "2026-09-02" }),
+  ];
+  assert.deepEqual(await figuresOf(["commercial_paper", "debt_current", "long_term_debt_current"], rows), {
+    commercial_paper: "missing_input", debt_current: "bound", long_term_debt_current: "bound", net_cash: "-13615000000", total_debt: "29533000000",
+  });
+});
+
+test("Qualcomm FY2026: total debt forms with DebtCurrent; its zero noncurrent securities of FY2021 still block net cash (#809)", async () => {
+  const rows = [
+    ...balanceSheet(2016, "2016-09-25", { commercial_paper: "1749000000" }, { publishedLocalDate: "2016-11-02" }),
+    ...balanceSheet(2021, "2021-09-26", { marketable_securities_noncurrent: "0" }, { publishedLocalDate: "2021-11-03" }),
+    ...balanceSheet(2026, "2026-09-27", {
+      cash_and_equivalents: "4636000000",
+      marketable_securities_current: "3045000000",
+      debt_current: "2492000000",
+      long_term_debt_current: "1993000000",
+      long_term_debt_noncurrent: "12620000000",
+    }, { publishedLocalDate: "2026-11-04" }),
+  ];
+  assert.deepEqual(await figuresOf(["commercial_paper", "marketable_securities_noncurrent"], rows), {
+    commercial_paper: "missing_input", marketable_securities_noncurrent: "absence_unverified", net_cash: BLOCKED, total_debt: "15112000000",
+  });
+});
+
+test("PepsiCo FY2025: DebtCurrent is its short-term debt and explains the commercial paper of FY2017 (#809)", async () => {
+  const rows = [
+    ...balanceSheet(2017, "2017-12-30", { commercial_paper: "1385000000" }, { publishedLocalDate: "2018-02-13" }),
+    ...balanceSheet(2025, "2025-12-27", {
+      cash_and_equivalents: "9159000000",
+      short_term_investments: "371000000",
+      debt_current: "6861000000",
+      long_term_debt_noncurrent: "42321000000",
+    }, { publishedLocalDate: "2026-02-03" }),
+  ];
+  assert.deepEqual(await figuresOf(["commercial_paper"], rows, 2025), { commercial_paper: "missing_input", net_cash: "-39652000000", total_debt: "49182000000" });
+});
+
+test("Honeywell FY2025: its long-term debt with leases counts, but the commercial paper of FY2014 still blocks both figures (#809)", async () => {
+  const fy2025 = balanceSheet(2025, "2025-12-31", {
+    cash_and_equivalents: "12487000000",
+    short_term_investments: "443000000",
+    short_term_borrowings: "5893000000",
+    long_term_debt_and_lease_current: "1546000000",
+    long_term_debt_and_lease_noncurrent: "27141000000",
+  }, { publishedLocalDate: "2026-02-17" });
+  assert.deepEqual(await figuresOf(["commercial_paper"], fy2025, 2025), { commercial_paper: "missing_input", net_cash: "-21650000000", total_debt: "34580000000" });
+  const paper = balanceSheet(2014, "2014-12-31", { commercial_paper: "1647000000" }, { publishedLocalDate: "2015-02-13" });
+  assert.deepEqual(await figuresOf(["commercial_paper"], [...paper, ...fy2025], 2025), { commercial_paper: "absence_unverified", net_cash: BLOCKED, total_debt: BLOCKED });
+});
+
 test("after a fiscal-year change skips a label, the 10-K before still blocks a line it reported (#792)", async () => {
   // The 10-K before this FY2026 one is labelled FY2024: no 10-K is labelled FY2025.
   const rows = [...AAPL_WITHOUT_PAPER, stored("commercial_paper", "1997000000", 2024, "2025-03-29", { publishedLocalDate: "2025-05-15" })];

@@ -63,7 +63,8 @@ test("a Call saved before #605 still meets the canonical block schema as call.v1
   const validate = ajv.getSchema(`${SCHEMA.$id}#/$defs/Block`)!;
   const saved = JSON.parse(readFileSync(V1_FIXTURE, "utf8")) as ReadonlyArray<ReturnType<typeof block>>;
   for (const candidate of saved) assert.ok(validate(candidate), JSON.stringify(validate.errors));
-  const { history: _history, closes: _closes, splits: _splits, ...before } = AAPL;
+  const { history: _history, closes: _closes, splits: _splits, ...rest } = AAPL;
+  const before = { ...rest, net_cash_version: "net_cash.v1" as const };
   assert.deepEqual(saved, [
     block("call-1", assembleCallV1(before)),
     block("call-2", assembleCallV1({ ...before, subject: { ...before.subject, label: "NVDA" }, figures: { ...before.figures, free_cash_flow: { kind: "gap", disposition: "blocked_dependency", reason_code: "blocked_by_dependency" } }, consensus: [] })),
@@ -81,7 +82,7 @@ test("a Call saved before its base rate still meets the canonical block schema a
   const saved = JSON.parse(readFileSync(V2_FIXTURE, "utf8")) as ReadonlyArray<ReturnType<typeof block>>;
   for (const candidate of saved) assert.ok(validate(candidate), JSON.stringify(validate.errors));
   const { base_rates: _rates, figures: { revenue: _revenue, ...figures }, citations: { revenue: _cited, ...citations }, ...rest } = AAPL;
-  const before: CallEvidenceV2 = { ...rest, figures, citations };
+  const before: CallEvidenceV2 = { ...rest, net_cash_version: "net_cash.v1", figures, citations };
   assert.deepEqual(saved, [
     block("call-1", assembleCallV2(before)),
     block("call-2", assembleCallV2({ ...before, subject: { ...before.subject, label: "NVDA" }, figures: { ...before.figures, free_cash_flow: { kind: "gap", disposition: "blocked_dependency", reason_code: "blocked_by_dependency" } }, consensus: [] })),

@@ -24,10 +24,9 @@ import { secCompanyFetcher } from "../../fundamentals/test/fakes.ts";
 import { aaplCallInputs } from "../../fundamentals/test/sec-call-inputs-fixture.ts";
 import { inspectCommittedResult } from "../src/inspection.ts";
 import { completedRun, databaseUrl, engineDatabase, IDS, pinnedClients, revenuePlan } from "./db-fixtures.ts";
+import { CASH, DEBT, NET_CASH_VERSION } from "../../financial-core/test/balance-fixtures.ts";
 
 const RETRIEVED = "2026-11-09T15:00:00.000Z";
-const CASH = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-const DEBT = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
 const YEAR = { kind: "fiscal_period", fiscal_year: 2026, fiscal_period: "FY" };
 
 function modelInputsPlan(issuerId: string) {
@@ -41,7 +40,7 @@ function modelInputsPlan(issuerId: string) {
       read("capex", YEAR),
       { node_id: "free_cash_flow", operation: "free_cash_flow", operation_version: "free_cash_flow.v1", operating_cash_flow: "operating_cash_flow", capex: "capex" },
       ...[...CASH, ...DEBT].map((key) => read(key, { kind: "latest", period_type: "annual", offset: 0 })),
-      { node_id: "net_cash", operation: "net_cash", operation_version: "net_cash.v1", ...Object.fromEntries([...CASH, ...DEBT].map((key) => [key, key])) },
+      { node_id: "net_cash", operation: "net_cash", operation_version: NET_CASH_VERSION, ...Object.fromEntries([...CASH, ...DEBT].map((key) => [key, key])) },
     ],
     outputs: ["free_cash_flow", "net_cash"].map((node) => ({ output_id: node, node_id: node, unit_id: "call" })),
     publication_units: [{ unit_id: "call", kind: "chat_section" }],

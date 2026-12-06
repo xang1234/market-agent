@@ -85,10 +85,16 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("marketable_securities_noncurrent", "Marketable securities (noncurrent)", "balance", "currency"),
     metric("debt_securities_current", "Debt securities (current)", "balance", "currency"),
     metric("short_term_investments", "Short-term investments", "balance", "currency"),
+    metric("marketable_securities", "Marketable securities", "balance", "currency"),
+    metric("other_short_term_investments", "Other short-term investments", "balance", "currency"),
     metric("long_term_debt_current", "Long-term debt (current portion)", "balance", "currency"),
     metric("long_term_debt_noncurrent", "Long-term debt (noncurrent)", "balance", "currency"),
     metric("commercial_paper", "Commercial paper", "balance", "currency"),
     metric("short_term_borrowings", "Short-term borrowings", "balance", "currency"),
+    metric("other_short_term_borrowings", "Other short-term borrowings", "balance", "currency"),
+    metric("long_term_debt_and_lease_current", "Long-term debt and lease obligation (current)", "balance", "currency"),
+    metric("long_term_debt_and_lease_noncurrent", "Long-term debt and lease obligation (noncurrent)", "balance", "currency"),
+    metric("debt_current", "Debt (current)", "balance", "currency"),
     metric("remaining_performance_obligations", "Remaining performance obligations", "balance", "currency"),
     metric("total_assets", "Total assets", "balance", "currency"),
     metric("total_liabilities", "Total liabilities", "balance", "currency"),
@@ -179,23 +185,95 @@ export type BalanceSide = "cash" | "debt";
 
 /**
  * A balance net cash and total debt read (ADR 0006): its side, whether the
- * definition needs it, and the keys that would count one balance-sheet line
- * twice beside it on one date. Leases, equity investments, restricted cash,
- * pensions and finance-arm receivables are not components.
+ * definition needs it, the keys that may be the same balance-sheet line beside
+ * it on one date (`excludes`: both reported is conflicting evidence), and the
+ * keys it totals (`contains`: beside it, a part is counted in it, #809).
+ * Operating leases, equity investments, restricted cash, pensions and
+ * finance-arm receivables are not components.
  */
-export type BalanceComponent = Readonly<{ metric_key: MetricKey; side: BalanceSide; required: boolean; excludes?: ReadonlyArray<MetricKey> }>;
+export type BalanceComponent = Readonly<{
+  metric_key: MetricKey;
+  side: BalanceSide;
+  required: boolean;
+  excludes?: ReadonlyArray<MetricKey>;
+  contains?: ReadonlyArray<MetricKey>;
+}>;
 
 export const BALANCE_COMPONENTS = [
   { metric_key: "cash_and_equivalents", side: "cash", required: true },
   { metric_key: "marketable_securities_current", side: "cash", required: false },
   { metric_key: "marketable_securities_noncurrent", side: "cash", required: false },
-  { metric_key: "short_term_investments", side: "cash", required: false, excludes: ["marketable_securities_current"] },
+  {
+    metric_key: "short_term_investments", side: "cash", required: false,
+    excludes: ["marketable_securities_current"], contains: ["other_short_term_investments"],
+  },
   { metric_key: "debt_securities_current", side: "cash", required: false, excludes: ["marketable_securities_current"] },
+  {
+    metric_key: "marketable_securities", side: "cash", required: false,
+    contains: ["marketable_securities_current", "marketable_securities_noncurrent"],
+    excludes: ["short_term_investments", "debt_securities_current"],
+  },
+  { metric_key: "other_short_term_investments", side: "cash", required: false },
   { metric_key: "long_term_debt_current", side: "debt", required: false },
   { metric_key: "long_term_debt_noncurrent", side: "debt", required: false },
   { metric_key: "commercial_paper", side: "debt", required: false },
-  { metric_key: "short_term_borrowings", side: "debt", required: false },
+  { metric_key: "short_term_borrowings", side: "debt", required: false, contains: ["other_short_term_borrowings"] },
+  { metric_key: "other_short_term_borrowings", side: "debt", required: false },
+  { metric_key: "long_term_debt_and_lease_current", side: "debt", required: false, contains: ["long_term_debt_current"] },
+  { metric_key: "long_term_debt_and_lease_noncurrent", side: "debt", required: false, contains: ["long_term_debt_noncurrent"] },
+  {
+    metric_key: "debt_current", side: "debt", required: false,
+    contains: ["commercial_paper", "short_term_borrowings", "long_term_debt_and_lease_current"],
+  },
 ] as const satisfies ReadonlyArray<BalanceComponent>;
+
+const COMPONENT_BY_KEY = new Map<MetricKey, BalanceComponent>(BALANCE_COMPONENTS.map((component) => [component.metric_key, component]));
+
+function transitiveContains(metricKey: MetricKey): ReadonlySet<MetricKey> {
+  const nested = new Set<MetricKey>();
+  const stack = [...(COMPONENT_BY_KEY.get(metricKey)?.contains ?? [])];
+  while (stack.length > 0) {
+    const key = stack.pop()!;
+    if (nested.has(key)) continue;
+    nested.add(key);
+    for (const child of COMPONENT_BY_KEY.get(key)?.contains ?? []) stack.push(child);
+  }
+  return nested;
+}
+
+const CONTAINED_BY = new Map<MetricKey, ReadonlySet<MetricKey>>(
+  BALANCE_COMPONENTS.map((component) => [component.metric_key, transitiveContains(component.metric_key)]),
+);
+
+export function explainsAbsence(present: BalanceComponent, absent: BalanceComponent): boolean {
+  return Boolean(
+    present.excludes?.includes(absent.metric_key) || absent.excludes?.includes(present.metric_key) ||
+    CONTAINED_BY.get(present.metric_key)?.has(absent.metric_key),
+  );
+}
+
+export type BalanceSelection<T> =
+  | Readonly<{ ok: true; selected: ReadonlyArray<T> }>
+  | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
+
+export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent }>>(
+  reported: ReadonlyArray<T>,
+  exceeds: (parts: ReadonlyArray<T>, total: T) => boolean,
+): BalanceSelection<T> {
+  const keys = new Set(reported.map(({ component }) => component.metric_key));
+  if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
+    return { ok: false, reason: "overlapping" };
+  }
+  const contains = (total: T, part: T) => CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false;
+  const outermost = (lines: ReadonlyArray<T>) => lines.filter((part) => !lines.some((total) => contains(total, part)));
+  if (reported.some((total) => {
+    const parts = outermost(reported.filter((part) => contains(total, part)));
+    return parts.length > 0 && exceeds(parts, total);
+  })) {
+    return { ok: false, reason: "part_exceeds_total" };
+  }
+  return { ok: true, selected: outermost(reported) };
+}
 
 export type BalanceSumKind = "net_cash" | "total_debt";
 

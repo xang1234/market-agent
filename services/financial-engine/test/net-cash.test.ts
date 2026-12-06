@@ -2,7 +2,7 @@
 // Call-input tags, as SEC ingestion stores them: each balance of one 10-K at
 // its fiscal year-end, a line the fixture does not hold left out, and a
 // balance only a 10-Q reports never read. The fixture holds no cash and
-// equivalents for any filer, though CAT's and COST's 10-Ks report it, so
+// equivalents for the #594 filers, though CAT's and COST's 10-Ks report it, so
 // AAPL's comes from the hand audit (sec-call-inputs-fixture.ts).
 
 import assert from "node:assert/strict";
@@ -17,12 +17,11 @@ import { secCompanyFetcher } from "../../fundamentals/test/fakes.ts";
 import { aaplWithCash, callInputsCompanyFacts } from "../../fundamentals/test/sec-call-inputs-fixture.ts";
 import { inspectCommittedResult } from "../src/inspection.ts";
 import { completedRun, databaseUrl, engineDatabase, IDS, pinnedClients, revenuePlan } from "./db-fixtures.ts";
+import { CASH, DEBT, NET_CASH_VERSION, TOTAL_DEBT_VERSION } from "../../financial-core/test/balance-fixtures.ts";
 
 const FIXTURE = callInputsCompanyFacts();
 const USD = { kind: "currency", currency: "USD" };
 const RETRIEVED = "2026-11-09T15:00:00.000Z";
-const CASH = ["cash_and_equivalents", "marketable_securities_current", "marketable_securities_noncurrent", "short_term_investments", "debt_securities_current"];
-const DEBT = ["long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper", "short_term_borrowings"];
 
 // NVDA's fixture balances are all from its FY2027 Q1 and Q2 10-Qs.
 const ISSUERS = {
@@ -30,6 +29,11 @@ const ISSUERS = {
   cat: { issuerId: randomUUID(), cik: 18230, facts: () => FIXTURE.CAT, filing: [2025, "FY"] },
   cost: { issuerId: randomUUID(), cik: 909832, facts: () => FIXTURE.COST, filing: [2026, "FY"] },
   nvda: { issuerId: randomUUID(), cik: 1045810, facts: () => FIXTURE.NVDA, filing: [2027, "Q2"] },
+  ko: { issuerId: randomUUID(), cik: 21344, facts: () => FIXTURE.KO, filing: [2025, "FY"] },
+  hon: { issuerId: randomUUID(), cik: 773840, facts: () => FIXTURE.HON, filing: [2025, "FY"] },
+  pep: { issuerId: randomUUID(), cik: 77476, facts: () => FIXTURE.PEP, filing: [2025, "FY"] },
+  csco: { issuerId: randomUUID(), cik: 858877, facts: () => FIXTURE.CSCO, filing: [2026, "FY"] },
+  qcom: { issuerId: randomUUID(), cik: 804328, facts: () => FIXTURE.QCOM, filing: [2026, "FY"] },
 } as const;
 type Slot = keyof typeof ISSUERS;
 
@@ -51,8 +55,8 @@ function balancePlan() {
         node_id: `${slot}_${key}`, operation: "reported_metric", operation_version: "reported_metric.v1", subject_slot: slot, metric_key: key,
         period: { kind: "latest", period_type: "annual", offset: 0 },
       })),
-      { node_id: `${slot}_net_cash`, operation: "net_cash", operation_version: "net_cash.v1", ...wired(slot, [...CASH, ...DEBT]) },
-      { node_id: `${slot}_total_debt`, operation: "total_debt", operation_version: "total_debt.v1", ...wired(slot, DEBT) },
+      { node_id: `${slot}_net_cash`, operation: "net_cash", operation_version: NET_CASH_VERSION, ...wired(slot, [...CASH, ...DEBT]) },
+      { node_id: `${slot}_total_debt`, operation: "total_debt", operation_version: TOTAL_DEBT_VERSION, ...wired(slot, DEBT) },
     ]),
     outputs: slots.flatMap((slot) => ["net_cash", "total_debt"].map((figure) => ({ output_id: `${slot}_${figure}`, node_id: `${slot}_${figure}`, unit_id: slot }))),
     publication_units: slots.map((slot) => ({ unit_id: slot, kind: "chat_section" })),
@@ -124,13 +128,40 @@ test("net cash and total debt from each filer's latest 10-K balance sheet", { ti
     assert.deepEqual(result.inputs.map((input) => [input.input_slot, input.status === "gap" ? input.reason_code : input.status]), [
       ["nvda_cash_and_equivalents", "missing_input"],
       ["nvda_commercial_paper", "missing_input"],
+      ["nvda_debt_current", "missing_input"],
       ["nvda_debt_securities_current", "context_unverified"],
+      ["nvda_long_term_debt_and_lease_current", "missing_input"],
+      ["nvda_long_term_debt_and_lease_noncurrent", "missing_input"],
       ["nvda_long_term_debt_current", "context_unverified"],
       ["nvda_long_term_debt_noncurrent", "context_unverified"],
+      ["nvda_marketable_securities", "missing_input"],
       ["nvda_marketable_securities_current", "missing_input"],
       ["nvda_marketable_securities_noncurrent", "missing_input"],
+      ["nvda_other_short_term_borrowings", "missing_input"],
+      ["nvda_other_short_term_investments", "missing_input"],
       ["nvda_short_term_borrowings", "missing_input"],
       ["nvda_short_term_investments", "missing_input"],
+    ]);
+  });
+
+  await t.test("the standard concepts of KO, HON, PEP, CSCO and QCOM certify from SEC ingestion, each part counted once (#809)", async () => {
+    assert.deepEqual(
+      await Promise.all(["ko", "hon", "pep", "csco", "qcom"].flatMap((slot) => [outcome(`${slot}_net_cash`), outcome(`${slot}_total_debt`)])),
+      [
+        ["verified", "-29686000000"], ["verified", "45492000000"],
+        ["verified", "-21650000000"], ["verified", "34580000000"],
+        ["verified", "-39652000000"], ["verified", "49182000000"],
+        ["verified", "-13615000000"], ["verified", "29533000000"],
+        ["verified", "-7431000000"], ["verified", "15112000000"],
+      ],
+    );
+    const result = (await inspectCommittedResult(db, IDS.owner, results.csco_total_debt!))!;
+    assert.ok(result.availability === "available");
+    const bound = result.inputs.flatMap((input) => input.status === "bound" && "fact_id" in input ? [[input.input_slot, input.value, input.source.locator?.split("#")[1]?.split("|")[0]]] : []);
+    assert.deepEqual(bound, [
+      ["csco_debt_current", "10161000000", "DebtCurrent"],
+      ["csco_long_term_debt_current", "3500000000", "LongTermDebtCurrent"],
+      ["csco_long_term_debt_noncurrent", "19372000000", "LongTermDebtNoncurrent"],
     ]);
   });
 });

@@ -48,6 +48,7 @@ export const AAPL: CallEvidence = {
   subject: { issuer_id: "00000000-0000-4000-8000-0000000000d1", label: "AAPL" },
   settings: DEFAULT_CALL_SETTINGS,
   inputs: { snapshot_id: "00000000-0000-4000-8000-0000000000e1", run_id: "00000000-0000-4000-8000-0000000000e2", unit_id: "call", fingerprint: "f".repeat(64) },
+  net_cash_version: "net_cash.v2",
   figures: {
     free_cash_flow: { kind: "value", value: "136056000000", currency: "USD" },
     net_cash: { kind: "value", value: "56824000000", currency: "USD" },
