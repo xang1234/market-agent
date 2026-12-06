@@ -15,9 +15,7 @@ const DB_HARNESS_SERVICE_DIRS = [
   "services/evidence",
   "services/market",
   "services/observability",
-  "services/portfolio",
   "services/resolver",
-  "services/screener",
   "services/screener-artifacts",
   "services/watchlists",
 ];

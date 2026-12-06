@@ -9,7 +9,6 @@ import {
 } from "../../../db/test/docker-pg.ts";
 import { runWeeklyReferenceEtl } from "../src/etl.ts";
 import { latestLedgerEntries, writeLedgerEntry } from "../src/ledger.ts";
-import { loadVendorScreenerCandidates } from "../../screener/src/db-candidates-vendor.ts";
 import type { WeeklyReferenceBundle, WeeklyReferenceManifest } from "../src/types.ts";
 
 function runSeed(databaseUrl: string) {
@@ -43,7 +42,7 @@ const BUNDLE: WeeklyReferenceBundle = {
           forward_pe: 20.5,
           rsi_14: 70.1,
           perf_year: 12.3,
-          sales_growth_yy: 50, // percent points upstream → fraction at the screener
+          sales_growth_yy: 50, // percent points upstream
           gross_margin: null, // 0%-covered field — must not produce a fact
         },
       },
@@ -158,8 +157,7 @@ test("weekly-reference ETL seeds the universe, mints vendor facts, and is idempo
   );
   const tstaMarketCap = facts.rows.find((r) => r.ticker === "TSTA" && r.metric_key === "market_cap");
   assert.equal(Number(tstaMarketCap?.value_num), 1_000_000);
-  // The fact is stored as percent (its registry unit); only the screener candidate
-  // above sees the fraction — the conversion lives at the read boundary.
+  // The fact is stored as percent, its registry unit.
   const tstaRevGrowth = facts.rows.find((r) => r.ticker === "TSTA" && r.metric_key === "revenue_growth_yoy");
   assert.equal(Number(tstaRevGrowth?.value_num), 50);
   assert.equal(
@@ -201,28 +199,6 @@ test("weekly-reference ETL seeds the universe, mints vendor facts, and is idempo
   });
   const [afterFailure] = await latestLedgerEntries(client);
   assert.deepEqual([afterFailure!.status, afterFailure!.sha256, afterFailure!.last_import?.sha256], ["failed", "test-sha-failed", "test-sha-abc123"]);
-
-  // End-to-end: the vendor candidate repository surfaces the ingested universe,
-  // fundamentals-first (no daily quote ingested), with technicals populated and the
-  // 0%-covered margin/PE fields null.
-  const candidates = await loadVendorScreenerCandidates(client, FIXED_CLOCK());
-  const tsta = candidates.find((c) => c.display.ticker === "TSTA");
-  assert.ok(tsta, "TSTA present in vendor candidates");
-  assert.equal(tsta.subject_ref.kind, "listing");
-  assert.equal(tsta.universe.sector, "Technology");
-  assert.equal(tsta.universe.mic, "XNYS");
-  assert.equal(tsta.fundamentals.market_cap, 1_000_000);
-  assert.equal(tsta.fundamentals.forward_pe, 20.5);
-  assert.equal(tsta.fundamentals.rsi_14, 70.1);
-  assert.equal(tsta.fundamentals.perf_year, 12.3);
-  // 50% (percent fact) is converted to a fraction at the screener boundary.
-  assert.equal(tsta.fundamentals.revenue_growth_yoy, 0.5);
-  assert.equal(tsta.fundamentals.pe_ratio, null);
-  assert.equal(tsta.fundamentals.gross_margin, null);
-  assert.equal(tsta.quote.last_price, null);
-  assert.equal(tsta.quote.delay_class, "unknown");
-  assert.equal(tsta.quote.currency, "USD");
-  assert.equal(candidates.some((c) => c.display.ticker === "TSTC"), false);
 
   // Idempotent re-run: the sha256 gate skips, no new facts.
   const factCountBefore = (await client.query<{ n: number }>("select count(*)::int as n from facts")).rows[0].n;

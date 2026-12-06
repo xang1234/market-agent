@@ -38,7 +38,6 @@ done
 # Defaults for variables that may be missing from an older .env.dev so `set -u`
 # expansion below doesn't abort, and so child processes receive them.
 # Keep in sync with .env.dev.example.
-: "${HOME_PORT:=4334}"
 : "${EVIDENCE_PORT:=4335}"
 : "${DEV_PROVIDERS_PORT:=4336}"
 : "${HOME_PULSE_TICKERS:=AAPL,MSFT,GOOGL}"
@@ -50,12 +49,12 @@ done
 : "${DEV_MODE:=}"
 # The one-process chat-profile app serves the web UI, so it takes the web port.
 : "${APP_PORT:=${WEB_PORT:-5173}}"
-export HOME_PORT EVIDENCE_PORT DEV_PROVIDERS_PORT HOME_PULSE_TICKERS ENABLE_UNOFFICIAL_DEV_PROVIDERS DEV_PROFILE DEV_NO_KEYS DEV_MODE APP_PORT
+export EVIDENCE_PORT DEV_PROVIDERS_PORT HOME_PULSE_TICKERS ENABLE_UNOFFICIAL_DEV_PROVIDERS DEV_PROFILE DEV_NO_KEYS DEV_MODE APP_PORT
 
 # HTTP dev services, in start order. DEV_PROFILE=chat runs only what the golden chat
 # conversation needs (#117), as one process: services/app hosts APP_SERVES (#122).
 # The rest are parked (not started), never deleted.
-FULL_SERVICES="web chat resolver dev-api watchlists market fundamentals screener portfolio home evidence"
+FULL_SERVICES="web chat resolver dev-api watchlists market fundamentals evidence"
 CHAT_SERVICES="app"
 APP_SERVES="web chat resolver dev-api watchlists market fundamentals"
 
@@ -99,12 +98,7 @@ install_node_packages() {
   ensure_install "$ROOT/services/watchlists"
   ensure_install "$ROOT/services/market"
   ensure_install "$ROOT/services/fundamentals"
-  ensure_install "$ROOT/services/screener"
-  ensure_install "$ROOT/services/portfolio"
-  ensure_install "$ROOT/services/home"
   ensure_install "$ROOT/services/evidence"
-  ensure_install "$ROOT/services/agents"
-  ensure_install "$ROOT/services/artifact"
   ensure_install "$ROOT/services/observability"
   ensure_install "$ROOT/services/snapshot"
   ensure_install "$ROOT/services/summary"
@@ -743,9 +737,6 @@ up() {
   export WATCHLISTS_ORIGIN="${WATCHLISTS_ORIGIN:-http://127.0.0.1:$WATCHLISTS_PORT}"
   export MARKET_ORIGIN="${MARKET_ORIGIN:-http://127.0.0.1:$MARKET_PORT}"
   export FUNDAMENTALS_ORIGIN="${FUNDAMENTALS_ORIGIN:-http://127.0.0.1:$FUNDAMENTALS_PORT}"
-  export SCREENER_ORIGIN="${SCREENER_ORIGIN:-http://127.0.0.1:$SCREENER_PORT}"
-  export PORTFOLIO_ORIGIN="${PORTFOLIO_ORIGIN:-http://127.0.0.1:$PORTFOLIO_PORT}"
-  export HOME_ORIGIN="${HOME_ORIGIN:-http://127.0.0.1:$HOME_PORT}"
   export EVIDENCE_ORIGIN="${EVIDENCE_ORIGIN:-http://127.0.0.1:$EVIDENCE_PORT}"
 
   # shellcheck disable=SC2086
@@ -798,11 +789,9 @@ status() {
       printf "%-13s %-8s DEV_PROFILE=%s\n" "$name" "parked" "$DEV_PROFILE"
     fi
   done
-  printf "agents    %-8s %s\n" "bff" "/v1/agents via dev-api"
-  printf "artifact  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "snapshot  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "tools     %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
-  printf "observability %-3s %s\n" "library" "run-activity primitives exposed via chat/home"
+  printf "observability %-3s %s\n" "library" "run-activity primitives exposed via chat"
   printf "summary   %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
 }
 

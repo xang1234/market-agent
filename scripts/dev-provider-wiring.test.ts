@@ -8,7 +8,6 @@ const ROOT = resolve(import.meta.dirname, "..");
 const NORMAL_DEV_ENTRYPOINTS = [
   "services/market/src/dev.ts",
   "services/fundamentals/src/dev.ts",
-  "services/screener/src/dev.ts",
 ] as const;
 
 test("normal dev entrypoints do not import fixture data modules", async () => {
