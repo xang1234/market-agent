@@ -217,7 +217,6 @@ async function countSubjectReferences(
   const result = await db.query<{ count: string }>(
     `select (
        (select count(*) from watchlist_members where subject_kind = $1::subject_kind and subject_id = $2::uuid) +
-       (select count(*) from portfolio_holdings where subject_kind = $1::subject_kind and subject_id = $2::uuid) +
        (select count(*) from theme_memberships where subject_kind = $1::subject_kind and subject_id = $2::uuid) +
        (select count(*) from mentions where subject_kind = $1::subject_kind and subject_id = $2::uuid) +
        (select count(*) from claim_arguments where subject_kind = $1::subject_kind and subject_id = $2::uuid) +
@@ -278,7 +277,6 @@ async function remapSubjectReferences(
 
   await deleteDuplicateSubjectRows(db, kind, oldId, newId);
   await db.query(`update watchlist_members set subject_id = $3 where subject_kind = $1::subject_kind and subject_id = $2`, [kind, oldId, newId]);
-  await db.query(`update portfolio_holdings set subject_id = $3 where subject_kind = $1::subject_kind and subject_id = $2`, [kind, oldId, newId]);
   await db.query(`update theme_memberships set subject_id = $3 where subject_kind = $1::subject_kind and subject_id = $2`, [kind, oldId, newId]);
   await db.query(`update mentions set subject_id = $3 where subject_kind = $1::subject_kind and subject_id = $2`, [kind, oldId, newId]);
   await db.query(`update claim_arguments set subject_id = $3 where subject_kind = $1::subject_kind and subject_id = $2`, [kind, oldId, newId]);

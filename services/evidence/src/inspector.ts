@@ -164,45 +164,14 @@ async function assertSnapshotVisibleToUser(
             -- while the client picked its snapshot_id may name any snapshot.
             and m.role = 'assistant'
        )
-       or s.parent is null and (
-       exists (
-         select 1
-           from analyze_template_runs r
-           join analyze_templates t on t.template_id = r.template_id
-          where r.snapshot_id = $1::uuid
-            and t.user_id = $2::uuid
-       )
-       or exists (
-         select 1
-           from findings f
-           join agents a on a.agent_id = f.agent_id
-          where f.snapshot_id = $1::uuid
-            and a.user_id = $2::uuid
-       )
-       or exists (
-         select 1
-           from agent_thesis_assessments ta
-           join agent_thesis_versions tv on tv.thesis_version_id = ta.thesis_version_id
-           join agents a on a.agent_id = tv.agent_id
-          where ta.snapshot_id = $1::uuid
-            and a.user_id = $2::uuid
-       )
-       or exists (
-         select 1
-           from grid_cells gc
-           join grid_runs gr on gr.grid_run_id = gc.grid_run_id
-           join research_grids g on g.grid_id = gr.grid_id
-          where gc.snapshot_id = $1::uuid
-            and g.user_id = $2::uuid
-       )
-       or exists (
+       or s.parent is null and exists (
          select 1
            from discovery_candidates dc
            join discovery_runs dr on dr.run_id=dc.run_id
            join discovery_campaigns campaign on campaign.campaign_id=dr.campaign_id and campaign.user_id=dr.user_id
           where dc.snapshot_id=$1::uuid
             and campaign.user_id=$2::uuid
-       ))`,
+       )`,
     [snapshotId, userId],
   );
   if (!rows[0]) throw new EvidenceInspectionError(404, "snapshot is not visible");

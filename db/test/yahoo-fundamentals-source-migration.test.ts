@@ -25,6 +25,9 @@ test("0078 moves what the Yahoo source wrote off GDELT's id, and a rerun changes
   const server = await startServer(t, "yahoo-source-0078");
   const db = await createDatabase(t, server, "yahoo_source_0078");
   await applyCanonicalSchema(db);
+  // 0090 dropped the Analyze tables this migration repairs; its down
+  // restores the schema as it stood before.
+  await applyMigration(db, "0090", "down");
   const fact = (id: string, source: string) =>
     `('${id}', 'issuer', '${ISSUER}', '${METRIC}', 'point', '2026-10-01', 20, 'count',
       '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z', '${source}', 'vendor', 'authoritative', 'filing_time', 'full', 1)`;

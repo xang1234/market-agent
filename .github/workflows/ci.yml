@@ -370,14 +370,14 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # Block proofs and scenario comparisons import financial-core, which
+      # The seal's chart check reaches financial-core through market, which
       # resolves its own dependencies (ajv, decimal.js) from its node_modules;
       # the sealer's database test uses the shared db/test Docker harness.
       - name: Install db deps (needed by the sealer database test)
         working-directory: db
         run: npm ci
 
-      - name: Install financial-core deps (imported by block proofs and scenario comparisons)
+      - name: Install financial-core deps (reached through market's session calendar)
         working-directory: services/financial-core
         run: npm ci
 
@@ -688,7 +688,7 @@ jobs:
 
       # The contract tests import web's js-yaml/ajv and service sources that
       # resolve their own dependencies from each service's node_modules; the
-      # eval's figure check and the block-proof contract reach financial-core.
+      # eval's figure check reaches financial-core.
       - name: Install imported package dependencies
         run: |
           npm --prefix web ci

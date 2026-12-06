@@ -45,7 +45,7 @@ async function claim(
   );
 }
 
-test("a route's selection keeps an older decisive claim, counts repeats once, and returns contradictions", async (t) => {
+test("a route's selection keeps an older decisive claim and counts repeats once", async (t) => {
   if (!dockerAvailable()) return t.skip("docker unavailable");
   const { databaseUrl } = await bootstrapDatabase(t, "evidence-selection");
   const db = (await connectedClient(t, databaseUrl)) as unknown as QueryExecutor;
@@ -72,14 +72,6 @@ test("a route's selection keeps an older decisive claim, counts repeats once, an
     await claim(db, { id: INSIDER(n), source: FILINGS, predicate: "insider.transaction", text: `Director ${n} sold shares.`, polarity: "neutral", at: `2026-0${n}-01T00:00:00Z` });
   }
   await claim(db, { id: AFTER_CUTOFF, source: FILINGS, predicate: "guidance.change", text: "Acme raised guidance.", polarity: "positive", at: "2026-09-01T00:00:00Z" });
-  await db.query(
-    `with cluster as (
-       insert into claim_clusters (canonical_signature, first_seen_at, last_seen_at) values ('acme-backlog', now(), now()) returning cluster_id
-     )
-     insert into claim_cluster_members (cluster_id, claim_id, relation)
-     select cluster_id, claim_id::uuid, relation from cluster, (values ($1, 'support'), ($2, 'contradict')) as m(claim_id, relation)`,
-    [KPI_UP, KPI_DOWN],
-  );
   // Chat covers a listing; the claims are argued about its issuer.
   const subject_refs = [{ kind: "listing" as const, id: LISTING }];
   const as_of = "2026-08-01T00:00:00Z";
@@ -100,7 +92,6 @@ test("a route's selection keeps an older decisive claim, counts repeats once, an
   assert.ok(!ids.includes(AFTER_CUTOFF), "a claim after the cutoff is never selected");
   assert.equal(ids.length, 5);
   assert.equal(selected.truncated, true);
-  assert.deepEqual(selected.contradictions, [[KPI_UP, KPI_DOWN]]);
   // Each claim names the company (its issuer) it was matched for.
   assert.ok(selected.claims.every((selectedClaim) => selectedClaim.subject_id === ISSUER));
 

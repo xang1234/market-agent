@@ -73,7 +73,7 @@ Chat answers from stored facts, not from the web or the model's memory. A chat t
 | `web/` | The React app and its Playwright tests in `web/e2e/` |
 | `services/` | The packages in the table above |
 | `db/` | The schema pack, migrations, and seeds |
-| `spec/` | The product spec, the database schema, the OpenAPI contract, the block schema, the tool registry, and the financial plan and result schemas |
+| `spec/` | The product spec, the database schema, the OpenAPI contract, the block schema, the tool registry, and the derivation proof schema |
 | `scripts/` | `dev-shell.sh`, the research-quality eval, and repo-wide contract tests |
 | `docker-compose.dev.yml` | Postgres 15 and MinIO for development |
 | `.env.dev.example` | The main settings, with comments |

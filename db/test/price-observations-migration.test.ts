@@ -50,6 +50,9 @@ test("0069 price observations", { timeout: 300_000 }, async (t) => {
   const server = await startServer(t, "price-observations-0069");
   const db = await createDatabase(t, server, "price_observations_0069");
   await applyCanonicalSchema(db);
+  // 0090 dropped the financial run ledger this migration's down reads; its
+  // down restores the schema as it stood before.
+  await applyMigration(db, "0090", "down");
   await seedLegacyEvidence(db);
   await db.query(`
     insert into sources (source_id, provider, kind, trust_tier, license_class, retrieved_at)

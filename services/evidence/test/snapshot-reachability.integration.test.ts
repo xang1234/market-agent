@@ -42,18 +42,14 @@ test("a snapshot sealed under an answer is held by the answer, and never holds t
   assert.deepEqual(rows, [], "the parent's deletion takes its child");
 });
 
-test("a child snapshot is reachable only while its parent is held; a finding or message naming the child holds nothing", async (t) => {
+test("a child snapshot is reachable only while its parent is held; a message naming the child holds nothing", async (t) => {
   const { databaseUrl } = await bootstrapDatabase(t, "evidence-snapshot-child-holders");
   const client = await connectedClient(t, databaseUrl);
   const db = client as unknown as QueryExecutor;
 
-  const [userId, threadId, agentId] = [randomUUID(), randomUUID(), randomUUID()];
+  const [userId, threadId] = [randomUUID(), randomUUID()];
   await db.query(`insert into users (user_id, email) values ($1, $2)`, [userId, `${userId}@t.dev`]);
   await db.query(`insert into chat_threads (thread_id, user_id) values ($1, $2)`, [threadId, userId]);
-  await db.query(
-    `insert into agents (agent_id, user_id, name, thesis, universe, cadence) values ($1, $2, 'Monitor', 'Thesis', '[]'::jsonb, 'daily')`,
-    [agentId, userId],
-  );
   const held = await snapshot(db);
   const heldChild = await snapshot(db, held);
   const unheld = await snapshot(db);
@@ -62,11 +58,6 @@ test("a child snapshot is reachable only while its parent is held; a finding or 
     `insert into chat_messages (thread_id, role, snapshot_id, blocks, content_hash)
      values ($1, 'assistant', $2, '[]'::jsonb, 'h'), ($1, 'assistant', $3, '[]'::jsonb, 'h')`,
     [threadId, held, unheldChild],
-  );
-  await db.query(
-    `insert into findings (agent_id, snapshot_id, subject_refs, severity, headline, summary_blocks)
-     values ($1, $2, '[]'::jsonb, 'low', 'h', '[]'::jsonb)`,
-    [agentId, unheldChild],
   );
 
   assert.equal(await snapshotHasCurrentReachability(db, heldChild), true, "a held parent holds its child");

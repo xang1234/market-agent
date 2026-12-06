@@ -28,5 +28,4 @@ test("hashes are domain separated SHA-256 over canonical JSON", () => {
   const value = { b: "2", a: "1" };
   const expected = createHash("sha256").update(`${HASH_DOMAINS.derivation}\u0000{"a":"1","b":"2"}`).digest("hex");
   assert.equal(hashCanonical("derivation", value), expected);
-  assert.notEqual(hashCanonical("derivation", value), hashCanonical("scenario_price_comparison", value));
 });

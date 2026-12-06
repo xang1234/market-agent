@@ -21,9 +21,6 @@ const initMigrationPath = join(dbRoot, "migrations", "0001_init.up.sql");
 const defaultManualWatchlistMigrationPath = join(dbRoot, "migrations", "0003_default_manual_watchlist.up.sql");
 const snapshotManifestMigrationPath = join(dbRoot, "migrations", "0005_snapshot_document_refs.up.sql");
 const evidenceBundleMigrationPath = join(dbRoot, "migrations", "0017_evidence_bundles.up.sql");
-const agentRunClaimsMigrationPath = join(dbRoot, "migrations", "0018_agent_run_claims.up.sql");
-const alertsFiredMigrationPath = join(dbRoot, "migrations", "0019_alerts_fired.up.sql");
-const alertDeliveryMetadataMigrationPath = join(dbRoot, "migrations", "0023_alert_delivery_metadata.up.sql");
 const factReviewActionsMigrationPath = join(dbRoot, "migrations", "0021_fact_review_actions.up.sql");
 const watchlistListManagementMigrationPath = join(dbRoot, "migrations", "0022_watchlist_list_management.up.sql");
 const polygonDiscoveryMigrationPath = join(dbRoot, "migrations", "0024_instruments_figi_composite.up.sql");
@@ -61,29 +58,6 @@ test("snapshot manifest forward migration owns post-baseline snapshot columns", 
   }
 });
 
-test("artifact ingestion ledger migration matches the consolidated schema", () => {
-  const upMigration = readFileSync(
-    join(dbRoot, "migrations", "0031_artifact_ingestion_ledger.up.sql"),
-    "utf8",
-  );
-  const downMigration = readFileSync(
-    join(dbRoot, "migrations", "0031_artifact_ingestion_ledger.down.sql"),
-    "utf8",
-  );
-  const schema = readFileSync(schemaPath, "utf8");
-
-  // The forward migration and the consolidated spec must both define the table —
-  // the docker-gated parity test compares migrated tables against the spec, so the
-  // two drifting apart is a silent CI break this file-based check catches first.
-  for (const sql of [upMigration, schema]) {
-    assert.match(sql, /create table artifact_ingestion_ledger \(/);
-    assert.match(sql, /source_id\s+uuid not null references sources\(source_id\)/);
-    assert.match(sql, /unique \(release_tag, market, sha256\)/);
-    assert.match(sql, /create index artifact_ingestion_ledger_lookup_idx/);
-  }
-  assert.match(downMigration, /drop table if exists artifact_ingestion_ledger;/);
-});
-
 test("watchlist list-management migration is append-only after default manual baseline", () => {
   const defaultManualMigration = readFileSync(defaultManualWatchlistMigrationPath, "utf8");
   const listManagementMigration = readFileSync(watchlistListManagementMigrationPath, "utf8");
@@ -108,35 +82,6 @@ test("evidence bundle schema blocks direct updates and deletes", () => {
   }
 });
 
-test("agent run claim schema enforces one running row per agent", () => {
-  const forwardMigration = readFileSync(agentRunClaimsMigrationPath, "utf8");
-  const schema = readFileSync(schemaPath, "utf8");
-
-  for (const sql of [forwardMigration, schema]) {
-    assert.match(sql, /claim_expires_at timestamptz/i);
-    assert.match(sql, /create unique index(?: if not exists)? agent_run_logs_one_running_per_agent_idx/i);
-    assert.match(sql, /where agent_id is not null/i);
-    assert.match(sql, /status = 'running'/i);
-    assert.match(sql, /ended_at is null/i);
-  }
-});
-
-test("alerts fired schema records trigger provenance before notification delivery", () => {
-  const forwardMigration = readFileSync(alertsFiredMigrationPath, "utf8");
-  const schema = readFileSync(schemaPath, "utf8");
-
-  for (const sql of [forwardMigration, schema]) {
-    assert.match(sql, /create table alerts_fired/i);
-    assert.match(sql, /run_id uuid not null references agent_run_logs\(agent_run_log_id\)/i);
-    assert.match(sql, /finding_id uuid not null references findings\(finding_id\)/i);
-    assert.match(sql, /trigger_refs jsonb not null/i);
-    assert.match(sql, /status text not null default 'pending_notification'/i);
-    assert.match(sql, /status in \('pending_notification', (?:'delivering', )?'notified', 'failed', 'acknowledged'\)/i);
-    assert.match(sql, /unique \(agent_id, run_id, rule_id, finding_id\)/i);
-    assert.match(sql, /create index alerts_fired_finding_idx on alerts_fired\(finding_id\)/i);
-  }
-});
-
 test("issuer IR registry schema is issuer-scoped and opt-in by default", () => {
   const forwardMigration = readFileSync(issuerIrRegistryMigrationPath, "utf8");
   const schema = readFileSync(schemaPath, "utf8");
@@ -154,25 +99,6 @@ test("issuer IR registry schema is issuer-scoped and opt-in by default", () => {
     assert.match(sql, /unique \(issuer_id, canonical_url\)/i);
     assert.match(sql, /unique \(document_id\)/i);
   }
-});
-
-test("alert delivery metadata schema supports notification audit and retry", () => {
-  const forwardMigration = readFileSync(alertDeliveryMetadataMigrationPath, "utf8");
-  const schema = readFileSync(schemaPath, "utf8");
-
-  for (const sql of [forwardMigration, schema]) {
-    assert.match(sql, /notification_delivery jsonb not null default '\{\}'::jsonb/i);
-    assert.match(sql, /delivery_attempts integer not null default 0/i);
-    assert.match(sql, /last_delivery_error text/i);
-    assert.match(sql, /last_delivery_at timestamptz/i);
-    assert.match(sql, /status in \('pending_notification', 'delivering', 'notified', 'failed', 'acknowledged'\)/i);
-    assert.match(sql, /alerts_fired_notification_delivery_object_chk/i);
-    assert.match(sql, /create index(?: if not exists)? alerts_fired_pending_delivery_idx/i);
-  }
-
-  const rollbackMigration = readFileSync(join(dbRoot, "migrations", "0023_alert_delivery_metadata.down.sql"), "utf8");
-  assert.match(rollbackMigration, /where status = 'delivering'/i);
-  assert.match(rollbackMigration, /set status = 'failed'/i);
 });
 
 test("fact review actions preserve audit history instead of cascading queue deletes", () => {
@@ -206,7 +132,7 @@ test("polygon ticker discovery can dedupe instruments by composite FIGI", () => 
   assert.match(forwardMigration, /alter table instruments\s+add column if not exists figi_composite text/i);
 });
 
-test("provider-backed dev data schema stores market cache and saved screens", () => {
+test("provider-backed dev data schema stores the market cache", () => {
   const forwardMigration = readFileSync(providerBackedDevDataMigrationPath, "utf8");
   const schema = readFileSync(schemaPath, "utf8");
 
@@ -214,7 +140,6 @@ test("provider-backed dev data schema stores market cache and saved screens", ()
     assert.match(sql, /create table(?: if not exists)? market_quote_snapshots/i);
     assert.match(sql, /create table(?: if not exists)? market_bar_ranges/i);
     assert.match(sql, /create table(?: if not exists)? market_bars/i);
-    assert.match(sql, /create table(?: if not exists)? screener_screens/i);
     assert.match(sql, /reference_data/i);
     assert.match(sql, /market_data/i);
   }
@@ -1013,17 +938,18 @@ test("migrate down rolls back schema changes when removing the migration record 
   assert.match(downResult.stderr || downResult.stdout, /rejecting schema_migrations delete/);
   const expectedMigrationRecords = loadExpectedMigrationRecords();
   assert.equal(queryValue(containerName, "select count(*) from schema_migrations"), String(expectedMigrationRecords.length));
-  assert.equal(
-    queryValue(containerName, "select count(*) from pg_tables where schemaname = 'public' and tablename = 'agent_run_logs'"),
-    "1",
-  );
   // Positive proof that the rollback was actually rejected: the most-recent
   // migration's schema change must still be in place. If the runner
   // accidentally executed the down DDL before hitting the trigger block, the
   // schema_migrations row count alone wouldn't catch that — checking the
-  // latest migration's actual artifacts does. 0029 adds issuer IR tables and
-  // enum types; the down would remove them, so their presence is independent
-  // proof the down DDL did not execute.
+  // latest migration's actual artifacts does. 0090 drops agent_run_logs and
+  // its down recreates it, so its absence is independent proof the down DDL
+  // did not execute.
+  assert.equal(
+    queryValue(containerName, "select count(*) from pg_tables where schemaname = 'public' and tablename = 'agent_run_logs'"),
+    "0",
+  );
+  // Tables no migration since has touched stay as well.
   assert.equal(
     queryValue(
       containerName,

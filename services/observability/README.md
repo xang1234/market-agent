@@ -12,9 +12,7 @@ by the normative schema pack:
   per `(block_id, ref_kind, ref_id)`
 - `writeVerifierFailLog` → `verifier_fail_logs`
 - `writeEvalRunResult` → `eval_run_results`
-- `startAgentRunLog` / `completeAgentRunLog` → `agent_run_logs` (operational
-  audit per agent run; one row spans the run and is closed with a terminal
-  status, outputs summary, and server-computed `duration_ms`)
+- `writeRunActivity` / `listRecentRunActivities` → `run_activities`
 
 Each helper accepts a `QueryExecutor` (a `pg.Client` or `pg.Pool` works
 unchanged) and returns the generated primary key plus `created_at`.
@@ -59,10 +57,7 @@ select snapshot_id, count(*) as citation_refs
 ## Explicitly out of scope
 
 - **Block emission orchestration** — callers still decide when a snapshot is
-  sealed and when emitted blocks are durable. The `agent_run_log` writer ships
-  here under `fra-hyz.1.1`; orchestration code that calls
-  `start`/`completeAgentRunLog` around a run lives in the agent runtime, not in
-  this package.
+  sealed and when emitted blocks are durable.
 - **Status / reason-code taxonomies** — callers choose the vocabulary
   today; PX.1 formalizes it.
 

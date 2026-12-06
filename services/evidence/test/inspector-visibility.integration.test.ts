@@ -98,12 +98,12 @@ test("a snapshot sealed under an answer opens for the answer's owner; a user mes
   );
 });
 
-test("a child snapshot opens only through its parent's answer; another owner's finding or answer naming the child grants nothing", async (t) => {
+test("a child snapshot opens only through its parent's answer; another owner's answer naming the child grants nothing", async (t) => {
   const { databaseUrl } = await bootstrapDatabase(t, "evidence-inspect-child-holders");
   const client = await connectedClient(t, databaseUrl);
   const db = client as unknown as QueryExecutor;
 
-  const [ownerId, strangerId, sourceId, ownerThreadId, strangerThreadId, agentId] = Array.from({ length: 6 }, () => randomUUID());
+  const [ownerId, strangerId, sourceId, ownerThreadId, strangerThreadId] = Array.from({ length: 5 }, () => randomUUID());
   await db.query(`insert into users (user_id, email) values ($1,$2),($3,$4)`, [
     ownerId, `${ownerId}@t.dev`, strangerId, `${strangerId}@t.dev`,
   ]);
@@ -130,15 +130,6 @@ test("a child snapshot opens only through its parent's answer; another owner's f
     `insert into chat_messages (thread_id, role, snapshot_id, blocks, content_hash)
      values ($1::uuid, 'assistant', $3::uuid, '[]'::jsonb, 'h'), ($2::uuid, 'assistant', $4::uuid, '[]'::jsonb, 'h')`,
     [ownerThreadId, strangerThreadId, answer, cause],
-  );
-  await db.query(
-    `insert into agents (agent_id, user_id, name, thesis, universe, cadence) values ($1, $2, 'Monitor', 'Thesis', '[]'::jsonb, 'daily')`,
-    [agentId, strangerId],
-  );
-  await db.query(
-    `insert into findings (agent_id, snapshot_id, subject_refs, severity, headline, summary_blocks)
-     values ($1, $2, '[]'::jsonb, 'low', 'h', '[]'::jsonb)`,
-    [agentId, cause],
   );
 
   const ref: EvidenceInspectionRef = { kind: "source", id: sourceId };

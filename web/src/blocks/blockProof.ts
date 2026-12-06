@@ -1,5 +1,3 @@
-import { createContext } from 'react'
-
 import type { VerificationKind } from './verification.ts'
 
 // Mirror of services/snapshot/src/block-proof.ts: three independent claims the
@@ -9,17 +7,13 @@ export type BlockProof = {
   evidence: 'linked' | 'unknown'
   calculation: 'verified' | 'not_verified'
   public_by_cutoff: 'proven' | 'unknown'
-  // A scenario price comparison's alone (#224): whether the scenario answer it
-  // compares still holds its certificate, which its link back names.
-  scenario_calculation?: 'verified' | 'not_verified'
 }
 
 // A block the server holds no proof for, or that failed verification, claims nothing.
 export const UNPROVEN: BlockProof = { evidence: 'unknown', calculation: 'not_verified', public_by_cutoff: 'unknown' }
 
-// Kinds that make no claim about values (notices, source lists, containers) or
-// that label themselves (scenario price comparisons): no outer proof label.
-const NO_CLAIM_KINDS: ReadonlySet<string> = new Set(['disclosure', 'sources', 'section', 'scenario_price_comparison'])
+// Kinds that make no claim about values (notices, source lists, containers): no proof label.
+const NO_CLAIM_KINDS: ReadonlySet<string> = new Set(['disclosure', 'sources', 'section'])
 
 // The labels a block's proof earns. Arithmetic and public-time claims come only
 // with a certified result; source linkage alone is labelled as just that.
@@ -57,7 +51,3 @@ export function proofRows(proof: BlockProof | undefined): Array<{ label: string;
     },
   ]
 }
-
-// The proof for the block being rendered, for kinds that label themselves
-// (scenario price comparisons). Absent outside a server-assessed view.
-export const BlockProofContext = createContext<BlockProof | null>(null)

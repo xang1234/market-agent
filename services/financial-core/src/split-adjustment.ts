@@ -31,7 +31,7 @@ import {
   type ExactRational,
 } from "./rational.ts";
 
-/** SplitAdjustmentV2.splits maxItems in financial_result_schema.json. */
+/** The most splits one SplitAdjustmentV2 records. */
 const MAX_ADJUSTMENT_SPLITS = 64;
 
 export type RecordedSplit = Readonly<{ execution_date: IsoDate; split_from: DecimalString; split_to: DecimalString }>;

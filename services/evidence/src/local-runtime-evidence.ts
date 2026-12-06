@@ -22,9 +22,8 @@ export type LocalRuntimeEvidenceInput = {
   // A chat route's selection (#207): claims whose predicate starts with one of
   // the prefixes, dated from effective_from on (and before effective_until; for a
   // fiscal year or a quarter of one, within the issuer's own where its facts date it), rank ahead of newer others; a
-  // claim repeated (same company, predicate and text) counts once; and stored
-  // contradiction relations among the selected are returned. The prefixes are
-  // a priority, in order; a group of them shares one.
+  // claim repeated (same company, predicate and text) counts once. The
+  // prefixes are a priority, in order; a group of them shares one.
   selection?: {
     predicate_prefixes: ReadonlyArray<string | ReadonlyArray<string>>;
     effective_from: string | null;
@@ -60,8 +59,6 @@ export type LocalRuntimeEvidence = {
   claims: ReadonlyArray<LocalRuntimeClaimEvidence>;
   // More claims matched than the limit returned.
   truncated?: boolean;
-  // Pairs of selected claims a stored cluster relates as support vs contradict.
-  contradictions?: ReadonlyArray<readonly [string, string]>;
   source_ids: ReadonlyArray<string>;
   document_refs: ReadonlyArray<string>;
   claim_refs: ReadonlyArray<string>;
@@ -320,12 +317,7 @@ export async function loadLocalRuntimeEvidence(
     ],
   );
   const evidence = evidenceFromClaimRows(subjectRefs, rows.slice(0, limit), input.selection !== undefined);
-  if (!input.selection) return Object.freeze({ ...evidence, truncated: rows.length > limit });
-  return Object.freeze({
-    ...evidence,
-    truncated: rows.length > limit,
-    contradictions: await loadContradictions(db, evidence.claim_refs),
-  });
+  return Object.freeze({ ...evidence, truncated: rows.length > limit });
 }
 
 // One company's claims bound to a fiscal period (#542). Each company has its
@@ -721,33 +713,6 @@ export function issuerLabelSql(issuer: string, cutoff: string): string {
                      order by l.ticker limit 1), ${issuer}.legal_name)`;
 }
 
-// Several reads as one: their claims in order, each once, as the first read
-// that returned it; truncated when any read was; and the stored
-// contradictions among all of them, which no one read could see.
-export async function joinedEvidence(
-  db: QueryExecutor,
-  subjectRefs: ReadonlyArray<SnapshotSubjectRef>,
-  parts: ReadonlyArray<LocalRuntimeEvidence>,
-): Promise<LocalRuntimeEvidence> {
-  const firstOf = <T,>(rows: ReadonlyArray<T>, key: (row: T) => string) => rows.filter((row, i) => rows.findIndex((other) => key(other) === key(row)) === i);
-  const claims = firstOf(parts.flatMap((part) => part.claims), (claim) => claim.claim_id);
-  const documents = firstOf(parts.flatMap((part) => part.verifier_documents), (document) => document.document_id);
-  const sourceIds = unique([...claims.map((claim) => claim.source_id), ...documents.map((document) => document.source_id)]);
-  const claimRefs = claims.map((claim) => claim.claim_id);
-  return Object.freeze({
-    claims: Object.freeze(claims),
-    truncated: parts.some((part) => part.truncated === true),
-    contradictions: await loadContradictions(db, claimRefs),
-    source_ids: Object.freeze(sourceIds),
-    document_refs: Object.freeze(unique(claims.map((claim) => claim.document_id))),
-    claim_refs: Object.freeze(claimRefs),
-    subject_refs: Object.freeze([...subjectRefs]),
-    verifier_sources: Object.freeze(sourceIds.map((source_id) => Object.freeze({ source_id }))),
-    verifier_documents: Object.freeze(documents),
-    verifier_claims: Object.freeze(claims.map((claim) => Object.freeze({ claim_id: claim.claim_id, source_id: claim.source_id }))),
-  });
-}
-
 // Of these claims, the ones a reader may still cite, share-locked inside the
 // caller's transaction and checked again: their sources, documents, then the
 // claims, parents before children and each in id order, as the evidence locks
@@ -814,28 +779,6 @@ function prefixPatterns(prefixes: ReadonlyArray<string | ReadonlyArray<string>>)
     patterns: selected.map(({ prefix }) => `${prefix.replace(/[\\%_]/g, "\\$&")}%`),
     tiers: selected.map(({ tier }) => tier),
   };
-}
-
-// Selected claims one stored cluster holds on opposite sides (support vs
-// contradict). Only pairs where both are selected, so each has its reference.
-async function loadContradictions(
-  db: QueryExecutor,
-  claimIds: ReadonlyArray<string>,
-): Promise<ReadonlyArray<readonly [string, string]>> {
-  if (claimIds.length < 2) return Object.freeze([]);
-  const { rows } = await db.query<{ a: string; b: string }>(
-    `select distinct a.claim_id::text as a, b.claim_id::text as b
-       from claim_cluster_members a
-       join claim_cluster_members b
-         on b.cluster_id = a.cluster_id
-        and b.claim_id > a.claim_id
-        and b.relation <> a.relation
-      where a.claim_id = any($1::uuid[])
-        and b.claim_id = any($1::uuid[])
-      order by a, b`,
-    [claimIds],
-  );
-  return Object.freeze(rows.map((row) => Object.freeze([row.a, row.b] as const)));
 }
 
 export async function loadVerifierRowsForRefs(

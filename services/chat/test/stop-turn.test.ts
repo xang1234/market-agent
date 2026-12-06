@@ -217,7 +217,7 @@ async function startStack(t: TestContext) {
   const { db } = fakeDb(({ text, values }) => {
     if (text.includes("from chat_threads")) return values?.includes(USER_ID) ? [buildRow({ owned: true })] : [];
     if (text.includes("from chat_messages")) return [];
-    if (text.includes("from snapshots") || text.includes("from snapshot_financial_runs")) return [];
+    if (text.includes("from snapshots")) return [];
     throw new Error(`unexpected query: ${text}`);
   });
   const base = await startChatTestServer(t, { threadsDb: db, coordinator });
