@@ -115,6 +115,23 @@ test('a copied quote keeps its citation number, and the copy ends with the sourc
   ].join('\n\n'))
 })
 
+test('an inline claim citation copies as its number, and its source lists the claim', () => {
+  const block = {
+    id: 'rt-inline', kind: 'rich_text', snapshot_id: SNAPSHOT, data_ref: { kind: 'rich_text', id: 'rt-inline' }, source_refs: [], as_of: '2026-06-01T00:00:00.000Z',
+    segments: [
+      { type: 'text', text: 'Export controls cost it about $800 million in charges' },
+      { type: 'ref', ref_kind: 'claim', ref_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', source_label: 'NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.' },
+      { type: 'ref', ref_kind: 'claim', ref_id: 'cccccccc-1111-4111-8111-111111111111', source_label: 'NVDA, 10-K: We depend on third-party foundries.' },
+      { type: 'text', text: '.' },
+    ],
+  } as unknown as Parameters<typeof answerText>[0][number]
+  assert.equal(answerText([block]), [
+    'Export controls cost it about $800 million in charges[1][2].',
+    'Sources',
+    '[1] NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.\n[2] NVDA, 10-K: We depend on third-party foundries.',
+  ].join('\n\n'))
+})
+
 test('commentary copies as its card shows it: shown themes with their citations, the quotes left beside them, and the sources, never a hidden theme', () => {
   const cite = (id: string, format: string, source_label: string, ref_kind = 'claim') => ({ type: 'ref', ref_kind, ref_id: id, format, source_label })
   const competition = cite('cccccccc-cccc-4ccc-8ccc-cccccccccccc', 'We compete with AMD.', 'NVDA source, published 2026-02-25')

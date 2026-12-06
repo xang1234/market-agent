@@ -289,7 +289,7 @@ function renderEngineAnswer(content: EngineContent): string {
 }
 
 // A cited figure in prose (spec/finance_research_block_schema.json RefSegment).
-export type RefSegment = { type: "ref"; ref_kind: string; ref_id: string; format?: string; period?: string };
+export type RefSegment = { type: "ref"; ref_kind: string; ref_id: string; format?: string; source_label?: string; period?: string };
 
 // ponytail: prose in full, tables as tables, any other block as its title and figures;
 // charts and sources are one click away on the thread link. cite, when given, marks each
@@ -299,7 +299,7 @@ export function renderBlock(block: Block, cite?: (segment: RefSegment, block: Bl
     type Segment = { type: string; text?: string; format?: string; reason?: string; sources?: Array<Omit<RefSegment, "type">> };
     const cited = (sources: Segment["sources"]) => (sources ?? []).map((source) => cite?.({ type: "ref", ...source }, block) ?? "").join("");
     const text = (block.segments as Segment[] | undefined ?? []).map((s) => (s.type === "text" ? s.text ?? ""
-      : s.type === "ref" ? `**${s.format ?? ""}**${cite?.(s as RefSegment, block) ?? ""}`
+      : s.type === "ref" ? `${s.format ? `**${s.format}**` : ""}${cite?.(s as RefSegment, block) ?? ""}`
       : s.type === "figure" ? `**${s.text ?? ""}**${cited(s.sources)}`
       : s.type === "struck" ? `~~${s.text ?? ""}~~ (${s.reason ?? ""})`
       : `[${s.type} segment not shown]`)).join("");

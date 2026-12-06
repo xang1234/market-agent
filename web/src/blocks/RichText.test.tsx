@@ -655,6 +655,23 @@ test('a claim in Markdown text reads as its quote and a numbered citation, and a
   assert.deepEqual(opened.map((ref) => ref.id), [CLAIM_A, CLAIM_B, CLAIM_A])
 })
 
+test('an inline claim citation is a numbered superscript with no quote, its source on hover, and opens its claim', async () => {
+  const label = 'NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.'
+  const block = richTextBlock('rt-inline', [
+    { type: 'text', text: 'Export controls cost it about $800 million in charges' },
+    { type: 'ref', ref_kind: 'claim', ref_id: CLAIM_A, source_label: label },
+    { type: 'text', text: '.' },
+  ])
+  assert.deepEqual(validateBlock(block), { valid: true, block }, 'a claim ref needs no format')
+  const opened = await renderWithInspector(block, async (doc) => {
+    assert.equal(doc.querySelector('[data-claim-quote]'), null)
+    assert.deepEqual(citations(doc.body), ['[1]'])
+    assert.equal(doc.querySelector('p')!.textContent, `Export controls cost it about $800 million in charges[1]Source 1: ${label}.`)
+    assert.equal(doc.querySelector(CITATION)!.closest('span[title]')!.getAttribute('title'), label)
+  })
+  assert.deepEqual(opened, [{ kind: 'claim', id: CLAIM_A }])
+})
+
 test('a theme of industry peers cites the source that names their industry, and the citation opens it', async () => {
   const SOURCE = 'ffffffff-ffff-4fff-8fff-ffffffffffff'
   const peers = { type: 'ref', ref_kind: 'source', ref_id: SOURCE, format: "Industry peer: AMD shares NVDA's industry (Semiconductors)\nIndustry peer: INTC shares NVDA's industry (Semiconductors)", source_label: 'NVDA industry source' } as const

@@ -77,7 +77,7 @@ test("NVDA vs AMD: the comparison follows both sections, so NVDA's prompt prefix
 
   const comparison = markdown.slice(markdown.indexOf("\n## Side-by-side comparison\n"));
   assert.ok(markdown.indexOf("\n## AMD\n") < markdown.indexOf("\n## Side-by-side comparison\n"));
-  assert.equal(comparison.split("\n")[2], "- Fiscal calendars differ: NVDA latest fiscal year ended 2026-01-25, latest quarter ended 2026-01-25; AMD latest fiscal year ended 2025-12-27, latest quarter ended 2026-06-27. The latest quarters end about 5 months apart, so compare periods by end date, never by label.");
+  assert.equal(comparison.split("\n")[2], "- Fiscal calendars differ: NVDA latest fiscal year FY2026 ended 2026-01-25, latest quarter Q4 FY2026 ended 2026-01-25; AMD latest fiscal year FY2025 ended 2025-12-27, latest quarter Q2 FY2026 ended 2026-06-27. The latest quarters end about 5 months apart, so compare periods by end date, never by label.");
   assert.match(comparison, /\n\| Latest quarter \| Q4 FY2026 \(2026-01-25\) \| Q2 FY2026 \(2026-06-27\) \|\n/u);
   assert.match(comparison, /\n\| Latest FY operating margin \| 60\.21% \[D\d+\] \| 9\.78% \[D\d+\] \|\n/u);
   assert.doesNotMatch(comparison, /\| Market cap \|/u, "no price is on file for either, so no valuation rows");

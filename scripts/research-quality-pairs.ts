@@ -133,7 +133,7 @@ function describeRef(segment: RefSegment, block: Block, results: ReadonlyMap<str
     const range = binding.period_start && binding.period_end ? ` (${binding.period_start} to ${binding.period_end})` : "";
     return `fact: ${period}${range}${binding.unit ? `, ${binding.unit}` : ""}${binding.as_of ? `, as of ${binding.as_of}` : ""}`;
   }
-  if (segment.ref_kind === "claim") return "filed claim, quoted as shown";
+  if (segment.ref_kind === "claim") return segment.format ? "filed claim, quoted as shown" : "filed claim";
   if (segment.ref_kind === "series") return "price series";
   return `${segment.ref_kind} reference`;
 }
@@ -149,7 +149,8 @@ function renderArm(question: EvalQuestion, turns: ReadonlyArray<AnsweredTurn>): 
   }));
   const cited: string[] = [];
   const cite = (segment: RefSegment, block: Block) => {
-    cited.push(`- [${cited.length + 1}] **${segment.format ?? ""}**: ${describeRef(segment, block, results)}`);
+    const shown = segment.format ? `**${segment.format}**: ` : segment.source_label ? `${segment.source_label}: ` : "";
+    cited.push(`- [${cited.length + 1}] ${shown}${describeRef(segment, block, results)}`);
     return `[${cited.length}]`;
   };
   const sourceAliases = new Map<unknown, string>();

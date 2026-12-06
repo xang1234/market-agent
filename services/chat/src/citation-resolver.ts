@@ -1,21 +1,22 @@
 // The dossier's inline citations as sealed refs, with no
-// model call. A writer cites a figure as "$62.10B [F1]" and quotes a claim as
-// "[C3]"; this turns each tag into a rich_text ref segment the snapshot seal
-// verifies (fact, claim and series refs, Path A), and collects what the seal
+// model call. A writer cites a figure as "$62.10B [F1]", quotes a claim as
+// "said: [C3]" and cites one after its paraphrase as "charges [C3]."; this
+// turns each tag into a rich_text ref segment the snapshot seal verifies
+// (fact, claim and series refs, Path A), and collects what the seal
 // needs: the facts and their bindings, sources, claims, documents and price
 // series. A figure the writer got wrong never keeps a verified chip: it shows
 // the dossier's value instead, and the warning says so. A tag the dossier does
 // not hold is dropped, never shown.
 
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
-import { compareRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "./chat-ids.ts";
 import type { DroppedClaims } from "./coordinator.ts";
 import type { DossierEntry, DossierUnit, FactBinding, TurnDossier } from "./dossier.ts";
 
 export type TextSegment = Readonly<{ type: "text"; text: string }>;
 // Only the keys blockSchema.json's RefSegment allows.
-export type RefSegment = Readonly<{ type: "ref"; ref_kind: "fact" | "claim" | "series"; ref_id: string; format: string }>;
+export type RefSegment = Readonly<{ type: "ref"; ref_kind: "fact" | "claim" | "series"; ref_id: string; format?: string; source_label?: string }>;
 export type CitationSegment = TextSegment | RefSegment;
 
 export type CitationWarning = Readonly<{
@@ -43,7 +44,8 @@ export type ResolveOptions = Readonly<{
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const NUMERIC_TAG = String.raw`\[\s*[FDP]\d+(?:\s*,\s*[FDP]\d+)*\s*\]`;
-const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
+const CLAIM_TAG = String.raw`\[\s*C\d+(?:\s*,\s*C\d+)*\s*\]`;
+const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|${CLAIM_TAG}(?:[ \\t]*${CLAIM_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
 const TAG_ID = /[FDCP]\d+/gu;
 const ABSENCE = /\b(?:not\s+(?:shown|on\s+file|available|reported|provided|computed|disclosed|derived|known|applicable)|no\s+[\w\s-]{1,32}\bon\s+file|unavailable|missing|absent|omitted|n\/a)\b/iu;
 const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|vs\.?|against|near|around|about|above|below|under|over|exceeded|reached)))\s*$/iu;
@@ -51,7 +53,7 @@ const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|v
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
-const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
+const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[Bb][Pp][Ss]\b|[Bb][Aa][Ss][Ii][Ss]\s+[Pp][Oo][Ii][Nn][Tt][Ss]?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
 const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
 const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?![\w%]|-[A-Za-z])(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
@@ -77,6 +79,12 @@ const ENDS_WITH_DATE_OR_PERIOD = new RegExp(
 const CALENDAR_YEAR = /^(?:19|20)\d{2}$/u;
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
+const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
+const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+[.)])\s+)?$/iu;
+const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+[.)])\s+)/u;
+const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\.[A-Za-z])[.!?]\s+/gu;
+const SINGLE_CAP_BREAK = /\b[A-Z][.!?]\s+$/u;
+const LABEL_NUMBER_PREFIX = /\b(?:Form|Item|Note|Part|Section|Rule|ASC|Topic|Tier|Class|Series|Phase|Step|Chapter|Quarter|FY|Q)\s*$/iu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
   K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
@@ -88,10 +96,87 @@ const DROPPED_TEXT = {
   unchecked: "(a quote is left out here: it was being updated, so it could not be checked)",
 } as const;
 
+const DROPPED_INLINE_TEXT = {
+  withdrawn: "(unverified: cited source was withdrawn)",
+  unchecked: "(unverified: cited source could not be checked)",
+} as const;
+
+type ClaimCitation = Readonly<{ mode: "quote" | "inline"; before: string }>;
+
+/**
+ * How a claim tag reads: a quote when it is wrapped in quotation marks, set off by a colon, a
+ * quote-introducing verb or a line start, or follows a verbatim quoted copy of the claim, which
+ * gives way to the quote itself; else an inline citation of the clause before it.
+ */
+export function claimCitation(lead: string, before: string, rest: string, claim: string): ClaimCitation {
+  if (OPEN_QUOTES.test(before) && CLOSE_QUOTES.test(rest)) return { mode: "quote", before };
+  const copy = QUOTED_COPY.exec(before);
+  if (copy) return quotesVerbatim(copy[1]!, claim) ? { mode: "quote", before: before.slice(0, copy.index) } : { mode: "inline", before };
+  return { mode: QUOTE_INTRO.test(lead) ? "quote" : "inline", before };
+}
+
+function normQuote(text: string): string {
+  return text.trim().toLowerCase().replace(/^[.,;:!?]+|[.,;:!?]+$/gu, "").replace(/\s+/gu, " ");
+}
+
+function quotesVerbatim(copy: string, claim: string): boolean {
+  const stored = normQuote(claim);
+  return stored.length > 0 && normQuote(copy) === stored;
+}
+
+function claimClauseSlice(text: string): string {
+  const breaks = [...text.matchAll(CLAUSE_BREAK)].map((match) => ({
+    end: match.index + match[0].length,
+    singleCap: SINGLE_CAP_BREAK.test(text.slice(Math.max(0, match.index - 2), match.index + match[0].length)),
+  }));
+  for (let i = breaks.length - 1; i >= 0; i -= 1) {
+    const brk = breaks[i]!;
+    if (!brk.singleCap || extractFigures(text.slice(brk.end)).length > 0) return text.slice(brk.end);
+  }
+  return text;
+}
+
+function extractFigures(text: string): Written[] {
+  const listLead = LINE_LIST_PREFIX.exec(text)?.[0].length ?? 0;
+  const dateSpans = [...text.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [span.index, span.index + span[0].length] as const);
+  const figures: Written[] = [];
+  for (const match of text.matchAll(NUMBER_ANY)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (start < listLead) continue;
+    if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
+    if (ENDS_WITH_DATE_OR_PERIOD.test(text.slice(0, end))) continue;
+    const written = match.groups ? parseWrittenGroups(match.groups) : null;
+    if (!written) continue;
+    if (written.kind === "plain") {
+      if (CALENDAR_YEAR.test(written.token) || LABEL_NUMBER_PREFIX.test(text.slice(0, start))) continue;
+    }
+    figures.push(written);
+  }
+  return figures;
+}
+
+function figuresMatch(written: Written, stored: Written): boolean {
+  if (written.kind !== stored.kind || rationalSign(written.value) !== rationalSign(stored.value)) return false;
+  return compareRationals(abs(subtractRationals(written.value, stored.value)!), written.halfUnit) <= 0;
+}
+
+function unsupportedClaimFigure(clauseText: string, claims: ReadonlyArray<Readonly<{ text: string }>>, numeric: ReadonlyArray<Numeric>): Written | null {
+  const clauseFigures = extractFigures(claimClauseSlice(clauseText));
+  if (clauseFigures.length === 0) return null;
+  const claimFigures = claims.flatMap((claim) => extractFigures(claim.text));
+  return clauseFigures.find((figure) =>
+    !numeric.some((entry) => writtenMatches(figure, entry))
+    && !claimFigures.some((stored) => figuresMatch(figure, stored)),
+  ) ?? null;
+}
+
 function exact(text: string): ExactRational | null {
   const parsed = parseDerivedDecimalText(text);
   return parsed.ok ? rationalFromDecimal(parsed.value) : null;
 }
+
+const HUNDRED = exact("100")!;
 
 type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
@@ -106,10 +191,14 @@ function parseWrittenGroups(groups: Record<string, string | undefined>): Written
   const multiplier = MULTIPLIERS[suffix] ?? 1n;
   const scale = exact(multiplier.toString())!;
   const negative = Boolean(groups.paren) || groups.sign === "-" || groups.sign === "−";
-  const magnitude = multiplyRationals(base, scale)!;
+  const lowerSuffix = suffix.toLowerCase();
+  const isBps = lowerSuffix === "bps" || lowerSuffix.startsWith("basis");
+  const rawMagnitude = multiplyRationals(base, scale)!;
+  const magnitude = isBps ? divideRationals(rawMagnitude, HUNDRED)! : rawMagnitude;
   const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
-  const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
-  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
+  const rawHalfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
+  const halfUnit = isBps ? divideRationals(rawHalfUnit, HUNDRED)! : rawHalfUnit;
+  const kind = suffix === "%" ? "percent" : lowerSuffix.startsWith("p") || isBps ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
   return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren), dollar };
 }
 
@@ -303,6 +392,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
   };
 
   let at = 0;
+  let unverifiedClause = "";
   for (const match of markdown.matchAll(TAG)) {
     let before = markdown.slice(at, match.index);
     let after = match.index + match[0].length;
@@ -315,6 +405,8 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const numeric = known.filter((entry): entry is Numeric => entry.kind !== "claim");
     const quoted = known.filter((entry): entry is Extract<DossierEntry, { kind: "claim" }> => entry.kind === "claim");
     const out: CitationSegment[] = [];
+    let incompatibleNumericCorrection: Written | null = null;
+    let unverifiedOut = "";
 
     if (numeric.length > 0) {
       const rawWritten = writtenNumber(before);
@@ -334,13 +426,17 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         before = prefix;
         out.push(numericSegment(inline.entry, inline.written.token.trim()));
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
-        if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+        if (trimmedTail !== "") {
+          out.push({ type: "text", text: trimmedTail });
+          unverifiedOut = trimmedTail;
+        }
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
       } else if (clause?.unmatched) {
         // A wrong figure earlier in the same clause ("$130M in FY2025 [F1]", "$130M last quarter [F1]")
         // is corrected in place rather than surviving unchecked or being duplicated at the tag.
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
+        if (!COMPATIBLE[owner.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
         const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
@@ -349,7 +445,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         before = prefix;
         out.push(numericSegment(owner, expected));
         if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
-        if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+        if (trimmedTail !== "") {
+          out.push({ type: "text", text: trimmedTail });
+          unverifiedOut = trimmedTail;
+        }
         numeric.filter((entry) => entry !== owner).forEach(provenance);
       } else if (written === null && (calendarYear || ENDS_WITH_DATE_OR_PERIOD.test(before))) {
         // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
@@ -377,6 +476,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         if (written) before = leadOf(before, written);
         const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
+          if (!COMPATIBLE[owner.unit].includes(written.kind)) incompatibleNumericCorrection = written;
           warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         }
         out.push(numericSegment(owner, holds ? written!.token.trim() : expected));
@@ -389,31 +489,54 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length) before = before.trimEnd();
     }
 
+    const cite: ClaimCitation | null = quoted.length === 0 ? null
+      : numeric.length > 0 ? { mode: "inline", before }
+      : claimCitation(markdown.slice(0, match.index), before, markdown.slice(after), quoted[0]!.text);
+    const quoting = cite?.mode === "quote";
+    if (cite !== null) before = cite.before;
+    const isDropped = (claim: Extract<DossierEntry, { kind: "claim" }>) => withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id);
+    if (cite?.mode === "inline" && out.length === 0) before = before.replace(/[ \t]+$/u, "");
+    const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
+    const claimScanText = unverifiedClause + before + (numeric.length > 0 ? ` ${unverifiedOut}` : "");
+    const mismatchedFigure = cite?.mode === "inline" && surviving.length > 0
+      ? (incompatibleNumericCorrection ?? unsupportedClaimFigure(claimScanText, surviving, numeric))
+      : null;
+    const emittedSurviving = surviving.length > 0 && mismatchedFigure === null;
     quoted.forEach((claim, index) => {
-      if (index > 0 || out.length > 0) out.push({ type: "text", text: out.length > 0 && index === 0 ? " " : "; " });
-      if (withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id)) {
+      if (quoting && index > 0) out.push({ type: "text", text: "; " });
+      if (isDropped(claim)) {
         const why = withdrawn.has(claim.claim_id) ? "withdrawn" : "unchecked";
-        if (index === 0 && out.length === 0) {
-          // If the writer repeated the quote inline right before [C1] ('Management said "Demand grew." [C1]'), remove that copy too.
-          before = before.replace(/(?:["“][^"”\n]+["”])\s*$/u, "");
+        if (quoting && index === 0 && out.length === 0) {
+          before = before.replace(QUOTED_COPY, "");
         }
         warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
-        out.push({ type: "text", text: DROPPED_TEXT[why] });
+        if (!quoting && emittedSurviving) return;
+        const last = out.at(-1);
+        const lead = last === undefined ? before : last.type === "text" ? last.text : null;
+        const notice = quoting ? DROPPED_TEXT[why] : DROPPED_INLINE_TEXT[why];
+        out.push({ type: "text", text: `${lead !== null && /(?:^|\s)$/u.test(lead) ? "" : " "}${notice}` });
         return;
       }
       if (!UUID_V4.test(claim.claim_id)) {
-        warnings.push({ kind: "unsealable", id: claim.id, detail: "its claim id is not a UUIDv4, so it is quoted as plain text" });
-        out.push({ type: "text", text: claim.text });
+        warnings.push({ kind: "unsealable", id: claim.id, detail: quoting ? "its claim id is not a UUIDv4, so it is quoted as plain text" : "its claim id is not a UUIDv4, so its citation was dropped" });
+        if (quoting) out.push({ type: "text", text: claim.text });
+        return;
+      }
+      if (mismatchedFigure !== null) {
+        warnings.push({ kind: "unsealable", id: claim.id, detail: `wrote ${mismatchedFigure.token} beside ${claim.id}, whose text states no matching figure, so its citation was dropped` });
         return;
       }
       claims.add(claim.claim_id);
       sources.add(claim.source_id);
       if (claim.document_source_id) sources.add(claim.document_source_id);
       if (UUID_V4.test(claim.document_id)) documents.add(claim.document_id);
-      out.push({ type: "ref", ref_kind: "claim", ref_id: claim.claim_id, format: claim.text });
+      const source_label = `${claim.company}, ${claim.period}: ${claim.text}`;
+      out.push(quoting
+        ? { type: "ref", ref_kind: "claim", ref_id: claim.claim_id, format: claim.text, source_label }
+        : { type: "ref", ref_kind: "claim", ref_id: claim.claim_id, source_label });
     });
 
-    if (quoted.length > 0 && numeric.length === 0) {
+    if (quoting) {
       // A quote the writer wrapped in quotation marks keeps only the chip's.
       if (OPEN_QUOTES.test(before) && CLOSE_QUOTES.test(markdown.slice(after))) {
         before = before.replace(OPEN_QUOTES, "");
@@ -421,10 +544,15 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       }
       // A quote that ends its own sentence needs no second period.
       const last = out.at(-1)!;
-      if (/[.!?]["”]?$/u.test((last.type === "ref" ? last.format : last.text).trim()) && markdown[after] === ".") after += 1;
+      if (/[.!?]["”]?$/u.test((last.type === "ref" ? last.format ?? "" : last.text).trim()) && markdown[after] === ".") after += 1;
     }
     text(before);
     for (const segment of out) segment.type === "text" ? text(segment.text) : segments.push(segment);
+    const lastOut = out.at(-1);
+    const endedQuote = quoting && lastOut !== undefined && /[.!?]["”]?$/u.test((lastOut.type === "ref" ? lastOut.format ?? "" : lastOut.text).trim());
+    unverifiedClause = endedQuote || (cite?.mode === "inline" && emittedSurviving)
+      ? ""
+      : claimClauseSlice(claimScanText);
     at = after;
   }
   text(markdown.slice(at));
