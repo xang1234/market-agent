@@ -159,9 +159,8 @@ export async function resolveByShortName(
       order by iss.legal_name, iss.issuer_id`,
     [first],
   );
-  const aliases = result.rows.map((row) => ({ row, names: namesGoneBy(row.normalized_name, STORED_FORM) }));
-  const goneBy = namesGoneBy(normalized, ASKED_FORM).map((level) => aliases.filter(({ names }) => names.includes(level))).find((found) => found.length > 0) ?? [];
-  const matches = [...new Map(goneBy.map(({ row }) => [row.issuer_id, row])).values()];
+  const goneBy = namedBy(normalized, result.rows, (row) => row.normalized_name);
+  const matches = [...new Map(goneBy.map((row) => [row.issuer_id, row])).values()];
   const registrants = matches.filter((row) => row.cik !== null);
   const candidates = (registrants.length > 0 ? registrants : matches).map((row) => ({
     subject_ref: { kind: "issuer" as const, id: row.issuer_id },
@@ -432,6 +431,14 @@ const STORED_FORM = new RegExp(` (?:${FORM}|holdings?|group|com)$`);
  */
 export function goesBy(legalName: string): string {
   return namesGoneBy(normalizeNameForLookup(legalName), ASKED_FORM).at(-1)!;
+}
+
+/** The entries a name names by the names they go by (namesGoneBy), at the most specific level any matches. */
+export function namedBy<T>(name: string, entries: ReadonlyArray<T>, nameOf: (entry: T) => string): T[] {
+  const named = entries.map((entry) => ({ entry, names: namesGoneBy(normalizeNameForLookup(nameOf(entry)), STORED_FORM) }));
+  return namesGoneBy(normalizeNameForLookup(name), ASKED_FORM)
+    .map((level) => named.filter(({ names }) => names.includes(level)).map(({ entry }) => entry))
+    .find((found) => found.length > 0) ?? [];
 }
 
 // ponytail: a brand that is no legal name ("Google", "AMD") stays unresolved; a sourced alias feed would cover it.

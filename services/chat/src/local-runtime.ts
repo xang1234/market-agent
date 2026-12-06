@@ -26,6 +26,8 @@ import { ChatSnapshotSealError, createChatMessagePersistence, saveChatMessageWor
 import type { ChatWorkSummarySave } from "./work-summary.ts";
 import { createChatSubjectPreResolver, type ChatResolvedSubjectPreResolution } from "./subjects.ts";
 import { tickerDiscoveryProviderFromEnv } from "../../resolver/src/dev-providers.ts";
+import { createCompanyNameDirectory } from "../../resolver/src/company-names.ts";
+import { COMPANY_TICKERS_URL } from "../../fundamentals/src/cik-fill.ts";
 import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
 import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
 import { processSecFetcher } from "../../fundamentals/src/sec-edgar-http.ts";
@@ -35,7 +37,14 @@ import { createLlmThreadTitleModel, createThreadTitleGenerationJob } from "./thr
 
 let localPool: Pool | null = null;
 
-export const preResolveSubject = createChatSubjectPreResolver(pool, tickerDiscoveryProviderFromEnv(process.env));
+// Live mode only, as a turn's SEC reads: a name no issuer on file goes by is
+// looked up in SEC's company list, downloaded once per process (#852).
+const liveSecFetcher = frozenDataMode(process.env) ? null : processSecFetcher(process.env);
+export const preResolveSubject = createChatSubjectPreResolver(
+  pool,
+  tickerDiscoveryProviderFromEnv(process.env),
+  liveSecFetcher ? createCompanyNameDirectory(async () => (await liveSecFetcher(COMPANY_TICKERS_URL)).json) : undefined,
+);
 
 // The latest fiscal years a company's filings are fetched for when a turn
 // names it with none on file; one companyfacts download stores them all.
