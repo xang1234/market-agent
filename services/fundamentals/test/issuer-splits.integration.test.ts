@@ -645,8 +645,6 @@ test("the merge names every column that names an issuer", { timeout: 120_000 }, 
     "issuer_aliases.issuer_id",
     // Cites facts, claims, events, documents, series, results and sources (blockSchema.json's ref_kind).
     "citation_logs.ref_kind",
-    // Its check constraint names only threads and runs.
-    "financial_runs.parent_kind",
   ];
   const named = ISSUER_KEYED_ROWS.map((row) => `${row.table}.${row.kind ?? row.id}`).concat(leftAlone);
   assert.deepEqual(rows.map((row) => row.key), named.sort());

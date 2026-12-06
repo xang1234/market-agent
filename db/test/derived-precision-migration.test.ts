@@ -53,6 +53,9 @@ test("0072 derived precision proofs", { timeout: 300_000 }, async (t) => {
   const server = await startServer(t, "derived-precision-0072");
   const db = await createDatabase(t, server, "derived_precision_0072");
   await applyCanonicalSchema(db);
+  // 0090 dropped the financial run ledger this migration's down reads; its
+  // down restores the schema as it stood before.
+  await applyMigration(db, "0090", "down");
   await seedLegacyEvidence(db);
   const chain = async () => (await db.query(
     `select precision_class, derivation is not null as derived from fact_precision_attestations order by attested_at, precision_attestation_id`,
