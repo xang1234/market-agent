@@ -29,6 +29,9 @@ import { tickerDiscoveryProviderFromEnv } from "../../resolver/src/dev-providers
 import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
 import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
 import { processSecFetcher } from "../../fundamentals/src/sec-edgar-http.ts";
+import { createPolygonHttpFetcher } from "../../market/src/adapters/polygon.ts";
+import { syncListingSplits } from "../../market/src/split-repository.ts";
+import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { createTurnHydrator } from "./turn-hydration.ts";
 import { analystAgentRouter } from "./turn-deadline.ts";
 import { createLlmThreadTitleModel, createThreadTitleGenerationJob } from "./thread-title.ts";
@@ -57,6 +60,15 @@ const hydrateTurn = createTurnHydrator({
   // stored bars, so a provider correction since shows corrected returns;
   // reusing the earlier snapshot's sealed observations is the upgrade if that matters.
   fetchBars: (origin, listings, cutoff) => hydrateYtdBars({ origin, listings, now: cutoff }),
+  // Polygon's splits, recorded as `npm run sync:splits` records them and with the
+  // golden issuers skipped as there; the hydrator asks only with POLYGON_API_KEY
+  // set. The coverage row it stamps is stored even when Polygon lists no split.
+  fetchSplits: async (listing) => {
+    if (FROZEN_ISSUER_IDS.has(listing.issuer_id)) return { status: "empty", reason: "frozen_issuer" };
+    const fetcher = createPolygonHttpFetcher({ apiKey: process.env.POLYGON_API_KEY ?? "", baseUrl: process.env.POLYGON_API_BASE_URL });
+    const splits = await syncListingSplits(pool(), fetcher, listing);
+    return { status: "stored", rows: [{ listing_id: listing.listing_id, splits }] };
+  },
 });
 
 const CONVERSATION_MESSAGES = 6;

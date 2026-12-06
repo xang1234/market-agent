@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import { syncListingSplits } from "../../market/src/split-repository.ts";
 import type { Outcome } from "../../shared/src/outcome.ts";
-import { createTurnHydrator } from "../src/turn-hydration.ts";
+import { loadTurnDossier } from "../src/dossier-loaders.ts";
+import { createTurnHydrator, type SplitListing } from "../src/turn-hydration.ts";
 import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
+import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
+import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 const IDS = {
   issuerA: "4f000000-0000-4000-8000-0000000000a1",
@@ -413,4 +417,193 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     await createTurnHydrator({ db: pool, env: { MARKET_ORIGIN: "http://market.test" }, ...fetch })(company, recorder().turn);
     assert.deepEqual([fetch.sec, fetch.bars.map((call) => call.listings.map((listing) => listing.id))], [[], [[LISTING]]]);
   });
+
+  const SPLITS = { POLYGON_API_KEY: "pk" };
+  // Stamps a listing's split history as checked at `checkedAt`, as syncListingSplits does.
+  const cover = (listing: string, checkedAt: string) => db.query(
+    `insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1, $2, $3)
+     on conflict (listing_id) do update set checked_at = excluded.checked_at`,
+    [listing, checkedAt, IDS.sourceV1],
+  );
+  const splitsOnly = (fetchSplits: (listing: SplitListing) => Promise<Outcome<unknown>>) =>
+    ({ db: pool, fetchFilings: async () => EMPTY, fetchBars: async () => new Map<string, Outcome<unknown>>(), fetchSplits });
+
+  await t.test("a cold listing's split history is synced at once beside its filings and prices, and not again once checked through the cutoff (#851)", async () => {
+    const cold = await listed("COLD");
+    const started: string[] = [];
+    let release!: () => void;
+    const all = new Promise<void>((resolve) => { release = resolve; });
+    // Each fetch settles only once all three have started, so fetched one after another none would.
+    const join = async <T>(name: string, value: T): Promise<T> => {
+      started.push(name);
+      if (started.length === 3) release();
+      await all;
+      return value;
+    };
+    const synced: SplitListing[] = [];
+    const { events, turn } = recorder();
+    await createTurnHydrator({
+      db: pool,
+      env: { ...LIVE, ...SPLITS },
+      fetchFilings: () => join("filings", STORED),
+      fetchBars: (_origin, listings) => join("bars", barsOutcomes(listings)),
+      fetchSplits: async (listing) => {
+        synced.push(listing);
+        await cover(listing.listing_id, new Date().toISOString());
+        return join("splits", STORED);
+      },
+    })([cold.company], turn);
+    assert.deepEqual(synced, [{ listing_id: cold.listing, ticker: "COLD", issuer_id: cold.company.issuer_id }]);
+    assert.deepEqual(events, [
+      { type: "tool.started", tool_call_id: "fetch_filings-t1", tool_name: "fetch_filings", label: "Fetching filings for COLD" },
+      { type: "tool.started", tool_call_id: "load_prices-t1", tool_name: "load_prices", label: "Loading prices for COLD" },
+      { type: "tool.started", tool_call_id: "load_splits-t1", tool_name: "load_splits", label: "Checking split history for COLD" },
+      { type: "tool.completed", tool_call_id: "fetch_filings-t1", tool_name: "fetch_filings", label: "Fetching filings for COLD", status: "ok" },
+      { type: "tool.completed", tool_call_id: "load_prices-t1", tool_name: "load_prices", label: "Loading prices for COLD", status: "ok" },
+      { type: "tool.completed", tool_call_id: "load_splits-t1", tool_name: "load_splits", label: "Checking split history for COLD", status: "ok" },
+    ]);
+    // A new process: only the stored coverage says the listing is checked.
+    const later = recorder();
+    const again: string[] = [];
+    await createTurnHydrator({ ...splitsOnly(async (listing) => { again.push(listing.listing_id); return STORED; }), env: SPLITS })([cold.company], later.turn);
+    assert.deepEqual([again, later.events], [[], []]);
+  });
+
+  await t.test("a listing checked on the cutoff's own day in its exchange's time zone is not synced again, and one checked the day before is", async () => {
+    const days = await listed("DAYS");
+    // 22:00 on Nov 16 in New York.
+    const cutoff = "2026-11-17T03:00:00.000Z";
+    const synced: string[] = [];
+    const hydrate = () => createTurnHydrator({ ...splitsOnly(async (listing) => { synced.push(listing.listing_id); return STORED; }), env: SPLITS })([days.company], { ...recorder().turn, ytdCutoff: cutoff });
+    await cover(days.listing, "2026-11-16T05:00:00.000Z");
+    await hydrate();
+    assert.deepEqual(synced, [], "checked at midnight on Nov 16 in New York, though Nov 16 in UTC ends hours before the cutoff");
+    await cover(days.listing, "2026-11-16T04:59:59.000Z");
+    await hydrate();
+    assert.deepEqual(synced, [days.listing], "checked a second before, on Nov 15 in New York");
+  });
+
+  await t.test("a split sync past the budget reads still loading, turns at once start one, and one that failed is not retried within a minute", async () => {
+    const slow = await listed("SLOW");
+    let clock = 5_000_000;
+    const pending: Array<(error: Error) => void> = [];
+    const synced: string[] = [];
+    const hydrate = createTurnHydrator({
+      ...splitsOnly((listing) => {
+        synced.push(listing.listing_id);
+        return new Promise((_, reject) => { pending.push(reject); });
+      }),
+      env: SPLITS,
+      now: () => clock,
+      budgetMs: 30,
+      logger: { warn: () => {} },
+    });
+    const first = recorder();
+    const started = Date.now();
+    await Promise.all([hydrate([slow.company], first.turn), hydrate([slow.company], recorder().turn)]);
+    assert.ok(Date.now() - started < 5_000);
+    assert.deepEqual(synced, [slow.listing], "two turns at once sync the listing once");
+    assert.deepEqual(first.events.at(-1), { type: "tool.completed", tool_call_id: "load_splits-t1", tool_name: "load_splits", label: "Checking split history for SLOW", status: "still_loading" });
+    await hydrate([slow.company], recorder().turn);
+    assert.deepEqual(synced, [slow.listing], "a later turn waits on the sync still running");
+    pending[0]!(new Error("polygon: HTTP 429"));
+    await new Promise((resolve) => setImmediate(resolve));
+    clock += 59_999;
+    const cooling = recorder();
+    await hydrate([slow.company], cooling.turn);
+    assert.deepEqual([synced, cooling.events], [[slow.listing], []], "within a minute of the failure");
+    clock += 1;
+    await hydrate([slow.company], recorder().turn);
+    assert.deepEqual(synced, [slow.listing, slow.listing], "a minute on");
+  });
+
+  await t.test("a split sync that stores nothing reads failed and says so, and is not repeated for six hours", async () => {
+    const gold = await listed("GOLD");
+    let clock = 7_000_000;
+    const synced: string[] = [];
+    const hydrate = createTurnHydrator({ ...splitsOnly(async (listing) => { synced.push(listing.listing_id); return { status: "empty", reason: "frozen_issuer" }; }), env: SPLITS, now: () => clock });
+    const { events, turn } = recorder();
+    await hydrate([gold.company], turn);
+    assert.deepEqual(events.at(-1), { type: "tool.completed", tool_call_id: "load_splits-t1", tool_name: "load_splits", label: "No split history found for GOLD", status: "failed" });
+    clock += 61_000;
+    await hydrate([gold.company], recorder().turn);
+    assert.deepEqual(synced, [gold.listing]);
+    clock += 6 * 60 * 60_000;
+    await hydrate([gold.company], recorder().turn);
+    assert.deepEqual(synced, [gold.listing, gold.listing]);
+  });
+
+  await t.test("syncs the listing the turn named, and none for a company with two listings named without one, whose split history the dossier cannot read", async () => {
+    const two = await listed("TWOA");
+    const other = randomUUID();
+    await db.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, 'XNYS', 'TWOB', 'USD', 'America/New_York')`, [other, two.company.issuer_id]);
+    const synced: string[] = [];
+    const hydrate = createTurnHydrator({ ...splitsOnly(async (listing) => { synced.push(listing.listing_id); return STORED; }), env: SPLITS });
+    await hydrate([two.company], recorder().turn);
+    assert.deepEqual(synced, []);
+    await hydrate([{ ...two.company, listing_id: other.toUpperCase() }], recorder().turn);
+    assert.deepEqual(synced, [other]);
+  });
+
+  await t.test("no split history is synced in a frozen data mode, without a Polygon key, for a price read, or without a split fetch", async () => {
+    const gate = await listed("GATE");
+    const synced: string[] = [];
+    const deps = splitsOnly(async (listing) => { synced.push(listing.listing_id); return STORED; });
+    for (const env of [{ ...SPLITS, DEV_NO_KEYS: "true" }, { ...SPLITS, DEV_MODE: "analyst" }, { POLYGON_API_KEY: " " }, {}]) {
+      const { events, turn } = recorder();
+      await createTurnHydrator({ ...deps, env })([gate.company], turn);
+      assert.deepEqual([synced, events], [[], []], JSON.stringify(env));
+    }
+    await createTurnHydrator({ ...deps, env: SPLITS })([gate.company], { ...recorder().turn, pricesOnly: true });
+    await createTurnHydrator({ ...deps, fetchSplits: undefined, env: SPLITS })([gate.company], recorder().turn);
+    assert.deepEqual(synced, []);
+    await createTurnHydrator({ ...deps, env: SPLITS })([gate.company], recorder().turn);
+    assert.deepEqual(synced, [gate.listing]);
+  });
+});
+
+test("a cold listing's split sync lets its dossier value it on the same turn (#851)", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for the dossier's valuation");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "turn-hydration-valuation");
+  const db = await connectedClient(t, databaseUrl);
+  const pool = await connectedPool(t, databaseUrl);
+  for (const [id, email] of [[USER_ID, "dossier@chat.example.test"], [OTHER_USER, "other@chat.example.test"]]) {
+    await db.query(`insert into users (user_id, email) values ($1::uuid, $2)`, [id, email]);
+  }
+  await seedGoldenDataset(db);
+  await seedNvdaRows(db as unknown as Db);
+  // NVDA with its split history never checked, as a cold ticker's is.
+  await db.query(`delete from listing_split_coverage`);
+  const valuation = async () => {
+    const dossier = await loadTurnDossier(pool, { issuer_ids: [NVDA], as_of: GOLDEN_AS_OF, user_id: USER_ID, snapshot_id: randomUUID(), frozen_prices: true });
+    const section = dossier.companies[0]!.valuation;
+    assert.equal(section.status, "ok");
+    return section.data;
+  };
+  const before = await valuation();
+  assert.deepEqual(
+    [before.values.market_cap, before.values.pe, before.reverse_dcf],
+    [undefined, undefined, { kind: "declined", reason_code: "split_history_unverified", text: "Share-based multiples are not shown: the split history is not verified through the cutoff." }],
+  );
+
+  // Polygon lists no split for it: the sync still records its history as checked.
+  const { events, turn } = recorder();
+  await createTurnHydrator({
+    db: pool,
+    env: { POLYGON_API_KEY: "pk" },
+    fetchFilings: async () => EMPTY,
+    fetchBars: async () => new Map(),
+    fetchSplits: async (listing) => {
+      await syncListingSplits(pool, async () => ({ status: "OK", results: [] }), listing);
+      return STORED;
+    },
+  })([{ issuer_id: NVDA, label: "NVDA" }], { ...turn, ytdCutoff: GOLDEN_AS_OF });
+  assert.equal(events.at(-1)!.status, "ok");
+
+  const after = await valuation();
+  for (const metric of ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "pe"] as const) assert.ok(after.values[metric], metric);
+  assert.equal(after.reverse_dcf.kind, "value");
 });
