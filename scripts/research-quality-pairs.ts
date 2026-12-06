@@ -33,7 +33,6 @@ import {
   type AnsweredQuestion,
   type AnsweredTurn,
   type Block,
-  type EngineContent,
   type RefSegment,
   type RunMetrics,
   type RunProvenance,
@@ -113,18 +112,9 @@ export function confounded(baseline: ReadonlyArray<TurnFacts & Pick<AnsweredTurn
 
 // --- packet ------------------------------------------------------------------------
 
-type EngineResult = EngineContent["results"][number];
-
-// What a cited figure points at, from the answer's own blocks. Fact and result ids are
-// minted per stack, so they'd tell the arms apart; the reference is described instead.
-function describeRef(segment: RefSegment, block: Block, results: ReadonlyMap<string, { result: EngineResult; labels: EngineContent["labels"] }>): string {
-  if (segment.ref_kind === "result") {
-    const found = results.get(segment.ref_id);
-    if (!found) return "engine result not among this answer's engine results";
-    const { result, labels } = found;
-    const where = [result.subject_label_id, result.measure_label_id, result.period_label_id].flatMap((id) => (id === null ? [] : [labels[id]?.text ?? id]));
-    return `engine result: ${where.join(", ")}: ${result.presented.text}`;
-  }
+// What a cited figure points at, from the answer's own blocks. Fact ids are minted per
+// stack, so they'd tell the arms apart; the reference is described instead.
+function describeRef(segment: RefSegment, block: Block): string {
   if (segment.ref_kind === "fact") {
     const bindings = (block.data_ref as { params?: { fact_bindings?: Array<Record<string, unknown>> } } | undefined)?.params?.fact_bindings ?? [];
     const binding = bindings.find((entry) => entry.fact_id === segment.ref_id);
@@ -143,14 +133,10 @@ function describeRef(segment: RefSegment, block: Block, results: ReadonlyMap<str
 // S1, S2... in the order they appear, since source ids are minted per stack.
 function renderArm(question: EvalQuestion, turns: ReadonlyArray<AnsweredTurn>): string[] {
   const lines = gaveAnswer(turns) ? [] : ["_Not scored: a turn didn't complete, so every cell of this answer is n/a._", ""];
-  const results = new Map(turns.flatMap((turn) => turn.blocks).filter((block) => block.kind === "financial_answer").flatMap((block) => {
-    const { results: list = [], labels = {} } = (block.financial ?? {}) as Partial<EngineContent>;
-    return list.map((result) => [result.result_id, { result, labels }] as const);
-  }));
   const cited: string[] = [];
   const cite = (segment: RefSegment, block: Block) => {
     const shown = segment.format ? `**${segment.format}**: ` : segment.source_label ? `${segment.source_label}: ` : "";
-    cited.push(`- [${cited.length + 1}] ${shown}${describeRef(segment, block, results)}`);
+    cited.push(`- [${cited.length + 1}] ${shown}${describeRef(segment, block)}`);
     return `[${cited.length}]`;
   };
   const sourceAliases = new Map<unknown, string>();

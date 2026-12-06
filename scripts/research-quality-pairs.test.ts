@@ -122,31 +122,17 @@ test("the packet shows both answers and never which run, revision or model wrote
 
 test("each cited figure carries a packet-local number that says what it points at, with each block's sources (#222)", () => {
   const FACT = "5939e2b9-4381-40b5-a08f-376ec2b9a3f8";
-  const RESULT = "91111111-1111-4111-9111-111111111111";
   const cited: AnsweredTurn = {
     message: "m",
     outcome: "completed",
     answeredBy: "a/m",
     blocks: [
       {
-        kind: "financial_answer",
-        source_refs: ["44444444-4444-4444-9444-444444444444"],
-        financial: {
-          presentation_version: "financial-presentation.v2",
-          coverage: { state: "complete", requested: 1, verified: 1 },
-          labels: { "subject:a": { text: "NVDA" }, "measure:m": { text: "Revenue" }, "period:p": { text: "FY2026" } },
-          results: [{ result_id: RESULT, subject_label_id: "subject:a", measure_label_id: "measure:m", period_label_id: "period:p", presented: { kind: "value", text: "USD 130.5B" } }],
-          presentations: [],
-        },
-      },
-      {
         kind: "rich_text",
         source_refs: ["00000000-0000-4000-a000-000000000001"],
         data_ref: { kind: "facts", id: "x", params: { fact_bindings: [{ fact_id: FACT, unit: "currency", period_kind: "fiscal_q", period_start: "2025-10-27", period_end: "2026-01-25", as_of: "2026-09-01T00:00:00.000Z", fiscal_year: 2026, fiscal_period: "Q4" }] } },
         segments: [
-          { type: "text", text: "Revenue was " },
-          { type: "ref", ref_kind: "result", ref_id: RESULT, format: "USD 130.5B", period: "FY2026" },
-          { type: "text", text: "; the quarter's was " },
+          { type: "text", text: "The quarter's revenue was " },
           { type: "ref", ref_kind: "fact", ref_id: FACT, format: "$57.0B" },
           { type: "text", text: ". AMD said " },
           { type: "ref", ref_kind: "claim", ref_id: "6d499c74-bc94-43d6-8468-ae34d0becda2", format: "export controls cost $800M" },
@@ -163,22 +149,21 @@ test("each cited figure carries a packet-local number that says what it points a
   const candidate = runOf("2026-10-02T000000", "candrev1111111111bbbb", { "single-latest-quarter": [cited] });
   const { packet } = paired(7, "p", { ...baseline, planned: ["single-latest-quarter"] }, { ...candidate, planned: ["single-latest-quarter"] });
   const answer = [
-    "Revenue was **USD 130.5B**[1]; the quarter's was **$57.0B**[2]. AMD said **export controls cost $800M**[3]; **$1B**[4]; charges hit margins[5].",
+    "The quarter's revenue was **$57.0B**[1]. AMD said **export controls cost $800M**[2]; **$1B**[3]; charges hit margins[4].",
     "",
-    "_Block sources: S2._",
+    "_Block sources: S1._",
     "",
     "_Cited:_",
     "",
-    "- [1] **USD 130.5B**: engine result: NVDA, Revenue, FY2026: USD 130.5B",
-    "- [2] **$57.0B**: fact: Q4 2026 (2025-10-27 to 2026-01-25), currency, as of 2026-09-01T00:00:00.000Z",
-    "- [3] **export controls cost $800M**: filed claim, quoted as shown",
-    "- [4] **$1B**: fact with no binding in its block",
-    "- [5] AMD, FY2025: Export controls cost $800M.: filed claim",
+    "- [1] **$57.0B**: fact: Q4 2026 (2025-10-27 to 2026-01-25), currency, as of 2026-09-01T00:00:00.000Z",
+    "- [2] **export controls cost $800M**: filed claim, quoted as shown",
+    "- [3] **$1B**: fact with no binding in its block",
+    "- [4] AMD, FY2025: Export controls cost $800M.: filed claim",
   ].join("\n");
   for (const side of ["A", "B"]) {
-    assert.ok(packet.includes(`### Answer ${side}\n\n**Q:** Analyze NVDA's latest quarter.\n\n*Engine answer: all 1 requested results verified*\n\n_Block sources: S1._\n\n${answer}\n`), packet);
+    assert.ok(packet.includes(`### Answer ${side}\n\n**Q:** Analyze NVDA's latest quarter.\n\n${answer}\n`), packet);
   }
-  for (const id of [FACT, RESULT, "6d499c74", "44444444", "00000000-0000"]) assert.doesNotMatch(packet, new RegExp(id), id);
+  for (const id of [FACT, "6d499c74", "00000000-0000"]) assert.doesNotMatch(packet, new RegExp(id), id);
 });
 
 test("block sources are named per answer in order of appearance, so a source id minted per stack can't tell the answers apart (#222)", () => {

@@ -222,72 +222,6 @@ function figures(value: unknown, out: string[] = []): string[] {
   return out;
 }
 
-// The engine's certified answer (spec/finance_research_block_schema.json FinancialAnswer).
-// Every string in it is the server's, so it is shown as written, never reformatted.
-type EngineResult = {
-  result_id: string;
-  subject_label_id: string | null;
-  measure_label_id: string;
-  period_label_id: string;
-  presented: { kind: string; text: string; reason_code?: string };
-};
-type EnginePresentation =
-  | { kind: "scalar" | "predicate" | "gap"; result_id: string }
-  | { kind: "table"; caption: string; columns: Array<{ measure_label_id: string; period_label_id: string | null }>; rows: Array<{ subject_label_id: string; cells: Array<string | null> }> }
-  | { kind: "series"; subject_label_id: string; measure_label_id: string; points: Array<{ period_label_id: string; result_id: string }> }
-  | { kind: "scenarios"; earnings_result_id: string | null; rows: Array<{ scenario: string; multiple_text: string; result_id: string }>; disclosure: string };
-export type EngineContent = {
-  presentation_version: string;
-  coverage: { state: string; requested: number; verified: number };
-  labels: Record<string, { text: string }>;
-  results: EngineResult[];
-  presentations: EnginePresentation[];
-};
-
-const ENGINE_VERSIONS = new Set(["financial-presentation.v1", "financial-presentation.v2", "financial-presentation.v3", "financial-presentation.v4"]);
-
-function renderEngineAnswer(content: EngineContent): string {
-  if (!ENGINE_VERSIONS.has(content.presentation_version)) {
-    return `*Engine answer in an unsupported presentation (${content.presentation_version})*`;
-  }
-  const label = (id: string | null) => (id === null ? null : content.labels[id]?.text ?? id);
-  const results = new Map(content.results.map((result) => [result.result_id, result]));
-  const shown = (result: EngineResult | undefined) => {
-    if (!result) return "—";
-    const { kind, text, reason_code } = result.presented;
-    return kind === "gap" ? `gap (${reason_code}): ${text}` : text;
-  };
-  const { state, requested, verified } = content.coverage;
-  const lines = [`*Engine answer: ${state === "complete" ? `all ${requested}` : `${verified} of ${requested}`} requested results verified*`];
-  for (const presentation of content.presentations) {
-    if (presentation.kind === "table") {
-      const header = presentation.columns.map((column) => [label(column.measure_label_id), label(column.period_label_id)].filter(Boolean).join(", "));
-      lines.push("", `*${presentation.caption}*`, "", `| | ${header.join(" | ")} |`, `|---|${header.map(() => "---").join("|")}|`);
-      for (const row of presentation.rows) {
-        // A column with no single period names each cell's own.
-        const cells = row.cells.map((id, i) => {
-          const result = id === null ? undefined : results.get(id);
-          return presentation.columns[i]?.period_label_id === null && result ? `${shown(result)} (${label(result.period_label_id)})` : shown(result);
-        });
-        lines.push(`| ${label(row.subject_label_id)} | ${cells.join(" | ")} |`);
-      }
-    } else if (presentation.kind === "series") {
-      const points = presentation.points.map((point) => `${label(point.period_label_id)} ${shown(results.get(point.result_id))}`);
-      lines.push("", `*${label(presentation.subject_label_id)}, ${label(presentation.measure_label_id)}*: ${points.join("; ")}`);
-    } else if (presentation.kind === "scenarios") {
-      const earnings = presentation.earnings_result_id === null ? undefined : results.get(presentation.earnings_result_id);
-      const rows = presentation.rows.map((row) => `${row.scenario} ${row.multiple_text} P/E ${shown(results.get(row.result_id))}`);
-      lines.push("", `*P/E scenarios on diluted EPS ${shown(earnings)}*: ${rows.join("; ")}`, `_${presentation.disclosure}_`);
-    } else {
-      const result = results.get(presentation.result_id);
-      if (!lines.at(-1)!.startsWith("- ")) lines.push("");
-      const where = result ? [result.subject_label_id, result.measure_label_id, result.period_label_id].map(label).filter(Boolean).join(", ") : "a result not in this answer";
-      lines.push(`- ${where}: ${shown(result)}`);
-    }
-  }
-  return lines.join("\n");
-}
-
 // A cited figure in prose (spec/finance_research_block_schema.json RefSegment).
 export type RefSegment = { type: "ref"; ref_kind: string; ref_id: string; format?: string; source_label?: string; period?: string };
 
@@ -305,7 +239,6 @@ export function renderBlock(block: Block, cite?: (segment: RefSegment, block: Bl
       : `[${s.type} segment not shown]`)).join("");
     return block.analyst_commentary === true ? `_Analyst commentary:_ ${text}` : text;
   }
-  if (block.kind === "financial_answer") return renderEngineAnswer(block.financial as EngineContent);
   if (block.kind === "disclosure") {
     return ((block.items ?? []) as string[]).map((item) => `> ${item}`).join("\n");
   }
