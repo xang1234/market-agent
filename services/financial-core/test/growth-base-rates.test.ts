@@ -5,7 +5,9 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
-import { growthBaseRate, MIN_BASE_RATE_WINDOWS, parseFinancialDecimal, parseGrowthBaseRates, rationalFromDecimal, roundRational, canonicalDecimalString, type ExactRational, type GrowthBaseRates } from "../src/index.ts";
+import { canonicalDecimalString, parseFinancialDecimal } from "../src/exact-decimal.ts";
+import { growthBaseRate, MIN_BASE_RATE_WINDOWS, parseGrowthBaseRates, type GrowthBaseRates } from "../src/growth-base-rates.ts";
+import { rationalFromDecimal, roundRational, type ExactRational } from "../src/rational.ts";
 
 function exact(text: string): ExactRational {
   const parsed = parseFinancialDecimal(text);

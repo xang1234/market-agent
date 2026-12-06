@@ -1,5 +1,5 @@
-// The evidence vocabulary shared by the Evidence writers, the engine's
-// candidate port, and the bound-input contract. Dependency-free, so Evidence
+// The evidence vocabulary shared by the Evidence writers, market's price
+// reads, and the bound-input contract. Dependency-free, so Evidence
 // imports it directly. The database check constraints enumerate the same
 // values.
 

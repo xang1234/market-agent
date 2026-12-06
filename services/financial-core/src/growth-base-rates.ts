@@ -1,10 +1,10 @@
-// The base rate a Call sets its required growth against: of the five-year
+// The base rate required growth is set against: of the five-year
 // windows that began at a similar size (by starting revenue), how many
 // delivered a growth, and the 25th and 50th percentiles of what they
 // delivered (the bear and base cases' growth). The
 // tables are data/growth-base-rates/<sha256>.json, each built offline from
 // SEC's bulk companyfacts archive (services/fundamentals/src/growth-base-rates.ts)
-// and named by the sha256 of its own text, so a Call names the table it read.
+// and named by the sha256 of its own text, so a reader names the table it read.
 // It is a frequency of reported history, not a probability, and never certified.
 
 import { createHash } from "node:crypto";
@@ -39,7 +39,7 @@ export type BaseRateBucket = Readonly<{
 }>;
 
 export type GrowthBaseRates = Readonly<{
-  /** The sha256 of the table's own text: its file's name, and the table a Call names. */
+  /** The sha256 of the table's own text: its file's name, and the name a reader cites. */
   table_sha256: string;
   archive: Readonly<{ file: string; date: string; sha256: string }>;
   horizon_years: number;

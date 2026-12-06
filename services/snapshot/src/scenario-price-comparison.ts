@@ -13,18 +13,16 @@
 
 import { isDeepStrictEqual } from "node:util";
 
+import { SCENARIOS, type BoundFactInputV1, type FinancialPlan } from "../../financial-core/src/contracts.ts";
+import type { SourceClass } from "../../financial-core/src/evidence-vocabulary.ts";
 import {
   compareScenarioToPrice,
   comparisonWindow,
   scenarioMultiple,
-  SCENARIOS,
-  type BoundFactInputV1,
   type ComparisonContent,
   type ComparisonTime,
-  type FinancialPlan,
   type SealedScenario,
-  type SourceClass,
-} from "../../financial-core/src/index.ts";
+} from "../../financial-core/src/scenario-price-comparison.ts";
 import { loadScenarioCloseCandidates } from "../../market/src/price-observations.ts";
 import { loadListingSplits } from "../../market/src/split-history.ts";
 import { regularSessionCloseAt } from "../../market/src/ytd-window.ts";

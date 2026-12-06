@@ -4,8 +4,6 @@
 import type { ConceptScopeV1, FactInferenceV1, FinancialUnit, MetricKey, VersionTag } from "./contracts.ts";
 import type { ShareBasis } from "./evidence-vocabulary.ts";
 
-export const FINANCIAL_CATALOG_VERSION = "catalog.v1";
-
 /**
  * flow: duration value, additive across contiguous quarters (revenue); the
  * only kind trailing_sum accepts.
@@ -106,81 +104,6 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
   ].map((definition) => [definition.metric_key, definition]),
 );
 
-/**
- * The metrics a planner offers on their own. A share price is planned only as
- * the price of a valuation (market_cap, pe_ratio), so it is left out: the model
- * planner's prompt names it with the valuations, and chat routes valuations,
- * never a bare price.
- */
-export const PLANNABLE_METRICS: ReadonlyArray<MetricDefinition> = [...METRIC_CATALOG_V1.values()].filter((definition) => definition.value_kind !== "price");
-
-/** Margins: approved numerator over positive revenue in the identical period, scope, and basis. */
-export const MARGIN_NUMERATORS: Readonly<Record<"gross_margin" | "operating_margin" | "net_margin", MetricKey>> = Object.freeze({
-  gross_margin: "gross_profit",
-  operating_margin: "operating_income",
-  net_margin: "net_income",
-});
-
-export type RatioDefinition = Readonly<{
-  ratio_key: MetricKey;
-  definition_version: VersionTag;
-  label: string;
-  numerator: MetricKey;
-  denominator: MetricKey;
-  denominator_constraint: "positive";
-  timing: "same_instant" | "same_duration";
-  // Why an operand filed in a narrower concept scope (#731, #743) is not divided: the ratio's text for that gap.
-  scoped_operand_gap: string;
-}>;
-
-const BALANCES_ARE_UNSCOPED = "A balance-sheet ratio divides balances, which are never filed in a concept scope.";
-
-/** Only approved metric pairs; `ratio` is not arbitrary division. */
-export const RATIO_CATALOG_V1: ReadonlyMap<MetricKey, RatioDefinition> = new Map(
-  [
-    {
-      ratio_key: "liabilities_to_assets",
-      definition_version: "liabilities_to_assets.v1",
-      label: "Total liabilities / total assets (period-end balance sheet)",
-      numerator: "total_liabilities",
-      denominator: "total_assets",
-      denominator_constraint: "positive" as const,
-      timing: "same_instant" as const,
-      scoped_operand_gap: BALANCES_ARE_UNSCOPED,
-    },
-    {
-      ratio_key: "liabilities_to_equity",
-      definition_version: "liabilities_to_equity.v1",
-      label: "Total liabilities / stockholders' equity (period-end balance sheet)",
-      numerator: "total_liabilities",
-      denominator: "total_equity",
-      denominator_constraint: "positive" as const,
-      timing: "same_instant" as const,
-      scoped_operand_gap: BALANCES_ARE_UNSCOPED,
-    },
-    {
-      ratio_key: "operating_cash_flow_to_net_income",
-      definition_version: "operating_cash_flow_to_net_income.v2",
-      label: "Cash conversion: operating cash flow / net income including noncontrolling interest (reported period)",
-      numerator: "operating_cash_flow",
-      denominator: "net_income_consolidated",
-      denominator_constraint: "positive" as const,
-      timing: "same_duration" as const,
-      scoped_operand_gap: "Cash conversion divides operating cash flow including discontinued operations by net income, which includes them, and this operating cash flow is filed for continuing operations only.",
-    },
-    {
-      ratio_key: "stock_based_compensation_to_free_cash_flow",
-      definition_version: "stock_based_compensation_to_free_cash_flow.v1",
-      label: "Stock-based compensation / free cash flow (fiscal year)",
-      numerator: "stock_based_compensation",
-      denominator: "free_cash_flow",
-      denominator_constraint: "positive" as const,
-      timing: "same_duration" as const,
-      scoped_operand_gap: "This free cash flow is computed from a narrower filed concept (continuing-operations operating cash flow or productive-asset capex), so stock-based compensation is not divided by it.",
-    },
-  ].map((definition) => [definition.ratio_key, Object.freeze(definition)]),
-);
-
 export type BalanceSide = "cash" | "debt";
 
 /**
@@ -275,30 +198,8 @@ export function selectBalanceComponents<T extends Readonly<{ component: BalanceC
   return { ok: true, selected: outermost(reported) };
 }
 
-export type BalanceSumKind = "net_cash" | "total_debt";
-
-/** How each side's balances enter the figure. Every side needs at least one balance reported. */
-export const BALANCE_SUM_SIDES: Readonly<Record<BalanceSumKind, Readonly<Partial<Record<BalanceSide, "add" | "subtract">>>>> = Object.freeze({
-  net_cash: { cash: "add", debt: "subtract" },
-  total_debt: { debt: "add" },
-});
-
-/** Whether a balance sum may leave the balance out when the store proves it absent (unverifiedAbsences, #792). */
-export function isOptionalBalance(metricKey: MetricKey): boolean {
-  return BALANCE_COMPONENTS.some((component) => component.metric_key === metricKey && !component.required);
-}
-
-/** A balance sum's components, in table order: its plan node's dependency order. */
-export function balanceComponents(kind: BalanceSumKind): ReadonlyArray<BalanceComponent> {
-  return BALANCE_COMPONENTS.filter((component) => Object.hasOwn(BALANCE_SUM_SIDES[kind], component.side));
-}
-
 export function resolveMetricDefinition(metricKey: MetricKey): MetricDefinition | null {
   return METRIC_CATALOG_V1.get(metricKey) ?? null;
-}
-
-export function resolveRatioDefinition(ratioKey: MetricKey): RatioDefinition | null {
-  return RATIO_CATALOG_V1.get(ratioKey) ?? null;
 }
 
 // How a figure in each concept scope (#731, #743) reads: its own label, and its part of a free cash flow, where the
