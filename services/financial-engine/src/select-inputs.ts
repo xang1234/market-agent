@@ -97,6 +97,7 @@ import {
   type SourceClass,
   type SplitAdjustmentV2,
 } from "../../financial-core/src/index.ts";
+import { sourceAllowed } from "../../market/src/select-price.ts";
 import type { InputCandidate, SplitHistory } from "./ports.ts";
 
 export const SELECTION_POLICY_VERSION = "public-information-selection.v9";
@@ -113,11 +114,6 @@ export type SelectionPolicy = {
   /** The runtime authority's classes; evidence from any other source is ineligible. */
   allowed_source_classes: ReadonlyArray<SourceClass>;
 };
-
-/** Whether the policy allows evidence from this source class. A source no class covers is never allowed. */
-export function sourceAllowed(sourceClass: SourceClass | null, policy: Pick<SelectionPolicy, "allowed_source_classes">): boolean {
-  return sourceClass !== null && policy.allowed_source_classes.includes(sourceClass);
-}
 
 export type SelectedPublication = {
   attestation_id: string;

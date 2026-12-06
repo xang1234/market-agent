@@ -1,14 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sourceClassOf } from "../../financial-core/src/index.ts";
+import { sourceClassOf } from "../../financial-core/src/evidence-vocabulary.ts";
 import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
-import { POLYGON_MARKET_SOURCE_ID, STOOQ_MARKET_SOURCE_ID, YAHOO_FINANCE_DEV_MARKET_SOURCE_ID } from "../../market/src/provider-sources.ts";
-import type { PriceObservation, SplitHistory } from "../src/ports.ts";
+import type { ClassifiedPriceObservation } from "../src/price-observations.ts";
+import { POLYGON_MARKET_SOURCE_ID, STOOQ_MARKET_SOURCE_ID, YAHOO_FINANCE_DEV_MARKET_SOURCE_ID } from "../src/provider-sources.ts";
 import { selectPrice } from "../src/select-price.ts";
 
 const LISTING = "4f000000-0000-4000-8000-0000000004e1";
-const HISTORY: Extract<SplitHistory, { status: "ok" }> = {
-  status: "ok",
+const HISTORY = {
   listing_id: LISTING,
   timezone: "America/New_York",
   checked_at: "2024-06-10T12:00:00.000Z",
@@ -20,7 +19,7 @@ const CUTOFF = "2024-06-10T14:00:00.000Z";
 const POLICY = { knowledge_cutoff: CUTOFF, allowed_source_classes: ["market_data" as const] };
 
 let counter = 0;
-function observation(price: string, observedAt: string, overrides: Partial<PriceObservation> = {}): PriceObservation {
+function observation(price: string, observedAt: string, overrides: Partial<ClassifiedPriceObservation> = {}): ClassifiedPriceObservation {
   counter += 1;
   return {
     observation_id: `4f000000-0000-4000-8000-${String(counter).padStart(12, "0")}`,
@@ -37,7 +36,7 @@ function observation(price: string, observedAt: string, overrides: Partial<Price
   };
 }
 
-const page = (latest_by_source: PriceObservation[], unknown_publication = false) => ({ status: "ok" as const, latest_by_source, unknown_publication });
+const page = (latest_by_source: ClassifiedPriceObservation[], unknown_publication = false) => ({ status: "ok" as const, latest_by_source, unknown_publication });
 const reason = (selection: ReturnType<typeof selectPrice>) => (selection.status === "gap" ? selection.reason_code : "selected");
 
 test("Friday's 1200.00 close binds as 120 on Monday, after the split, with its lineage", () => {

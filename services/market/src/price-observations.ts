@@ -5,7 +5,9 @@
 // cutoff. This module reads and writes only the table, so the engine and the
 // snapshot verifier import it without depending on Polygon.
 
-import type { PriceObservationKind } from "../../financial-core/src/contracts.ts";
+import type { IsoDateTime, PriceObservationKind } from "../../financial-core/src/contracts.ts";
+import { sourceClassOf, type SourceClass } from "../../financial-core/src/evidence-vocabulary.ts";
+import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { ListingQueryExecutor } from "./listings.ts";
 import type { UUID } from "./subject-ref.ts";
 
@@ -81,6 +83,43 @@ export async function loadLatestPriceObservations(db: ListingQueryExecutor, list
     [listingId, asOf],
   );
   return { latest_by_source: rows, unknown_publication: unknown.rows[0]!.unknown };
+}
+
+/** A stored share price as a provider response stated it, with its source's class: its exact token, and when it traded and was known. */
+export type ClassifiedPriceObservation = Readonly<{
+  observation_id: string;
+  listing_id: string;
+  source_id: string;
+  source_class: SourceClass | null;
+  kind: PriceObservationKind;
+  price_text: string;
+  currency: string;
+  observed_at: IsoDateTime;
+  known_at: IsoDateTime;
+  body_sha256: string;
+}>;
+
+export type PriceObservationRequest = Readonly<{ listing_id: string; as_of: IsoDateTime }>;
+
+/** Each source's observations of the listing with its newest trade time known by `as_of`, at the latest time any was known. */
+export type PriceObservationPage =
+  | Readonly<{ status: "ok"; latest_by_source: ReadonlyArray<ClassifiedPriceObservation>; unknown_publication: boolean }>
+  | Readonly<{ status: "error"; reason_code: "database_error" }>;
+
+/** Each public source's latest share prices of a listing known by `as_of`, classed by source; a database failure is an error page. */
+export async function readPriceObservations(db: ListingQueryExecutor, { listing_id, as_of }: PriceObservationRequest): Promise<PriceObservationPage> {
+  try {
+    const { latest_by_source, unknown_publication } = await loadLatestPriceObservations(db, listing_id, as_of);
+    return {
+      status: "ok",
+      latest_by_source: latest_by_source.map(({ observation_id, listing_id, source_id, source_kind, kind, price_text, currency, observed_at, known_at, body_sha256 }) =>
+        ({ observation_id, listing_id, source_id, source_class: sourceClassOf({ kind: source_kind, source_id }, "price"), kind, price_text, currency, observed_at, known_at, body_sha256 })),
+      unknown_publication,
+    };
+  } catch (error) {
+    if (isDatabaseError(error)) return { status: "error", reason_code: "database_error" };
+    throw error;
+  }
 }
 
 export type ScenarioCloseCandidates = Readonly<{

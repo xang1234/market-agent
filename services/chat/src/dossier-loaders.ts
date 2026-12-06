@@ -12,8 +12,6 @@ import { factActiveSql, factKnownAtSql, factVisibleAtSql } from "../../evidence/
 import { loadLatestFilingClaims, loadPeriodClaimEvidence } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { sourceDisclosure } from "../../evidence/src/source-disclosure.ts";
-import { createEvidenceFinancialPort } from "../../financial-engine/src/evidence-adapter.ts";
-import { selectPrice } from "../../financial-engine/src/select-price.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
 import { BALANCE_COMPONENTS, resolveMetricDefinition } from "../../financial-core/src/definitions.ts";
 import { derivationIssue } from "../../financial-core/src/derivation.ts";
@@ -21,6 +19,8 @@ import { conservativeAvailability, localDateOf, publicAtCutoff, type Publication
 import { compareRationals } from "../../financial-core/src/rational.ts";
 import { splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
+import { readPriceObservations } from "../../market/src/price-observations.ts";
+import { selectPrice } from "../../market/src/select-price.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { completedSessionsEnd, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
@@ -692,7 +692,6 @@ const PRICE_DECLINE_TEXT: Readonly<Record<string, string>> = {
  * rather than overridden by cached bars.
  */
 export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing, frozenPrices = false): Promise<PriceSectionStatus> {
-  const port = createEvidenceFinancialPort(db);
   const splitSubject = read.listing_id && listing.id === read.listing_id
     ? { kind: "listing" as const, id: listing.id }
     : { kind: "issuer" as const, id: read.issuer_id };
@@ -705,11 +704,11 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
   const [history, page] = canParallelize(db)
     ? await Promise.all([
       readSplits(),
-      port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
+      readPriceObservations(db, { listing_id: listing.id, as_of: read.as_of }),
     ])
     : [
       await readSplits(),
-      await port.readPriceObservations({ listing_id: listing.id, as_of: read.as_of }),
+      await readPriceObservations(db, { listing_id: listing.id, as_of: read.as_of }),
     ];
   if (page.status === "error") {
     return { status: "read_failed", reason: "the price-observation read failed" };

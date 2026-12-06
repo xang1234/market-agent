@@ -25,6 +25,7 @@ import {
   type Sha256Hex,
   type SubjectSlot,
 } from "../../financial-core/src/index.ts";
+import { PRICE_SELECTION_POLICY_VERSION, selectPrice, type PriceSelection } from "../../market/src/select-price.ts";
 import { appendRunEvent } from "./events-repo.ts";
 import { fencedTransaction, type RunLease } from "./lease.ts";
 import type { FinancialEvidencePort, InputCandidate, PriceObservation, SplitHistory, SqlExecutor } from "./ports.ts";
@@ -39,7 +40,6 @@ import {
   type SelectedInput,
   type SelectionPolicy,
 } from "./select-inputs.ts";
-import { PRICE_SELECTION_POLICY_VERSION, selectPrice, type PriceSelection } from "./select-price.ts";
 
 export type InputBinding =
   | {
