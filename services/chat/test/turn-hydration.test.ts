@@ -1,15 +1,37 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
-import { connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import test, { type TestContext } from "node:test";
+import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import type { Outcome } from "../../shared/src/outcome.ts";
-import { databaseUrl, engineDatabase, IDS } from "../../financial-engine/test/db-fixtures.ts";
 import { createTurnHydrator } from "../src/turn-hydration.ts";
 import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
 
-async function hydrationDatabase(t: Parameters<typeof engineDatabase>[0], prefix: string) {
-  const db = await engineDatabase(t, prefix);
-  const pool = await connectedPool(t, databaseUrl(db));
+const IDS = {
+  issuerA: "4f000000-0000-4000-8000-0000000000a1",
+  issuerB: "4f000000-0000-4000-8000-0000000000a2",
+  grossProfit: "4f000000-0000-4000-8000-0000000000b2",
+  sourceV1: "4f000000-0000-4000-8000-0000000000c1",
+  grossProfit2023: "4f000000-0000-4000-8000-0000000000d4",
+} as const;
+
+// Two companies with filings on file: each has a fiscal-year fact from a public filing.
+async function hydrationDatabase(t: TestContext, prefix: string) {
+  const { databaseUrl } = await bootstrapDatabase(t, prefix);
+  const db = await connectedClient(t, databaseUrl);
+  const pool = await connectedPool(t, databaseUrl);
+  await db.query(`
+    insert into issuers (issuer_id, legal_name) values ('${IDS.issuerA}', 'Alpha Industries Inc.'), ('${IDS.issuerB}', 'Beta Holdings Corp.');
+    insert into metrics (metric_id, metric_key, display_name, unit_class, aggregation, interpretation, canonical_source_class)
+      values ('${IDS.grossProfit}', 'gross_profit', 'Gross profit', 'currency', 'sum', 'higher_is_better', 'gaap');
+    insert into sources (source_id, provider, kind, trust_tier, license_class, retrieved_at, content_hash, user_id)
+      values ('${IDS.sourceV1}', 'sec_edgar', 'filing', 'primary', 'public', '2024-02-01T00:00:00Z', 'sha256:${"1".repeat(64)}', null);
+    insert into facts (fact_id, subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period,
+                       value_num, unit, currency, scale, as_of, reported_at, observed_at, source_id, method, verification_status,
+                       freshness_class, coverage_level, confidence)
+      values ('${IDS.grossProfit2023}', 'issuer', '${IDS.issuerA}', '${IDS.grossProfit}', 'fiscal_y', '2023-01-01', '2023-12-31', 2023, 'FY',
+              169148000000, 'currency', 'USD', 1, '2024-02-01T00:00:00Z', '2024-01-10T00:00:00Z', '2024-02-01T00:00:00Z', '${IDS.sourceV1}',
+              'reported', 'authoritative', 'filing_time', 'full', 1);
+  `);
   await db.query(
     `insert into facts
      select (jsonb_populate_record(null::facts, to_jsonb(f) || jsonb_build_object('fact_id', gen_random_uuid(), 'subject_id', $1::uuid))).*

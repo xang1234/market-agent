@@ -17,41 +17,41 @@
 //    binds restated to the reference date from the listing's split history,
 //    which must have been fetched on or after that date.
 
-import {
-  canonicalDecimalString,
-  compareRationals,
-  localDateOf,
-  parseFinancialDecimal,
-  rationalFromDecimal,
-  restateToReference,
-  splitHistoryCovers,
-  splitReferenceDate,
-  type DecimalString,
-  type ExactRational,
-  type ReasonCode,
-  type SplitAdjustmentV2,
-} from "../../financial-core/src/index.ts";
-import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
-import type { PriceObservation, PriceObservationPage, SplitHistory } from "./ports.ts";
-import { sourceAllowed, type SelectionPolicy } from "./select-inputs.ts";
+import type { DecimalString, IsoDateTime, ReasonCode, SplitAdjustmentV2 } from "../../financial-core/src/contracts.ts";
+import type { SourceClass } from "../../financial-core/src/evidence-vocabulary.ts";
+import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { localDateOf } from "../../financial-core/src/public-time.ts";
+import { compareRationals, rationalFromDecimal, type ExactRational } from "../../financial-core/src/rational.ts";
+import { restateToReference, splitHistoryCovers, splitReferenceDate, type RecordedSplit } from "../../financial-core/src/split-adjustment.ts";
+import type { ClassifiedPriceObservation, PriceObservationPage } from "./price-observations.ts";
+import { lastRegularSessionDate } from "./ytd-window.ts";
 
 export const PRICE_SELECTION_POLICY_VERSION = "price-at-cutoff-selection.v2";
 
+/** The source classes a run was granted; evidence from any other source is ineligible. */
+export type SourcePolicy = Readonly<{ allowed_source_classes: ReadonlyArray<SourceClass> }>;
+
+/** Whether the policy allows evidence from this source class. A source no class covers is never allowed. */
+export function sourceAllowed(sourceClass: SourceClass | null, policy: SourcePolicy): boolean {
+  return sourceClass !== null && policy.allowed_source_classes.includes(sourceClass);
+}
+
 export type PriceSelection =
-  | Readonly<{ status: "selected"; observation: PriceObservation; value: DecimalString; split_adjustment: SplitAdjustmentV2 }>
+  | Readonly<{ status: "selected"; observation: ClassifiedPriceObservation; value: DecimalString; split_adjustment: SplitAdjustmentV2 }>
   | Readonly<{ status: "gap"; reason_code: ReasonCode }>;
 
 export function selectPrice(
   page: Extract<PriceObservationPage, { status: "ok" }>,
-  history: Extract<SplitHistory, { status: "ok" }>,
-  policy: Pick<SelectionPolicy, "knowledge_cutoff" | "allowed_source_classes">,
+  /** The listing's splits as last fetched in full, and the zone their dates are in. */
+  history: Readonly<{ listing_id: string; timezone: string; checked_at: IsoDateTime; splits: ReadonlyArray<RecordedSplit> }>,
+  policy: SourcePolicy & Readonly<{ knowledge_cutoff: IsoDateTime }>,
 ): PriceSelection {
   if (page.latest_by_source.length === 0) return gap(page.unknown_publication ? "publication_time_unknown" : "missing_input");
   const allowed = page.latest_by_source.filter((observation) => sourceAllowed(observation.source_class, policy));
   if (allowed.length === 0) return gap("source_class_not_allowed");
   const newest = allowed.reduce((best, observation) => (laterObservation(observation, best) ? observation : best));
   const latest = allowed.filter((observation) => !laterObservation(newest, observation));
-  const priced: Array<{ observation: PriceObservation; value: ExactRational; text: DecimalString }> = [];
+  const priced: Array<{ observation: ClassifiedPriceObservation; value: ExactRational; text: DecimalString }> = [];
   for (const observation of latest) {
     const parsed = parseFinancialDecimal(observation.price_text);
     const value = parsed.ok ? rationalFromDecimal(parsed.value) : null;
@@ -80,7 +80,7 @@ export function selectPrice(
 }
 
 /** Whether `left` traded later than `right`, or at the same time and was known later. */
-function laterObservation(left: PriceObservation, right: PriceObservation): boolean {
+function laterObservation(left: ClassifiedPriceObservation, right: ClassifiedPriceObservation): boolean {
   const traded = Date.parse(left.observed_at) - Date.parse(right.observed_at);
   return traded > 0 || (traded === 0 && Date.parse(left.known_at) > Date.parse(right.known_at));
 }

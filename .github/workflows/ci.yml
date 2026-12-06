@@ -203,12 +203,19 @@ jobs:
           cache: npm
           cache-dependency-path: |
             db/package-lock.json
+            services/financial-core/package-lock.json
             services/fundamentals/package-lock.json
             services/market/package-lock.json
 
       # The split repository test imports the shared db/test Docker harness.
       - name: Install db deps (needed by market integration harness)
         working-directory: db
+        run: npm ci
+
+      # Price selection imports financial-core sources, which resolve their own
+      # dependencies (ajv, decimal.js) from services/financial-core/node_modules.
+      - name: Install financial-core deps (imported by price selection)
+        working-directory: services/financial-core
         run: npm ci
 
       # Price capture parses Polygon's responses with the fundamentals lossless JSON parser.
