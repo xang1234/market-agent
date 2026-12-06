@@ -221,7 +221,7 @@ export function SubjectDetailShell() {
           <div className="min-w-0 flex-1">
             <QuoteSnapshot subject={subject} title={title} quoteState={quoteState} />
             {userId !== null && canonicalSubject !== null ? (
-              <SubjectMembershipBadges subjectRef={canonicalSubject.subject_ref} userId={userId} />
+              <SubjectMembershipBadges subjectRef={canonicalSubject.subject_ref} />
             ) : null}
           </div>
           {canonicalSubject !== null ? (

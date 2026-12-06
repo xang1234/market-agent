@@ -26,7 +26,6 @@ test("routeFor sends chat-profile prefixes to their service", () => {
   assert.deepEqual(routeFor("/v1/run-activities/stream"), { kind: "service", service: "chat" });
   assert.deepEqual(routeFor("/v1/subjects/search"), { kind: "service", service: "resolver" });
   assert.deepEqual(routeFor("/v1/dev/llm-settings"), { kind: "service", service: "dev-api" });
-  assert.deepEqual(routeFor("/v1/financial/results/r1"), { kind: "service", service: "dev-api" });
   assert.deepEqual(routeFor("/v1/market/quotes"), { kind: "service", service: "market" });
   assert.deepEqual(routeFor("/v1/fundamentals/profile"), { kind: "service", service: "fundamentals" });
   assert.deepEqual(routeFor("/v1/watchlists/default/members"), { kind: "service", service: "watchlists" });
@@ -37,8 +36,7 @@ test("routeFor prefers the longest prefix: evidence inspect is dev-api, the rest
   assert.deepEqual(routeFor("/v1/evidence/fact-review-queue"), { kind: "parked", prefix: "/v1/evidence" });
 });
 
-test("routeFor parks services outside the chat profile and leaves the rest to the web app", () => {
-  assert.deepEqual(routeFor("/v1/screener/search"), { kind: "parked", prefix: "/v1/screener" });
+test("routeFor leaves everything outside the route table to the web app", () => {
   assert.deepEqual(routeFor("/chat"), { kind: "web" });
   assert.deepEqual(routeFor("/src/main.tsx"), { kind: "web" });
   // Whole path segments only: /v1/chatter is not /v1/chat.

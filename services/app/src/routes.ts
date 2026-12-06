@@ -14,9 +14,7 @@ const SERVED: Record<string, DevService> = {
   "/v1/subjects": "resolver",
   "/v1/chat": "chat",
   "/v1/run-activities": "chat",
-  "/v1/agents": "dev-api",
   "/v1/dev": "dev-api",
-  "/v1/financial": "dev-api",
   "/v1/evidence/inspect": "dev-api",
   "/v1/watchlists": "watchlists",
   "/v1/market": "market",
@@ -24,9 +22,6 @@ const SERVED: Record<string, DevService> = {
 };
 
 const PARKED = [
-  "/v1/screener",
-  "/v1/portfolios",
-  "/v1/home",
   "/v1/evidence",
 ];
 

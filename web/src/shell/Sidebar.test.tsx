@@ -88,7 +88,7 @@ test('a collapsed sidebar keeps named controls, takes focus to Expand, and stays
   assert.equal(localStorage.getItem('sidebar-collapsed'), 'true')
   assert.equal(document.activeElement, view.button('Expand sidebar'))
   const names = [...view.container.querySelectorAll('nav[aria-label="Primary workspaces"] a')].map((link) => link.textContent)
-  assert.deepEqual(names.slice(0, 3), ['Home', 'Agents', 'Review'])
+  assert.deepEqual(names.slice(0, 2), ['Review', 'Chat'])
   assert.ok(view.button('Sign out'), 'the session control stays reachable')
   assert.equal(view.container.querySelectorAll('[role="radiogroup"][aria-label="Theme"] [role="radio"]').length, 3)
   assert.equal(view.container.querySelector('nav[aria-label="Chats"]'), null, 'the claimed section folds away')

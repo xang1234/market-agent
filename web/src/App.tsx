@@ -9,7 +9,7 @@ import {
 import { BlockRegistryProvider, createDefaultBlockRegistry } from './blocks'
 import { AuthProvider } from './shell/AuthContext'
 import { DEFAULT_MOCK_SESSION } from './shell/authTypes'
-import { landingPath, webDevFlags } from './devFlags'
+import { webDevFlags } from './devFlags'
 import type { RouteHandle } from './shell/routeHandle'
 import { ThemeProvider } from './shell/ThemeProvider'
 import { Announcer } from './ui/Announcer.tsx'
@@ -31,10 +31,7 @@ const destination = () => {
 }
 const page = <M extends Record<K, ComponentType>, K extends keyof M & string>(load: () => Promise<M>, name: K) =>
   lazyRoute(load, name, destination)
-const home = page(() => import('./pages/HomePage'), 'HomePage')
-const agents = page(() => import('./pages/AgentsPage'), 'AgentsPage')
 const chat = page(() => import('./pages/ChatPage'), 'ChatLayout')
-const screener = page(() => import('./pages/ScreenerPage'), 'ScreenerPage')
 const review = page(() => import('./pages/ReviewPage'), 'ReviewPage')
 const settings = page(() => import('./pages/SettingsPage'), 'SettingsPage')
 const subject = page(() => import('./shell/SubjectDetailShell'), 'SubjectDetailShell')
@@ -45,7 +42,6 @@ const sections = () => import('./pages/symbol/sections')
 // RouteScopeGate in WorkspaceShell — no per-route guard wrappers needed.
 // Child routes inherit parent scope via useMatches().
 const publicHandle: RouteHandle = { scope: 'public' }
-const protAgents: RouteHandle = { scope: 'protected', label: 'Agents' }
 const protChat: RouteHandle = { scope: 'protected', label: 'Chat' }
 const protReview: RouteHandle = { scope: 'protected', label: 'Review' }
 const protSettings: RouteHandle = { scope: 'protected', label: 'Settings' }
@@ -57,20 +53,16 @@ const protSettings: RouteHandle = { scope: 'protected', label: 'Settings' }
 // createBrowserRouter is the v7 data-router API, required for useMatches()
 // (which RouteScopeGate depends on). createRoutesFromElements preserves the
 // readable JSX route tree.
-const landing = landingPath(webDevFlags)
 const router = createBrowserRouter(
   createRoutesFromElements(
     <Route element={<WorkspaceShell />} HydrateFallback={ShellFrame}>
       <Route errorElement={<PageLoadError />}>
-        <Route index element={<Navigate to={landing} replace />} />
-        <Route path="home" handle={publicHandle} lazy={home} />
-        <Route path="agents" handle={protAgents} lazy={agents} />
+        <Route index element={<Navigate to="/chat" replace />} />
         <Route path="review" handle={protReview} lazy={review} />
         <Route path="settings" handle={protSettings} lazy={settings} />
         <Route path="chat" handle={protChat} lazy={chat}>
           <Route path=":threadId" element={null} />
         </Route>
-        <Route path="screener" handle={publicHandle} lazy={screener} />
         <Route path="symbol/:subjectRef" handle={publicHandle} lazy={subject}>
           <Route index element={<Navigate to="overview" replace />} />
           <Route path="overview" lazy={page(sections, 'OverviewSection')} />
@@ -79,7 +71,7 @@ const router = createBrowserRouter(
           <Route path="holders" lazy={page(sections, 'HoldersSection')} />
           <Route path="signals" lazy={page(sections, 'SignalsSection')} />
         </Route>
-        <Route path="*" element={<Navigate to={landing} replace />} />
+        <Route path="*" element={<Navigate to="/chat" replace />} />
       </Route>
     </Route>,
   ),

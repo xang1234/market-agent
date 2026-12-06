@@ -1,11 +1,8 @@
 import { NavLink } from 'react-router-dom'
 import {
-  Bot,
   ClipboardCheck,
-  Home,
   MessageSquare,
   Settings,
-  SlidersHorizontal,
   type LucideIcon,
 } from 'lucide-react'
 import { pageAvailable, webDevFlags } from '../devFlags'
@@ -20,11 +17,8 @@ const HOTKEY_BY_PATH = new Map(NAV_HOTKEYS.map((item) => [item.to, item.key]))
 // only the placement and visual treatment change. lucide line icons replace the
 // emoji/text glyphs called out in the critique.
 const PRIMARY_WORKSPACES: ReadonlyArray<{ to: string; label: string; icon: LucideIcon }> = [
-  { to: '/home', label: 'Home', icon: Home },
-  { to: '/agents', label: 'Agents', icon: Bot },
   { to: '/review', label: 'Review', icon: ClipboardCheck },
   { to: '/chat', label: 'Chat', icon: MessageSquare },
-  { to: '/screener', label: 'Screener', icon: SlidersHorizontal },
   ...(webDevFlags.llmSettingsEnabled
     ? [{ to: '/settings', label: 'Settings', icon: Settings }]
     : []),
