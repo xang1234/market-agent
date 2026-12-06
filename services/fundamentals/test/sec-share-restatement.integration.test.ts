@@ -14,11 +14,9 @@ import { POLYGON_MARKET_SOURCE_ID } from "../../market/src/provider-sources.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
 import { secCompanyFetcher } from "./fakes.ts";
-import { selectFiscalYear } from "./financial-selection.ts";
 
 const FALLBACK_SOURCE_ID = "36000000-0000-4000-8000-0000000003a9";
 const SHARE_KEYS = ["eps_basic", "eps_diluted", "weighted_average_basic_shares", "weighted_average_diluted_shares"];
-const CUTOFF = "2026-10-05T00:00:00.000Z";
 
 type Filing = { accn: string; fy: number; fp: string; form: string; filed: string };
 const value = (filing: Filing, start: string, end: string, token: string) => ({ start, end, val: Number(token), val_token: token, ...filing });
@@ -119,10 +117,6 @@ test("a later 10-K's comparative of an as-filed EPS or share count", { timeout: 
       order by m.metric_key, f.created_at`,
     [issuerId, SHARE_KEYS],
   )).rows.map((row) => [row.metric_key, row.value, row.as_filed_on, row.disclosure_relation, row.share_basis, row.active]);
-  const epsDiluted = async (issuerId: string) => Promise.all((["as_reported", "as_restated"] as const).map(async (basis) => {
-    const selection = await selectFiscalYear(db, { issuerId, metricKey: "eps_diluted", fiscalYear: 2024 }, CUTOFF, basis);
-    return selection.status === "selected" ? selection.input.candidate.value_text : selection.reason_code;
-  }));
   const unverified = [
     ["eps_basic", "1.21", "2025-02-26", "unverified_restatement", "basic", true],
     ["eps_diluted", "1.19", "2025-02-26", "unverified_restatement", "diluted", true],
@@ -148,26 +142,22 @@ test("a later 10-K's comparative of an as-filed EPS or share count", { timeout: 
     await explained.syncSplits("2026-10-02T12:00:00.000Z");
     await explained.ingest();
     assert.deepEqual(await laterDisclosures(explained.issuerId), [], "11.93 / 10 is 1.193, which the FY2025 10-K presents as 1.19");
-    assert.deepEqual(await epsDiluted(explained.issuerId), ["11.93", "11.93"]);
 
     const restated = await splitCorp("1.08", true);
     await restated.syncSplits("2026-10-02T12:00:00.000Z");
     await restated.ingest();
     assert.deepEqual(await laterDisclosures(restated.issuerId), [["eps_diluted", "1.08", "2025-02-26", "economic_restatement", "diluted", true]]);
-    assert.deepEqual(await epsDiluted(restated.issuerId), ["11.93", "1.08"]);
   });
 
   await t.test("with no listing to read splits from, the comparative is unverified until a backfill after the sync decides it", async () => {
     const unlisted = await splitCorp("1.19", false);
     await unlisted.ingest();
     assert.deepEqual(await laterDisclosures(unlisted.issuerId), unverified);
-    assert.deepEqual(await epsDiluted(unlisted.issuerId), ["11.93", "restatement_unverified"]);
 
     await unlisted.list();
     await unlisted.syncSplits("2026-10-02T12:00:00.000Z");
     await unlisted.backfill();
     assert.deepEqual(await laterDisclosures(unlisted.issuerId), retired(unverified));
-    assert.deepEqual(await epsDiluted(unlisted.issuerId), ["11.93", "11.93"]);
     await unlisted.backfill();
     assert.deepEqual(await laterDisclosures(unlisted.issuerId), retired(unverified), "a second backfill changes nothing");
   });
@@ -201,8 +191,6 @@ test("a later 10-K's comparative of an as-filed EPS or share count", { timeout: 
     await corp.syncSplits("2026-10-02T12:00:00.000Z");
     await corp.ingest();
     assert.deepEqual(await laterDisclosures(corp.issuerId), []);
-    const selection = await selectFiscalYear(db, { issuerId: corp.issuerId, metricKey: "weighted_average_basic_shares", fiscalYear: 2024 }, CUTOFF, "as_restated");
-    assert.equal(selection.status === "selected" ? selection.input.candidate.value_text : selection.reason_code, "100000000");
   });
 
   await t.test("splits last fetched before the later 10-K was filed leave it unverified until a fresh sync", async () => {
@@ -211,13 +199,11 @@ test("a later 10-K's comparative of an as-filed EPS or share count", { timeout: 
     await early.ingest();
     const stated = unverified.map((row) => (row[0] === "eps_diluted" ? [row[0], "1.08", ...row.slice(2)] : row));
     assert.deepEqual(await laterDisclosures(early.issuerId), stated);
-    assert.deepEqual(await epsDiluted(early.issuerId), ["11.93", "restatement_unverified"]);
 
     await early.syncSplits("2026-10-02T12:00:00.000Z");
     await early.backfill();
     const decided = [...retired(stated).slice(0, 2), ["eps_diluted", "1.08", "2025-02-26", "economic_restatement", "diluted", true], ...retired(stated).slice(2)];
     assert.deepEqual(await laterDisclosures(early.issuerId), decided);
-    assert.deepEqual(await epsDiluted(early.issuerId), ["11.93", "1.08"]);
     await early.backfill();
     assert.deepEqual(await laterDisclosures(early.issuerId), decided, "a second backfill changes nothing");
   });

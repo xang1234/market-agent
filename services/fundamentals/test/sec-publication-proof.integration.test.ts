@@ -7,10 +7,9 @@ import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
 import { recordFactPrecisionAttestation, recordSourcePublicationAttestation } from "../../evidence/src/financial-attestations.ts";
 import { recordFactFinancialContext } from "../../evidence/src/financial-context.ts";
-import type { SlotSelection } from "../../financial-engine/src/select-inputs.ts";
 import { recordSecFetchPublication } from "../src/sec-publication-proof.ts";
 import { secCompanyFetcher, secFetched } from "./fakes.ts";
-import { originalContext, selectRevenue } from "./financial-selection.ts";
+import { originalContext } from "./financial-context.ts";
 
 const ISSUER_ID = "33000000-0000-4000-8000-000000000001";
 const FALLBACK_SOURCE_ID = "33000000-0000-4000-8000-000000000003";
@@ -142,12 +141,15 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
     `select attestation_id::text from current_source_publication_attestations where source_id = $1 order by available_no_later_than`,
     [accessionSourceId(accession)],
   )).rows.map((row) => row.attestation_id);
-  const chosen = (selection: SlotSelection) =>
-    selection.status === "selected"
-      ? { fact_id: selection.input.candidate.fact_id, attestation_id: selection.input.publication.attestation_id, public_by: selection.input.publication.available_no_later_than }
-      : selection;
+  // The publication proofs of a fact's filing, earliest first.
+  const proofs = async (factId: string) => (await db.query<{ attestation_id: string; public_by: string }>(
+    `select a.attestation_id::text as attestation_id, ${utc("a.available_no_later_than")} as public_by
+       from facts f join current_source_publication_attestations a on a.source_id = f.source_id
+      where f.fact_id = $1 order by a.available_no_later_than`,
+    [factId],
+  )).rows;
 
-  await t.test("an ingested SEC fact carries its filing's original context; an untokened one is a precision gap", async () => {
+  await t.test("an ingested SEC fact carries its filing's original context and fetch proof; an untokened one has no precision proof", async () => {
     await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Select Corp', '320190')`, [SELECT_ISSUER]);
     const feed = { filings: { recent: { accessionNumber: [ORIGINAL], acceptanceDateTime: ["2024-01-10T16:30:05.000Z"] } } };
     await createSecBackedStatementRepository(db, {
@@ -173,7 +175,7 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
       }],
     );
     const [fetchProof] = await proofIdFor(ORIGINAL);
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, FETCHED_AT)), { fact_id: factId, attestation_id: fetchProof, public_by: FETCHED_AT });
+    assert.deepEqual(await proofs(factId), [{ attestation_id: fetchProof, public_by: FETCHED_AT }]);
 
     const legacyIssuer = "33000000-0000-4000-8000-0000000000e2";
     const legacy = "0000320191-24-000010";
@@ -185,11 +187,12 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
       sourceId: FALLBACK_SOURCE_ID,
       logger: { warn: () => {} },
     }).find({ ...FY2023, issuer_id: legacyIssuer });
-    await recordFactFinancialContext(db, originalContext(await factOn(legacy)));
-    assert.deepEqual(await selectRevenue(db, legacyIssuer, FETCHED_AT), { status: "gap", reason_code: "precision_unverified" });
+    const legacyFact = await factOn(legacy);
+    await recordFactFinancialContext(db, originalContext(legacyFact));
+    assert.deepEqual((await db.query(`select precision_class from current_fact_precision_attestations where fact_id = $1`, [legacyFact])).rows, []);
   });
 
-  await t.test("a fetch completed at 10:05 cannot support a 10:00 cutoff, whatever acceptance says; it supports 10:05", async () => {
+  await t.test("a filing's publication proof is its fetch's completion, whatever acceptance says", async () => {
     const factId = await factOn(ORIGINAL);
     const [fetchProof] = await proofIdFor(ORIGINAL);
     assert.equal(
@@ -197,15 +200,15 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
       "2024-01-10T16:30:05.000Z",
       "an acceptance weeks before the cutoff, in any zone, is on file",
     );
-    assert.deepEqual(await selectRevenue(db, SELECT_ISSUER, "2024-02-01T10:00:00-05:00"), { status: "gap", reason_code: "ineligible_input" });
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, "2024-02-01T10:05:00-05:00")), { fact_id: factId, attestation_id: fetchProof, public_by: FETCHED_AT });
+    assert.deepEqual(await proofs(factId), [{ attestation_id: fetchProof, public_by: FETCHED_AT }]);
   });
 
-  await t.test("stored by the cutoff and public by the cutoff stay distinct; an earlier cutoff needs a genuine historical proof", async () => {
+  await t.test("stored by the cutoff and public by the cutoff stay distinct: a historical proof stores nothing earlier", async () => {
     const factId = await factOn(ORIGINAL);
     const storedAtJan15 = () => createSecBackedStatementRepository(db, { fetcher: null, sourceId: FALLBACK_SOURCE_ID, cutoff: "2024-01-15T23:59:59.999-05:00" })
       .find({ ...FY2023, issuer_id: SELECT_ISSUER });
-    assert.deepEqual(await selectRevenue(db, SELECT_ISSUER, "2024-01-15T23:59:59.999-05:00"), { status: "gap", reason_code: "ineligible_input" }, "the later fetch proves nothing about Jan 15");
+    const [fetchProof] = await proofIdFor(ORIGINAL);
+    assert.deepEqual((await proofs(factId)).map((proof) => proof.attestation_id), [fetchProof], "only the later fetch proves it");
     assert.equal(await storedAtJan15(), null);
 
     const archive = await recordSourcePublicationAttestation(db, {
@@ -221,14 +224,11 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
       proof_hash: "c".repeat(64),
       mapping_version: "test-accession-archive.v1",
     });
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, "2024-01-15T23:59:59.999-05:00")), { fact_id: factId, attestation_id: archive.attestation_id, public_by: "2024-01-11T04:59:59.999Z" });
+    assert.deepEqual((await proofs(factId)).map((proof) => proof.attestation_id), [archive.attestation_id, fetchProof]);
     assert.equal(await storedAtJan15(), null, "public by Jan 15 is not stored by Jan 15");
-    // A date proof covers its whole New York day, never midnight.
-    assert.deepEqual(await selectRevenue(db, SELECT_ISSUER, "2024-01-10T12:00:00-05:00"), { status: "gap", reason_code: "ineligible_input" });
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, "2024-01-10T23:59:59.999-05:00")), { fact_id: factId, attestation_id: archive.attestation_id, public_by: "2024-01-11T04:59:59.999Z" });
   });
 
-  await t.test("as_reported and as_restated take distinct disclosures, each with its own accession's proof", async () => {
+  await t.test("an original and its restatement each carry their own accession's proof", async () => {
     const original = await factOn(ORIGINAL);
     const amendment = "0000320190-24-000077";
     const amendmentSource = accessionSourceId(amendment);
@@ -256,9 +256,8 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
     const [archive] = await proofIdFor(ORIGINAL);
     const [amendmentProof] = await proofIdFor(amendment);
 
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, "2024-03-01T00:00:00Z", "as_restated")), { fact_id: original, attestation_id: archive, public_by: "2024-01-11T04:59:59.999Z" }, "a restatement not yet public");
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, "2024-07-01T00:00:00Z", "as_restated")), { fact_id: restated, attestation_id: amendmentProof, public_by: "2024-06-03T14:00:00.000Z" });
-    assert.deepEqual(chosen(await selectRevenue(db, SELECT_ISSUER, "2024-07-01T00:00:00Z", "as_reported")), { fact_id: original, attestation_id: archive, public_by: "2024-01-11T04:59:59.999Z" });
+    assert.equal((await proofs(original))[0]?.attestation_id, archive);
+    assert.deepEqual(await proofs(restated), [{ attestation_id: amendmentProof, public_by: "2024-06-03T14:00:00.000Z" }]);
   });
 
   const REFETCHED_AT = "2024-03-01T09:00:00.000Z";
@@ -301,7 +300,7 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
 
       await Promise.all([1, 2, 3, 4].map(() => refetch(issuerId, cik, accession)));
       const [publication] = await proofIdFor(accession);
-      assert.deepEqual(chosen(await selectRevenue(db, issuerId, REFETCHED_AT)), { fact_id: factId, attestation_id: publication, public_by: REFETCHED_AT }, `proof ${proof}`);
+      assert.deepEqual(await proofs(factId), [{ attestation_id: publication, public_by: REFETCHED_AT }], `proof ${proof}`);
       const proven = proof ? [{ precision_class: proof, supersedes: false }, { precision_class: "revalidated_against_source", supersedes: true }] : [{ precision_class: "revalidated_against_source", supersedes: false }];
       assert.deepEqual(await precisionChain(factId), proven);
       await refetch(issuerId, cik, accession);
@@ -323,7 +322,7 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
       assert.deepEqual(await precisionChain(exact), [{ precision_class: "source_token_preserved", supersedes: false }]);
       assert.equal((await db.query(`select superseded_by::text from facts where fact_id = $1`, [rounded])).rows[0].superseded_by, exact);
       const [publication] = await proofIdFor(legacy.accession);
-      assert.deepEqual(chosen(await selectRevenue(db, legacy.issuerId, REFETCHED_AT)), { fact_id: exact, attestation_id: publication, public_by: REFETCHED_AT });
+      assert.deepEqual(await proofs(exact), [{ attestation_id: publication, public_by: REFETCHED_AT }]);
     }
   });
 

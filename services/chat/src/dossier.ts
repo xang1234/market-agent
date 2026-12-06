@@ -1071,7 +1071,7 @@ type ShareSelection =
   | Readonly<{ status: "ok"; row: FactRow }>
   | Readonly<{ status: "partial" | "stale" | "conflict" | "missing" }>;
 
-// Rule 10 (select-inputs.ts): a split within SHARE_COUNT_SPLIT_WINDOW_DAYS of the count date,
+// A split within SHARE_COUNT_SPLIT_WINDOW_DAYS of the count date,
 // or after it and on or before the filing date, leaves a cover-page share count's split basis unknown.
 function splitNearCount(countDate: IsoDate, reportedAt: string | null, splits: ReadonlyArray<RecordedSplit>): boolean {
   if (reportedAt === null) return true;

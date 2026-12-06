@@ -8,7 +8,6 @@ import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
 import { secCompanyFetcher } from "./fakes.ts";
-import { selectFiscalYear, selectRevenue } from "./financial-selection.ts";
 
 const ISSUER_ID = "33000000-0000-4000-8000-0000000003a1";
 const FALLBACK_SOURCE_ID = "33000000-0000-4000-8000-0000000003a2";
@@ -148,8 +147,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       where f.subject_id = $1 and f.fiscal_year = 2023 order by m.metric_key, f.method`,
     [ISSUER_ID],
   )).rows;
-  const picked = (selection: Awaited<ReturnType<typeof selectRevenue>>) =>
-    selection.status === "selected" ? selection.input.candidate.value_text : selection.reason_code;
 
   await t.test("a changed comparative is a restatement; an unchanged or conflicting one adds nothing", async () => {
     await ingest(1, 2023, "2024-02-01T15:00:00.000Z");
@@ -161,12 +158,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       { metric_key: "revenue", method: "reported", value: "100", reporting_basis: "as_reported", disclosure_relation: "original", restates: null },
       { metric_key: "revenue", method: "restated", value: "95", reporting_basis: "as_restated", disclosure_relation: "economic_restatement", restates: "reported" },
     ]);
-  });
-
-  await t.test("as-reported and as-restated selections pick different facts, each only once public", async () => {
-    assert.equal(picked(await selectRevenue(db, ISSUER_ID, "2025-03-01T00:00:00Z", "as_reported")), "100");
-    assert.equal(picked(await selectRevenue(db, ISSUER_ID, "2025-03-01T00:00:00Z", "as_restated")), "95");
-    assert.equal(picked(await selectRevenue(db, ISSUER_ID, "2024-06-01T00:00:00Z", "as_restated")), "100", "the restatement was not public yet");
   });
 
   await t.test("the as-reported statement keeps the original", async () => {
@@ -202,13 +193,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       { metric_key: "revenue", fiscal_period: "Q4", value: "10812000000", filed: "2025-02-03", disclosure_relation: "economic_restatement", restates: "3713000000" },
     ];
     assert.deepEqual(await restated(), expected);
-
-    const quarter = async (fiscalPeriod: "Q1" | "Q4", cutoff: string, basis: "as_reported" | "as_restated") =>
-      picked(await selectFiscalYear(db, { issuerId, metricKey: "revenue", fiscalYear: 2024, fiscalPeriod }, cutoff, basis));
-    assert.equal(await quarter("Q1", "2025-06-01T00:00:00Z", "as_reported"), "16053000000");
-    assert.equal(await quarter("Q1", "2025-06-01T00:00:00Z", "as_restated"), "8955000000");
-    assert.equal(await quarter("Q4", "2025-06-01T00:00:00Z", "as_reported"), "3713000000");
-    assert.equal(await quarter("Q4", "2025-06-01T00:00:00Z", "as_restated"), "10812000000");
 
     const statement = await createSecBackedStatementRepository(db, { fetcher: null, sourceId: FALLBACK_SOURCE_ID })
       .find({ issuer_id: issuerId, family: "income", basis: "as_reported", fiscal_year: 2024, fiscal_period: "Q1" });
@@ -252,11 +236,8 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
           where f.subject_id = $1 and f.method = 'restated' and f.invalidated_at is null order by f.fiscal_period, m.metric_key, f.reported_at`,
         [issuerId],
       )).rows.map((row) => [row.metric_key, row.fiscal_period, row.value, row.filed, row.disclosure_relation]),
-      pick: async (fiscalPeriod: "Q1" | "Q2" | "Q3" | "Q4" | "FY", cutoff: string, basis: "as_reported" | "as_restated", metricKey = "revenue", fiscalYear = 2024) =>
-        picked(await selectFiscalYear(db, { issuerId, metricKey, fiscalYear, fiscalPeriod }, cutoff, basis)),
     };
   };
-  const AFTER = "2026-06-01T00:00:00Z";
 
   await t.test("a cutoff before a quarter's restatement reads the original, and a further restatement replaces the first", async () => {
     const issuer = await quarterIssuer();
@@ -274,10 +255,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["revenue", "Q1", "85", "2025-04-22", "economic_restatement"],
     ];
     assert.deepEqual(await issuer.laterStatements(), stored);
-    assert.equal(await issuer.pick("Q1", "2024-12-01T00:00:00Z", "as_restated"), "100", "neither restatement was public yet");
-    assert.equal(await issuer.pick("Q1", "2025-03-02T00:00:00Z", "as_restated"), "90");
-    assert.equal(await issuer.pick("Q1", "2025-05-03T00:00:00Z", "as_restated"), "85");
-    assert.equal(await issuer.pick("Q1", "2025-05-03T00:00:00Z", "as_reported"), "100");
     await issuer.backfill(atNext, "2025-05-02T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), stored, "a second backfill adds nothing");
   });
@@ -291,16 +268,11 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
     const nextK = issuer.filed(5, "10-K", "2026-02-03", 2025, "FY");
     const quarters = [q1(...Q1_2024, "100"), q2(...Q2_2024, "100"), q3(...Q3_2024, "100"), k(...FY_2024, "400")];
     await issuer.ingest({ Revenues: concept("USD", quarters) }, ["Q1", "Q2", "Q3", "Q4", "FY"], "2025-03-01T15:00:00.000Z");
-    assert.equal(await issuer.pick("Q4", "2025-06-01T00:00:00Z", "as_restated"), "100");
     await issuer.backfill({ Revenues: concept("USD", [...quarters, nextK(...FY_2024, "390"), nextK("2025-01-01", "2025-12-31", "500")]) }, "2026-03-01T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), [
       ["revenue", "FY", "390", "2026-02-03", "economic_restatement"],
       ["revenue", "Q4", "100", "2026-02-03", "unverified_restatement"],
     ]);
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "390");
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "restatement_unverified");
-    assert.equal(await issuer.pick("Q4", AFTER, "as_reported"), "100");
-    assert.equal(await issuer.pick("Q4", "2025-06-01T00:00:00Z", "as_restated"), "100", "the restating filing was not public yet");
   });
 
   await t.test("a derived cash flow quarter is unverified from the filing that changes its year to date", async () => {
@@ -313,8 +285,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       NetCashProvidedByUsedInOperatingActivities: concept("USD", [q1(...Q1_2024, "50"), q2("2024-01-01", "2024-06-30", "120"), nextQ2("2024-01-01", "2024-06-30", "90"), nextQ2("2025-01-01", "2025-06-30", "130")]),
     }, ["Q1", "Q2"], "2025-08-01T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), [["operating_cash_flow", "Q2", "70", "2025-07-23", "unverified_restatement"]]);
-    assert.equal(await issuer.pick("Q2", AFTER, "as_restated", "operating_cash_flow"), "restatement_unverified");
-    assert.equal(await issuer.pick("Q2", AFTER, "as_reported", "operating_cash_flow"), "70");
   });
 
   // Gemini on #756. The quarter is in the reviewed concept, so no scope can
@@ -335,7 +305,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
         ]),
       }, ["Q1", "Q2"]);
       assert.deepEqual(await issuer.laterStatements(), [], `${repeats} filing(s)`);
-      assert.equal(await issuer.pick("Q2", AFTER, "as_restated", "operating_cash_flow"), "300400000", `${repeats} filing(s)`);
     }
   });
 
@@ -347,8 +316,13 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       await createSecBackedStatementRepository(db, { fetcher: secCompanyFetcher(() => facts, { completed_at: "2025-05-01T15:00:00.000Z" }), sourceId: FALLBACK_SOURCE_ID, logger: { warn: () => {} } })
         .find({ issuer_id: issuerId, family: "income", basis: "as_reported", fiscal_year: 2024, fiscal_period: fiscalPeriod });
     }
-    const quarter = async (fiscalPeriod: "Q1" | "Q4") => picked(await selectFiscalYear(db, { issuerId, metricKey: "revenue", fiscalYear: 2024, fiscalPeriod }, "2025-06-01T00:00:00Z", "as_restated"));
-    assert.deepEqual([await quarter("Q1"), await quarter("Q4")], ["8955000000", "restatement_unverified"]);
+    const restated = (await db.query(
+      `select f.fiscal_period, f.value_num::text as value, c.disclosure_relation
+         from facts f join metrics m on m.metric_id = f.metric_id join fact_financial_contexts c on c.fact_id = f.fact_id
+        where f.subject_id = $1 and f.method = 'restated' and m.metric_key = 'revenue' and f.invalidated_at is null order by f.fiscal_period, f.reported_at`,
+      [issuerId],
+    )).rows.map((row) => [row.fiscal_period, row.value, row.disclosure_relation]);
+    assert.deepEqual(restated, [["Q1", "8955000000", "economic_restatement"], ["Q4", "3713000000", "unverified_restatement"]]);
   });
 
   await t.test("a derived fourth quarter's line is taken only when the year's quarters then sum to the year", async () => {
@@ -361,9 +335,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       Revenues: concept("USD", [q1(...Q1_2024, "16053000000"), q2(...Q2_2024, "9094000000"), q3(...Q3_2024, "9842000000"), k(...FY_2024, "38702000000"), k(...Q4_2024, "10812000000")]),
     }, ["Q1", "Q2", "Q3", "Q4", "FY"], "2025-03-01T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), [["revenue", "Q4", "10812000000", "2025-02-03", "unverified_restatement"]]);
-    const cutoff = "2025-03-15T00:00:00Z";
-    assert.equal(await issuer.pick("Q4", cutoff, "as_restated"), "restatement_unverified", "16,053M + 9,094M + 9,842M + 10,812M is 45,801M, against a year of 38,702M");
-    assert.equal(await issuer.pick("Q4", cutoff, "as_reported"), "3713000000");
   });
 
   await t.test("an equal figure supersedes nothing, even with no split history to read", async () => {
@@ -375,7 +346,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       EarningsPerShareDiluted: concept("USD/shares", [q1(...Q1_2024, "1.23"), nextQ1(...Q1_2024, "1.23")]),
     }, ["Q1"]);
     assert.deepEqual(await issuer.laterStatements(), []);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated", "eps_diluted"), "1.23");
   });
 
   await t.test("a change of rounding is no restatement, in a quarter, a derived quarter or a year", async () => {
@@ -395,8 +365,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ]),
     }, ["Q1", "Q2", "Q3", "Q4", "FY"]);
     assert.deepEqual(await issuer.laterStatements(), []);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "11700632000");
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "9000123000");
   });
 
   await t.test("a derived quarter's own line within its inputs' rounding is the same figure while no input has moved", async () => {
@@ -410,7 +378,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       Revenues: concept("USD", [q1(...Q1_2024, "17040000000"), q2(...Q2_2024, "18646000000"), q3(...Q3_2024, "19084000000"), k(...FY_2024, "76555000000"), k(...Q4_2024, "21786000000")]),
     }, ["Q1", "Q2", "Q3", "Q4", "FY"]);
     assert.deepEqual(await issuer.laterStatements(), []);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "21785000000");
   });
 
   await t.test("a derived quarter's own line is a restatement when an input moved, though by no more than rounding could hide", async () => {
@@ -429,7 +396,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["net_income", "Q1", "1539000000", "2025-02-03", "economic_restatement"],
       ["net_income", "Q4", "1899000000", "2025-02-03", "economic_restatement"],
     ]);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated", "net_income"), "1899000000");
   });
 
   await t.test("a figure's own zeros are no rounding: 16,000M then 15,800M is a restatement", async () => {
@@ -448,7 +414,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       Revenues: concept("USD", [k(...FY_2023, "12345678000"), k(...FY_2024, "16000000000"), nextK(...FY_2024, "15999800000"), nextK(...FY_2025, "17654321000")]),
     }, ["FY"]);
     assert.deepEqual(await issuer.laterStatements(), [["revenue", "FY", "15999800000", "2026-02-03", "economic_restatement"]]);
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "15999800000");
   });
 
   await t.test("a stated quarter's round figure is in its filing's rounding: 100,000K then 100,450K is a restatement", async () => {
@@ -459,7 +424,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       Revenues: concept("USD", [q1(...Q1_2023, "98765000"), q1(...Q1_2024, "100000000"), nextQ1(...Q1_2024, "100450000"), nextQ1(...Q1_2025, "110123000")]),
     }, ["Q1"]);
     assert.deepEqual(await issuer.laterStatements(), [["revenue", "Q1", "100450000", "2025-04-22", "economic_restatement"]]);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "100450000");
   });
 
   await t.test("a per-share figure's zeros are no rounding: EPS of 1,000 then 1,001.25 is a change", async () => {
@@ -473,7 +437,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       nextK("2025-01-01", "2025-12-31", "1.37"),
     ]) }, ["FY"]);
     assert.deepEqual(await issuer.laterStatements(), [["eps_diluted", "FY", "1001.25", "2026-02-03", "unverified_restatement"]]);
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated", "eps_diluted"), "restatement_unverified");
   });
 
   await t.test("a filing with one figure cannot show its rounding, so a change its zeros could hide is a gap", async () => {
@@ -482,11 +445,11 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       const q1 = issuer.filed(1, "10-Q", "2024-04-23", 2024, "Q1");
       const nextQ1 = issuer.filed(2, "10-Q", "2025-04-22", 2025, "Q1");
       await issuer.ingest({ Revenues: concept("USD", [q1(...Q1_2024, standing), nextQ1(...Q1_2024, later), nextQ1(...Q1_2025, "110123000")]) }, ["Q1"]);
-      return [await issuer.laterStatements(), await issuer.pick("Q1", AFTER, "as_restated")];
+      return issuer.laterStatements();
     };
-    assert.deepEqual(await lone("100000000", "100450000"), [[["revenue", "Q1", "100450000", "2025-04-22", "unverified_restatement"]], "restatement_unverified"]);
-    assert.deepEqual(await lone("100000000", "101000000"), [[["revenue", "Q1", "101000000", "2025-04-22", "economic_restatement"]], "101000000"], "past half a million no zeros hide it");
-    assert.deepEqual(await lone("100000000", "100000000"), [[], "100000000"]);
+    assert.deepEqual(await lone("100000000", "100450000"), [["revenue", "Q1", "100450000", "2025-04-22", "unverified_restatement"]]);
+    assert.deepEqual(await lone("100000000", "101000000"), [["revenue", "Q1", "101000000", "2025-04-22", "economic_restatement"]], "past half a million no zeros hide it");
+    assert.deepEqual(await lone("100000000", "100000000"), []);
   });
 
   /** Fiscal 2024 in thousands, each 10-Q beside its comparative, and a 10-K of the given figures. */
@@ -509,8 +472,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       Revenues: concept("USD", [...thousandsQuarters(issuer), k(...FY_2023, "88123000"), k(...FY_2024, "100000000"), amended(...Q4_2024, "27600000")]),
     }, ["Q1", "Q2", "Q3", "Q4", "FY"], "2025-07-01T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), [["revenue", "Q4", "27600000", "2025-06-02", "unverified_restatement"]]);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "restatement_unverified");
-    assert.equal(await issuer.pick("Q4", AFTER, "as_reported"), "25188000");
   });
 
   await t.test("a sum's rounding is each figure's own half unit: 10-Qs in thousands and a 10-K in millions hide about a million", async () => {
@@ -520,11 +481,11 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       await issuer.ingest({
         Revenues: concept("USD", [...thousandsQuarters(issuer), k(...FY_2023, "88000000"), k(...FY_2024, "100000000"), k(...Q4_2024, fourthQuarter)]),
       }, ["Q1", "Q2", "Q3", "Q4", "FY"]);
-      return [await issuer.laterStatements(), await issuer.pick("Q4", AFTER, "as_restated")];
+      return issuer.laterStatements();
     };
     // 100,000K less three quarters is 25,188K. Half a thousand three times and half a million twice is 1,001.5K.
-    assert.deepEqual(await line("26000000"), [[], "25188000"]);
-    assert.deepEqual(await line("27000000"), [[["revenue", "Q4", "27000000", "2025-02-03", "unverified_restatement"]], "restatement_unverified"]);
+    assert.deepEqual(await line("26000000"), []);
+    assert.deepEqual(await line("27000000"), [["revenue", "Q4", "27000000", "2025-02-03", "unverified_restatement"]]);
   });
 
   await t.test("a derived quarter restated and then reversed answers with the latest filing's figure", async () => {
@@ -540,7 +501,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
     const reversed = [...restated, secondAmendment(...FY_2024, "1000"), secondAmendment(...Q4_2024, "100")];
     await issuer.ingest({ Revenues: concept("USD", filed) }, ["Q1", "Q2", "Q3", "Q4", "FY"], "2025-03-01T15:00:00.000Z");
     await issuer.backfill({ Revenues: concept("USD", restated) }, "2025-07-01T15:00:00.000Z");
-    assert.equal(await issuer.pick("Q4", "2025-08-01T00:00:00Z", "as_restated"), "110");
     await issuer.backfill({ Revenues: concept("USD", reversed) }, "2025-10-01T15:00:00.000Z");
     const stored = [
       ["revenue", "FY", "1010", "2025-06-02", "economic_restatement"],
@@ -549,9 +509,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["revenue", "Q4", "100", "2025-09-02", "economic_restatement"],
     ];
     assert.deepEqual(await issuer.laterStatements(), stored);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "100");
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "1000");
-    assert.equal(await issuer.pick("Q4", "2025-08-01T00:00:00Z", "as_restated"), "110", "the reversal was not public yet");
     await issuer.backfill({ Revenues: concept("USD", reversed) }, "2025-10-02T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), stored, "a rerun adds nothing");
   });
@@ -566,7 +523,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["revenue", "Q1", "110", "2024-06-10", "economic_restatement"],
       ["revenue", "Q1", "100", "2024-08-10", "economic_restatement"],
     ]);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "100");
   });
 
   await t.test("a later filing is judged against the figure that stands, not the last one a coarser filing rounded it to", async () => {
@@ -583,7 +539,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ]),
     }, ["Q1"]);
     assert.deepEqual(await issuer.laterStatements(), [["revenue", "Q1", "100400000", "2025-04-22", "economic_restatement"]]);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "100400000");
   });
 
   await t.test("a derived quarter's line is checked against its current inputs even when it repeats the figure", async () => {
@@ -608,15 +563,12 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["revenue", "Q1", "90", "2026-02-03", "economic_restatement"],
       ["revenue", "Q4", "100", "2026-02-03", "unverified_restatement"],
     ]);
-    assert.equal(await contradicted.pick("Q4", AFTER, "as_restated"), "restatement_unverified");
-    assert.equal(await contradicted.pick("Q4", AFTER, "as_reported"), "100");
 
     const consistent = await restating("390");
     assert.deepEqual(await consistent.laterStatements(), [
       ["revenue", "FY", "390", "2026-02-03", "economic_restatement"],
       ["revenue", "Q1", "90", "2026-02-03", "economic_restatement"],
     ], "the line agrees with what its inputs became, so the figure stands");
-    assert.equal(await consistent.pick("Q4", AFTER, "as_restated"), "100");
   });
 
   await t.test("a later filing does not clear a derived quarter an earlier one left unverified", async () => {
@@ -638,7 +590,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["revenue", "Q4", "100", "2025-04-22", "unverified_restatement"],
     ];
     assert.deepEqual(await issuer.laterStatements(), stored);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "restatement_unverified");
     await issuer.backfill({ Revenues: concept("USD", settled) }, "2025-10-02T15:00:00.000Z");
     assert.deepEqual(await issuer.laterStatements(), stored, "a rerun adds nothing");
   });
@@ -651,7 +602,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       const q1a = issuer.filed(other, "10-Q/A", "2024-04-23", 2024, "Q1");
       await issuer.ingest({ Revenues: concept("USD", [q1(...Q1_2024, "100"), q1a(...Q1_2024, "90")]) }, ["Q1"]);
       assert.deepEqual(await issuer.laterStatements(), [["revenue", "Q1", "90", "2024-04-23", "unverified_restatement"]]);
-      assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "restatement_unverified");
     });
 
     await t.test(`an amendment filed the same day repeating the figure adds nothing, accessions ${own}, ${other}`, async () => {
@@ -660,7 +610,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       const q1a = issuer.filed(other, "10-Q/A", "2024-04-23", 2024, "Q1");
       await issuer.ingest({ Revenues: concept("USD", [q1(...Q1_2024, "100"), q1a(...Q1_2024, "100")]) }, ["Q1"]);
       assert.deepEqual(await issuer.laterStatements(), []);
-      assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "100");
     });
 
     await t.test(`two amendments filed one day that differ are a gap, accessions ${own}, ${other}`, async () => {
@@ -669,7 +618,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       const restating = issuer.filed(own, "10-Q/A", "2024-09-10", 2024, "Q1");
       const repeating = issuer.filed(other, "10-Q/A", "2024-09-10", 2024, "Q1");
       await issuer.ingest({ Revenues: concept("USD", [q1(...Q1_2024, "100"), restating(...Q1_2024, "110"), repeating(...Q1_2024, "100")]) }, ["Q1"]);
-      assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "restatement_unverified");
       assert.equal((await issuer.laterStatements()).at(-1)![4], "unverified_restatement");
     });
 
@@ -681,8 +629,7 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       const k = issuer.filed(own, "10-K", "2025-02-03", 2024, "FY");
       const ka = issuer.filed(other, "10-K/A", "2025-02-03", 2024, "FY");
       await issuer.ingest({ Revenues: concept("USD", [q1(...Q1_2024, "100"), q2(...Q2_2024, "100"), q3(...Q3_2024, "100"), k(...FY_2024, "400"), ka(...FY_2024, "390")]) }, ["Q1", "Q2", "Q3", "Q4", "FY"]);
-      assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "restatement_unverified");
-      assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "restatement_unverified");
+      assert.deepEqual(await issuer.laterStatements(), [["revenue", "FY", "390", "2025-02-03", "unverified_restatement"], ["revenue", "Q4", "100", "2025-02-03", "unverified_restatement"]]);
     });
 
     await t.test(`a same-day 10-K/A's own fourth-quarter line does not settle the year it changes, accessions ${own}, ${other}`, async () => {
@@ -697,7 +644,8 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
         q1(...Q1_2024, "100"), q2(...Q2_2024, "100"), q3(...Q3_2024, "100"), earlier(...FY_2024, "400"),
         stating(...FY_2024, "390"), stating(...Q4_2024, "90"), repeating(...FY_2024, "400"),
       ]) }, ["Q1", "Q2", "Q3", "Q4", "FY"]);
-      assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "restatement_unverified");
+      // Which same-day 10-K/A's year is on file follows accession order; either way the year and its fourth quarter stay unverified.
+      assert.deepEqual((await issuer.laterStatements()).map((row) => [row[1], row[4]]), [["FY", "unverified_restatement"], ["Q4", "unverified_restatement"]]);
     });
   }
 
@@ -713,8 +661,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       k(...FY_2024, "400"), k(...Q4_2024, "100"), ka(...FY_2024, "400"), ka(...Q4_2024, "100"),
     ]) }, ["Q1", "Q2", "Q3", "Q4", "FY"]);
     assert.deepEqual(await issuer.laterStatements(), []);
-    assert.equal(await issuer.pick("Q4", AFTER, "as_restated"), "100");
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "400");
   });
 
   await t.test("two filings one day at different roundings state one figure", async () => {
@@ -726,7 +672,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       q1a(...Q1_2024, "16053000000"), q1a("2023-01-01", "2023-03-31", "14000000000"), q1a("2023-04-01", "2023-06-30", "15123000000"),
     ]) }, ["Q1"]);
     assert.deepEqual(await issuer.laterStatements(), []);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "16053123000");
   });
 
   await t.test("a filing older than the original never restates it, for a quarter or a year", async () => {
@@ -737,8 +682,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
     const mistaggedK = issuer.filed(4, "10-K", "2026-02-03", 2024, "FY");
     await issuer.ingest({ Revenues: concept("USD", [own(...Q1_2024, "100"), mistagged(...Q1_2024, "90"), ownK(...FY_2024, "400"), mistaggedK(...FY_2024, "380")]) }, ["Q1", "FY"]);
     assert.deepEqual(await issuer.laterStatements(), []);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "90");
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "380");
   });
 
   await t.test("an amendment states a later figure but is never the original", async () => {
@@ -752,10 +695,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       ["revenue", "FY", "370", "2025-03-10", "economic_restatement"],
       ["revenue", "Q1", "80", "2024-06-10", "economic_restatement"],
     ]);
-    assert.equal(await issuer.pick("Q1", AFTER, "as_reported"), "100");
-    assert.equal(await issuer.pick("Q1", AFTER, "as_restated"), "80");
-    assert.equal(await issuer.pick("FY", AFTER, "as_reported"), "400");
-    assert.equal(await issuer.pick("FY", AFTER, "as_restated"), "370");
   });
 
   let issuers = 0;
@@ -783,8 +722,15 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
          from facts f left join fact_financial_contexts c on c.fact_id = f.fact_id where f.subject_id = $1`,
       [issuerId],
     )).rows[0];
-    const asRestated = async (cutoff: string) => picked(await selectRevenue(db, issuerId, cutoff, "as_restated"));
-    return { ingestYear, restatedRevenue, storedRows, asRestated };
+    // Each restatement's value and when its filing was first proven public.
+    const restatedProofs = async () => (await db.query<{ value: string; public_by: string }>(
+      `select f.value_num::text as value, to_char(min(a.available_no_later_than) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as public_by
+         from facts f join metrics m on m.metric_id = f.metric_id join current_source_publication_attestations a on a.source_id = f.source_id
+        where f.subject_id = $1 and f.fiscal_year = 2023 and f.method = 'restated' and m.metric_key = 'revenue'
+        group by f.fact_id, f.value_num, f.reported_at order by f.reported_at`,
+      [issuerId],
+    )).rows;
+    return { ingestYear, restatedRevenue, storedRows, restatedProofs };
   };
 
   await t.test("a restatement is recorded when the year it restates is ingested after the restating 10-K", async () => {
@@ -792,12 +738,9 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
     await issuer.ingestYear(2024, 2, "2025-02-01T15:00:00.000Z");
     await issuer.ingestYear(2023, 2, "2025-02-02T15:00:00.000Z");
     assert.deepEqual(await issuer.restatedRevenue(), [{ value: "95", restates: "reported:100" }]);
-    assert.equal(await issuer.asRestated("2025-03-01T00:00:00Z"), "95");
 
     await issuer.ingestYear(2025, 3, "2026-02-01T15:00:00.000Z");
     assert.deepEqual(await issuer.restatedRevenue(), [{ value: "95", restates: "reported:100" }, { value: "93", restates: "reported:100" }]);
-    assert.equal(await issuer.asRestated("2025-06-01T00:00:00Z"), "95", "the second restatement was not filed yet");
-    assert.equal(await issuer.asRestated("2026-04-01T00:00:00Z"), "93");
 
     const before = await issuer.storedRows();
     for (const fiscalYear of [2023, 2024, 2025]) await issuer.ingestYear(fiscalYear, 3, "2026-05-01T15:00:00.000Z");
@@ -809,7 +752,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
     await issuer.ingestYear(2023, 1, "2024-02-01T15:00:00.000Z");
     await issuer.ingestYear(2024, 2, "2025-02-01T15:00:00.000Z");
     assert.deepEqual(await issuer.restatedRevenue(), [{ value: "95", restates: `reported:0.${"0".repeat(249)}1234567890123456789` }]);
-    assert.equal(await issuer.asRestated("2025-03-01T00:00:00Z"), "95");
   });
 
   await t.test("a download that finished earlier still proves a restatement another ingest stored first (#338)", async () => {
@@ -817,7 +759,7 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
     await issuer.ingestYear(2023, 1, "2024-02-01T15:00:00.000Z");
     await issuer.ingestYear(2025, 3, "2026-06-01T15:00:00.000Z");
     await issuer.ingestYear(2024, 3, "2026-02-01T15:00:00.000Z");
-    assert.equal(await issuer.asRestated("2026-03-01T00:00:00Z"), "93");
+    assert.deepEqual(await issuer.restatedProofs(), [{ value: "95", public_by: "2026-02-01T15:00:00.000Z" }, { value: "93", public_by: "2026-02-01T15:00:00.000Z" }]);
   });
 
   for (const order of [[2023, 2025, 2024], [2025, 2023, 2024]] as const) {
@@ -828,7 +770,6 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
         await issuer.ingestYear(fiscalYear, fiscalYear === 2023 && index === 0 ? 1 : 3, fiscalYear === 2023 && index === 0 ? "2024-02-01T15:00:00.000Z" : fetchedAt[index]!);
       }
       assert.deepEqual(await issuer.restatedRevenue(), [{ value: "95", restates: "reported:100" }, { value: "93", restates: "reported:100" }]);
-      assert.equal(await issuer.asRestated("2026-04-15T00:00:00Z"), "93");
 
       const before = await issuer.storedRows();
       for (const fiscalYear of order) await issuer.ingestYear(fiscalYear, 3, "2026-05-01T15:00:00.000Z");

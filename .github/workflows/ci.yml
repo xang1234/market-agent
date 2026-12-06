@@ -721,49 +721,6 @@ jobs:
         working-directory: services/app
         run: npm test
 
-  financial-engine:
-    name: financial-engine (typecheck, tests)
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: ${{ env.NODE_VERSION }}
-          cache: npm
-          cache-dependency-path: |
-            db/package-lock.json
-            services/financial-core/package-lock.json
-            services/financial-engine/package-lock.json
-
-      # Engine integration tests use the shared db/test Docker harness.
-      - name: Install db deps (needed by the engine integration harness)
-        working-directory: db
-        run: npm ci
-
-      # The engine imports financial-core sources, which resolve their own
-      # dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by the engine)
-        working-directory: services/financial-core
-        run: npm ci
-
-      - name: Install financial-engine deps
-        working-directory: services/financial-engine
-        run: npm ci
-
-      - name: Install fundamentals deps (types reached by the financial-engine typecheck)
-        working-directory: services/fundamentals
-        run: npm ci
-
-      - name: Typecheck financial-engine
-        working-directory: services/financial-engine
-        run: npm run typecheck
-
-      - name: Run financial-engine tests
-        working-directory: services/financial-engine
-        run: npm test
-
   scripts:
     name: scripts (repository contract tests)
     runs-on: ubuntu-latest
@@ -786,7 +743,7 @@ jobs:
 
       # The contract tests import web's js-yaml/ajv and service sources that
       # resolve their own dependencies from each service's node_modules; the
-      # verified-finance gate runs financial-core (ajv, decimal.js).
+      # Call eval and the block-proof contract reach financial-core (ajv, decimal.js).
       - name: Install imported package dependencies
         run: |
           npm --prefix web ci

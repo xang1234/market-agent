@@ -11,7 +11,7 @@ import { recordSecFetchPublication } from "../src/sec-publication-proof.ts";
 import { SecEdgarFetchError } from "../src/sec-edgar.ts";
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
 import { secCompanyFetcher, secFetched } from "./fakes.ts";
-import { originalContext, selectRevenue } from "./financial-selection.ts";
+import { originalContext } from "./financial-context.ts";
 
 const FALLBACK_SOURCE_ID = "34000000-0000-4000-8000-000000000003";
 const SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK0000320193.json";
@@ -162,7 +162,7 @@ test("SEC acceptance metadata is recorded apart from publication proof", { timeo
     assert.deepEqual(await acceptances(accession), []);
   });
 
-  await t.test("acceptance alone never makes a precise, contextual fact eligible, even before the cutoff", async () => {
+  await t.test("acceptance alone never proves a precise, contextual fact public; a fetch does", async () => {
     const accession = "0000320197-24-000001";
     const issuerId = await newIssuer(320197);
     const sourceId = "34000000-0000-4000-8000-0000000000c1";
@@ -190,17 +190,19 @@ test("SEC acceptance metadata is recorded apart from publication proof", { timeo
     );
     assert.equal((await acceptances(accession))[0]?.parsed_at, "2024-01-10T21:30:05.000Z");
 
-    const cutoff = "2024-01-15T23:59:59.999-05:00";
-    assert.deepEqual(await selectRevenue(db, issuerId, cutoff), { status: "gap", reason_code: "publication_time_unknown" });
+    const publicBy = async () => (await db.query<{ public_by: string }>(
+      `select to_char(available_no_later_than at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') as public_by
+         from current_source_publication_attestations where source_id = $1`,
+      [sourceId],
+    )).rows.map((row) => row.public_by);
+    assert.deepEqual(await publicBy(), [], "acceptance metadata is no publication proof");
 
-    // The same fact with a genuine proof before the cutoff is eligible.
+    // A genuine fetch proves the filing public.
     await recordSecFetchPublication(db, {
       sourceId,
       accessionNumber: accession,
       evidence: { url: "https://data.sec.gov/fixture", body_sha256: "b".repeat(64), completed_at: "2024-01-12T15:00:00.000Z" },
     });
-    const selected = await selectRevenue(db, issuerId, cutoff);
-    assert.equal(selected.status, "selected");
-    assert.deepEqual(selected.status === "selected" && [selected.input.candidate.fact_id, selected.input.publication.available_no_later_than], [factId, "2024-01-12T15:00:00.000Z"]);
+    assert.deepEqual(await publicBy(), ["2024-01-12T15:00:00.000Z"]);
   });
 });

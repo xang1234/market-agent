@@ -12,7 +12,6 @@ import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
 import { createSecCompanyFactsHttpFetcher } from "../src/sec-edgar-http.ts";
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
-import { selectFiscalYear } from "./financial-selection.ts";
 
 const ISSUER_ID = "34731000-0000-4000-8000-000000000001";
 const FALLBACK_SOURCE_ID = "34731000-0000-4000-8000-000000000003";
@@ -65,14 +64,6 @@ async function setUp(t: test.TestContext, name: string) {
       order by f.method, f.created_at`,
     [ISSUER_ID],
   )).rows;
-  const picked = async (basis: "as_reported" | "as_restated", fiscalPeriod: Period = "FY") => {
-    const selection = await selectFiscalYear(db, { issuerId: ISSUER_ID, metricKey: "capex", fiscalYear: 2024, fiscalPeriod }, "2026-06-01T00:00:00Z", basis);
-    return selection.status === "selected" ? selection.input.candidate.value_text : selection.reason_code;
-  };
-  const pickedScope = async (basis: "as_reported" | "as_restated") => {
-    const selection = await selectFiscalYear(db, { issuerId: ISSUER_ID, metricKey: "capex", fiscalYear: 2024, fiscalPeriod: "FY" }, "2026-06-01T00:00:00Z", basis);
-    return selection.status === "selected" ? selection.input.candidate.inference ?? null : selection.reason_code;
-  };
   const proofs = async () => (await db.query<{ value: string; locator: string; proof: string }>(
     `select f.value_num::text as value, a.source_locator as locator, a.token_proof_hash as proof
        from facts f join metrics m on m.metric_id = f.metric_id join current_fact_precision_attestations a on a.fact_id = f.fact_id
@@ -80,7 +71,7 @@ async function setUp(t: test.TestContext, name: string) {
       order by f.method, f.created_at`,
     [ISSUER_ID],
   )).rows;
-  return { db, download, lookup, backfill, capex, shown, relations, picked, pickedScope, proofs };
+  return { db, download, lookup, backfill, capex, shown, relations, proofs };
 }
 
 test("capex filed as productive assets certifies with its concept recorded", { timeout: 300_000 }, async (t) => {
@@ -123,21 +114,20 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   });
 
   await t.test("a later 10-K's restatement of productive-assets capex keeps the scope", async (t) => {
-    const { download, lookup, shown, picked } = await setUp(t, "fin-capex-productive-restated");
+    const { download, lookup, shown } = await setUp(t, "fin-capex-productive-restated");
     download.text = companyFacts({ PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30), year(2025, 2024, 31), year(2025, 2025, 40)] });
     await lookup();
     assert.deepEqual(await shown(), [
       { method: "reported", value: "30", flags: [SCOPE], certified: true },
       { method: "restated", value: "31", flags: [SCOPE], certified: true },
     ]);
-    assert.equal(await picked("as_restated"), "31");
   });
 
   // A later 10-K's capex for the year is its PP&E line when it has one, as for
   // the original filing. Unless equal, a narrower line cannot tell an economic
   // change from a change of scope.
   await t.test("a later 10-K that tags both reads as PP&E, so it is an unverified restatement, never the broader line", async (t) => {
-    const { download, lookup, backfill, relations, picked } = await setUp(t, "fin-capex-productive-later-both");
+    const { download, lookup, backfill, relations } = await setUp(t, "fin-capex-productive-later-both");
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30), year(2025, 2024, 35), year(2025, 2025, 40)],
       PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, 25), year(2025, 2025, 28)],
@@ -148,14 +138,13 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       { method: "restated", value: "25", flags: [], relation: "unverified_restatement" },
     ];
     assert.deepEqual(await relations(), rows);
-    assert.deepEqual([await picked("as_reported"), await picked("as_restated")], ["30", "restatement_unverified"]);
     await backfill();
     assert.deepEqual(await relations(), rows, "a rerun adds nothing");
   });
 
   // The 10-K's PP&E line repeats the figure, so it was its productive-asset line that moved.
   await t.test("a later 10-K that tags an equal PP&E figure and a changed productive-assets one restates the productive-assets figure", async (t) => {
-    const { download, lookup, backfill, relations, picked } = await setUp(t, "fin-capex-productive-later-both-equal");
+    const { download, lookup, backfill, relations } = await setUp(t, "fin-capex-productive-later-both-equal");
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30), year(2025, 2024, 35), year(2025, 2025, 40)],
       PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, 30), year(2025, 2025, 28)],
@@ -166,7 +155,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       { method: "restated", value: "35", flags: [SCOPE], relation: "economic_restatement" },
     ];
     assert.deepEqual(await relations(), rows);
-    assert.deepEqual([await picked("as_reported"), await picked("as_restated")], ["30", "35"]);
     await backfill();
     assert.deepEqual(await relations(), rows, "a rerun adds nothing");
   });
@@ -176,7 +164,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // (was 12), the year 26 (was 30). A derived quarter reads its inputs' later
   // lines in either concept, so none stands on a figure a later filing moved.
   await t.test("a derived quarter of productive-assets capex is unverified from the filing that states one of its inputs as a different PP&E figure", async (t) => {
-    const { download, lookup, relations, picked } = await setUp(t, "fin-capex-productive-derived-quarters");
+    const { download, lookup, relations } = await setUp(t, "fin-capex-productive-derived-quarters");
     const filed = (accn: string, fy: number, fp: string, form: string, date: string) => (start: string, end: string, val: number): Value => ({ start, end, val, accn, fy, fp, form, filed: date });
     const q1 = filed("0000000731-24-000101", 2024, "Q1", "10-Q", "2024-05-01");
     const q2 = filed("0000000731-24-000102", 2024, "Q2", "10-Q", "2024-08-01");
@@ -199,10 +187,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
     const originals = (await relations()).filter((row) => row.relation === "original");
     // A derived quarter's flags also name the inputs it was derived from.
     assert.deepEqual(originals.map((row) => [row.value, row.flags.some((flag) => (flag as { kind?: string }).kind === SCOPE.kind)]), ["5", "7", "8", "10", "30"].map((value) => [value, true]));
-    const asReported = await Promise.all(periods.map((period) => picked("as_reported", period)));
-    const asRestated = await Promise.all(periods.map((period) => picked("as_restated", period)));
-    assert.deepEqual(asReported, ["5", "7", "8", "10", "30"]);
-    assert.deepEqual(asRestated, periods.map(() => "restatement_unverified"));
   });
 
   // A derived figure cannot stand on a later filing's source, so only a line stating it exactly restates it.
@@ -224,7 +208,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
     )).rows;
 
     await t.test("the switch to PP&E", async (t) => {
-      const { db, download, lookup, backfill, relations, picked } = await setUp(t, "fin-capex-derived-rescoped-rounded");
+      const { db, download, lookup, backfill, relations } = await setUp(t, "fin-capex-derived-rescoped-rounded");
       download.text = companyFacts({
         Revenues: revenues,
         PaymentsToAcquireProductiveAssets: derived,
@@ -234,13 +218,12 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       const rows = [["30077000", true, "original"], ["30000000", false, "unverified_restatement"]];
       assert.deepEqual(scoped(await relations()), rows);
       assert.deepEqual(await restatedProofs(db), [{ value: "30000000", precision: "source_token_preserved", derived: false }], "the row states the later filing's own token");
-      assert.equal(await picked("as_restated", "Q2"), "restatement_unverified");
       await backfill();
       assert.deepEqual(scoped(await relations()), rows, "a rerun adds nothing");
     });
 
     await t.test("the restatement back to productive assets", async (t) => {
-      const { download, lookup, backfill, relations, picked } = await setUp(t, "fin-capex-derived-restated-back-rounded");
+      const { download, lookup, backfill, relations } = await setUp(t, "fin-capex-derived-restated-back-rounded");
       download.text = companyFacts({
         Revenues: revenues,
         PaymentsToAcquireProductiveAssets: [...derived, nextQ2A("2024-04-01", "2024-06-30", 30_000_000), nextQ2A("2025-04-01", "2025-06-30", 28_000_000)],
@@ -249,7 +232,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       await lookup("Q2");
       const rows = [["30077000", true, "original"], ["30077000", false, "economic_restatement"], ["30000000", true, "unverified_restatement"]];
       assert.deepEqual(scoped(await relations()), rows);
-      assert.equal(await picked("as_restated", "Q2"), "restatement_unverified");
       await backfill();
       assert.deepEqual(scoped(await relations()), rows, "a rerun adds nothing");
     });
@@ -259,7 +241,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // input unchanged and states the quarter itself as PP&E.
   await t.test("a derived quarter switches to a PP&E line from a filing that also repeats its inputs unchanged, only when the line states it exactly", async (t) => {
     for (const [q1, ytd, ppe, expected] of [[5, 12, 7, "economic_restatement"], [25_000_000, 55_077_000, 30_000_000, "unverified_restatement"]] as const) {
-      const { download, lookup, backfill, relations, picked } = await setUp(t, `fin-capex-derived-switch-repeated-inputs-${ppe}`);
+      const { download, lookup, backfill, relations } = await setUp(t, `fin-capex-derived-switch-repeated-inputs-${ppe}`);
       const filed = (accn: string, fy: number, fp: string, date: string) => (start: string, end: string, val: number): Value => ({ start, end, val, accn, fy, fp, form: "10-Q", filed: date });
       const first = filed("0000000731-24-000101", 2024, "Q1", "2024-05-01");
       const second = filed("0000000731-24-000102", 2024, "Q2", "2024-08-01");
@@ -273,7 +255,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       const rows = [[String(ytd - q1), true, "original"], [String(ppe), false, expected]];
       const scoped = async () => (await relations()).map(({ value, flags, relation }) => [value, flags.some((flag) => (flag as { kind?: string }).kind === SCOPE.kind), relation]);
       assert.deepEqual(await scoped(), rows);
-      assert.equal(await picked("as_restated", "Q2"), expected === "economic_restatement" ? String(ppe) : "restatement_unverified");
       await backfill();
       assert.deepEqual(await scoped(), rows, "a rerun adds nothing");
     }
@@ -283,7 +264,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // figures. The first equal PP&E line restates the year in that scope, so its
   // growth to a PP&E year counts.
   await t.test("a later 10-K that switches to PP&E at an equal figure restates the year as PP&E", async (t) => {
-    const { download, lookup, backfill, relations, picked, pickedScope } = await setUp(t, "fin-capex-productive-switch-equal");
+    const { download, lookup, backfill, relations } = await setUp(t, "fin-capex-productive-switch-equal");
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30)],
       PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, 30), year(2025, 2025, 28), year(2026, 2024, 30)],
@@ -294,8 +275,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       { method: "restated", value: "30", flags: [], relation: "economic_restatement" },
     ];
     assert.deepEqual(await relations(), rows);
-    assert.deepEqual([await picked("as_reported"), await picked("as_restated")], ["30", "30"]);
-    assert.deepEqual([await pickedScope("as_reported"), await pickedScope("as_restated")], [SCOPE, null]);
     await backfill();
     assert.deepEqual(await relations(), rows, "a rerun adds nothing");
   });
@@ -303,7 +282,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // The row shows, locates and proves the figure that stands, from the filing that states it.
   await t.test("a PP&E figure equal only at the coarser rounding restates the year at the figure that stands", async (t) => {
     for (const [productive, ppe] of [[[30_077_000, 25_033_000], [30_000_000, 28_000_000]], [[30_000_000, 25_000_000], [30_400_000, 28_300_000]]] as const) {
-      const { download, lookup, relations, pickedScope, proofs } = await setUp(t, `fin-capex-productive-switch-rounded-${productive[0]}`);
+      const { download, lookup, relations, proofs } = await setUp(t, `fin-capex-productive-switch-rounded-${productive[0]}`);
       download.text = companyFacts({
         PaymentsToAcquireProductiveAssets: [year(2024, 2024, productive[0]), year(2024, 2023, productive[1])],
         PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, ppe[0]), year(2025, 2025, ppe[1])],
@@ -313,7 +292,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
         [String(productive[0]), [SCOPE], "original"],
         [String(productive[0]), [], "economic_restatement"],
       ]);
-      assert.equal(await pickedScope("as_restated"), null);
       const [original, restated] = await proofs();
       assert.deepEqual(restated, original);
     }
@@ -338,7 +316,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // A filing that tags both reads as PP&E (#731), so once the year stands as
   // PP&E it keeps it there, and only one stating productive assets alone restates it back.
   await t.test("once the year stands as PP&E a filing that tags both keeps it there, and one tagging productive assets alone restates it back", async (t) => {
-    const { download, lookup, relations, pickedScope } = await setUp(t, "fin-capex-productive-switch-back");
+    const { download, lookup, relations } = await setUp(t, "fin-capex-productive-switch-back");
     const tenKA = (of: number, val: number): Value => ({ ...year(2025, of, val), accn: "0000000731-26-000002", form: "10-K/A", filed: "2026-04-01" });
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30), tenKA(2024, 30), tenKA(2025, 28), year(2026, 2024, 30), year(2026, 2026, 33)],
@@ -350,12 +328,11 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       ["30", [], "economic_restatement"],
       ["30", [SCOPE], "economic_restatement"],
     ]);
-    assert.deepEqual(await pickedScope("as_restated"), SCOPE);
   });
 
   // Devin on #759. A productive-assets line alone cannot tell a change of figure from a change of scope back.
   await t.test("once the year stands as PP&E a 10-K stating another productive-assets figure alone is an unverified restatement", async (t) => {
-    const { download, lookup, backfill, relations, picked } = await setUp(t, "fin-capex-productive-switch-back-changed");
+    const { download, lookup, backfill, relations } = await setUp(t, "fin-capex-productive-switch-back-changed");
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30), year(2026, 2024, 35), year(2026, 2026, 40)],
       PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, 30), year(2025, 2025, 28)],
@@ -367,13 +344,12 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       ["35", [SCOPE], "unverified_restatement"],
     ];
     assert.deepEqual((await relations()).map(({ value, flags, relation }) => [value, flags, relation]), rows);
-    assert.equal(await picked("as_restated"), "restatement_unverified");
     await backfill();
     assert.deepEqual((await relations()).map(({ value, flags, relation }) => [value, flags, relation]), rows, "a rerun adds nothing");
   });
 
   await t.test("a later PP&E figure that disagrees with the equal one leaves the year unverified", async (t) => {
-    const { download, lookup, relations, picked } = await setUp(t, "fin-capex-productive-switch-then-changed");
+    const { download, lookup, relations } = await setUp(t, "fin-capex-productive-switch-then-changed");
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30)],
       PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, 30), year(2025, 2025, 28), year(2026, 2024, 26), year(2026, 2026, 33)],
@@ -384,18 +360,16 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       ["30", [], "economic_restatement"],
       ["26", [], "unverified_restatement"],
     ]);
-    assert.equal(await picked("as_restated"), "restatement_unverified");
   });
 
   // The original 10-K is one of that day's filings, so neither is known to be later.
   await t.test("an original 10-K and a filing the same day stating the year only as an equal PP&E figure are unverified in either accession order", async (t) => {
     for (const accn of ["0000000731-25-000000", "0000000731-25-000002"]) {
-      const { download, lookup, relations, picked } = await setUp(t, `fin-capex-productive-switch-original-day-${accn}`);
+      const { download, lookup, relations } = await setUp(t, `fin-capex-productive-switch-original-day-${accn}`);
       const tenKA = (val: number): Value => ({ ...year(2024, 2024, val), accn, form: "10-K/A" });
       download.text = companyFacts({ PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30), year(2024, 2023, 25)], PaymentsToAcquirePropertyPlantAndEquipment: [tenKA(30)] });
       await lookup();
       assert.deepEqual((await relations()).map(({ flags, relation }) => [flags, relation]), [[[SCOPE], "original"], [[], "unverified_restatement"]]);
-      assert.equal(await picked("as_restated"), "restatement_unverified");
     }
   });
 
@@ -403,7 +377,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // either order restates the year as PP&E at 30M, though they disagree with each other (#756).
   await t.test("same-day filings that each repeat the figure as a different PP&E figure within its rounding restate it at the figure that stands", async (t) => {
     for (const accn of ["0000000731-26-000000", "0000000731-26-000002"]) {
-      const { download, lookup, relations, picked } = await setUp(t, `fin-capex-productive-same-day-${accn}`);
+      const { download, lookup, relations } = await setUp(t, `fin-capex-productive-same-day-${accn}`);
       const tenKA = (of: number, val: number): Value => ({ ...year(2025, of, val), accn, form: "10-K/A" });
       download.text = companyFacts({
         PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30_000_000), year(2024, 2023, 25_000_000)],
@@ -411,7 +385,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       });
       await lookup();
       assert.deepEqual((await relations()).map(({ value, relation }) => [value, relation]), [["30000000", "original"], ["30000000", "economic_restatement"]]);
-      assert.equal(await picked("as_restated"), "30000000");
     }
   });
 
@@ -419,7 +392,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // rounding, which is unverified, and 30.0M switches it at its exact figure.
   await t.test("same-day PP&E lines for a derived quarter are unverified in either accession order", async (t) => {
     for (const [exact, rounded] of [["0000000731-25-000102", "0000000731-25-000202"], ["0000000731-25-000202", "0000000731-25-000102"]] as const) {
-      const { download, lookup, relations, picked } = await setUp(t, `fin-capex-derived-same-day-${exact}`);
+      const { download, lookup, relations } = await setUp(t, `fin-capex-derived-same-day-${exact}`);
       const filed = (accn: string, fp: string, form: string, date: string) => (start: string, end: string, val: number): Value => ({ start, end, val, accn, fy: 2024, fp, form, filed: date });
       const q1 = filed("0000000731-24-000101", "Q1", "10-Q", "2024-05-01");
       const q2 = filed("0000000731-24-000102", "Q2", "10-Q", "2024-08-01");
@@ -437,7 +410,6 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       });
       await lookup("Q2");
       assert.deepEqual((await relations()).map(({ relation }) => relation), ["original", "unverified_restatement"], `exact line ${exact}`);
-      assert.equal(await picked("as_restated", "Q2"), "restatement_unverified", `exact line ${exact}`);
     }
   });
 
@@ -445,7 +417,7 @@ test("capex filed as productive assets certifies with its concept recorded", { t
   // need to model its inputs: B moves the six-month input as it switches back.
   await t.test("same-day filings for a derived quarter a filing stands on are unverified in either accession order", async (t) => {
     for (const [a, b] of [["0000000731-25-000301", "0000000731-25-000302"], ["0000000731-25-000302", "0000000731-25-000301"]] as const) {
-      const { download, lookup, picked } = await setUp(t, `fin-capex-derived-stands-${a}`);
+      const { download, lookup, relations } = await setUp(t, `fin-capex-derived-stands-${a}`);
       const filed = (accn: string, fp: string, form: string, date: string) => (start: string, end: string, val: number): Value => ({ start, end, val, accn, fy: 2024, fp, form, filed: date });
       const q1 = filed("0000000731-24-000101", "Q1", "10-Q", "2024-05-01");
       const q2 = filed("0000000731-24-000102", "Q2", "10-Q", "2024-08-01");
@@ -463,12 +435,13 @@ test("capex filed as productive assets certifies with its concept recorded", { t
         PaymentsToAcquirePropertyPlantAndEquipment: [lineA("2024-04-01", "2024-06-30", 31_400_000), lineB("2024-04-01", "2024-06-30", 30_700_000)],
       });
       await lookup("Q2");
-      assert.equal(await picked("as_restated", "Q2"), "restatement_unverified", `A is ${a}`);
+      // Which same-day line is on file follows accession order; either way the quarter ends unverified.
+      assert.deepEqual((await relations()).map(({ relation }) => relation), ["original", "economic_restatement", "unverified_restatement"], `A is ${a}`);
     }
   });
 
   await t.test("a later 10-K that switches to PP&E at another figure is an unverified restatement", async (t) => {
-    const { download, lookup, relations, picked } = await setUp(t, "fin-capex-productive-switch-changed");
+    const { download, lookup, relations } = await setUp(t, "fin-capex-productive-switch-changed");
     download.text = companyFacts({
       PaymentsToAcquireProductiveAssets: [year(2024, 2024, 30)],
       PaymentsToAcquirePropertyPlantAndEquipment: [year(2025, 2024, 26), year(2025, 2025, 28)],
@@ -478,6 +451,5 @@ test("capex filed as productive assets certifies with its concept recorded", { t
       { method: "reported", value: "30", flags: [SCOPE], relation: "original" },
       { method: "restated", value: "26", flags: [], relation: "unverified_restatement" },
     ]);
-    assert.deepEqual([await picked("as_reported"), await picked("as_restated")], ["30", "restatement_unverified"]);
   });
 });
