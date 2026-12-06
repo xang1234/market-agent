@@ -688,7 +688,7 @@ jobs:
 
       # The contract tests import web's js-yaml/ajv and service sources that
       # resolve their own dependencies from each service's node_modules; the
-      # Call eval and the block-proof contract reach financial-core (ajv, decimal.js).
+      # eval's figure check and the block-proof contract reach financial-core.
       - name: Install imported package dependencies
         run: |
           npm --prefix web ci

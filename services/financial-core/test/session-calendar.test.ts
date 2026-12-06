@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isSessionDate } from "../src/index.ts";
+import { isSessionDate } from "../src/session-calendar.ts";
 
 const NY = "America/New_York";
 const DAY_MS = 86_400_000;

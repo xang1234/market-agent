@@ -14,8 +14,8 @@
 // ponytail: a session's regular close comes from the caller's convention
 // (market's US regular session); another exchange's listing is a named gap.
 
-import type { DecimalString, IsoDate, IsoDateTime, Scenario, Sha256Hex, UUID } from "./contracts.ts";
-import { SCENARIOS } from "./contracts.ts";
+import type { DecimalString, FinancialPlan, IsoDate, IsoDateTime, PlanAssumption, Scenario, ScenarioEpsMultipleNode, Sha256Hex, UUID } from "./contracts.ts";
+import { scenarioAssumption, SCENARIOS } from "./contracts.ts";
 import { canonicalDecimalString, parseDerivedDecimalText, parseFinancialDecimal, subtractExactDecimals, type ExactDecimal } from "./exact-decimal.ts";
 import { sourceClassOf, type SourceClass } from "./evidence-vocabulary.ts";
 import { NUMERIC_POLICY } from "./numeric-policy.ts";
@@ -54,6 +54,12 @@ export const COMPARISON_GAPS = {
 } as const;
 
 export type ComparisonGap = keyof typeof COMPARISON_GAPS;
+
+/** The assumption a scenario node reads and its P/E as every surface shows it (#201, #224). */
+export function scenarioMultiple(plan: FinancialPlan, node: ScenarioEpsMultipleNode): Readonly<{ assumption: PlanAssumption; multiple_text: string }> {
+  const assumption = scenarioAssumption(plan, node);
+  return { assumption, multiple_text: `${assumption.value}x` };
+}
 
 /** The time a comparison asks for: the latest close known when the question arrived, at or before an instant, or through a session date. */
 export type ComparisonTime =
@@ -221,7 +227,7 @@ export function compareScenarioToPrice(input: ComparisonInput): ComparisonConten
   const published = conservativeAvailability({ available_not_before: null, ...scenario.eps_publication });
   if (!published.known || !within(published.upper_bound, window)) return gap("scenario_not_public_at_cutoff");
 
-  // As the engine binds a price (sourceClassOf), per source: a close from a source the run may not use never hides one it may.
+  // Per source, as sourceClassOf classes a price: a close from a source the run may not use never hides one it may.
   const admitted = input.closes.candidates.filter((row) => {
     const sourceClass = sourceClassOf({ kind: row.source_kind, source_id: row.source_id }, "price");
     return sourceClass !== null && scenario.allowed_source_classes.includes(sourceClass);

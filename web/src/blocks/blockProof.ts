@@ -18,9 +18,8 @@ export type BlockProof = {
 export const UNPROVEN: BlockProof = { evidence: 'unknown', calculation: 'not_verified', public_by_cutoff: 'unknown' }
 
 // Kinds that make no claim about values (notices, source lists, containers) or
-// that label themselves (certified financial answers, scenario price
-// comparisons), and a Call, the agent's opinion (#604): no outer proof label.
-const NO_CLAIM_KINDS: ReadonlySet<string> = new Set(['disclosure', 'sources', 'section', 'financial_answer', 'scenario_price_comparison', 'call'])
+// that label themselves (scenario price comparisons): no outer proof label.
+const NO_CLAIM_KINDS: ReadonlySet<string> = new Set(['disclosure', 'sources', 'section', 'scenario_price_comparison'])
 
 // The labels a block's proof earns. Arithmetic and public-time claims come only
 // with a certified result; source linkage alone is labelled as just that.
@@ -60,5 +59,5 @@ export function proofRows(proof: BlockProof | undefined): Array<{ label: string;
 }
 
 // The proof for the block being rendered, for kinds that label themselves
-// (certified financial answers). Absent outside a server-assessed view.
+// (scenario price comparisons). Absent outside a server-assessed view.
 export const BlockProofContext = createContext<BlockProof | null>(null)

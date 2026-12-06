@@ -6,7 +6,6 @@ import {
   derive,
   enumerateNumerals,
   linkedVerdict,
-  presentedQuantity,
   statedFigures,
   statedQuantity,
   verdictFor,
@@ -401,9 +400,8 @@ test("a linked figure reads each new derivation over its sources", () => {
   assert.deepEqual([linked("46.88%", "lowest"), linked("47%", "floor"), linked("47%", "ceiling")], ["wrong", "wrong", "wrong"]);
 });
 
-test("an engine result in percentage points and a claim's points are points too", () => {
-  const points = presentedQuantity({ kind: "value", text: "+3.3 pts", unit: { kind: "percentage_points" }, exact: true, value: "3.3", full_text: "3.3 percentage points" } as Parameters<typeof presentedQuantity>[0]);
-  assert.deepEqual(points, { kind: "points", value: 0.033 });
+test("a claim's points are points, so a percent for them is wrong", () => {
+  const points: Quantity = { kind: "points", value: 0.033 };
   assert.deepEqual(verdictFor(numeral("3.3%"), { basis: "reported", source: "r", sign: null, scale: null }, () => points), { kind: "wrong", expected: points });
   assert.deepEqual(verdictFor(numeral("3.3 points"), { basis: "reported", source: "r", sign: null, scale: null }, () => points), { kind: "matched" });
   assert.deepEqual(statedQuantity(numeral("3.1 points")), { kind: "points", value: 0.031 });

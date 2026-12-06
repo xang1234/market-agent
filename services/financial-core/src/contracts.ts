@@ -2,7 +2,7 @@
 // and spec/financial_result_schema.json are the serialized-boundary authority;
 // these types mirror them (test/contracts.test.ts keeps the enums in sync).
 
-import { balanceComponents, type BALANCE_COMPONENTS, type BalanceSide } from "./definitions.ts";
+import type { BALANCE_COMPONENTS, BalanceSide } from "./definitions.ts";
 import type {
   BoundAdjustmentBasis,
   DimensionScope,
@@ -10,7 +10,6 @@ import type {
   ProvenPrecisionClass,
   PublicationTimingPrecision,
   ShareBasis,
-  SourceClass,
 } from "./evidence-vocabulary.ts";
 
 export type UUID = string;
@@ -28,9 +27,7 @@ export type ValidationIssue = { path: string; code: string; message: string };
 
 export const FINANCIAL_PLAN_SCHEMA_VERSION = "financial_plan.v1";
 export const FINANCIAL_PLAN_V2_SCHEMA_VERSION = "financial_plan.v2";
-export const FINANCIAL_RESULT_SCHEMA_VERSION = "financial_result.v1";
 export const BOUND_INPUT_SCHEMA_VERSION = "financial_bound_input.v1";
-export const BOUND_PRICE_INPUT_SCHEMA_VERSION = "financial_bound_price_input.v1";
 
 export const OPERATION_KINDS = [
   "reported_metric",
@@ -52,7 +49,6 @@ export const OPERATION_KINDS = [
   "period_rank",
   "scenario_eps_multiple",
 ] as const;
-export type OperationKind = (typeof OPERATION_KINDS)[number];
 
 export const COMPARISONS = ["gt", "gte", "lt", "lte", "eq"] as const;
 export type Comparison = (typeof COMPARISONS)[number];
@@ -74,17 +70,11 @@ export const PUBLICATION_UNIT_KINDS = [
 export type PublicationUnitKind = (typeof PUBLICATION_UNIT_KINDS)[number];
 
 export const SURFACES = ["chat", "analyze", "analyst_grid", "thesis", "discovery", "screener"] as const;
-export type Surface = (typeof SURFACES)[number];
 
 /** What owns a run: the parent feature artifact whose deletion erases it. */
 export const PARENT_KINDS = ["chat_thread", "analyze_memo_run", "analyst_grid_run", "thesis_version", "discovery_run", "screener_valuation_run"] as const;
-export type ParentKind = (typeof PARENT_KINDS)[number];
 
 export const FEATURE_MODES = ["enforce"] as const;
-export type FeatureMode = (typeof FEATURE_MODES)[number];
-
-export const PLANNING_OUTCOMES = ["ready", "needs_clarification", "unsupported"] as const;
-export type PlanningOutcome = (typeof PLANNING_OUTCOMES)[number];
 
 export const GAP_DISPOSITIONS = [
   "missing",
@@ -95,14 +85,6 @@ export const GAP_DISPOSITIONS = [
   "blocked_dependency",
   "execution_error",
 ] as const;
-export type GapDisposition = (typeof GAP_DISPOSITIONS)[number];
-
-/** Public dispositions. `verified` is awarded only by server finalization. */
-export const RESULT_DISPOSITIONS = ["verified", ...GAP_DISPOSITIONS] as const;
-export type ResultDisposition = (typeof RESULT_DISPOSITIONS)[number];
-
-export const COVERAGE_STATES = ["complete", "partial", "none"] as const;
-export type CoverageState = (typeof COVERAGE_STATES)[number];
 
 export const REASON_CODES = [
   "missing_input",
@@ -156,7 +138,6 @@ export const UNIT_KINDS = [
   "basis_points",
   "count",
 ] as const;
-export type UnitKind = (typeof UNIT_KINDS)[number];
 
 export type FinancialUnit =
   | { kind: "currency" | "currency_per_share"; currency: string }
@@ -318,16 +299,6 @@ export type ExecutionLimits = {
   max_concurrent_evidence_tasks: number;
 };
 
-/** Versioned defaults. Lower plan or parent limits win. */
-export const DEFAULT_EXECUTION_LIMITS: Readonly<ExecutionLimits> = Object.freeze({
-  max_subjects: 25,
-  max_periods_per_subject: 20,
-  max_operations: 512,
-  max_outputs: 2000,
-  max_input_candidates: 10000,
-  max_concurrent_evidence_tasks: 4,
-});
-
 export type PlannerProvenance = {
   kind: "model" | "deterministic";
   adapter_version: VersionTag;
@@ -370,79 +341,6 @@ export type FinancialPlanV2 = Omit<FinancialPlanV1, "schema_version" | "assumpti
 
 /** A stored or arbitrary plan. Builders of v1 plans keep FinancialPlanV1. */
 export type FinancialPlan = FinancialPlanV1 | FinancialPlanV2;
-
-// ---------------------------------------------------------------------------
-// Server-only runtime authority. Never part of a plan and never model-supplied.
-
-declare const runtimeAuthorityBrand: unique symbol;
-
-export type FinancialRuntimeAuthorityV1 = {
-  owner_user_id: UUID;
-  egress_channel: Surface | "api";
-  parent: {
-    kind: ParentKind;
-    id: UUID;
-    version: string;
-  };
-  /** Binding uses evidence from these classes only (sourceClassOf); anything else is `source_class_not_allowed`. */
-  allowed_source_classes: SourceClass[];
-  feature: { surface: Surface; capability: VersionTag; mode: FeatureMode };
-  approval_state: "approved" | "not_required";
-  lease: { epoch: number; fence_token: string } | null;
-};
-
-/** Brand aids callers; serialized boundaries are still validated. */
-export type FinancialRuntimeAuthority = Readonly<FinancialRuntimeAuthorityV1> & {
-  readonly [runtimeAuthorityBrand]: true;
-};
-
-// ---------------------------------------------------------------------------
-// Results
-
-export type ValuePayload = {
-  kind: "value";
-  value: DecimalString;
-  unit: FinancialUnit;
-  /** False when the value is a rounded representation (e.g. repeating division). */
-  exact: boolean;
-  rounding: { policy_version: VersionTag; significant_digits: number; mode: "half_even" } | null;
-};
-export type PredicatePayload = {
-  kind: "predicate";
-  predicate: "threshold";
-  comparison: Comparison;
-  outcome: boolean;
-};
-export type RankingPayload = {
-  kind: "ranking";
-  direction: "highest" | "lowest";
-  population: { requested: number; evaluated: number };
-  complete: boolean;
-  ranks: Array<{ node_id: LocalId; rank: number }>;
-  /** Tied leaders. peer_compare withholds them for an incomplete cohort; period_rank names those of the periods it ranked. */
-  extreme: LocalId[] | null;
-};
-export type GapPayload = { kind: "gap"; reason_code: ReasonCode; explanation: string };
-export type SuccessPayload = ValuePayload | PredicatePayload | RankingPayload;
-
-type ResultIdentity = {
-  schema_version: typeof FINANCIAL_RESULT_SCHEMA_VERSION;
-  result_id: UUID;
-  output_id: LocalId;
-  node_id: LocalId;
-  unit_id: LocalId;
-  dependencies: LocalId[];
-};
-
-export type DraftFinancialResultV1 = ResultIdentity & { state: "draft" } & (
-  | { disposition: "computed"; payload: SuccessPayload }
-  | { disposition: GapDisposition; payload: GapPayload }
-);
-
-export type FinalizedFinancialResultV1 = ResultIdentity & { state: "finalized"; result_hash: Sha256Hex } & (
-  | { disposition: "verified"; payload: SuccessPayload }
-  | { disposition: GapDisposition; payload: GapPayload }
-);
 
 // ---------------------------------------------------------------------------
 // Bound inputs
@@ -546,11 +444,6 @@ export type FactInferenceV1 = NoncontrollingInterestInferenceV1 | ProductiveAsse
  */
 export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1;
 
-/** A bound figure's concept scope; null for its metric's reviewed concept, and for an inference that equals it. */
-export function conceptScope(inference: FactInferenceV1 | null | undefined): ConceptScopeV1 | null {
-  return inference?.kind === "productive_assets_capex" || inference?.kind === "continuing_operations_ocf" ? inference : null;
-}
-
 /** What every inspector shows beside such a figure. */
 export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept">): { label: string; text: string } {
   switch (inference.kind) {
@@ -563,9 +456,7 @@ export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept
   }
 }
 
-/** An immutable bound input: a fact, or a share price from a stored price observation. */
-export type BoundFinancialInputV1 = BoundFactInputV1 | BoundPriceInputV1;
-
+/** An immutable bound input: a fact. */
 export type BoundFactInputV1 = {
   schema_version: typeof BOUND_INPUT_SCHEMA_VERSION;
   input_slot: LocalId;
@@ -629,30 +520,6 @@ export const PRICE_OBSERVATION_KINDS = ["last_trade", "session_close"] as const;
 export type PriceObservationKind = (typeof PRICE_OBSERVATION_KINDS)[number];
 
 /**
- * A share price bound from a stored price observation (#444). Market data
- * never becomes a fact, so a price has its own variant. `raw_token` is the
- * provider's token exactly as stored, `value` its canonical decimal. The price
- * is on the split basis of its trade date, so it always binds restated to the
- * plan's reference date.
- */
-export type BoundPriceInputV1 = {
-  schema_version: typeof BOUND_PRICE_INPUT_SCHEMA_VERSION;
-  input_slot: LocalId;
-  observation_id: UUID;
-  subject_ref: FinancialSubjectRef;
-  metric: { metric_key: MetricKey; definition_version: VersionTag };
-  listing_id: UUID;
-  source: { source_id: UUID; body_sha256: Sha256Hex };
-  observation_kind: PriceObservationKind;
-  numeric: { raw_token: string; value: DecimalString };
-  unit: { kind: "currency_per_share"; currency: string };
-  observed_at: IsoDateTime;
-  known_at: IsoDateTime;
-  split_adjustment: SplitAdjustmentV2;
-  eligibility: { selection_policy_version: VersionTag; candidate_set_digest: Sha256Hex };
-};
-
-/**
  * A persisted, contradictory, or incomplete execution record: a missing
  * binding, a unit the plan does not declare, a re-execution that diverges
  * from its checkpoint. Never reinterpreted as missing data.
@@ -669,47 +536,4 @@ export function scenarioAssumption(plan: FinancialPlan, node: ScenarioEpsMultipl
   const assumption = plan.assumptions?.find((entry) => entry.assumption_id === node.assumption_id);
   if (!assumption) throw new ExecutionIntegrityError(`node ${node.node_id} reads an undeclared assumption`);
   return assumption;
-}
-
-/** Explicit dependency edges of an operation node, in declared order. */
-export function operationDependencies(node: OperationNode): LocalId[] {
-  switch (node.operation) {
-    case "reported_metric":
-      return [];
-    case "absolute_change":
-    case "percent_change_positive_base":
-      return [node.current, node.prior];
-    case "gross_margin":
-    case "operating_margin":
-    case "net_margin":
-      return [node.numerator, node.revenue];
-    case "free_cash_flow":
-      return [node.operating_cash_flow, node.capex];
-    case "net_cash":
-    case "total_debt":
-      return balanceComponentNodes(node);
-    case "ratio":
-      return [node.numerator, node.denominator];
-    case "trailing_sum":
-      return [...node.quarters];
-    case "threshold":
-      return [node.subject];
-    case "peer_compare":
-    case "period_rank":
-      return [...node.members];
-    case "market_cap":
-      return [node.price, node.shares];
-    case "pe_ratio":
-      return [node.price, node.earnings];
-    case "spread":
-      return [node.left, node.right];
-    case "scenario_eps_multiple":
-      return [node.earnings];
-  }
-}
-
-/** The nodes a balance sum reads, in its definition's component order. */
-export function balanceComponentNodes(node: BalanceSumNode): LocalId[] {
-  const fields: Readonly<Record<string, LocalId>> = node;
-  return balanceComponents(node.operation).map((component) => fields[component.metric_key]!);
 }
