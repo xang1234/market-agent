@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { loadLatestFilingClaims } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { createSqlPeerSetResolver } from "../../fundamentals/src/peer-set-resolver.ts";
-import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmMessage, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
+import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmMessage, type LlmReasoningLevel, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
 import { runToolLoop, type ToolLoopPolicy, type ToolLoopResult } from "../../llm/src/tool-loop.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
@@ -67,8 +67,18 @@ export type CachedAnalystDeps = Readonly<{
   frozenPrices?: boolean;
   conversation?: (threadId: string) => Promise<ReadonlyArray<{ role: string; text: string }>>;
   logToolCalls?: (threadId: string, calls: ReadonlyArray<ChatAnalystToolCall>) => Promise<void>;
+  reasoning?: () => LlmReasoningLevel;
   turnMs?: number;
 }>;
+
+export const ANALYST_REASONING_LEVELS: ReadonlyArray<LlmReasoningLevel> = Object.freeze(["off", "minimal", "low", "medium", "high"]);
+
+export function resolveAnalystReasoning(env: Record<string, string | undefined> = process.env): LlmReasoningLevel {
+  const raw = env.CHAT_ANALYST_REASONING?.trim().toLowerCase();
+  if (!raw) return "low";
+  if ((ANALYST_REASONING_LEVELS as ReadonlyArray<string>).includes(raw)) return raw as LlmReasoningLevel;
+  throw new Error(`CHAT_ANALYST_REASONING must be one of ${ANALYST_REASONING_LEVELS.join(", ")} (got ${JSON.stringify(env.CHAT_ANALYST_REASONING)})`);
+}
 
 const MAX_STEPS = 5;
 const LOCAL_READS = 24;
@@ -173,6 +183,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const turn = turnTools(deps, db, { dossier: initial, read, notes }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
+  const reasoning = deps.reasoning?.() ?? "low";
+  const maxTokens = reasoning === "medium" || reasoning === "high" ? 8192 : 4096;
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
@@ -192,8 +204,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
           { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
         ],
         tools: TOOLS,
-        reasoning: "low",
-        maxTokens: 4096,
+        reasoning,
+        maxTokens,
         cacheRetention: "short",
       },
     });

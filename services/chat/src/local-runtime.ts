@@ -21,7 +21,7 @@ import { resolveResearchScope, type ResearchScope } from "./research-scope.ts";
 import { frozenDataMode, hydrateYtdBars, turnNow } from "./ytd-hydration.ts";
 import { lastAnswerAskedForCompanies, loadPriorScope, loadPriorSubjects as loadThreadPriorSubjects, loadRecentConversation } from "./thread-context.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
-import { cachedAnalystRunner } from "./cached-analyst.ts";
+import { cachedAnalystRunner, resolveAnalystReasoning } from "./cached-analyst.ts";
 import { ChatSnapshotSealError, createChatMessagePersistence, saveChatMessageWorkSummary, type ChatSealResult } from "./messages.ts";
 import type { ChatWorkSummarySave } from "./work-summary.ts";
 import { createChatSubjectPreResolver, type ChatResolvedSubjectPreResolution } from "./subjects.ts";
@@ -127,6 +127,7 @@ export const analystAgent = cachedAnalystRunner({
   frozenPrices: frozenDataMode(process.env),
   conversation: (threadId) => loadRecentConversation(pool(), { threadId, limit: CONVERSATION_MESSAGES, includeRefs: true }),
   logToolCalls: writeLocalToolCallLogs,
+  reasoning: () => resolveAnalystReasoning(process.env),
 });
 
 export const persistAssistantMessage: ChatAssistantMessagePersistence = async (message) =>
