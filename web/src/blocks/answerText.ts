@@ -1,6 +1,9 @@
 // An answer as Markdown, for pasting into notes: prose verbatim, figures as the
 // answer shows them, tables as Markdown tables. A chart or other visual names
-// itself rather than vanishing, so the reader knows the note leaves it out.
+// itself rather than vanishing, so the reader knows the note leaves it out, and
+// a kind the app has no renderer for, such as a retired financial_answer or
+// call block, says it is unavailable.
+import { createDefaultBlockRegistry } from './defaultBlockRegistry.ts'
 import { citationNumbers, citesQuoteBefore, commentaryCard, isCitationRef, isRefSegment, refSegmentText, textBefore } from './richText.ts'
 import { figureText } from '../evidence/readable.ts'
 import { formatTableCell } from './table.ts'
@@ -101,8 +104,10 @@ const BLOCK_TEXT: { readonly [K in keyof TextBlocks]: (block: TextBlocks[K]) => 
 }
 
 const hasText = (block: Block): block is TextBlocks[keyof TextBlocks] => Object.hasOwn(BLOCK_TEXT, block.kind)
+const shown = createDefaultBlockRegistry()
 
 function blockText(block: Block): string {
+  if (shown.resolve(block.kind) === undefined) return `[Unavailable: the app can't show this ${block.kind.replaceAll('_', ' ')} block]`
   if (!hasText(block)) return `[In the app: ${block.title ?? block.kind.replaceAll('_', ' ')}]`
   return (BLOCK_TEXT[block.kind as keyof TextBlocks] as (block: TextBlocks[keyof TextBlocks]) => string)(block)
 }
