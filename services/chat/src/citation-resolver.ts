@@ -52,7 +52,7 @@ const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|v
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
-const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
+const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|bps\b|basis points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
 const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
 const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?![\w%]|-[A-Za-z])(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
@@ -79,9 +79,9 @@ const CALENDAR_YEAR = /^(?:19|20)\d{2}$/u;
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
 const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
-const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+\.)\s+)?$/iu;
-const WORDS = /[\p{L}\p{N}]+/gu;
-const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+\.)\s+)/u;
+const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+[.)])\s+)?$/iu;
+const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+[.)])\s+)/u;
+const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\b[A-Za-z])[.!?]\s+/gu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
   K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
@@ -107,18 +107,18 @@ export function claimCitation(lead: string, before: string, rest: string, claim:
   return { mode: QUOTE_INTRO.test(lead) ? "quote" : "inline", before };
 }
 
+function normQuote(text: string): string {
+  return text.trim().toLowerCase().replace(/^[.,;:!?]+|[.,;:!?]+$/gu, "").replace(/\s+/gu, " ");
+}
+
 function quotesVerbatim(copy: string, claim: string): boolean {
-  const written = (copy.toLowerCase().match(WORDS) ?? []).join(" ");
-  const stored = (claim.toLowerCase().match(WORDS) ?? []).join(" ");
-  return stored.length > 0 && written === stored;
+  const stored = normQuote(claim);
+  return stored.length > 0 && normQuote(copy) === stored;
 }
 
 function clauseStartOf(before: string): number {
   let start = 0;
-  for (const sep of ["\n", "|", ";", ". ", "! ", "? "]) {
-    const idx = before.lastIndexOf(sep);
-    if (idx !== -1) start = Math.max(start, idx + sep.length);
-  }
+  for (const match of before.matchAll(CLAUSE_BREAK)) start = match.index + match[0].length;
   return start;
 }
 
@@ -127,11 +127,28 @@ function stripInlineClause(before: string): string {
   const rest = before.slice(start);
   const marker = LINE_LIST_PREFIX.exec(rest);
   if (marker) return before.slice(0, start) + marker[1]!;
-  if (start === 0) {
-    const leading = /^([,;:]?\s+)/u.exec(before);
-    if (leading) return leading[1]!;
-  }
   return before.slice(0, start);
+}
+
+function rewindSentence(segments: CitationSegment[]): void {
+  while (segments.length > 0) {
+    const last = segments.at(-1)!;
+    if (last.type !== "text") {
+      segments.pop();
+      continue;
+    }
+    const start = clauseStartOf(last.text);
+    if (start > 0) {
+      segments[segments.length - 1] = { type: "text", text: stripInlineClause(last.text) };
+      return;
+    }
+    const marker = LINE_LIST_PREFIX.exec(last.text);
+    if (segments.length === 1 && marker) {
+      segments[0] = { type: "text", text: marker[1]! };
+      return;
+    }
+    segments.pop();
+  }
 }
 
 function extractFigures(text: string): Written[] {
@@ -151,15 +168,17 @@ function extractFigures(text: string): Written[] {
 
 function figuresMatch(written: Written, stored: Written): boolean {
   if (written.kind !== stored.kind || rationalSign(written.value) !== rationalSign(stored.value)) return false;
-  const tol = compareRationals(written.halfUnit, stored.halfUnit) >= 0 ? written.halfUnit : stored.halfUnit;
-  return compareRationals(abs(subtractRationals(written.value, stored.value)!), tol) <= 0;
+  return compareRationals(abs(subtractRationals(written.value, stored.value)!), written.halfUnit) <= 0;
 }
 
-function unsupportedClaimFigure(before: string, claims: ReadonlyArray<Readonly<{ text: string }>>): Written | null {
+function unsupportedClaimFigure(before: string, claims: ReadonlyArray<Readonly<{ text: string }>>, numeric: ReadonlyArray<Numeric>): Written | null {
   const clauseFigures = extractFigures(before.slice(clauseStartOf(before)));
   if (clauseFigures.length === 0) return null;
   const claimFigures = claims.flatMap((claim) => extractFigures(claim.text));
-  return clauseFigures.find((figure) => !claimFigures.some((stored) => figuresMatch(figure, stored))) ?? null;
+  return clauseFigures.find((figure) =>
+    !numeric.some((entry) => writtenMatches(figure, entry))
+    && !claimFigures.some((stored) => figuresMatch(figure, stored)),
+  ) ?? null;
 }
 
 function exact(text: string): ExactRational | null {
@@ -167,7 +186,7 @@ function exact(text: string): ExactRational | null {
   return parsed.ok ? rationalFromDecimal(parsed.value) : null;
 }
 
-type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
+type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "bps" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
 function parseWrittenGroups(groups: Record<string, string | undefined>): Written | null {
   const rawDigits = groups.p_digits ?? groups.digits;
@@ -183,7 +202,7 @@ function parseWrittenGroups(groups: Record<string, string | undefined>): Written
   const magnitude = multiplyRationals(base, scale)!;
   const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
   const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
-  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
+  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "bps" || suffix.startsWith("basis") ? "bps" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
   return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren), dollar };
 }
 
@@ -472,11 +491,19 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const allDropped = quoted.length > 0 && quoted.every(isDropped);
     // An inline citation backs its clause: when every backing claim was dropped, remove that clause so no withdrawn paraphrase survives.
     if (cite?.mode === "inline" && out.length === 0) {
-      before = allDropped ? stripInlineClause(before) : before.replace(/[ \t]+$/u, "");
+      if (allDropped) {
+        if (clauseStartOf(before) > 0) before = stripInlineClause(before);
+        else {
+          rewindSentence(segments);
+          before = LINE_LIST_PREFIX.exec(before)?.[1] ?? "";
+        }
+      } else {
+        before = before.replace(/[ \t]+$/u, "");
+      }
     }
     const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
-    const mismatchedFigure = cite?.mode === "inline" && numeric.length === 0 && surviving.length > 0
-      ? unsupportedClaimFigure(before, surviving)
+    const mismatchedFigure = cite?.mode === "inline" && surviving.length > 0
+      ? unsupportedClaimFigure(before, surviving, numeric)
       : null;
     quoted.forEach((claim, index) => {
       if (quoting && index > 0) out.push({ type: "text", text: "; " });
