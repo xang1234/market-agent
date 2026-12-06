@@ -97,6 +97,8 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const evFcf = find(dossier, (entry) => entry.kind === "derived" && entry.label.startsWith("EV / FY2026 FCF"));
     const competition = find(dossier, (entry) => entry.kind === "claim" && entry.category === "business.competition");
     const explanation = find(dossier, (entry) => entry.kind === "claim" && entry.category === "management.explanation.revenue");
+    assert.match(explanation.kind === "claim" ? explanation.period : "", /^earnings release, quarter ended \d{4}-\d{2}-\d{2}$/u);
+    assert.match(renderDossierMarkdown(dossier), /\n### Earnings-release commentary \(8-K Item 2\.02 exhibits, not the 10-K\)\n- earnings release, quarter ended /u);
     const guide = find(dossier, (entry) => entry.kind === "claim" && entry.category === "guidance");
     const event = find(dossier, (entry) => entry.kind === "claim" && entry.category === "event");
     const ytd = find(dossier, (entry) => entry.kind === "series" && entry.label === "Year-to-date price return");

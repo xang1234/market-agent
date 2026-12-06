@@ -8,11 +8,13 @@ import test from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import type { ControlledRouter, LlmChatRequest, LlmToolCall, LlmUsage } from "../../llm/src/router.ts";
-import { cachedAnalystRunner, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
-import { chartSeriesRefs } from "../src/citation-resolver.ts";
+import { cachedAnalystRunner, shippedCharts, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
+import { buildTurnDossier } from "../src/dossier.ts";
 import type { ChatSubjectPreResolution } from "../src/subjects.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
+import { AS_OF, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 type Reply = { text?: string; chunks?: string[]; toolCalls?: LlmToolCall[]; deployment?: { channel: string; model: string } };
@@ -210,9 +212,15 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const initial = system(router.sent[0]!);
     const amdSection = toolResult(router.sent[2]!, "get_company_dossier");
     assert.match(amdSection, /## AMD/u);
+    assert.match(amdSection, /## Side-by-side comparison/u);
+    assert.match(amdSection, /Fiscal calendars differ:/u);
     // Past the header, whose citation example is [F1].
-    const amdFacts = [...amdSection.slice(amdSection.indexOf("## AMD")).matchAll(/\[(F\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
+    const amdOnly = amdSection.slice(amdSection.indexOf("## AMD"), amdSection.indexOf("## Side-by-side comparison"));
+    const amdFacts = [...amdOnly.matchAll(/\[(F\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
     assert.ok(amdFacts.length > 0 && amdFacts.every((id) => id > maxId(initial, "F")), "the peer's ids follow every id the model was shown");
+    const comparisonPart = amdSection.slice(amdSection.indexOf("## Side-by-side comparison"));
+    const spreadIds = [...comparisonPart.matchAll(/spread \([^)]+\): [^\n]+\[(D\d+)\]/gu)].map((match) => Number(match[1]!.slice(1)));
+    assert.ok(spreadIds.length > 0 && spreadIds.every((id) => id > maxId(initial, "D")), "newly minted comparison spreads follow every earlier derived id");
 
     assert.deepEqual(logged.map((entry) => entry.tool_name), [
       "load_company_dossier", "compute_valuation", "get_company_dossier",
@@ -428,4 +436,20 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(outcome, "model_failed");
     assert.ok(Date.now() - started < 2_000, "aborted promptly on turn deadline");
   });
+});
+
+test("an answer citing only a YTD return spread ships the chart and the series specs the spread rests on", () => {
+  const [acme, peer] = ["e6666666-6666-4666-8666-666666666666", "e7777777-7777-4777-8777-777777777777"];
+  const chart = ytdChart([acme, peer].map((series_ref) => ({ series_ref, baseline_date: "2025-12-31", end_date: "2026-08-31", adjustment_basis: "split_adjusted" })));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [ytdCompany("ACME", acme, "12.5", [chart]), ytdCompany("PEER", peer, "5", [])] });
+  const spread = [...dossier.entries.values()].find((held) => held.kind === "derived" && held.label.startsWith("YTD return spread"));
+  assert.ok(spread);
+  const markdown = `ACME has outrun PEER by 7.50 pp [${spread.id}] this year.`;
+
+  const charts = shippedCharts(dossier, [], markdown, "Which is the better business?");
+  assert.deepEqual(charts, [chart], "was: no chart");
+  const { block, warnings } = buildDossierRichTextBlock({ snapshot_id: "snapshot", as_of: AS_OF, markdown, dossier, includeSeriesRefs: chartSeriesRefs(charts) });
+  assert.deepEqual(warnings, []);
+  const specs = [block, ...charts].flatMap((shipped) => (Array.isArray(shipped.provenance_series_specs) ? shipped.provenance_series_specs as Array<{ series_ref: string }> : []));
+  assert.deepEqual(specs.map((spec) => spec.series_ref), [acme, peer], "was: no series specs");
 });

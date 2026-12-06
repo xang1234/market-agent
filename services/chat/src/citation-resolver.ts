@@ -42,7 +42,11 @@ export type ResolveOptions = Readonly<{
 }>;
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
-const TAG = /\[\s*([FDCP]\d+(?:\s*,\s*[FDCP]\d+)*)\s*\]/gu;
+const NUMERIC_TAG = String.raw`\[\s*[FDP]\d+(?:\s*,\s*[FDP]\d+)*\s*\]`;
+const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
+const TAG_ID = /[FDCP]\d+/gu;
+const ABSENCE = /\b(?:not\s+(?:shown|on\s+file|available|reported|provided|computed|disclosed|derived|known|applicable)|no\s+[\w\s-]{1,32}\bon\s+file|unavailable|missing|absent|omitted|n\/a)\b/iu;
+const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|vs\.?|against|near|around|about|above|below|under|over|exceeded|reached)))\s*$/iu;
 // A number as a writer states one, right before its tag: -$1,234.5M, +5.81%, ($134.5M), **$62.1B**, 74.4%, 35.1x, 1.2 pp, $62.1 billion.
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
@@ -52,6 +56,17 @@ const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
 const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?![\w%]|-[A-Za-z])(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
 const NUMBER_ANY = new RegExp(NUMBER_CORE, "gu");
+const ASIDE_HOST = new RegExp(`${NUMBER_CORE}(?<rest>\\s*(?:shares?|sh)\\b)?\\s*$`, "u");
+const BRACKET = /\[[^\]]*\]/gu;
+const SHARE_WORD = /^\s*(?:shares?|sh)\b/iu;
+const HOLDING_VERB = /\b(?:holds?|holding|held|owns?|owned|owning)\s+$/iu;
+const PER_SHARE_WORD = /^\s*(?:\/\s*sh(?:are)?|per\s+share|a\s+share)\b/iu;
+const PRICE_AT = /\b(?:sold|bought|purchased|acquired|disposed|exercised|priced|traded)(?:\s+[\d,.]+[KMBT]?\s*(?:shares?|sh))?\s+at\s+$/iu;
+const ATTRIBUTION = /^\s*(?:per|according\s+to|from|in|as\s+of|as\s+reported|based\s+on)\b/iu;
+const LABEL_CONTEXT: Readonly<Partial<Record<DossierUnit, (lead: string, rest: string) => boolean>>> = {
+  shares: (lead, rest) => SHARE_WORD.test(rest) || HOLDING_VERB.test(lead),
+  per_share: (lead, rest) => PER_SHARE_WORD.test(rest) || PRICE_AT.test(lead),
+};
 const MONTH = String.raw`(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)`;
 const DATE_OR_PERIOD_CORE = String.raw`(?:\b\d{4}-\d{2}(?:-\d{2})?|\b(?:FY\s*\d{4}|Q[1-4]\s*(?:FY\s*)?\d{4})|\b${MONTH}\.?\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s*\d{4})?|\b${MONTH}\.?\s+\d{4}|\b\d{1,2}\s+${MONTH}\.?\s+\d{4})`;
 const DATE_OR_PERIOD_ANY = new RegExp(DATE_OR_PERIOD_CORE, "giu");
@@ -78,7 +93,7 @@ function exact(text: string): ExactRational | null {
   return parsed.ok ? rationalFromDecimal(parsed.value) : null;
 }
 
-type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain" }>;
+type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
 function parseWrittenGroups(groups: Record<string, string | undefined>): Written | null {
   const rawDigits = groups.p_digits ?? groups.digits;
@@ -95,7 +110,7 @@ function parseWrittenGroups(groups: Record<string, string | undefined>): Written
   const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
   const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
   const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
-  return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind };
+  return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren), dollar };
 }
 
 /** The number a writer put right before a tag, exactly, with half its last written place, or null. */
@@ -109,27 +124,67 @@ export function writtenNumber(before: string): Written | null {
 // or "$130M in FY2025 [F1]"), scan numbers in that same clause, ignoring dates and calendar years.
 type ClauseHit = Readonly<{ start: number; end: number; written: Written }>;
 
-function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null } {
+function scanClause(before: string, numeric: ReadonlyArray<Numeric>): { matched: (ClauseHit & { entry: Numeric }) | null; unmatched: ClauseHit | null; labelled: boolean; absent: boolean } {
+  if (EXPECTS_VALUE.test(before)) return { matched: null, unmatched: null, labelled: false, absent: false };
   const boundary = Math.max(before.lastIndexOf("\n"), before.lastIndexOf("|"), before.lastIndexOf(";"), before.lastIndexOf(". "));
   const clauseStart = Math.max(boundary === -1 ? 0 : boundary + 1, before.length - 80);
   const clause = before.slice(clauseStart);
   const dateSpans = [...clause.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [clauseStart + span.index, clauseStart + span.index + span[0].length] as const);
+  const comma = [...clause.matchAll(/,/gu)]
+    .map((hit) => hit.index)
+    .filter((index) => !dateSpans.some(([spanStart, spanEnd]) => clauseStart + index >= spanStart && clauseStart + index < spanEnd))
+    .at(-1) ?? -1;
+  const phraseOffset = comma === -1 || ATTRIBUTION.test(clause.slice(comma + 1)) ? 0 : comma + 1;
+  const phrase = clause.slice(phraseOffset);
+  const phraseAbsent = ABSENCE.test(phrase);
+  const scanStart = phraseAbsent ? clauseStart + phraseOffset : clauseStart;
+  const scanText = phraseAbsent ? phrase : clause;
   let matched: (ClauseHit & { entry: Numeric }) | null = null;
   let unmatched: ClauseHit | null = null;
-  for (const match of clause.matchAll(NUMBER_ANY)) {
-    const start = clauseStart + match.index;
+  let labelled = false;
+  for (const match of scanText.matchAll(NUMBER_ANY)) {
+    const start = scanStart + match.index;
     const end = start + match[0].length;
     if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
     if (ENDS_WITH_DATE_OR_PERIOD.test(before.slice(0, end))) continue;
     const written = match.groups ? parseWrittenGroups(match.groups) : null;
     if (!written || isUnmatchedCalendarYear(written, numeric)) continue;
-    const entry = numeric.find((candidate) => writtenMatches(written, candidate));
+    const entry = numeric.find((candidate) => writtenMatches(written, candidate, isParentheticalAside(before.slice(0, end), written, candidate)));
     if (entry) matched = { start, end, written, entry };
+    else if (labelStates(written, numeric, before.slice(0, start), before.slice(end))) labelled = true;
     else if (written.kind !== "plain" || written.token.includes(".") || written.token.includes(",") || numeric.some((candidate) => candidate.unit === "number")) {
       unmatched = { start, end, written };
     }
   }
-  return { matched, unmatched };
+  return { matched, unmatched, labelled, absent: phraseAbsent && matched === null && unmatched === null && !labelled };
+}
+
+function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: string, rest: string): boolean {
+  return numeric.some((entry) => entry.kind === "derived" && (entry.label_figures ?? []).some((figure) =>
+    writtenMatches(written, figure) && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true));
+}
+
+function labelReplacement(entry: Numeric, written: Written, lead: string, rest: string): string | null {
+  if (entry.kind !== "derived") return null;
+  const hit = (entry.label_figures ?? []).find((figure) =>
+    figure.value_text !== undefined &&
+    !(figure.unit === "shares" && written.dollar) &&
+    LABEL_CONTEXT[figure.unit]?.(lead, rest) === true);
+  if (!hit?.value_text) return null;
+  return hit.unit === "shares" && SHARE_WORD.test(rest) ? hit.value_text.replace(/\s+shares$/iu, "") : hit.value_text;
+}
+
+function leadOf(before: string, written: Written): string {
+  return before.trimEnd().slice(0, -(written.token.length + written.trail.length));
+}
+
+function isParentheticalAside(before: string, written: Written, entry: Numeric): boolean {
+  if (!written.paren || entry.kind !== "derived" || !entry.label_figures?.length) return false;
+  const prefix = leadOf(before, written);
+  const host = ASIDE_HOST.exec(prefix);
+  if (!host?.groups) return false;
+  const figure = parseWrittenGroups(host.groups);
+  return figure !== null && labelStates(figure, [entry], prefix.slice(0, host.index), host.groups.rest ?? "");
 }
 
 const MONTH_INDEX: Readonly<Record<string, string>> = {
@@ -171,15 +226,16 @@ const COMPATIBLE: Readonly<Record<DossierUnit, ReadonlyArray<Written["kind"]>>> 
 };
 
 /** Whether a written number states the dossier's value: same sign and unit, within half its own last written place. */
-export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>): boolean {
+export function writtenMatches(written: Written, entry: Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>, aside = false): boolean {
   const actual = exact(entry.numeric_value);
-  if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind)) return false;
-  if (rationalSign(written.value) !== rationalSign(actual)) return false;
-  if (compareRationals(abs(subtractRationals(written.value, actual)!), written.halfUnit) <= 0) return true;
+  if (actual === null || !COMPATIBLE[entry.unit].includes(written.kind) || (entry.unit === "shares" && written.dollar)) return false;
+  const value = aside && written.paren && rationalSign(actual) > 0 ? abs(written.value) : written.value;
+  if (rationalSign(value) !== rationalSign(actual)) return false;
+  if (compareRationals(abs(subtractRationals(value, actual)!), written.halfUnit) <= 0) return true;
   if (entry.value_text) {
     const shown = writtenNumber(entry.value_text);
     if (shown !== null && rationalSign(shown.value) === rationalSign(actual)
-      && compareRationals(abs(subtractRationals(written.value, shown.value)!), written.halfUnit) <= 0) {
+      && compareRationals(abs(subtractRationals(value, shown.value)!), written.halfUnit) <= 0) {
       return true;
     }
   }
@@ -240,6 +296,9 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       // A series chip shows exactly the chart's label for it (snapshot-verifier.ts verifySeriesRefFormats).
       return { type: "ref", ref_kind: "series", ref_id: entry.series_ref, format: entry.value_text };
     }
+    if (entry.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(entry.series_ref)) {
+      warnings.push({ kind: "unsealable", id: entry.id, detail: "its chart is not in this message, so it is shown as plain text" });
+    }
     return { type: "text", text: shown };
   };
 
@@ -247,7 +306,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
   for (const match of markdown.matchAll(TAG)) {
     let before = markdown.slice(at, match.index);
     let after = match.index + match[0].length;
-    const ids = match[1]!.split(",").map((id) => id.trim());
+    const ids = match[0].match(TAG_ID)!;
     const known = ids.flatMap((id) => {
       const entry = dossier.entries.get(id);
       if (entry === undefined) warnings.push({ kind: "unknown_id", id, detail: `the dossier holds no ${id}, so the tag was dropped` });
@@ -263,16 +322,17 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       const written = calendarYear ? null : rawWritten;
       const clause = written === null ? scanClause(before, numeric) : null;
       const inline = clause?.matched ?? null;
+      const matchesAtTag = (entry: Numeric) => written !== null && writtenMatches(written, entry, isParentheticalAside(before, written, entry));
+      const labelled = clause !== null
+        ? clause.labelled
+        : written !== null && !numeric.some(matchesAtTag) && labelStates(written, numeric, leadOf(before, written), "");
+      const brackets = match[0].match(BRACKET)!;
       if (inline !== null) {
         const prefix = before.slice(0, inline.start);
         const tail = before.slice(inline.end);
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
-        const segment = numericSegment(inline.entry, inline.written.token.trim());
-        if (segment.type === "text" && inline.entry.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(inline.entry.series_ref)) {
-          warnings.push({ kind: "unsealable", id: inline.entry.id, detail: "its chart is not in this message, so it is shown as plain text" });
-        }
         before = prefix;
-        out.push(segment);
+        out.push(numericSegment(inline.entry, inline.written.token.trim()));
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
@@ -281,16 +341,13 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // is corrected in place rather than surviving unchecked or being duplicated at the tag.
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
-        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
+        const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
+        warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
-        const segment = numericSegment(owner, owner.value_text);
-        if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
-          warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
-        }
         before = prefix;
-        out.push(segment);
+        out.push(numericSegment(owner, expected));
         if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
         if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
         numeric.filter((entry) => entry !== owner).forEach(provenance);
@@ -298,19 +355,31 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
         numeric.filter((entry) => periodMatchesEntry(before, entry)).forEach(provenance);
         if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+      } else if (labelled || clause?.absent) {
+        numeric.forEach(provenance);
+        if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0) before = before.trimEnd();
+      } else if (written === null && brackets.length > 1) {
+        const byId = new Map(numeric.map((entry) => [entry.id, entry]));
+        for (const bracket of brackets) {
+          const [owner, ...rest] = [...new Set(bracket.match(TAG_ID) ?? [])].flatMap((id) => {
+            const entry = byId.get(id);
+            return entry ? [entry] : [];
+          });
+          if (owner === undefined) continue;
+          if (out.length > 0) out.push({ type: "text", text: " " });
+          out.push(numericSegment(owner, owner.value_text));
+          rest.forEach(provenance);
+        }
       } else {
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
-        const owner = (written && numeric.find((entry) => writtenMatches(written, entry))) ?? numeric[0]!;
-        if (written) before = before.slice(0, before.length - written.token.length - written.trail.length - (before.length - before.trimEnd().length));
-        const holds = written !== null && writtenMatches(written, owner);
+        const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
+        const holds = matchesAtTag(owner);
+        if (written) before = leadOf(before, written);
+        const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
-          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${owner.value_text}` });
+          warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         }
-        const segment = numericSegment(owner, holds ? written!.token.trim() : owner.value_text);
-        if (segment.type === "text" && owner.kind === "series" && options.includeSeriesRefs !== undefined && !options.includeSeriesRefs.has(owner.series_ref)) {
-          warnings.push({ kind: "unsealable", id: owner.id, detail: "its chart is not in this message, so it is shown as plain text" });
-        }
-        out.push(segment);
+        out.push(numericSegment(owner, holds ? written!.token.trim() : expected));
         if (written && written.trail !== "") out.push({ type: "text", text: written.trail });
         // The rest of the bracket backs the same sentence: sealed as provenance, not shown.
         numeric.filter((entry) => entry !== owner).forEach(provenance);

@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
 const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
@@ -81,7 +81,7 @@ test("sections not on file fold into one quiet line, and a failed read says noth
   const markdown = renderDossierMarkdown(dossier);
   const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
   assert.equal(missing.length, 1);
-  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K and management claims, analyst consensus.");
+  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus.");
   assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
   assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
   assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");
@@ -570,6 +570,146 @@ test("a stale cached bar declines valuation in live mode, while frozen-data mode
   assert.equal(conflictedVal.data.inputs, null);
   assert.equal(conflictedVal.data.reverse_dcf.kind, "declined");
   assert.equal(conflictedVal.data.reverse_dcf.reason_code, "conflicting_evidence");
+});
+
+const peerRead = (name: string, scale: bigint, rows: ReadonlyArray<FactRow> = [...QUARTERS, ...YEARS], price = PRICE) => companyRead(
+  rows.map((row) => ({
+    ...row,
+    fact_id: stableUuid(`${name}:${row.fact_id}`),
+    value: row.metric_key === "operating_income" ? String((BigInt(row.value) * scale) / 100n) : row.value,
+  })),
+  { issuer_id: stableUuid(`dossier-test:${name}`), company: name, price, splits: SPLITS_NONE },
+);
+const continuingOcf = (rows: ReadonlyArray<FactRow>) => rows.map((row) => (row.metric_key === "operating_cash_flow" ? { ...row, concept_scopes: ["continuing_operations_ocf" as const] } : row));
+
+test("a comparison mints each pair's spreads once, larger minus smaller, keeps their ids when a company is added, and shows only for two to five companies", () => {
+  const two = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }), peerRead("PEER", 50n)] });
+  assert.equal(two.comparison?.spreads.length, 1);
+  const spreads = two.comparison!.spreads[0]!.ids.map((id) => derived(two, id));
+  const margin = spreads.find((spread) => spread.label === "Operating margin spread (ACME minus PEER, latest FY)")!;
+  assert.equal(margin.numeric_value, "30", "60% against 30% on FY2026's $120B and $60B of operating income over $200B of revenue");
+  assert.equal(margin.unit, "percentage_points");
+  assert.equal(margin.value_text, "30.00 pp");
+  assert.equal(margin.operand_fact_ids.length, 4);
+  assert.ok(spreads.some((spread) => spread.label === "EV/EBIT spread (PEER minus ACME)" && Number(spread.numeric_value) > 0), "the cheaper company is subtracted, so the value is never negative");
+  assert.ok(!spreads.some((spread) => spread.label.startsWith("Gross margin spread") && spread.numeric_value !== "0"), "equal gross margins spread to zero");
+
+  const three = extendTurnDossier(two, { companies: [peerRead("THIRD", 75n)] }).dossier;
+  for (const [id, held] of two.entries) assert.deepEqual(three.entries.get(id), held, `${id} is unchanged`);
+  assert.deepEqual(three.comparison!.spreads[0], two.comparison!.spreads[0], "the first pair keeps its spreads");
+  const lastHeld = Math.max(...[...two.entries.keys()].filter((id) => id.startsWith("D")).map((id) => Number(id.slice(1))));
+  assert.ok(three.comparison!.spreads[1]!.ids.every((id) => Number(id.slice(1)) > lastHeld));
+
+  const markdown = renderDossierMarkdown(three);
+  assert.ok(markdown.indexOf("## Side-by-side comparison") > markdown.indexOf("## THIRD"), "the comparison follows every company's section");
+  assert.match(markdown, /\n\| Metric \| ACME \| PEER \| THIRD \|\n/u);
+  assert.match(markdown, /\n\| Latest FY operating margin \| 60\.00% \[D\d+\] \| 30\.00% \[D\d+\] \| 45\.00% \[D\d+\] \|\n/u);
+  assert.match(markdown, /\n- Operating margin spread \(ACME minus PEER, latest FY\): 30\.00 pp \[D\d+\] \(FY2026 \(ended 2026-01-25\)\)\n/u);
+  assert.match(markdown, /\n\| Latest FY total debt \| \$8\.00B \[F\d+\] \|/u);
+  assert.doesNotMatch(markdown, /\| (YTD return|1Y return) \|/u, "a metric no company has on file takes no row");
+  assert.doesNotMatch(markdown, /Fiscal calendars differ/u, "one calendar, no warning");
+  assert.doesNotMatch(renderDossierMarkdown({ ...three, companies: [three.companies[2]!] }), /Side-by-side/u, "a one-company snippet shows no comparison");
+
+  const six = ["B", "C", "D", "E", "F"].reduce((dossier, name) => extendTurnDossier(dossier, { companies: [peerRead(name, 50n)] }).dossier, buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] }));
+  assert.equal(six.companies.length, 6);
+  assert.equal(six.comparison, undefined);
+  assert.doesNotMatch(renderDossierMarkdown(six), /Side-by-side/u);
+});
+
+test("10-K claims and earnings-release commentary are listed apart, each line naming its source", () => {
+  const claim = (key: string, predicate: string, period: string, text: string) => ({ claim_id: stableUuid(`dossier-test:${key}`), source_id: SOURCE, document_id: stableUuid(`dossier-test:doc:${key}`), predicate, text, published_at: null, period });
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(QUARTERS, { filing_claims: ok([
+      claim("risk", "risk.factor", "10-K filed 2026-02-25", "We depend on foundries."),
+      claim("why", "management.explanation.revenue", "earnings release, quarter ended 2026-07-26", "Data Center revenue grew on Blackwell demand."),
+    ]) })],
+  });
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /\n### 10-K claims\n- 10-K filed 2026-02-25: "We depend on foundries\." \[C1\]\n\n### Earnings-release commentary \(8-K Item 2\.02 exhibits, not the 10-K\)\n- earnings release, quarter ended 2026-07-26: "Data Center revenue grew on Blackwell demand\." \[C2\]\n/u);
+});
+
+test("a comparison keeps each company's FCF definition and growth hurdle in its cells, and spreads FCF multiples only on one definition", () => {
+  const halfPrice = ok({ value: "89.20", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+  const mixed = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, undefined, halfPrice)] });
+  const labels = mixed.comparison!.spreads[0]!.ids.map((id) => derived(mixed, id).label);
+  assert.ok(!labels.some((label) => label.startsWith("EV/FCF spread")), "continuing-operations FCF against FCF gives no EV/FCF spread");
+  assert.ok(labels.some((label) => label.startsWith("EV/EBIT spread")));
+  const same = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, continuingOcf([...QUARTERS, ...YEARS]), halfPrice)] });
+  const sameEvFcf = same.comparison!.spreads[0]!.ids.map((id) => derived(same, id)).find((item) => item.label.startsWith("EV/FCF spread"));
+  assert.ok(sameEvFcf, "one FCF definition on both sides still spreads");
+  assert.deepEqual(sameEvFcf.concept_scopes, ["continuing_operations_ocf"]);
+  assert.match(renderDossierMarkdown(same), /- EV\/FCF spread .* \(Free cash flow \(continuing-operations OCF less PP&E cash capex\)\): /u);
+
+  const markdown = renderDossierMarkdown(mixed);
+  const row = (name: string) => markdown.split("\n").find((line) => line.startsWith(`| ${name} |`));
+  assert.match(row("Latest FY FCF") ?? "", /^\| Latest FY FCF \| \$80\.00B \[D\d+\] \(Free cash flow \(continuing-operations OCF less PP&E cash capex\)\) \| \$80\.00B \[D\d+\] \|$/u);
+  assert.match(row("EV/FCF") ?? "", /^\| EV\/FCF \| \d+\.\d\dx \[D\d+\] \(Free cash flow \(continuing-operations OCF less PP&E cash capex\)\) \| \d+\.\d\dx \[D\d+\] \|$/u);
+
+  assert.equal(row("Base rate (5Y FCF growth)"), undefined);
+  const cells = mixed.companies.map((company) => {
+    const reverse = company.valuation.status === "ok" ? company.valuation.data.reverse_dcf : null;
+    assert.ok(reverse?.kind === "value" && reverse.base_rate !== null);
+    const base = derived(mixed, reverse.base_rate);
+    assert.match(base.label, new RegExp(`^Share of \\d+ five-year windows \\(revenue_\\w+\\) whose FCF grew at least ${entry(mixed, reverse.required_growth).value_text.replace(".", "\\.")} a year$`, "u"));
+    return { hurdle: entry(mixed, reverse.required_growth).value_text, cell: `${base.label}: ${base.value_text} [${base.id}]` };
+  });
+  assert.notEqual(cells[0]!.hurdle, cells[1]!.hurdle, "half the price needs less growth");
+  assert.equal(row("Historical windows meeting implied growth"), `| Historical windows meeting implied growth | ${cells.map(({ cell }) => cell).join(" | ")} |`);
+});
+
+test("a YTD return spread needs both returns on one window and split basis, and keeps the series it rests on", () => {
+  const [acme, peer] = ["e4444444-4444-4444-8444-444444444444", "e5555555-5555-4555-8555-555555555555"];
+  const spec = (series_ref: string, changed: Partial<YtdSpec> = {}): YtdSpec => ({ series_ref, baseline_date: "2025-12-31", end_date: "2026-08-31", adjustment_basis: "split_adjusted", ...changed });
+  const spreadOf = (dossier: TurnDossier) => [...dossier.entries.values()].find((held): held is DerivedEntry => held.kind === "derived" && held.label.startsWith("YTD return spread"));
+  const later = (changed: Partial<YtdSpec>, charted = true) => extendTurnDossier(
+    buildTurnDossier({ as_of: AS_OF, companies: [ytdCompany("ACME", acme, "12.5", [ytdChart([spec(acme)])])] }),
+    { companies: [ytdCompany("PEER", peer, "5", charted ? [ytdChart([spec(peer, changed)])] : [])] },
+  ).dossier;
+
+  const combined = buildTurnDossier({ as_of: AS_OF, companies: [ytdCompany("ACME", acme, "12.5", [ytdChart([spec(acme), spec(peer)])]), ytdCompany("PEER", peer, "5", [])] });
+  const spread = spreadOf(combined);
+  assert.ok(spread, "the second line of one combined chart is read from that chart");
+  assert.equal(spread.label, "YTD return spread (ACME minus PEER)");
+  assert.equal(spread.numeric_value, "7.5");
+  assert.deepEqual(spread.series_refs, [acme, peer]);
+  assert.equal(spreadOf(later({}))?.numeric_value, "7.5", "a company read mid-turn on the same window and basis");
+
+  assert.equal(spreadOf(later({ end_date: "2026-08-28" })), undefined, "returns ending on different sessions");
+  assert.equal(spreadOf(later({ baseline_date: "2026-01-02" })), undefined, "returns from different baseline closes");
+  assert.equal(spreadOf(later({ adjustment_basis: "split_and_div_adjusted" })), undefined, "a price return against a total return");
+  assert.equal(spreadOf(later({}, false)), undefined, "a return whose chart is not on file");
+});
+
+test("spreads skip fiscal periods ending more than 45 days apart and print their period context", () => {
+  const shiftDate = (iso: string, days: number) => new Date(Date.parse(`${iso}T00:00:00Z`) + days * 86_400_000).toISOString().slice(0, 10);
+  const shiftRows = (rows: ReadonlyArray<FactRow>, yearDays: number, quarterDays: number) => rows.map((row) => {
+    const days = row.period_kind === "fiscal_q" ? quarterDays : row.fiscal_period === "FY" ? yearDays : 0;
+    if (days === 0 || row.period_end === null) return row;
+    return { ...row, period_end: shiftDate(row.period_end, days), ...(row.period_start ? { period_start: shiftDate(row.period_start, days) } : {}) };
+  });
+  const offsetQuarter = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }),
+      peerRead("OFFSETQ", 50n, shiftRows([...QUARTERS, ...YEARS], -29, -86)),
+    ],
+  });
+  const offsetQLabels = offsetQuarter.comparison!.spreads[0]!.ids.map((id) => derived(offsetQuarter, id).label);
+  assert.ok(offsetQLabels.includes("Operating margin spread (ACME minus OFFSETQ, latest FY)"), "29 days apart still spreads FY");
+  assert.ok(!offsetQLabels.some((label) => label.includes("latest quarter")), "86 days apart skips latest-quarter spread");
+  assert.match(renderDossierMarkdown(offsetQuarter), /- Operating margin spread \(ACME minus OFFSETQ, latest FY\): 30\.00 pp \[D\d+\] \(ACME FY2026 \(ended 2026-01-25\) vs OFFSETQ FY2026 \(ended 2025-12-27\)\)/u);
+
+  const offsetYear = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }),
+      peerRead("OFFSETY", 50n, shiftRows([...QUARTERS, ...YEARS], -209, 0)),
+    ],
+  });
+  const offsetYLabels = offsetYear.comparison!.spreads[0]!.ids.map((id) => derived(offsetYear, id).label);
+  assert.ok(!offsetYLabels.some((label) => label.includes("latest FY") || label.startsWith("EV/") || label.startsWith("P/E")), "FYs 209 days apart skip FY and FY-multiple spreads");
+  assert.ok(offsetYLabels.includes("Operating margin spread (ACME minus OFFSETY, latest quarter)"), "aligned quarters still spread");
 });
 
 test("mixed-currency or conflicting balance lines withhold debt, net cash, and EV with specific reasons", () => {

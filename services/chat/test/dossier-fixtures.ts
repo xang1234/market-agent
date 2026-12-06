@@ -83,3 +83,28 @@ export const YEARS: FactRow[] = [
 export function ok<T>(data: T): SectionStatus<T> {
   return { status: "ok", data };
 }
+
+export type YtdSpec = Readonly<{ series_ref: string; baseline_date: string; end_date: string; adjustment_basis: string }>;
+
+export function ytdChart(specs: ReadonlyArray<YtdSpec>): Record<string, unknown> {
+  const id = stableUuid(`dossier-test:chart:${specs.map((spec) => spec.series_ref).join(",")}`);
+  return {
+    id,
+    kind: "perf_comparison",
+    data_ref: { kind: "perf_comparison", id, params: { series_refs: specs.map((spec) => spec.series_ref) } },
+    provenance_series_specs: specs.map(({ series_ref, baseline_date, end_date, adjustment_basis }) => ({ series_ref, adjustment_basis, window: { kind: "ytd", year: 2026, baseline_date, end_date } })),
+  };
+}
+
+export function ytdCompany(name: string, seriesRef: string, percent: string, charts: ReadonlyArray<Record<string, unknown>>): CompanyRead {
+  return companyRead([], {
+    issuer_id: stableUuid(`dossier-test:${name}`),
+    company: name,
+    perf: ok({
+      chart_blocks: charts,
+      figures: [{ metric: "Price return", period: "the year to date", value: `${percent}%`, quantity: { kind: "fraction", value: Number(percent) / 100 }, series_ref: seriesRef, source_ids: [PRICE_SOURCE] }],
+      gap: null,
+      one_year: null,
+    }),
+  });
+}
