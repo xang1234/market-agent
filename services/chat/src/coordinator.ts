@@ -42,6 +42,7 @@ export type ChatTurnInput = {
   subjectText?: string;
   userIntent?: string;
   userId?: string;
+  liveProse?: boolean;
 };
 
 export type ChatTurnEmit = (
@@ -77,6 +78,7 @@ export type ChatAnalystAnswer = {
   verification: { ok: boolean; failures?: ReadonlyArray<Record<string, unknown>> };
   tool_calls?: ReadonlyArray<ChatAnalystToolCall>;
   answered_by?: string;
+  streamed_block_id?: string;
   // The research scope the answer covered (research-scope.ts), saved with it so
   // a follow-up keeps what it does not change (#206).
   research_scope?: ResearchScope;
@@ -639,7 +641,7 @@ async function emitAnalystAnswer(
   // turn.completed carries the full blocks because there is no message to reload.
   const showUnverified = (failures: ReadonlyArray<unknown>) => {
     emit("snapshot.staged", { snapshot_id: result.snapshot_id, status: "staged", verification: { ok: false, failures } });
-    emitAssistantBlocks(emit, saved.blocks, saved.content_hash);
+    emitAssistantBlocks(emit, saved.blocks, saved.content_hash, result.streamed_block_id);
     emit("turn.completed", {
       bundle_id: ANALYST_AGENT_BUNDLE_ID,
       ...subjectRef,
@@ -687,7 +689,7 @@ async function emitAnalystAnswer(
   const snapshotId = persisted?.snapshot_id ?? result.snapshot_id;
   emit("snapshot.staged", { snapshot_id: snapshotId, status: "staged", verification: result.verification });
   emit("snapshot.sealed", { snapshot_id: snapshotId, status: "sealed", verification: result.verification });
-  emitAssistantBlocks(emit, saved.blocks, saved.content_hash);
+  emitAssistantBlocks(emit, saved.blocks, saved.content_hash, result.streamed_block_id);
   emit("turn.completed", {
     ...sealedCompletion(persisted, stableUuid(`message:${context.threadId}:${context.runId}:${turnId}`)),
     bundle_id: ANALYST_AGENT_BUNDLE_ID,
@@ -701,9 +703,14 @@ function emitAssistantBlocks(
   emit: ChatTurnEmit,
   blocks: ReadonlyArray<Record<string, unknown>>,
   contentHash: string,
+  streamedBlockId?: string,
 ): void {
   for (const block of blocks) {
     const blockId = nonEmptyString((block as { id?: unknown }).id) ?? stableUuid(`block:${contentHash}`);
+    if (blockId === streamedBlockId) {
+      emit("block.completed", { block_id: blockId, content_hash: contentHash, segments: Array.isArray(block.segments) ? block.segments : [] });
+      continue;
+    }
     emit("block.began", {
       block_id: blockId,
       kind: nonEmptyString((block as { kind?: unknown }).kind) ?? "rich_text",
@@ -754,23 +761,30 @@ const ACTIVITY: Partial<Record<ChatSseWireEventType, (payload: Record<string, un
 };
 
 function titleText(): { observe(type: ChatSseWireEventType, payload: Record<string, unknown>): void; text(): string | null } {
-  const parts: string[] = [];
+  const blocks = new Map<unknown, string[]>();
+  let saved: string[] = [];
   let completed = false;
   let untitled = false;
   return {
     observe(type, payload) {
       if (type === "block.delta") {
+        const parts = blocks.get(payload.block_id) ?? [];
         const text = textFromBlockDeltaPayload(payload);
         if (text) parts.push(text);
+        blocks.set(payload.block_id, parts);
+      }
+      if (type === "block.completed" && Array.isArray(payload.segments)) {
+        blocks.set(payload.block_id, payload.segments.flatMap((segment) => segmentText(segment) ?? []));
       }
       if (type === "turn.completed") {
         completed = true;
         untitled = payload.clarification === true || payload.unverified !== undefined;
-        if (parts.length === 0) parts.push(...messageTexts(payload.message));
+        saved = messageTexts(payload.message);
       }
     },
     text() {
-      const text = parts.join("").trim();
+      const streamed = [...blocks.values()].flat();
+      const text = (streamed.length === 0 ? saved : streamed).join("").trim();
       return completed && !untitled && text.length > 0 ? text : null;
     },
   };
@@ -872,6 +886,7 @@ function normalizeTurnInput(input: ChatTurnInput): NormalizedChatTurnInput {
     ...(subjectText ? { subjectText } : {}),
     ...(userIntent ? { userIntent } : {}),
     ...(input.userId ? { userId: input.userId } : {}),
+    ...(input.liveProse ? { liveProse: true } : {}),
   };
 }
 

@@ -9,7 +9,7 @@ import { OpenClarificationContext } from './openClarification.ts'
 import { CARD_CLASS } from '../symbol/surfaceStyles.ts'
 import { PILL_CLASS, VERIFICATION_CLASSES } from './verification.ts'
 
-type RichTextProps = { block: RichTextBlock }
+type RichTextProps = { block: RichTextBlock; unverified?: boolean }
 
 // Inline emphasis for toned text runs (the video's green "+127% YoY" deltas).
 // Neutral tone is intentionally unstyled: it exists so emitters can be
@@ -22,7 +22,7 @@ const TONE_CLASS: Readonly<Record<Exclude<TextSegmentTone, 'neutral'>, string>> 
 // The block is one Markdown document. Plain text runs are Markdown source,
 // concatenated verbatim; refs and toned runs are embedded inline, so a ref's
 // format and a toned delta render literally wherever the Markdown puts them.
-export function RichText({ block }: RichTextProps): ReactElement {
+export function RichText({ block, unverified }: RichTextProps): ReactElement {
   if (block.commentary) return <Commentary block={block} parts={block.commentary} />
   return (
     <div
@@ -32,7 +32,7 @@ export function RichText({ block }: RichTextProps): ReactElement {
     >
       {/* Its figures are the answer's; its words are not verified. */}
       {block.analyst_commentary ? <p data-analyst-commentary className="text-xs font-medium text-muted">Analyst commentary</p> : null}
-      <Markdown text={markdownParts(block, block.segments, citationNumbers(block.segments))} />
+      <Markdown text={markdownParts(block, block.segments, citationNumbers(block.segments))} unverified={unverified} />
       {block.clarification_choices ? <OfferedChoices blockId={block.id} choices={block.clarification_choices} /> : null}
     </div>
   )

@@ -1087,3 +1087,97 @@ function resolvedAaplPreResolution(): ChatResolvedSubjectPreResolution {
     },
   };
 }
+
+const STREAMED_SNAPSHOT = "11111111-1111-4111-a111-111111111111";
+const sealedProse = [
+  { type: "text", text: "NVDA revenue was " },
+  { type: "ref", ref_kind: "fact", ref_id: "fact-1", format: "$62.1B" },
+  { type: "text", text: "." },
+];
+const streamingAnalyst = (verification: ChatAnalystAnswer["verification"]): ChatAnalystAgent => async (context) => {
+  context.emit("block.began", { block_id: "answer", kind: "rich_text" });
+  context.emit("block.delta", { block_id: "answer", delta: { segment: { type: "text", text: "Let me check AMD." } } });
+  context.emit("block.delta", { block_id: "answer", delta: { reset: true } });
+  context.emit("tool.started", { tool_call_id: "peer", tool_name: "get_company_dossier" });
+  context.emit("tool.completed", { tool_call_id: "peer", tool_name: "get_company_dossier", status: "ok" });
+  context.emit("block.delta", { block_id: "answer", delta: { segment: { type: "text", text: "NVDA revenue rose to $62.1B." } } });
+  return {
+    snapshot_id: STREAMED_SNAPSHOT,
+    verification,
+    streamed_block_id: "answer",
+    blocks: [
+      { id: "answer", kind: "rich_text", snapshot_id: STREAMED_SNAPSHOT, data_ref: { kind: "rich_text", id: "answer" }, source_refs: [], as_of: "2026-11-01T00:00:00.000Z", segments: sealedProse },
+      { id: "chart", kind: "perf_comparison", snapshot_id: STREAMED_SNAPSHOT, data_ref: { kind: "perf_comparison", id: "chart" }, source_refs: [], as_of: "2026-11-01T00:00:00.000Z" },
+    ],
+  };
+};
+
+test("a streamed answer is sealed by completing its block with the verified segments: no second began, no replayed deltas, and the title reads the sealed text", async () => {
+  const titles: string[] = [];
+  const summaries: Array<{ work_summary: { events: Array<Record<string, unknown>> } }> = [];
+  const titled = deferred();
+  const coordinator = createChatCoordinator({
+    now: () => 0,
+    analystAgent: streamingAnalyst({ ok: true }),
+    persistAssistantMessage: async () => readMessage({ snapshot_id: "22222222-2222-4222-a222-222222222222", message_id: "33333333-3333-4333-a333-333333333333" }),
+    saveWorkSummary: async (input) => { summaries.push(input as never); },
+    generateThreadTitle: async ({ assistantText }) => {
+      titles.push(assistantText);
+      titled.resolve();
+    },
+  });
+  const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userId: "user-1", userIntent: "NVDA revenue?" });
+  await turn.completed;
+  await titled.promise;
+
+  assert.deepEqual(turn.events.map((event) => [event.type, event.block_id ?? null]), [
+    ["turn.started", null],
+    ["block.began", "answer"],
+    ["block.delta", "answer"],
+    ["block.delta", "answer"],
+    ["tool.started", null],
+    ["tool.completed", null],
+    ["block.delta", "answer"],
+    ["snapshot.staged", null],
+    ["snapshot.sealed", null],
+    ["block.completed", "answer"],
+    ["block.began", "chart"],
+    ["block.completed", "chart"],
+    ["turn.completed", null],
+  ]);
+  const sealed = turn.events.find((event) => event.type === "block.completed" && event.block_id === "answer")!;
+  assert.deepEqual(sealed.segments, sealedProse);
+  assert.equal(typeof sealed.content_hash, "string");
+  assert.equal(turn.events.find((event) => event.block_id === "chart" && event.type === "block.completed")!.segments, undefined);
+  assert.deepEqual(titles, ["NVDA revenue was $62.1B."]);
+  assert.deepEqual(summaries[0]!.work_summary.events.filter((event) => String(event.type).startsWith("block.")).map((event) => [event.type, event.block_id]), [
+    ["block.began", "answer"],
+    ["block.completed", "answer"],
+    ["block.began", "chart"],
+    ["block.completed", "chart"],
+  ]);
+});
+
+test("a streamed answer that fails strict verification ends in turn.error before any seal, completing no block and titling nothing", async () => {
+  let persisted = 0;
+  const titles: string[] = [];
+  const coordinator = createChatCoordinator({
+    analystAgent: streamingAnalyst({ ok: false, failures: [{ reason_code: "missing_fact_ref", details: {} }] }),
+    persistAssistantMessage: async () => {
+      persisted += 1;
+      throw new Error("must not persist");
+    },
+    generateThreadTitle: async ({ assistantText }) => { titles.push(assistantText); },
+  });
+  const turn = coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1", userId: "user-1", userIntent: "NVDA revenue?" });
+  await turn.completed;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  assert.equal(persisted, 0);
+  const types = turn.events.map((event) => event.type);
+  assert.deepEqual(types.slice(-2), ["snapshot.staged", "turn.error"]);
+  assert.equal(turn.events.at(-1)!.error_code, "snapshot_verification_failed");
+  assert.equal(types.includes("snapshot.sealed"), false);
+  assert.equal(types.includes("block.completed"), false);
+  assert.deepEqual(titles, []);
+});

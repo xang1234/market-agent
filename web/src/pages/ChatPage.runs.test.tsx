@@ -77,7 +77,7 @@ test("an own run listed in flight after another tab's answered run is attached, 
 
     assert.equal(FakeEventSource.instances.length, 2)
     const attached = FakeEventSource.instances[1]
-    assert.deepEqual(streamParams(attached), { ...runOf(first), user_id: USER_ID, attach: '1' })
+    assert.deepEqual(streamParams(attached), { ...runOf(first), user_id: USER_ID, attach: '1', last_event_id: '1' })
     assert.equal(server.gets(HISTORY_T1), 2)
     assert.equal(occurrences(h.text(), 'The Fed held rates'), 1)
     assert.match(h.text(), STILL_ANSWERING)
@@ -197,7 +197,7 @@ test('an unverified run that completed while its own stream was down is attached
 
     assert.equal(FakeEventSource.instances.length, 2)
     const attached = FakeEventSource.instances[1]
-    assert.deepEqual(streamParams(attached), { ...runOf(first), user_id: USER_ID, attach: '1' })
+    assert.deepEqual(streamParams(attached), { ...runOf(first), user_id: USER_ID, attach: '1', last_event_id: '4' })
     await streamAnswer(h, attached)
     await act(async () => attached.emit('turn.completed', 5, unverifiedCompletion('T1')))
     await h.flush()

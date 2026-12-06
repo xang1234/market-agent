@@ -837,3 +837,50 @@ function deployment(): LlmDeployment {
     apiKeys: ["sk-openai"],
   };
 }
+
+test("a caller's text hook reaches pi-ai's complete, and is left out when no caller asks for text", async () => {
+  const seen: string[] = [];
+  const optionsSeen: Array<Record<string, unknown>> = [];
+  const client = createPiLlmChatClient({
+    complete: async (_model, _context, options) => {
+      optionsSeen.push(options);
+      options.onTextDelta?.("Rev");
+      options.onTextDelta?.("enue rose.");
+      return { content: [{ type: "text", text: "Revenue rose." }] };
+    },
+  });
+  const deployment: LlmDeployment = { channel: "deepseek", model: "deepseek-chat", protocol: "openai-compatible", baseUrl: "https://api.deepseek.com/v1", apiKeys: ["k"] };
+
+  const result = await client(deployment, { messages: [{ role: "user", content: "hi" }] }, { onTextDelta: (delta) => seen.push(delta) });
+  await client(deployment, { messages: [{ role: "user", content: "hi" }] });
+
+  assert.equal(result.text, "Revenue rose.");
+  assert.deepEqual(seen, ["Rev", "enue rose."]);
+  assert.equal("onTextDelta" in optionsSeen[1]!, false);
+});
+
+test("the default client streams each text chunk pi-ai reads from an OpenAI-compatible API, and the result is the whole reply", async (t) => {
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    const chunk = (choice: object) =>
+      `data: ${JSON.stringify({ id: "c", object: "chat.completion.chunk", created: 0, model: "writer", choices: [{ index: 0, ...choice }] })}\n\n`;
+    for (const content of ["NVDA revenue ", "was $96.2B ", "[F1]."]) res.write(chunk({ delta: { content }, finish_reason: null }));
+    res.write(chunk({ delta: {}, finish_reason: "stop" }));
+    res.end("data: [DONE]\n\n");
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const { port } = server.address() as AddressInfo;
+
+  const client = await createDefaultPiLlmChatClient();
+  const deltas: string[] = [];
+  const result = await client(
+    { channel: "local", model: "writer", protocol: "openai-compatible", baseUrl: `http://127.0.0.1:${port}/v1`, apiKeys: ["k"] },
+    { messages: [{ role: "user", content: "NVDA revenue?" }] },
+    { onTextDelta: (delta) => deltas.push(delta) },
+  );
+
+  assert.deepEqual(deltas, ["NVDA revenue ", "was $96.2B ", "[F1]."]);
+  assert.equal(result.text, "NVDA revenue was $96.2B [F1].");
+});

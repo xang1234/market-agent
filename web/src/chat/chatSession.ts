@@ -1,6 +1,6 @@
 import type { ChatMessage, RunRef, RunStatus } from './messageTypes.ts'
 import type { ChatSseEvent } from './sseEventTypes.ts'
-import { INITIAL_STREAM_STATE, applyChatStreamEvent, type StreamState } from './streamReducer.ts'
+import { INITIAL_STREAM_STATE, applyChatStreamEvent, withoutDrafts, type StreamState } from './streamReducer.ts'
 
 export type TurnIds = { runId: string; text: string }
 
@@ -316,7 +316,7 @@ function reduceTurn(s: ChatSessionState, a: ChatSessionAction): ChatSessionState
       const { link } = turn
       if (link.kind !== 'open') return s
       const drops = link.drops + 1
-      if (drops > MAX_REOPENS) return { ...s, turn: { ...turn, link: { ...link, kind: 'offline', drops } } }
+      if (drops > MAX_REOPENS) return { ...s, turn: offlineTurn(turn, drops) }
       // The run may never have reached the server: the same request starts it, or finds it.
       if (!link.attach && !link.reached) return { ...s, turn: { ...turn, link: { ...link, attempt: link.attempt + 1, drops } } }
       // It did: only the server's status says whether it goes on.
@@ -406,7 +406,7 @@ function settled(s: ChatSessionState, read: Read): ChatSessionState {
         return {
           ...s,
           history: requestHistory(s.history),
-          turn: { phase: 'failed', run, origin, stream, error: NOT_SEALED, recovery: 'reload_thread', messageId: status.messageId },
+          turn: { phase: 'failed', run, origin, stream: withoutDrafts(stream), error: NOT_SEALED, recovery: 'reload_thread', messageId: status.messageId },
           endedRuns: withEnded(s, run),
         }
       case 'failed':
@@ -426,7 +426,8 @@ function settled(s: ChatSessionState, read: Read): ChatSessionState {
 }
 
 function failedRun(turn: Extract<TurnState, { phase: 'streaming' }>): TurnState {
-  const { run, origin, stream } = turn
+  const { run, origin } = turn
+  const stream = withoutDrafts(turn.stream)
   return origin.kind === 'own'
     ? { phase: 'failed', run, origin, stream, error: RUN_FAILED, recovery: 'retry_run' }
     : { phase: 'failed', run, origin, stream, error: RUN_FAILED, recovery: 'none' }
@@ -497,8 +498,14 @@ function adopt(s: ChatSessionState, activeRun: RunRef | null): ChatSessionState 
   return { ...s, turn: following(activeRun, { kind: 'adopted' }, ATTACHED_LINK) }
 }
 
+function offlineTurn(turn: Extract<TurnState, { phase: 'streaming' }>, drops = turn.link.drops): TurnState {
+  const stream = withoutDrafts(turn.stream)
+  const seenSeq = stream === turn.stream ? turn.link.seenSeq : 0
+  return { ...turn, stream, link: { ...turn.link, kind: 'offline', drops, seenSeq } }
+}
+
 function failedLoad(turn: TurnState): TurnState {
-  if (turn.phase === 'streaming' && turn.link.kind === 'reconnecting') return { ...turn, link: { ...turn.link, kind: 'offline' } }
+  if (turn.phase === 'streaming' && turn.link.kind === 'reconnecting') return offlineTurn(turn)
   if (turn.phase === 'failed' && turn.recovery === 'reload_thread') return { ...turn, error: RELOAD_FAILED }
   return turn
 }
@@ -567,7 +574,7 @@ function reduceStreamEvent(s: ChatSessionState, threadId: string, event: ChatSse
 // The one stream the state wants open. A new key means close the old one and open this.
 export type StreamTarget =
   | { threadId: string; run: RunRef; attach: false; userIntent: string }
-  | { threadId: string; run: RunRef; attach: true }
+  | { threadId: string; run: RunRef; attach: true; afterSeq?: number }
 export type WantedStream = StreamTarget & { key: string }
 
 export function wantedStream(s: ChatSessionState): WantedStream | null {
@@ -575,7 +582,7 @@ export function wantedStream(s: ChatSessionState): WantedStream | null {
   if (threadId === null || turn.phase !== 'streaming' || turn.link.kind !== 'open') return null
   const { run, origin, link } = turn
   const key = `${threadId}|${run.runId}|${link.attach ? 'attach' : 'start'}|${link.attempt}`
-  if (link.attach || origin.kind !== 'own') return { key, threadId, run, attach: true }
+  if (link.attach || origin.kind !== 'own') return { key, threadId, run, attach: true, ...(link.seenSeq > 0 ? { afterSeq: link.seenSeq } : {}) }
   return { key, threadId, run, attach: false, userIntent: origin.input.userIntent }
 }
 

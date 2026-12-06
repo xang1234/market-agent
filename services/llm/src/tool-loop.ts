@@ -54,6 +54,8 @@ export type RunToolLoopInput<Accepted extends { ok: true }> = {
   execute: (call: LlmToolCall) => Promise<ToolLoopOutput> | ToolLoopOutput;
   policy: ToolLoopPolicy<Accepted>;
   maxSteps: number;
+  onTextDelta?: (delta: string) => void;
+  onTextReset?: () => void;
 };
 
 export async function runToolLoop<Accepted extends { ok: true }>(
@@ -71,13 +73,20 @@ export async function runToolLoop<Accepted extends { ok: true }>(
     Object.freeze({ stop, steps: Object.freeze(steps), messages: Object.freeze(messages) });
 
   while (steps.length < input.maxSteps) {
-    const reply = await input.router.complete({ ...input.request, messages: [...messages] });
+    let streamed = false;
+    const emitDelta = input.onTextDelta;
+    const onTextDelta = emitDelta && ((delta: string) => {
+      streamed = true;
+      emitDelta(delta);
+    });
+    const reply = await input.router.complete({ ...input.request, messages: [...messages] }, { onTextDelta, onTextReset: input.onTextReset });
     const calls = reply.toolCalls ?? [];
     if (reply.truncated || calls.length === 0) {
       messages.push(Object.freeze({ role: "assistant", content: reply.text }));
       steps.push(Object.freeze({ reply, results: Object.freeze([]) }));
       return done(reply.truncated ? "truncated" : budgetRefused ? "budget" : "final");
     }
+    if (streamed) input.onTextReset?.();
     messages.push(Object.freeze({ role: "assistant", content: reply.text, toolCalls: calls, deployment: reply.deployment }));
 
     const checked = calls.map((call): { call: LlmToolCall; decision: Accepted | ToolLoopRefusal } => ({

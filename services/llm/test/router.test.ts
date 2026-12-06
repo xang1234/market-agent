@@ -389,3 +389,104 @@ test("a call inside withLlmAbortSignal ends with the signal's reason when it abo
   await assert.rejects(call, (error) => error === stopped);
   assert.deepEqual(calls, ["openai/gpt-4.1"]);
 });
+
+test("an attempt's streamed text reaches onTextDelta, and a hook that throws changes neither the answer nor the rest of the stream", async () => {
+  const router = createLlmRouter({
+    settings: settings(),
+    client: async (_deployment, _request, options) => {
+      for (const delta of ["The ", "", "answer."]) options?.onTextDelta?.(delta);
+      return { text: "The answer." };
+    },
+  });
+  const seen: string[] = [];
+  const result = await router.complete({ messages: [{ role: "user", content: "hi" }] }, { onTextDelta: (delta) => seen.push(delta) });
+  assert.equal(result.text, "The answer.");
+  assert.deepEqual(seen, ["The ", "answer."]);
+
+  let calls = 0;
+  const broken = await router.complete({ messages: [{ role: "user", content: "hi" }] }, {
+    onTextDelta: () => {
+      calls += 1;
+      throw new Error("emitter down");
+    },
+  });
+  assert.equal(broken.text, "The answer.");
+  assert.equal(calls, 1, "a hook that threw is not called again");
+});
+
+test("a failed attempt's streamed text is reset before the fallback streams its own", async () => {
+  let calls = 0;
+  const router = createLlmRouter({
+    settings: settings(),
+    client: async (_deployment, _request, options) => {
+      calls += 1;
+      if (calls === 1) {
+        options?.onTextDelta?.("Partial from the first ");
+        throw new LlmProviderError("rate_limited", "slow down");
+      }
+      options?.onTextDelta?.("Fallback answer.");
+      return { text: "Fallback answer." };
+    },
+  });
+  const events: string[] = [];
+  const result = await router.complete({ messages: [{ role: "user", content: "hi" }] }, {
+    onTextDelta: (delta) => events.push(`delta:${delta}`),
+    onTextReset: () => events.push("reset"),
+  });
+  assert.equal(result.text, "Fallback answer.");
+  assert.deepEqual(events, ["delta:Partial from the first ", "reset", "delta:Fallback answer."]);
+});
+
+test("an attempt that failed before streaming anything resets nothing, and one that streamed then failed resets even when every deployment fails", async () => {
+  const quiet = createLlmRouter({
+    settings: settings(),
+    client: async (_deployment, _request, options) => {
+      if (options?.onTextDelta === undefined) throw new Error("the router offers every attempt a text hook");
+      throw new LlmProviderError("provider_failed", "upstream unavailable");
+    },
+  });
+  const quietEvents: string[] = [];
+  await assert.rejects(quiet.complete({ messages: [{ role: "user", content: "hi" }] }, { onTextDelta: () => quietEvents.push("delta"), onTextReset: () => quietEvents.push("reset") }));
+  assert.deepEqual(quietEvents, []);
+
+  const chatty = createLlmRouter({
+    settings: settings(),
+    client: async (_deployment, _request, options) => {
+      options?.onTextDelta?.("half");
+      throw new LlmProviderError("provider_failed", "upstream unavailable");
+    },
+  });
+  const events: string[] = [];
+  await assert.rejects(
+    chatty.complete({ messages: [{ role: "user", content: "hi" }] }, { onTextDelta: () => events.push("delta"), onTextReset: () => events.push("reset") }),
+    (error) => error instanceof LlmRouterError && error.code === "all_deployments_failed",
+  );
+  assert.deepEqual(events, ["delta", "reset", "delta", "reset", "delta", "reset"]);
+});
+
+test("text a timed-out attempt streams after its deadline never reaches the caller", async (t) => {
+  let calls = 0;
+  let late: (() => void) | undefined;
+  const router = createLlmRouter({
+    settings: settings(),
+    client: async (_deployment, _request, options) => {
+      calls += 1;
+      if (calls === 1) {
+        options?.onTextDelta?.("slow ");
+        late = () => options?.onTextDelta?.("zombie text");
+        return hang(t);
+      }
+      options?.onTextDelta?.("fast answer");
+      return { text: "fast answer" };
+    },
+  });
+  const events: string[] = [];
+  const result = await router.complete({ messages: [{ role: "user", content: "hi" }] }, {
+    executeAttempt: async (_attempt, dispatch) => dispatch(AbortSignal.timeout(20)),
+    onTextDelta: (delta) => events.push(delta),
+    onTextReset: () => events.push("reset"),
+  });
+  late?.();
+  assert.equal(result.text, "fast answer");
+  assert.deepEqual(events, ["slow ", "reset", "fast answer"]);
+});

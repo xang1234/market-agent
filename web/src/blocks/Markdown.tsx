@@ -46,6 +46,8 @@ const COMPONENTS: Components = {
   ...({ [EMBED_TAG]: Embed } as Components),
 }
 
+const UNVERIFIED_COMPONENTS: Components = { ...COMPONENTS, img: ({ alt }) => <>{alt}</> }
+
 // A random per-mount token, so text runs (model-written) cannot spell an
 // embed's placeholder and forge or move one.
 function newPlaceholderToken(): string {
@@ -113,7 +115,7 @@ function rehypeEmbeds(token: string, parts: ReadonlyArray<string | number>, inte
 
 // Themed GFM renderer for analyst answers. Block-level output (tables, headings)
 // means the caller must render this inside a <div>, never a <p>.
-export function Markdown({ text }: { text: MarkdownSource }): ReactElement {
+export function Markdown({ text, unverified = false }: { text: MarkdownSource; unverified?: boolean }): ReactElement {
   const [token] = useState(newPlaceholderToken)
   const embeds: ReactElement[] = []
   // Text runs as written and embeds by index, for the in-order fallback.
@@ -131,7 +133,7 @@ export function Markdown({ text }: { text: MarkdownSource }): ReactElement {
         <ReactMarkdown
           remarkPlugins={[remarkGfm]}
           rehypePlugins={embeds.length > 0 ? [rehypeEmbeds(token, parts, interactive)] : []}
-          components={COMPONENTS}
+          components={unverified ? UNVERIFIED_COMPONENTS : COMPONENTS}
         >
           {source}
         </ReactMarkdown>

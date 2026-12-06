@@ -16,9 +16,9 @@ export function openChatTurnStream(
     userId: string
   } & (
     // Starts the turn when the server has none with these ids.
-    | { userIntent: string; attach?: never }
+    | { userIntent: string; attach?: never; afterSeq?: never }
     // Follows a turn the server already has; never starts one.
-    | { attach: true; userIntent?: never }
+    | { attach: true; userIntent?: never; afterSeq?: number }
   ),
   callbacks: ChatTurnStreamCallbacks,
   EventSourceCtor: typeof EventSource = EventSource,
@@ -28,7 +28,8 @@ export function openChatTurnStream(
     turn_id: input.turnId ?? input.runId,
     ...(input.attach ? {} : { user_intent: input.userIntent }),
     user_id: input.userId,
-    ...(input.attach ? { attach: '1' } : {}),
+    ...(input.attach ? { attach: '1' } : { live_prose: '1' }),
+    ...(input.afterSeq ? { last_event_id: String(input.afterSeq) } : {}),
   })
   const source = new EventSourceCtor(`/v1/chat/threads/${encodeURIComponent(input.threadId)}/stream?${params}`)
   source.onopen = () => callbacks.onOpen?.()

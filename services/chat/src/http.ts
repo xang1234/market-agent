@@ -45,6 +45,8 @@ type StreamRoute = {
   userId: string | null;
   // attach=1: stream an existing turn found by its ids; never start one.
   attach: boolean;
+  lastEventId: string | null;
+  liveProse: boolean;
 };
 
 type SseWritable = {
@@ -124,7 +126,7 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
     const userId = readStreamAuthenticatedUserId(req, route, options.auth);
     if (!(await callerMayUseThread(res, { userId, threadId: route.threadId, required: Boolean(options.runActivity || threadsDb), threadsDb, auth: options.auth }))) return;
 
-    const resumeAfterSeq = parseLastEventId(req.headers["last-event-id"]);
+    const resumeAfterSeq = parseLastEventId(req.headers["last-event-id"] ?? route.lastEventId ?? undefined);
     if (resumeAfterSeq === INVALID_LAST_EVENT_ID) {
       respondJson(res, 400, { error: "'Last-Event-ID' must be a non-negative safe decimal integer" });
       return;
@@ -137,6 +139,7 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
       ...(route.subjectText ? { subjectText: route.subjectText } : {}),
       ...(route.userIntent ? { userIntent: route.userIntent } : {}),
       ...(userId ? { userId } : {}),
+      ...(route.liveProse ? { liveProse: true } : {}),
     };
     // Every model call the turn makes (and work it starts) is one conversation: the thread.
     const turn = route.attach
@@ -161,20 +164,18 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
 
     writeSseHeaders(res);
     res.flushHeaders();
-    const writer = createSseFrameWriter(res);
-
     let lastWrittenSeq = resumeAfterSeq;
-    const writeIfNew = (event: ChatSseEvent) => {
-      if (event.seq <= lastWrittenSeq) {
-        return;
+    const writeNew = (events: ReadonlyArray<ChatSseEvent>) => {
+      for (const event of events) {
+        if (writer.needsDrain()) return;
+        if (event.seq <= lastWrittenSeq) continue;
+        writer.writeEvent(event);
+        lastWrittenSeq = event.seq;
       }
-      writer.writeEvent(event);
-      lastWrittenSeq = event.seq;
     };
-    const unsubscribe = turn.subscribe(writeIfNew);
-    for (const event of turn.events) {
-      writeIfNew(event);
-    }
+    const writer = createSseFrameWriter(res, { onDrain: () => writeNew(turn.events) });
+    const unsubscribe = turn.subscribe((event) => writeNew([event]));
+    writeNew(turn.events);
 
     const heartbeat = setInterval(() => {
       writer.writeHeartbeat({ threadId: route.threadId, runId, turnId });
@@ -386,6 +387,8 @@ function matchStreamRoute(method: string, rawUrl: string): StreamRoute | typeof 
     userIntent,
     userId,
     attach: url.searchParams.get("attach") === "1",
+    lastEventId: url.searchParams.get("last_event_id"),
+    liveProse: url.searchParams.get("live_prose") === "1",
   };
 }
 
@@ -439,7 +442,7 @@ function writeSseHeaders(res: ServerResponse) {
 
 export function createSseFrameWriter(
   writable: SseWritable,
-  options: { maxPendingFrames?: number } = {},
+  options: { maxPendingFrames?: number; onDrain?: () => void } = {},
 ) {
   const maxPendingFrames = options.maxPendingFrames ?? MAX_PENDING_SSE_FRAMES;
   const pendingFrames: string[] = [];
@@ -449,6 +452,7 @@ export function createSseFrameWriter(
   const onDrain = () => {
     waitingForDrain = false;
     flush();
+    if (!closed && !waitingForDrain) options.onDrain?.();
   };
 
   const close = () => {
@@ -506,6 +510,7 @@ export function createSseFrameWriter(
     writeHeartbeat(route: { threadId: string; runId: string; turnId?: string | null } | { stream: string }) {
       writeFrame(heartbeatFrame(route));
     },
+    needsDrain: () => waitingForDrain,
     close,
   };
 }
