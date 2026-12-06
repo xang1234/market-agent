@@ -102,7 +102,6 @@ install_node_packages() {
   ensure_install "$ROOT/services/observability"
   ensure_install "$ROOT/services/snapshot"
   ensure_install "$ROOT/services/summary"
-  ensure_install "$ROOT/services/tools"
   ensure_install "$ROOT/services/llm"
   # Imported as sources by chat and others; resolves ajv/decimal.js from its own node_modules.
   ensure_install "$ROOT/services/financial-core"
@@ -789,7 +788,6 @@ status() {
     fi
   done
   printf "snapshot  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
-  printf "tools     %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "observability %-3s %s\n" "library" "run-activity primitives exposed via chat"
   printf "summary   %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
 }
