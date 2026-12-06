@@ -425,21 +425,15 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
 
-      # The financial verifier recomputes through financial-core, which resolves
-      # its own dependencies (ajv, decimal.js) from its node_modules; the
-      # verifier's database test uses the shared db/test Docker harness.
-      - name: Install db deps (needed by the financial verifier database test)
+      # Block proofs and scenario comparisons import financial-core, which
+      # resolves its own dependencies (ajv, decimal.js) from its node_modules;
+      # the sealer's database test uses the shared db/test Docker harness.
+      - name: Install db deps (needed by the sealer database test)
         working-directory: db
         run: npm ci
 
-      - name: Install financial-core deps (imported by the financial verifier)
+      - name: Install financial-core deps (imported by block proofs and scenario comparisons)
         working-directory: services/financial-core
-        run: npm ci
-
-      # The gap-row seal test loads AAPL's SEC fixture through fundamentals,
-      # which resolves lossless-json and pg from its own node_modules.
-      - name: Install fundamentals deps (imported by the gap-row seal test)
-        working-directory: services/fundamentals
         run: npm ci
 
       - run: npm ci
