@@ -328,7 +328,7 @@ const INSTRUCTIONS = [
   "Fact integrity:",
   "- Never invent a figure, date or claim. Every number comes from the dossier or a tool result.",
   "- Put the dossier tag right after every figure you cite: `$62.1B [F1]`, `74.4% [D4]`, `+5.8% [P1]`. Write the figure as the dossier shows it, rounded no further than one decimal place.",
-  "- Cite a stored claim inline at the end of the clause that paraphrases it (\"Export controls drove roughly $800M in inventory charges [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\"). Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
+  "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when the claim's exact wording or figure matters. Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
   "- Never name a tool or function (compute_valuation, get_segments, get_recent_catalysts and the like) or say you ran or did not run one. Name the investor concept instead: the reverse DCF, the segment breakdown, recent filings and catalysts.",

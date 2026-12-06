@@ -104,21 +104,37 @@ test("a claim tag set off as a quote shows the claim once, in full", () => {
   const quote = `{Export controls led to approximately $800 million in inventory charges.}`;
   for (const [markdown, shown] of [
     ['Management said "Export controls led to approximately $800 million in inventory charges." [C1]', `Management said ${quote}`],
-    ["It noted “export controls led to about $800 million in inventory charges” [C1].", `It noted ${quote}`],
+    ["**Management said:** [C1]", `**Management said:** ${quote}`],
     ["Management said: [C1]", `Management said: ${quote}`],
     ["NVDA warned [C2].", "NVDA warned {We depend on third-party foundries}."],
-    ["Key risks:\n- [C2]\n> [C1]", `Key risks:\n- {We depend on third-party foundries}\n> ${quote}`],
+    ["Key risks:\n- [C2]\n> [C1]\n1. [C2]", `Key risks:\n- {We depend on third-party foundries}\n> ${quote}\n1. {We depend on third-party foundries}`],
     ["Management said: [C1, C2]", `Management said: ${quote}; {We depend on third-party foundries}`],
   ] as const) {
     const resolved = resolveDossierCitations(markdown, DOSSIER);
     assert.equal(plain(resolved.segments), shown, markdown);
     assert.ok(refs(resolved.segments).every((segment) => "source_label" in segment), markdown);
   }
+  // A noun homonym like "reports" is not a quote introducer, and an altered quote is never silently rewritten.
+  assert.equal(plain(resolveDossierCitations("The cost appears in the earnings reports [C1].", DOSSIER).segments), "The cost appears in the earnings reports[cite].");
+  const disputed = resolveDossierCitations('The CFO disputed the report that "export controls led to approximately $80 million in inventory charges" [C1].', DOSSIER);
+  assert.equal(plain(disputed.segments), 'The CFO disputed the report that "export controls led to approximately $80 million in inventory charges".');
+  assert.deepEqual(disputed.claim_refs, []);
+  assert.deepEqual(disputed.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
+  // A contradicted figure in a paraphrased clause never keeps a verified inline claim chip.
+  const wrongFigure = resolveDossierCitations("Export controls drove roughly $80M in inventory charges [C1].", DOSSIER);
+  assert.equal(plain(wrongFigure.segments), "Export controls drove roughly $80M in inventory charges.");
+  assert.deepEqual(wrongFigure.claim_refs, []);
+  assert.deepEqual(wrongFigure.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
 });
 
-test("a dropped or unsealable claim never runs into the word before it", () => {
-  const dropped = resolveDossierCitations("It took inventory charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(dropped.segments), "It took inventory charges (a quote is left out here: it is no longer citable).");
+test("a dropped inline claim removes its paraphrased clause, and an unsealable claim never runs into the word before it", () => {
+  const dropped = resolveDossierCitations("Revenue grew. Acme took roughly $800M in inventory charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(dropped.segments), "Revenue grew. (a quote is left out here: it is no longer citable).");
+  assert.doesNotMatch(plain(dropped.segments), /800M/u);
+  const droppedAfterFact = resolveDossierCitations("Revenue was $62.1B [F1] and Acme took $800M in charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedAfterFact.segments), "Revenue was {$62.1B} (a quote is left out here: it is no longer citable).");
+  const droppedMixed = resolveDossierCitations("Margin fell to 74.4% [D1, C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedMixed.segments), "Margin fell to 74.4% (a quote is left out here: it is no longer citable).");
   const loose: DossierEntry = { ...(ENTRIES[5] as Extract<DossierEntry, { kind: "claim" }>), id: "C9", claim_id: "not-a-uuid" };
   const dossier: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, [loose.id, loose]]) };
   assert.equal(plain(resolveDossierCitations("It took inventory charges [C9].", dossier).segments), "It took inventory charges.");
@@ -130,7 +146,8 @@ test("claimCitation reads a quote from its boundary or quotation marks, and an i
   assert.deepEqual(claimCitation('He said "', 'He said "', '"', claim), { mode: "quote", before: 'He said "' });
   assert.equal(claimCitation("Revenue $62.1B [F1] ", " ", ".", claim).mode, "inline", "a tag after another tag is not at a line start");
   assert.equal(claimCitation("as disclosed in ", "as disclosed in ", ".", claim).mode, "inline");
-  assert.deepEqual(claimCitation('It said "we depend on third-party suppliers" ', 'It said "we depend on third-party suppliers" ', "", claim), { mode: "quote", before: "It said " });
+  assert.equal(claimCitation('It said "we depend on third-party suppliers" ', 'It said "we depend on third-party suppliers" ', "", claim).mode, "inline", "a non-verbatim quote is not rewritten");
+  assert.deepEqual(claimCitation('It said "we depend on third-party foundries" ', 'It said "we depend on third-party foundries" ', "", claim), { mode: "quote", before: "It said " });
 });
 
 test("a claim tag quotes the claim, without doubled quotation marks or a doubled period", () => {

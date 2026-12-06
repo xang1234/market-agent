@@ -1123,7 +1123,7 @@ function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: Readon
     data: {
       period: periodLabel(latest),
       period_end: latest.period_end!,
-      period_count: new Set(rows.flatMap((row) => (row.period_end === null ? [] : [`${row.period_kind}:${row.period_end}`]))).size,
+      period_count: new Set(rows.flatMap((row) => (row.period_end !== null && row.period_kind === latest.period_kind ? [row.period_end] : []))).size,
       rows: shown.map((row) => {
         const share = denominator === null ? null : percentOf(rational(row.value)!, denominator);
         return {

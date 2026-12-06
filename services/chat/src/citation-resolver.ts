@@ -79,8 +79,9 @@ const CALENDAR_YEAR = /^(?:19|20)\d{2}$/u;
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
 const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
-const QUOTE_INTRO = /(?::|\b(?:said|says|stated|states|warned|warns|noted|notes|wrote|writes|added|adds|explained|explains|disclosed|discloses|reported|reports|commented|comments)\s)\s*$|(?:^|\n)\s*(?:[-*+>]\s*)?$/iu;
+const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+\.)\s+)?$/iu;
 const WORDS = /[\p{L}\p{N}]+/gu;
+const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+\.)\s+)/u;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
   K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
@@ -96,20 +97,69 @@ type ClaimCitation = Readonly<{ mode: "quote" | "inline"; before: string }>;
 
 /**
  * How a claim tag reads: a quote when it is wrapped in quotation marks, set off by a colon, a
- * quote-introducing verb or a line start, or follows a quoted copy of most of the claim, which
+ * quote-introducing verb or a line start, or follows a verbatim quoted copy of the claim, which
  * gives way to the quote itself; else an inline citation of the clause before it.
  */
 export function claimCitation(lead: string, before: string, rest: string, claim: string): ClaimCitation {
   if (OPEN_QUOTES.test(before) && CLOSE_QUOTES.test(rest)) return { mode: "quote", before };
   const copy = QUOTED_COPY.exec(before);
-  if (copy) return quotesMostOf(copy[1]!, claim) ? { mode: "quote", before: before.slice(0, copy.index) } : { mode: "inline", before };
+  if (copy) return quotesVerbatim(copy[1]!, claim) ? { mode: "quote", before: before.slice(0, copy.index) } : { mode: "inline", before };
   return { mode: QUOTE_INTRO.test(lead) ? "quote" : "inline", before };
 }
 
-function quotesMostOf(copy: string, claim: string): boolean {
-  const written = new Set(copy.toLowerCase().match(WORDS));
-  const words = claim.toLowerCase().match(WORDS) ?? [];
-  return words.length > 0 && words.filter((word) => written.has(word)).length >= 0.7 * words.length;
+function quotesVerbatim(copy: string, claim: string): boolean {
+  const written = (copy.toLowerCase().match(WORDS) ?? []).join(" ");
+  const stored = (claim.toLowerCase().match(WORDS) ?? []).join(" ");
+  return stored.length > 0 && written === stored;
+}
+
+function clauseStartOf(before: string): number {
+  let start = 0;
+  for (const sep of ["\n", "|", ";", ". ", "! ", "? "]) {
+    const idx = before.lastIndexOf(sep);
+    if (idx !== -1) start = Math.max(start, idx + sep.length);
+  }
+  return start;
+}
+
+function stripInlineClause(before: string): string {
+  const start = clauseStartOf(before);
+  const rest = before.slice(start);
+  const marker = LINE_LIST_PREFIX.exec(rest);
+  if (marker) return before.slice(0, start) + marker[1]!;
+  if (start === 0) {
+    const leading = /^([,;:]?\s+)/u.exec(before);
+    if (leading) return leading[1]!;
+  }
+  return before.slice(0, start);
+}
+
+function extractFigures(text: string): Written[] {
+  const dateSpans = [...text.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [span.index, span.index + span[0].length] as const);
+  const figures: Written[] = [];
+  for (const match of text.matchAll(NUMBER_ANY)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
+    if (ENDS_WITH_DATE_OR_PERIOD.test(text.slice(0, end))) continue;
+    const written = match.groups ? parseWrittenGroups(match.groups) : null;
+    if (!written || written.kind === "plain") continue;
+    figures.push(written);
+  }
+  return figures;
+}
+
+function figuresMatch(written: Written, stored: Written): boolean {
+  if (written.kind !== stored.kind || rationalSign(written.value) !== rationalSign(stored.value)) return false;
+  const tol = compareRationals(written.halfUnit, stored.halfUnit) >= 0 ? written.halfUnit : stored.halfUnit;
+  return compareRationals(abs(subtractRationals(written.value, stored.value)!), tol) <= 0;
+}
+
+function unsupportedClaimFigure(before: string, claims: ReadonlyArray<Readonly<{ text: string }>>): Written | null {
+  const clauseFigures = extractFigures(before.slice(clauseStartOf(before)));
+  if (clauseFigures.length === 0) return null;
+  const claimFigures = claims.flatMap((claim) => extractFigures(claim.text));
+  return clauseFigures.find((figure) => !claimFigures.some((stored) => figuresMatch(figure, stored))) ?? null;
 }
 
 function exact(text: string): ExactRational | null {
@@ -418,14 +468,21 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       : claimCitation(markdown.slice(0, match.index), before, markdown.slice(after), quoted[0]!.text);
     const quoting = cite?.mode === "quote";
     if (cite !== null) before = cite.before;
-    // An inline citation sits right against the clause it backs: "charges [C1]." reads "charges[1].".
-    if (cite?.mode === "inline" && out.length === 0) before = before.replace(/[ \t]+$/u, "");
+    const isDropped = (claim: Extract<DossierEntry, { kind: "claim" }>) => withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id);
+    const allDropped = quoted.length > 0 && quoted.every(isDropped);
+    // An inline citation backs its clause: when every backing claim was dropped, remove that clause so no withdrawn paraphrase survives.
+    if (cite?.mode === "inline" && out.length === 0) {
+      before = allDropped ? stripInlineClause(before) : before.replace(/[ \t]+$/u, "");
+    }
+    const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
+    const mismatchedFigure = cite?.mode === "inline" && numeric.length === 0 && surviving.length > 0
+      ? unsupportedClaimFigure(before, surviving)
+      : null;
     quoted.forEach((claim, index) => {
       if (quoting && index > 0) out.push({ type: "text", text: "; " });
-      if (withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id)) {
+      if (isDropped(claim)) {
         const why = withdrawn.has(claim.claim_id) ? "withdrawn" : "unchecked";
-        if (index === 0 && out.length === 0) {
-          // If the writer repeated the quote inline right before [C1] ('Management said "Demand grew." [C1]'), remove that copy too.
+        if (quoting && index === 0 && out.length === 0) {
           before = before.replace(QUOTED_COPY, "");
         }
         warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
@@ -437,6 +494,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       if (!UUID_V4.test(claim.claim_id)) {
         warnings.push({ kind: "unsealable", id: claim.id, detail: quoting ? "its claim id is not a UUIDv4, so it is quoted as plain text" : "its claim id is not a UUIDv4, so its citation was dropped" });
         if (quoting) out.push({ type: "text", text: claim.text });
+        return;
+      }
+      if (mismatchedFigure !== null) {
+        warnings.push({ kind: "unsealable", id: claim.id, detail: `wrote ${mismatchedFigure.token} beside ${claim.id}, whose text states no matching figure, so its citation was dropped` });
         return;
       }
       claims.add(claim.claim_id);

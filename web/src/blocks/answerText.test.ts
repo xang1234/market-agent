@@ -121,13 +121,14 @@ test('an inline claim citation copies as its number, and its source lists the cl
     segments: [
       { type: 'text', text: 'Export controls cost it about $800 million in charges' },
       { type: 'ref', ref_kind: 'claim', ref_id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc', source_label: 'NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.' },
+      { type: 'ref', ref_kind: 'claim', ref_id: 'cccccccc-1111-4111-8111-111111111111', source_label: 'NVDA, 10-K: We depend on third-party foundries.' },
       { type: 'text', text: '.' },
     ],
   } as unknown as Parameters<typeof answerText>[0][number]
   assert.equal(answerText([block]), [
-    'Export controls cost it about $800 million in charges[1].',
+    'Export controls cost it about $800 million in charges[1][2].',
     'Sources',
-    '[1] NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.',
+    '[1] NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.\n[2] NVDA, 10-K: We depend on third-party foundries.',
   ].join('\n\n'))
 })
 

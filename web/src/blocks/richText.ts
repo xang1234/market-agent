@@ -22,7 +22,7 @@ export function isCitationRef(segment: RichTextSegment): segment is CitationRef 
 export function citesQuoteBefore(segments: ReadonlyArray<RichTextSegment>, index: number): boolean {
   const before = segments[index - 1]
   const segment = segments[index]!
-  return before !== undefined && isCitationRef(before) && isCitationRef(segment) && refSegmentText(before) === refSegmentText(segment)
+  return before !== undefined && isCitationRef(before) && isCitationRef(segment) && Boolean(before.format) && before.format === segment.format
 }
 
 // The plain text right before a segment, which may hedge a figure ("about ").
