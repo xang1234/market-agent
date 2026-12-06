@@ -16,13 +16,10 @@ import type {
   SectionBlock,
   SegmentDonutBlock,
   SegmentTrajectoryBlock,
-  ScenarioPriceComparisonBlock,
   SentimentTrendBlock,
   SourcesBlock,
   TableBlock,
 } from './types.ts'
-
-import scenarioPriceComparisonFixtureJson from './scenarioPriceComparison.fixture.json' with { type: 'json' }
 
 const FIXTURE_SNAPSHOT_ID = '11111111-1111-4111-9111-111111111111'
 const FIXTURE_AS_OF = '2026-04-22T16:00:00.000Z'
@@ -500,9 +497,6 @@ export const disclosureFixture: DisclosureBlock = {
   ],
 }
 
-// The server's own output (services/financial-core/test/scenario-price-comparison-contract.test.ts).
-export const scenarioPriceComparisonFixture = scenarioPriceComparisonFixtureJson[0] as ScenarioPriceComparisonBlock
-
 export const ALL_BLOCK_FIXTURES = [
   richTextFixture,
   sectionFixture,
@@ -524,5 +518,4 @@ export const ALL_BLOCK_FIXTURES = [
   findingCardFixture,
   sourcesFixture,
   disclosureFixture,
-  scenarioPriceComparisonFixture,
 ] as const

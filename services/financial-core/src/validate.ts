@@ -4,24 +4,14 @@
 
 import Ajv2020 from "ajv/dist/2020.js";
 import type { ErrorObject, ValidateFunction } from "ajv";
-import planSchema from "../../../spec/financial_plan_schema.json" with { type: "json" };
-import resultSchema from "../../../spec/financial_result_schema.json" with { type: "json" };
+import schema from "../../../spec/financial_derivation_proof_schema.json" with { type: "json" };
 import type { DerivationProofV1, ValidationIssue } from "./contracts.ts";
 
 export type ValidationResult<T> = { ok: true; value: T } | { ok: false; issues: ValidationIssue[] };
 
 // allErrors is off so validation cost stays bounded on oversized inputs; the
-// first structural failure is enough to reject. The result schema's
-// definitions refer to the plan schema's, so both are loaded.
-const ajv = new Ajv2020({ allErrors: false, strict: true });
-ajv.addSchema(planSchema);
-ajv.addSchema(resultSchema);
-
-const derivation: ValidateFunction = (() => {
-  const validate = ajv.getSchema(`${resultSchema.$id}#/$defs/DerivationProofV1`);
-  if (!validate) throw new Error("financial schema definition missing: DerivationProofV1");
-  return validate;
-})();
+// first structural failure is enough to reject.
+const derivation: ValidateFunction = new Ajv2020({ allErrors: false, strict: true }).compile(schema);
 
 export function validateDerivationProof(input: unknown): ValidationResult<DerivationProofV1> {
   if (!derivation(input)) return { ok: false, issues: (derivation.errors ?? []).map(issueFromAjv) };

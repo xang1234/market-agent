@@ -1,0 +1,139 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.com/schemas/financial_derivation_proof_schema.json",
+  "title": "DerivationProofV1",
+  "description": "A value no filing states, derived from values filings do state: present exactly when precision_status is derived_from_source_tokens. The value is the exact sum of sign x raw_token over the terms, and numeric.raw_token is that sum.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "concept",
+    "unit",
+    "terms"
+  ],
+  "properties": {
+    "version": {
+      "const": "period_difference.v1"
+    },
+    "concept": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+    },
+    "unit": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+    },
+    "terms": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 4,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "sign",
+          "span",
+          "fiscal_year",
+          "fiscal_period",
+          "start",
+          "end",
+          "raw_token",
+          "token_proof_hash",
+          "source"
+        ],
+        "properties": {
+          "sign": {
+            "enum": [
+              "+",
+              "-"
+            ]
+          },
+          "span": {
+            "enum": [
+              "fiscal_year",
+              "quarter",
+              "year_to_date"
+            ]
+          },
+          "fiscal_year": {
+            "type": "integer",
+            "minimum": 1900,
+            "maximum": 2200
+          },
+          "fiscal_period": {
+            "enum": [
+              "FY",
+              "Q1",
+              "Q2",
+              "Q3"
+            ]
+          },
+          "start": {
+            "$ref": "#/$defs/IsoDate"
+          },
+          "end": {
+            "$ref": "#/$defs/IsoDate"
+          },
+          "raw_token": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256
+          },
+          "token_proof_hash": {
+            "$ref": "#/$defs/Sha256Hex"
+          },
+          "source": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_id",
+              "accession",
+              "form",
+              "filed",
+              "locator"
+            ],
+            "properties": {
+              "source_id": {
+                "$ref": "#/$defs/UUID"
+              },
+              "accession": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64
+              },
+              "form": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 32
+              },
+              "filed": {
+                "$ref": "#/$defs/IsoDate"
+              },
+              "locator": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 1000
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "IsoDate": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$"
+    },
+    "Sha256Hex": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "UUID": {
+      "type": "string",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-4[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$"
+    }
+  }
+}

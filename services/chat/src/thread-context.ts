@@ -29,9 +29,6 @@ export async function loadPriorSubjects(
         -- that names none) leaves the earlier companies in place, as it
         -- leaves the scope (loadPriorScope). A metric or request clarification names
         -- the companies it asked about, so a typed reply continues them (#623).
-        -- A price comparison (#224) names the listing its close is of; the
-        -- company a follow-up continues is the scenario answer's it compared.
-        and m.blocks->0->>'kind' is distinct from 'scenario_price_comparison'
         and exists (
           select 1 from jsonb_array_elements(s.subject_refs) ref
            where ref->>'kind' in ('issuer', 'instrument', 'listing')

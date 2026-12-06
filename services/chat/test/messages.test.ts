@@ -64,7 +64,7 @@ test("chat message persistence inserts only after snapshot sealing succeeds", as
 
   assert.equal(result.ok, true);
   assert.equal(result.message.snapshot_id, "22222222-2222-4222-a222-222222222222");
-  assert.deepEqual(steps, ["seal", "begin", "insert", "update-thread", "commit", "select-message", "select-snapshots", "select-certificates"]);
+  assert.deepEqual(steps, ["seal", "begin", "insert", "update-thread", "commit", "select-message", "select-snapshots"]);
 
   const insert = db.queries.find((query) => query.text.includes("insert into chat_messages"));
   assert.ok(insert, "expected chat message insert");
@@ -158,7 +158,7 @@ test("chat message persistence with pool pins insert transaction to one client",
   });
 
   assert.equal(result.ok, true);
-  assert.deepEqual(steps, ["seal", "begin", "insert", "update-thread", "commit", "select-message", "select-snapshots", "select-certificates", "release"]);
+  assert.deepEqual(steps, ["seal", "begin", "insert", "update-thread", "commit", "select-message", "select-snapshots", "release"]);
   assert.equal(pool.releasedWith, undefined);
 });
 
@@ -265,7 +265,6 @@ test("chat message persistence adapter wires coordinator persistence through sea
     "commit",
     "select-message",
     "select-snapshots",
-    "select-certificates",
     "release",
   ]);
   const read = client.queries.find((query) => query.text.includes("from chat_messages m"));
@@ -345,7 +344,7 @@ test("listChatMessagesForThread returns ordered messages for an owned thread", a
         },
       ];
     }
-    if (text.includes("from snapshots") || text.includes("from snapshot_financial_runs")) return [];
+    if (text.includes("from snapshots")) return [];
     throw new Error(`unexpected query: ${text}`);
   });
 
@@ -367,10 +366,9 @@ test("listChatMessagesForThread returns ordered messages for an owned thread", a
   ]);
 });
 
-test("a read message carries each block's own proof: only the certified result is verified (#193)", async () => {
+test("a read message carries each block's own proof, and nothing a block says about itself sets one (#193)", async () => {
   const SNAPSHOT = "22222222-2222-4222-a222-222222222222";
   const FACT = "00000000-0000-4000-8000-0000000000f1";
-  const HASH = "a".repeat(64);
   const db = messageListDb((text) => {
     if (text.includes("from chat_threads")) return [{ owned: true }];
     if (text.includes("from chat_messages")) {
@@ -380,8 +378,7 @@ test("a read message carries each block's own proof: only the certified result i
         role: "assistant",
         snapshot_id: SNAPSHOT,
         blocks: [
-          { id: "certified", kind: "financial_answer", presentation_hash: HASH, financial: { run_id: "run-1", unit_id: "unit-1" } },
-          // Narrative beside it, claiming a status in its own JSON.
+          // Narrative claiming a status in its own JSON.
           { id: "narrative", kind: "rich_text", segments: [{ type: "text", text: "Margins widened." }], proof: { calculation: "verified", public_by_cutoff: "proven" } },
           { id: "table", kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] },
         ],
@@ -392,9 +389,6 @@ test("a read message carries each block's own proof: only the certified result i
     if (text.includes("from snapshots")) {
       return [{ snapshot_id: SNAPSHOT, fact_refs: [FACT], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }];
     }
-    if (text.includes("from snapshot_financial_runs")) {
-      return [{ snapshot_id: SNAPSHOT, run_id: "run-1", unit_id: "unit-1", presentation_hash: HASH }];
-    }
     throw new Error(`unexpected query: ${text}`);
   });
 
@@ -404,7 +398,6 @@ test("a read message carries each block's own proof: only the certified result i
   });
 
   assert.deepEqual({ ...result?.messages[0].block_proofs }, {
-    certified: { evidence: "linked", calculation: "verified", public_by_cutoff: "proven" },
     narrative: { evidence: "unknown", calculation: "not_verified", public_by_cutoff: "unknown" },
     table: { evidence: "linked", calculation: "not_verified", public_by_cutoff: "unknown" },
   });
@@ -419,7 +412,7 @@ test("any string is a block id, __proto__ included: its proof is serialized (#19
         thread_id: "11111111-1111-4111-a111-111111111111",
         role: "assistant",
         snapshot_id: null,
-        blocks: [{ id: "__proto__", kind: "financial_answer", presentation_hash: "a".repeat(64), financial: { run_id: "r", unit_id: "u" } }],
+        blocks: [{ id: "__proto__", kind: "rich_text", segments: [] }],
         content_hash: "sha256:abc",
         created_at: "2026-05-06T00:00:00.000Z",
       }];
@@ -438,7 +431,7 @@ test("any string is a block id, __proto__ included: its proof is serialized (#19
 test("each block is judged against its own snapshot, as imported blocks keep theirs (#193)", async () => {
   const ROW = "22222222-2222-4222-a222-222222222222";
   const ORIGIN = "44444444-4444-4444-a444-444444444444";
-  const HASH = "a".repeat(64);
+  const FACT = "00000000-0000-4000-8000-0000000000f1";
   const queried: unknown[] = [];
   const db = messageListDb((text, values) => {
     if (text.includes("from chat_threads")) return [{ owned: true }];
@@ -449,10 +442,10 @@ test("each block is judged against its own snapshot, as imported blocks keep the
         role: "assistant",
         snapshot_id: ROW,
         blocks: [
-          // Imported from another snapshot, where its certificate lives.
-          { id: "imported", snapshot_id: ORIGIN, kind: "financial_answer", presentation_hash: HASH, financial: { run_id: "run-1", unit_id: "unit-1" } },
-          // Claims the row snapshot's certificate, which does not cover it.
-          { id: "local", snapshot_id: ROW, kind: "financial_answer", presentation_hash: HASH, financial: { run_id: "run-1", unit_id: "unit-1" } },
+          // Imported from another snapshot, which sealed the fact it cites.
+          { id: "imported", snapshot_id: ORIGIN, kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] },
+          // Cites the same fact under the row snapshot, which did not seal it.
+          { id: "local", snapshot_id: ROW, kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] },
           { id: "malformed", snapshot_id: "not-a-uuid", kind: "rich_text", segments: [] },
         ],
         content_hash: "sha256:abc",
@@ -461,9 +454,8 @@ test("each block is judged against its own snapshot, as imported blocks keep the
     }
     if (text.includes("from snapshots")) {
       queried.push(values?.[0]);
-      return [ROW, ORIGIN].map((snapshot_id) => ({ snapshot_id, fact_refs: [], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }));
+      return [ROW, ORIGIN].map((snapshot_id) => ({ snapshot_id, fact_refs: snapshot_id === ORIGIN ? [FACT] : [], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }));
     }
-    if (text.includes("from snapshot_financial_runs")) return [{ snapshot_id: ORIGIN, run_id: "run-1", unit_id: "unit-1", presentation_hash: HASH }];
     throw new Error(`unexpected query: ${text}`);
   });
   const result = await listChatMessagesForThread(db, {
@@ -471,14 +463,14 @@ test("each block is judged against its own snapshot, as imported blocks keep the
     user_id: "00000000-0000-4000-8000-000000000001",
   });
   const proofs = { ...result?.messages[0].block_proofs };
-  assert.equal(proofs.imported.calculation, "verified", "certified in the snapshot it came from");
-  assert.equal(proofs.local.calculation, "not_verified", "the row snapshot holds no certificate for it");
+  assert.equal(proofs.imported.evidence, "linked", "sealed in the snapshot it came from");
+  assert.equal(proofs.local.evidence, "unknown", "the row snapshot did not seal its fact");
   assert.deepEqual(queried, [[ROW, ORIGIN]], "malformed ids never reach the uuid cast");
 });
 
 test("blocks sharing an id share no proof: the id claims nothing (#193)", async () => {
   const SNAPSHOT = "22222222-2222-4222-a222-222222222222";
-  const HASH = "a".repeat(64);
+  const FACT = "00000000-0000-4000-8000-0000000000f1";
   const db = messageListDb((text) => {
     if (text.includes("from chat_threads")) return [{ owned: true }];
     if (text.includes("from chat_messages")) {
@@ -488,17 +480,16 @@ test("blocks sharing an id share no proof: the id claims nothing (#193)", async 
         role: "assistant",
         snapshot_id: SNAPSHOT,
         blocks: [
-          { id: "same", kind: "financial_answer", presentation_hash: HASH, financial: { run_id: "run-1", unit_id: "unit-1" } },
-          { id: "same", kind: "rich_text", segments: [{ type: "text", text: "Uncertified." }] },
+          { id: "same", kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] },
+          { id: "same", kind: "rich_text", segments: [{ type: "text", text: "Unlinked." }] },
         ],
         content_hash: "sha256:abc",
         created_at: "2026-05-06T00:00:00.000Z",
       }];
     }
     if (text.includes("from snapshots")) {
-      return [{ snapshot_id: SNAPSHOT, fact_refs: [], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }];
+      return [{ snapshot_id: SNAPSHOT, fact_refs: [FACT], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }];
     }
-    if (text.includes("from snapshot_financial_runs")) return [{ snapshot_id: SNAPSHOT, run_id: "run-1", unit_id: "unit-1", presentation_hash: HASH }];
     throw new Error(`unexpected query: ${text}`);
   });
   const result = await listChatMessagesForThread(db, {
@@ -514,7 +505,7 @@ test("readChatMessage returns the element listChatMessagesForThread returns for 
   const THREAD = "11111111-1111-4111-a111-111111111111";
   const SNAPSHOT = "22222222-2222-4222-a222-222222222222";
   const ORIGIN = "44444444-4444-4444-a444-444444444444";
-  const HASH = "a".repeat(64);
+  const FACT = "00000000-0000-4000-8000-0000000000f1";
   const db = messageListDb((text, values) => {
     if (text.includes("from chat_threads")) return [{ owned: true }];
     if (text.includes("from chat_messages")) {
@@ -524,7 +515,7 @@ test("readChatMessage returns the element listChatMessagesForThread returns for 
         role: "assistant",
         snapshot_id: SNAPSHOT,
         blocks: [
-          { id: "b1", snapshot_id: ORIGIN, kind: "financial_answer", presentation_hash: HASH, financial: { run_id: "run-1", unit_id: "unit-1" } },
+          { id: "b1", snapshot_id: ORIGIN, kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] },
           { id: "b2", kind: "rich_text", segments: [{ type: "text", text: "Margins widened." }] },
         ],
         content_hash: "sha256:abc",
@@ -535,9 +526,8 @@ test("readChatMessage returns the element listChatMessagesForThread returns for 
       return scoped ? [row] : [];
     }
     if (text.includes("from snapshots")) {
-      return [SNAPSHOT, ORIGIN].map((snapshot_id) => ({ snapshot_id, fact_refs: [], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }));
+      return [SNAPSHOT, ORIGIN].map((snapshot_id) => ({ snapshot_id, fact_refs: snapshot_id === ORIGIN ? [FACT] : [], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }));
     }
-    if (text.includes("from snapshot_financial_runs")) return [{ snapshot_id: ORIGIN, run_id: "run-1", unit_id: "unit-1", presentation_hash: HASH }];
     throw new Error(`unexpected query: ${text}`);
   });
 
@@ -546,7 +536,7 @@ test("readChatMessage returns the element listChatMessagesForThread returns for 
 
   assert.equal(JSON.stringify(read), JSON.stringify(list?.messages[0]));
   assert.deepEqual({ ...read?.block_proofs }, {
-    b1: { evidence: "linked", calculation: "verified", public_by_cutoff: "proven" },
+    b1: { evidence: "linked", calculation: "not_verified", public_by_cutoff: "unknown" },
     b2: { evidence: "unknown", calculation: "not_verified", public_by_cutoff: "unknown" },
   });
   assert.equal(Object.isFrozen(read), true);
@@ -725,10 +715,6 @@ function unpinnedRecordingDb(steps: string[] = [], { readBack = "returns" }: { r
       }
       if (text.includes("from snapshots")) {
         steps.push("select-snapshots");
-        return { rows: [] };
-      }
-      if (text.includes("from snapshot_financial_runs")) {
-        steps.push("select-certificates");
         return { rows: [] };
       }
       if (text.includes("update chat_threads")) {

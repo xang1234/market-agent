@@ -14,7 +14,6 @@ const MAX_CANONICAL_DEPTH = 64;
 
 export const HASH_DOMAINS = Object.freeze({
   derivation: "market-agent/financial/derivation/v1",
-  scenario_price_comparison: "market-agent/financial/scenario-price-comparison/v1",
 } as const);
 export type HashDomain = keyof typeof HASH_DOMAINS;
 

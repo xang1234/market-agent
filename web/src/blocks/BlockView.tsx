@@ -8,7 +8,7 @@ import {
 import { extractInspectableRefs } from '../evidence/inspectableRefs.ts'
 import type { EvidenceBlockInspection } from '../evidence/inspectionTypes.ts'
 import { useEvidenceInspector } from '../evidence/useEvidenceInspector.ts'
-import { BlockProofContext, proofLabels, proofRows, type BlockProof } from './blockProof.ts'
+import { proofLabels, proofRows, type BlockProof } from './blockProof.ts'
 import { VerificationLabel } from './VerificationLabel.tsx'
 import { humanize } from '../evidence/readable.ts'
 import type { VerificationKind } from './verification.ts'
@@ -105,10 +105,7 @@ function RegisteredBlockView({ block, verification: verificationOverride, proof 
       <div className="w-full">{content}</div>
     </div>
   )
-  // Every block sets its own proof, or none: a nested block (a section's child)
-  // never reads its parent's.
-  const rendered = <BlockProofContext.Provider value={proof ?? null}>{labelled}</BlockProofContext.Provider>
-  if (inspector === null) return rendered
+  if (inspector === null) return labelled
   return (
     <div className="group relative" data-testid={`block-shell-${block.id}`}>
       <button
@@ -120,7 +117,7 @@ function RegisteredBlockView({ block, verification: verificationOverride, proof 
       >
         i
       </button>
-      {rendered}
+      {labelled}
     </div>
   )
 }

@@ -94,8 +94,9 @@ test("OpenAPI documents the per-block proofs a chat message read returns (#193)"
   assert.equal(persisted.properties.message.$ref, "#/components/schemas/ChatMessage", "the persist response is unchanged");
   // Every proof the server derives fits the schema, and nothing else does.
   const validate = new Ajv2020({ strict: false }).compile(spec.components.schemas.BlockProof);
-  const snapshot = { fact_refs: [], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_refs: [], certificates: [{ run_id: "r", unit_id: "u", presentation_hash: "h" }] };
-  for (const proof of [UNPROVEN, deriveBlockProof({ kind: "financial_answer", presentation_hash: "h", financial: { run_id: "r", unit_id: "u" } }, snapshot)]) {
+  const FACT = "00000000-0000-4000-8000-0000000000f1";
+  const snapshot = { fact_refs: [FACT], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_refs: [], checked_series_refs: [] };
+  for (const proof of [UNPROVEN, deriveBlockProof({ kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] }, snapshot)]) {
     assert.ok(validate(proof), JSON.stringify(validate.errors));
   }
   assert.equal(validate({ ...UNPROVEN, trust_score: 1 }), false);
