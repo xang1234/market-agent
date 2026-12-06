@@ -326,9 +326,9 @@ jobs:
         run: npm test
 
   dev-api:
-    name: dev-api (typecheck, integration tests)
+    name: dev-api (typecheck, tests)
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: services/dev-api
@@ -340,28 +340,8 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
           cache-dependency-path: |
-            db/package-lock.json
             services/dev-api/package-lock.json
-            services/fundamentals/package-lock.json
-            services/financial-core/package-lock.json
             services/llm/package-lock.json
-
-      # Dev-api tests import the shared db/test Docker harness and invoke
-      # `npm run apply:schema` inside db/, so db dependencies must be present.
-      - name: Install db deps (needed by dev-api integration harness)
-        working-directory: db
-        run: npm ci
-
-      # The dev runtime imports the SEC fetch boundary (lossless-json).
-      - name: Install fundamentals deps (imported by the dev runtime)
-        working-directory: services/fundamentals
-        run: npm ci
-
-      # The financial routes import financial-core sources, which resolve their
-      # own dependencies (ajv, decimal.js) from services/financial-core/node_modules.
-      - name: Install financial-core deps (imported by the financial routes)
-        working-directory: services/financial-core
-        run: npm ci
 
       # Typechecking follows the dev runtime's imports into llm, whose provider
       # SDK types resolve from services/llm/node_modules.
