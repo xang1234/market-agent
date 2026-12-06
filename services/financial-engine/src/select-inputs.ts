@@ -76,6 +76,8 @@ import {
   rationalToValue,
   resolveMetricDefinition,
   restateToReference,
+  SHARE_COUNT_MAX_AGE_DAYS,
+  SHARE_COUNT_SPLIT_WINDOW_DAYS,
   splitHistoryCovers,
   splitReferenceDate,
   type DecimalString,
@@ -98,12 +100,6 @@ import {
 import type { InputCandidate, SplitHistory } from "./ports.ts";
 
 export const SELECTION_POLICY_VERSION = "public-information-selection.v9";
-
-/** A large accelerated filer's filings are due about 112 days apart at most, so an older count is likely superseded. */
-export const SHARE_COUNT_MAX_AGE_DAYS = 130;
-
-/** A split's shares are distributed days before its ex-date, the date a listing's splits carry, so a count this near one may be on either basis. */
-export const SHARE_COUNT_SPLIT_WINDOW_DAYS = 7;
 
 /** Whether the metric is an instant share count, dated by its own date (rule 9). */
 export function isShareCount(metricKey: MetricKey): boolean {

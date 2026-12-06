@@ -24,9 +24,15 @@ import {
   subtractRationals,
   type ExactRational,
 } from "../../financial-core/src/rational.ts";
-import { restateToReference, splitHistoryCovers, splitReferenceDate, type RecordedSplit } from "../../financial-core/src/split-adjustment.ts";
+import {
+  restateToReference,
+  SHARE_COUNT_MAX_AGE_DAYS,
+  SHARE_COUNT_SPLIT_WINDOW_DAYS,
+  splitHistoryCovers,
+  splitReferenceDate,
+  type RecordedSplit,
+} from "../../financial-core/src/split-adjustment.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
-import { SHARE_COUNT_MAX_AGE_DAYS, SHARE_COUNT_SPLIT_WINDOW_DAYS } from "../../financial-engine/src/select-inputs.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";

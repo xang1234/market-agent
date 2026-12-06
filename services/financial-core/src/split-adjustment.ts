@@ -253,6 +253,12 @@ export function splitsRestate(valueKind: MetricValueKind): boolean {
   return DIRECTIONS[valueKind] !== null;
 }
 
+/** A large accelerated filer's filings are due about 112 days apart at most, so an older count is likely superseded. */
+export const SHARE_COUNT_MAX_AGE_DAYS = 130;
+
+/** A split's shares are distributed days before its ex-date, the date a listing's splits carry, so a count this near one may be on either basis. */
+export const SHARE_COUNT_SPLIT_WINDOW_DAYS = 7;
+
 type SplitFactor =
   | Readonly<{ ok: true; splits: SplitAdjustmentV2["splits"]; factor: ExactRational; restate: (value: ExactRational) => ExactRational | null }>
   | Readonly<{ ok: false; reason: "incompatible_basis" | "numeric_limit_exceeded" }>;
