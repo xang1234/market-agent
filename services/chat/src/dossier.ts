@@ -288,7 +288,7 @@ export type ReverseDcfSection =
   | Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }>
   | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
-export type SegmentsData = Readonly<{ period: string; period_end: IsoDate; rows: ReadonlyArray<Readonly<{ name: string; revenue: string; share: string | null }>> }>;
+export type SegmentsData = Readonly<{ period: string; period_end: IsoDate; period_count: number; rows: ReadonlyArray<Readonly<{ name: string; revenue: string; share: string | null }>> }>;
 export type PerformanceData = Readonly<{ ytd_return: string | null; last_close: string | null; one_year_return: string | null; notes: ReadonlyArray<string> }>;
 export type GuidanceData = Readonly<{ rows: ReadonlyArray<string>; summary: ReadonlyArray<string> }>;
 export type NonGaapData = Readonly<{ quarters: ReadonlyArray<string>; recurring: ReadonlyArray<string> }>;
@@ -1123,6 +1123,7 @@ function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: Readon
     data: {
       period: periodLabel(latest),
       period_end: latest.period_end!,
+      period_count: new Set(rows.flatMap((row) => (row.period_end === null ? [] : [`${row.period_kind}:${row.period_end}`]))).size,
       rows: shown.map((row) => {
         const share = denominator === null ? null : percentOf(rational(row.value)!, denominator);
         return {
@@ -1341,16 +1342,17 @@ function spreadsOf(base: CompanyDossier, other: CompanyDossier, book: Book): str
 }
 
 function calendarWarning(companies: ReadonlyArray<CompanyDossier>): string | null {
-  const ends = companies.map((company) => ({ company: company.company, year: latestYear(company)?.period_end, quarter: latestQuarter(company)?.period_end }));
+  const latest = companies.map((company) => ({ company: company.company, year: latestYear(company), quarter: latestQuarter(company) }));
   const spanOf = (dates: ReadonlyArray<IsoDate | undefined>) => {
     const days = dates.flatMap((date) => (date === undefined ? [] : [dayNumber(date)]));
     return days.length < 2 ? 0 : Math.max(...days) - Math.min(...days);
   };
-  const apart = ([["latest fiscal years", spanOf(ends.map((end) => end.year))], ["latest quarters", spanOf(ends.map((end) => end.quarter))]] as const)
+  const apart = ([["latest fiscal years", spanOf(latest.map((end) => end.year?.period_end))], ["latest quarters", spanOf(latest.map((end) => end.quarter?.period_end))]] as const)
     .filter(([, days]) => days > CALENDAR_DAYS_APART)
     .map(([what, days]) => `${what} end about ${Math.round((days * 12) / 365)} months apart`);
   if (apart.length === 0) return null;
-  const listed = ends.map((end) => `${end.company} latest fiscal year ${end.year ? `ended ${end.year}` : "unknown"}, latest quarter ${end.quarter ? `ended ${end.quarter}` : "unknown"}`);
+  const ended = (row: PeriodRow | undefined) => (row ? `${row.period} ended ${row.period_end}` : "unknown");
+  const listed = latest.map((end) => `${end.company} latest fiscal year ${ended(end.year)}, latest quarter ${ended(end.quarter)}`);
   return `Fiscal calendars differ: ${listed.join("; ")}. The ${apart.join(" and ")}, so compare periods by end date, never by label.`;
 }
 
@@ -1431,7 +1433,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     const entry = dossier.entries.get(id)!;
     return entry.kind === "claim" ? tagged(id)! : `${entry.label}, ${entry.period}: ${tagged(id)}`;
   };
-  const out = [`# Company dossier, as of ${dossier.as_of.slice(0, 10)}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; quote a claim by its tag alone, as `[C1]`."];
+  const out = [`# Company dossier, as of ${dossier.as_of.slice(0, 10)}`, "", "Every value and quote carries its tag. Cite a figure by writing it followed by its tag, as `$62.10B [F1]`; cite a claim inline after a paraphrase or quote it after a colon with its tag, as `[C1]`."];
   for (const company of dossier.companies) {
     out.push("", `## ${company.company}`);
     const sections = company as unknown as Record<string, SectionStatus<unknown>>;
@@ -1471,7 +1473,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     }
     if (company.segments.status === "ok") {
       const s = company.segments.data;
-      out.push("", `### Segments, ${s.period}`);
+      out.push("", `### Segments, ${s.period}${s.period_count === 1 ? " (only period on file; no prior segment history)" : ""}`);
       for (const row of s.rows) out.push(`- ${row.name}: ${tagged(row.revenue)}${row.share ? `, ${tagged(row.share)} of revenue` : ""}`);
     }
     if (company.price_performance.status === "ok") {

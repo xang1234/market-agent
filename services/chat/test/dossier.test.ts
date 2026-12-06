@@ -169,6 +169,9 @@ test("segments show each one's revenue and its share of the company's revenue fo
   // The same rows in another order give the same section.
   const reversed = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok([...segments].reverse()) })] });
   assert.equal(renderDossierMarkdown(reversed), renderDossierMarkdown(dossier));
+  assert.match(renderDossierMarkdown(dossier), /\n### Segments, Q2 FY2027\n/u, "two periods on file: no note");
+  const single = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok(segments.slice(0, 2)) })] });
+  assert.match(renderDossierMarkdown(single), /\n### Segments, Q2 FY2027 \(only period on file; no prior segment history\)\n/u);
 });
 
 test("a consensus capture with no number is left out, never read as zero, and a rating reads as a plain number", () => {
@@ -744,4 +747,10 @@ test("mixed-currency or conflicting balance lines withhold debt, net cash, and E
   assert.equal(partsExceed.companies[0]!.valuation.data.values.enterprise_value, undefined);
   assert.ok(partsExceed.companies[0]!.valuation.data.notes.some((note) => note.includes("conflict or overlap")));
   assert.ok(!partsExceed.companies[0]!.valuation.data.notes.some((note) => note.includes("missing or ineligible")));
+});
+
+test("the fiscal calendar warning names each company's latest year and quarter by label and end date", () => {
+  const lagging = peerRead("LAG", 50n, [...QUARTERS.filter((row) => row.period_end! < "2026-04-01"), ...YEARS]);
+  const markdown = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }), lagging] }));
+  assert.match(markdown, /\n- Fiscal calendars differ: ACME latest fiscal year FY2026 ended 2026-01-25, latest quarter Q2 FY2027 ended 2026-07-26; LAG latest fiscal year FY2026 ended 2026-01-25, latest quarter Q4 FY2026 ended 2026-01-25\. The latest quarters end about 6 months apart/u);
 });
