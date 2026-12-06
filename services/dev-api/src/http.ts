@@ -71,7 +71,7 @@ export function createDevApiServer(
       }
 
       respondJson(res, 200, {
-        placeholders: ["home-feed", "agents-feed"],
+        placeholders: [],
       });
       return;
     }
