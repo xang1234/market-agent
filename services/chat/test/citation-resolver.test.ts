@@ -150,7 +150,10 @@ test("a claim tag set off as a quote shows the claim once, in full", () => {
   const priorVerifiedDerived = resolveDossierCitations("Gross margin was 74.4% [D1] and export controls drove inventory charges [C1].", DOSSIER);
   assert.equal(plain(priorVerifiedDerived.segments), "Gross margin was 74.4% and export controls drove inventory charges[cite].");
   assert.deepEqual(priorVerifiedDerived.claim_refs, [CLAIM_ID]);
-  const initialWrong = resolveDossierCitations("Export controls drove $80M in charges, according to J. Smith [C1].", DOSSIER);
+  const mixedIncompatible = resolveDossierCitations("Export controls drove $80M in inventory charges [D1, C1].", DOSSIER);
+  assert.deepEqual(mixedIncompatible.claim_refs, []);
+  assert.deepEqual(mixedIncompatible.warnings.map((w) => [w.kind, w.id]), [["corrected", "D1"], ["unsealable", "C1"]]);
+  const initialWrong = resolveDossierCitations("Export controls drove $80M in charges, according to J. Smith on the call [C1].", DOSSIER);
   assert.deepEqual(initialWrong.claim_refs, []);
   assert.deepEqual(initialWrong.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
   const adjacentWrong = resolveDossierCitations("Charges totaled $80M [C1] [C2].", DOSSIER);
@@ -171,27 +174,21 @@ test("a claim tag set off as a quote shows the claim once, in full", () => {
   assert.deepEqual(wrongFigure.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
 });
 
-test("a dropped inline claim removes its paraphrased clause, and an unsealable claim never runs into the word before it", () => {
+test("a dropped inline claim marks its clause unverified without erasing surrounding prose, and keeps surviving co-citations", () => {
   const dropped = resolveDossierCitations("Revenue grew. Acme took roughly $800M in inventory charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(dropped.segments), "Revenue grew. (a quote is left out here: it is no longer citable).");
-  assert.doesNotMatch(plain(dropped.segments), /800M/u);
-  const droppedUs = resolveDossierCitations("Export controls caused inventory charges in the U.S. [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(droppedUs.segments), "(a quote is left out here: it is no longer citable).");
-  const droppedInitial = resolveDossierCitations("Export controls drove $800M in charges, according to J. Smith [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(droppedInitial.segments), "(a quote is left out here: it is no longer citable).");
+  assert.equal(plain(dropped.segments), "Revenue grew. Acme took roughly $800M in inventory charges (unverified: cited source was withdrawn).");
+  assert.deepEqual(dropped.claim_refs, []);
+  const droppedSeparateClause = resolveDossierCitations("Foundry dependence creates supply risk [C2], and export controls drove $800M in inventory charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedSeparateClause.segments), "Foundry dependence creates supply risk[cite], and export controls drove $800M in inventory charges (unverified: cited source was withdrawn).");
+  assert.deepEqual(droppedSeparateClause.claim_refs, ["c2222222-2222-4222-8222-222222222222"]);
   const droppedAdjacent = resolveDossierCitations("Foundry dependence creates supply risk [C1] [C2].", DOSSIER, { dropped: { withdrawn: ["c2222222-2222-4222-8222-222222222222"], unchecked: [] } });
-  assert.equal(plain(droppedAdjacent.segments), "Foundry dependence creates supply risk[cite] (a quote is left out here: it is no longer citable).");
+  assert.equal(plain(droppedAdjacent.segments), "Foundry dependence creates supply risk[cite].");
   assert.deepEqual(droppedAdjacent.claim_refs, [CLAIM_ID]);
-  const droppedAfterRegionA = resolveDossierCitations("Sales shifted to region A. Export controls drove $800M in charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(droppedAfterRegionA.segments), "Sales shifted to region A. (a quote is left out here: it is no longer citable).");
-  const punctuatedC2: DossierEntry = { ...(ENTRIES[6] as Extract<DossierEntry, { kind: "claim" }>), text: "We depend on third-party foundries." };
-  const afterQuoteDossier: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, ["C2", punctuatedC2]]) };
-  const droppedAfterQuote = resolveDossierCitations("Management said: [C2]. Export controls drove $800M in inventory charges [C1].", afterQuoteDossier, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(droppedAfterQuote.segments), "Management said: {We depend on third-party foundries.} (a quote is left out here: it is no longer citable).");
-  const droppedAcrossFact = resolveDossierCitations("Revenue grew. Export controls drove inventory charges of $62.1B [F1] in Q4 FY2026 [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(droppedAcrossFact.segments), "Revenue grew. (a quote is left out here: it is no longer citable).");
-  const droppedMixed = resolveDossierCitations("Margin fell to 74.4% [D1, C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
-  assert.equal(plain(droppedMixed.segments), "Margin fell to 74.4% (a quote is left out here: it is no longer citable).");
+  assert.deepEqual(droppedAdjacent.warnings.map((w) => [w.kind, w.id]), [["dropped_claim", "C2"]]);
+  const droppedRegionA = resolveDossierCitations("Sales shifted to region A. Q4 charges reached $800M [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedRegionA.segments), "Sales shifted to region A. Q4 charges reached $800M (unverified: cited source was withdrawn).");
+  const droppedMixed = resolveDossierCitations("Export controls caused charges of $62.1B [F1, C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedMixed.segments), "Export controls caused charges of {$62.1B} (unverified: cited source was withdrawn).");
   const loose: DossierEntry = { ...(ENTRIES[5] as Extract<DossierEntry, { kind: "claim" }>), id: "C9", claim_id: "not-a-uuid" };
   const dossier: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, [loose.id, loose]]) };
   assert.equal(plain(resolveDossierCitations("It took inventory charges [C9].", dossier).segments), "It took inventory charges.");

@@ -82,7 +82,7 @@ const CLOSE_QUOTES = /^\s*["”'’]/u;
 const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
 const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+[.)])\s+)?$/iu;
 const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+[.)])\s+)/u;
-const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\b[A-Z])(?<!\.[A-Za-z])[.!?]\s+|(?<=\b[A-Z])[.!?]\s+(?=[A-Z][A-Za-z]*\s+[a-z])/gu;
+const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\b[A-Z])(?<!\.[A-Za-z])[.!?]\s+/gu;
 const LABEL_NUMBER_PREFIX = /\b(?:Form|Item|Note|Part|Section|Rule|ASC|Topic|Tier|Class|Series|Phase|Step|Chapter|Quarter|FY|Q)\s*$/iu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
@@ -93,6 +93,11 @@ const MULTIPLIERS: Readonly<Record<string, bigint>> = {
 const DROPPED_TEXT = {
   withdrawn: "(a quote is left out here: it is no longer citable)",
   unchecked: "(a quote is left out here: it was being updated, so it could not be checked)",
+} as const;
+
+const DROPPED_INLINE_TEXT = {
+  withdrawn: "(unverified: cited source was withdrawn)",
+  unchecked: "(unverified: cited source could not be checked)",
 } as const;
 
 type ClaimCitation = Readonly<{ mode: "quote" | "inline"; before: string }>;
@@ -122,54 +127,6 @@ function clauseStartOf(before: string): number {
   let start = 0;
   for (const match of before.matchAll(CLAUSE_BREAK)) start = match.index + match[0].length;
   return start;
-}
-
-function stripInlineClause(before: string): string {
-  const start = clauseStartOf(before);
-  const rest = before.slice(start);
-  const marker = LINE_LIST_PREFIX.exec(rest);
-  if (marker) return before.slice(0, start) + marker[1]!;
-  return before.slice(0, start);
-}
-
-function rewindSentence(segments: CitationSegment[]): void {
-  while (segments.length > 0) {
-    const last = segments.at(-1)!;
-    if (last.type !== "text") {
-      if (last.ref_kind === "claim" && last.format && /[.!?]["”]?$/u.test(last.format.trim())) {
-        segments.push({ type: "text", text: " " });
-        return;
-      }
-      segments.pop();
-      continue;
-    }
-    const start = clauseStartOf(last.text);
-    if (start > 0) {
-      segments[segments.length - 1] = { type: "text", text: stripInlineClause(last.text) };
-      return;
-    }
-    const marker = LINE_LIST_PREFIX.exec(last.text);
-    if (segments.length === 1 && marker) {
-      segments[0] = { type: "text", text: marker[1]! };
-      return;
-    }
-    segments.pop();
-  }
-}
-
-function sentenceHasSurvivingInlineClaim(segments: ReadonlyArray<CitationSegment>): boolean {
-  for (let i = segments.length - 1; i >= 0; i -= 1) {
-    const seg = segments[i]!;
-    if (seg.type === "ref") {
-      if (seg.ref_kind === "claim") {
-        if (!seg.format) return true;
-        if (/[.!?]["”]?$/u.test(seg.format.trim())) return false;
-      }
-      continue;
-    }
-    if (clauseStartOf(seg.text) > 0) return false;
-  }
-  return false;
 }
 
 function unverifiedTailText(segments: ReadonlyArray<CitationSegment>, verifiedSegIdx: number, verifiedCharIdx: number, current: string): string {
@@ -448,6 +405,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const numeric = known.filter((entry): entry is Numeric => entry.kind !== "claim");
     const quoted = known.filter((entry): entry is Extract<DossierEntry, { kind: "claim" }> => entry.kind === "claim");
     const out: CitationSegment[] = [];
+    let incompatibleNumericCorrection: Written | null = null;
 
     if (numeric.length > 0) {
       const rawWritten = writtenNumber(before);
@@ -474,6 +432,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // is corrected in place rather than surviving unchecked or being duplicated at the tag.
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
+        if (!COMPATIBLE[owner.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
         const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
@@ -510,6 +469,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         if (written) before = leadOf(before, written);
         const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
+          if (!COMPATIBLE[owner.unit].includes(written.kind)) incompatibleNumericCorrection = written;
           warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         }
         out.push(numericSegment(owner, holds ? written!.token.trim() : expected));
@@ -528,26 +488,12 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const quoting = cite?.mode === "quote";
     if (cite !== null) before = cite.before;
     const isDropped = (claim: Extract<DossierEntry, { kind: "claim" }>) => withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id);
-    const allDropped = quoted.length > 0 && quoted.every(isDropped);
-    // An inline citation backs its clause: when every backing claim was dropped and no earlier claim in the sentence survives, remove that clause.
-    if (cite?.mode === "inline" && out.length === 0) {
-      if (allDropped) {
-        if (clauseStartOf(before) > 0) before = stripInlineClause(before);
-        else if (!sentenceHasSurvivingInlineClaim(segments)) {
-          rewindSentence(segments);
-          verifiedSegIdx = segments.length;
-          verifiedCharIdx = 0;
-          before = LINE_LIST_PREFIX.exec(before)?.[1] ?? "";
-        }
-      } else {
-        before = before.replace(/[ \t]+$/u, "");
-      }
-    }
+    if (cite?.mode === "inline" && out.length === 0) before = before.replace(/[ \t]+$/u, "");
     const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
     const resolvedClause = before + out.map((seg) => (seg.type === "text" ? seg.text : seg.format ?? "")).join("");
     const claimScanText = unverifiedTailText(segments, verifiedSegIdx, verifiedCharIdx, resolvedClause);
     const mismatchedFigure = cite?.mode === "inline" && surviving.length > 0
-      ? unsupportedClaimFigure(claimScanText, surviving, numeric)
+      ? (incompatibleNumericCorrection ?? unsupportedClaimFigure(claimScanText, surviving, numeric))
       : null;
     let verifiedTag = numeric.length > 0;
     quoted.forEach((claim, index) => {
@@ -558,9 +504,11 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
           before = before.replace(QUOTED_COPY, "");
         }
         warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
+        if (!quoting && surviving.length > 0) return;
         const last = out.at(-1);
         const lead = last === undefined ? before : last.type === "text" ? last.text : null;
-        out.push({ type: "text", text: `${lead !== null && /(?:^|\s)$/u.test(lead) ? "" : " "}${DROPPED_TEXT[why]}` });
+        const notice = quoting ? DROPPED_TEXT[why] : DROPPED_INLINE_TEXT[why];
+        out.push({ type: "text", text: `${lead !== null && /(?:^|\s)$/u.test(lead) ? "" : " "}${notice}` });
         return;
       }
       if (!UUID_V4.test(claim.claim_id)) {
