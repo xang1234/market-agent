@@ -80,10 +80,15 @@ function financialAnswerText(block: FinancialAnswerBlock): string {
 }
 
 // Plain runs are the answer's Markdown source; refs and toned runs render
-// literally, a quote in quotation marks with its citation's number.
+// literally, a quote in quotation marks with its citation's number, and an
+// inline citation as its number alone.
 function segmentText(segments: ReadonlyArray<RichTextSegment>, numbers: ReadonlyMap<string, number>): string {
   return segments.map((segment, index) => {
-    if (isCitationRef(segment)) return citesQuoteBefore(segments, index) ? ` [${numbers.get(segment.ref_id)}]` : `“${literal(refSegmentText(segment))}” [${numbers.get(segment.ref_id)}]`
+    if (isCitationRef(segment)) {
+      const n = numbers.get(segment.ref_id)
+      if (citesQuoteBefore(segments, index)) return ` [${n}]`
+      return segment.format ? `“${literal(refSegmentText(segment))}” [${n}]` : `[${n}]`
+    }
     if (isRefSegment(segment)) return literal(refSegmentText(segment))
     if (segment.type === 'figure') return literal(figureText(segment, textBefore(segments, index)))
     if (segment.type === 'struck') return `~~${literal(segment.text)}~~ (${literal(segment.reason)})`

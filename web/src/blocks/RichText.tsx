@@ -58,7 +58,7 @@ function markdownParts(block: RichTextBlock, segments: ReadonlyArray<RichTextSeg
       if (isCitationRef(segment)) {
         return (
           <>
-            {citesQuoteBefore(segments, index) ? null : <span data-claim-quote>{`“${refSegmentText(segment)}”`}</span>}
+            {citesQuoteBefore(segments, index) || !segment.format ? null : <span data-claim-quote>{`“${refSegmentText(segment)}”`}</span>}
             <Citation snapshotId={block.snapshot_id} blockId={block.id} index={`${key}${index}`} segment={segment} number={numbers.get(segment.ref_id)!} />
           </>
         )
@@ -177,8 +177,12 @@ function Citation({ snapshotId, blockId, index, segment, number, quoted = false 
   number: number
   quoted?: boolean
 }): ReactElement {
+  // A citation with no quote of its own backs the clause before it, and names its source.
+  const inline = !segment.format
+  const title = quoted ? [segment.source_label, refSegmentText(segment)].filter(Boolean).join('\n') : inline ? segment.source_label : undefined
+  const spoken = quoted ? refSegmentText(segment) : inline ? segment.source_label : undefined
   return (
-    <span title={quoted ? [segment.source_label, refSegmentText(segment)].filter(Boolean).join('\n') : undefined}>
+    <span title={title || undefined}>
       <InspectableRef
         snapshotId={snapshotId}
         inspectionRef={{ kind: segment.ref_kind, id: segment.ref_id }}
@@ -187,7 +191,7 @@ function Citation({ snapshotId, blockId, index, segment, number, quoted = false 
         className={CITATION_CLASS}
       >
         <span aria-hidden="true">[{number}]</span>
-        <span className="sr-only">{quoted ? `Source ${number}: ${refSegmentText(segment)}` : `Source ${number}`}</span>
+        <span className="sr-only">{spoken ? `Source ${number}: ${spoken}` : `Source ${number}`}</span>
       </InspectableRef>
     </span>
   )
