@@ -58,8 +58,10 @@ export function subjectMentionsIn(text: string | null | undefined): Array<{ text
   };
   let opening = true;
   // A benchmark index is not a company: "S&P" would split into "S" and "P", and
-  // "DOW JONES" into Dow Inc. and "JONES" (#206). Nor is "P/E" two (#444).
-  for (const written of (text ?? "").replace(new RegExp(BENCHMARK.source, "gi"), " ").replace(/\bP\/E\b/giu, " ").split(/\s+/u)) {
+  // "DOW JONES" into Dow Inc. and "JONES" (#206). Nor is "P/E" two (#444), or
+  // an SEC form one (#852).
+  const prose = (text ?? "").replace(new RegExp(BENCHMARK.source, "gi"), " ").replace(/\bP\/E\b/giu, " ").replace(SEC_FORM, " ");
+  for (const written of prose.split(/\s+/u)) {
     const word = written.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, "").replace(/['’]s$/u, "");
     if (!NAME_WORD.test(word) || CALENDAR_WORDS.has(word)) {
       endRun();
@@ -76,6 +78,11 @@ export function subjectMentionsIn(text: string | null | undefined): Array<{ text
   endRun();
   return mentions;
 }
+
+// An SEC form a question names, which would split into a ticker: "8-K" and
+// "10-K" into "K" (Kellanova), "20-F" and "13F" into "F" (Ford), "S-1" into "S".
+// "Form 4" and "DEF 14A" would read as a name and a ticker.
+const SEC_FORM = /\b(?:(?:Forms?\s+)?(?:(?:6|8|10|20|40)-?[KQF]|[SF]-\d{1,2}|(?:SC\s+)?13[DFG](?:-HR)?|DEF\s*14A)|Forms?\s+[345])(?:\/A)?s?\b/giu;
 
 // A benchmark index a question names (#206). Dow Inc. alone ("DOW") is a
 // company; only "Dow Jones" is the index.
