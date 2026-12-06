@@ -109,6 +109,9 @@ test(
       assert.equal(m.prominence, "headline");
     }
 
+    await db.query(`update documents set published_at = null where provider_doc_id = '0000002488-26-000010'`);
+    await db.query(`update documents set published_at = '2026-04-15T12:34:56.000Z' where provider_doc_id = '0000002488-26-000008'`);
+
     // Second run: both filings already ingested -> skipped, nothing fetched.
     const fetchedAgain: FetchFilingInput[] = [];
     const rerun = await backfillIssuerFilings(
@@ -118,6 +121,16 @@ test(
     assert.equal(rerun.ingested.length, 0);
     assert.equal(rerun.skipped, 2);
     assert.deepEqual(fetchedAgain, [], "idempotent re-run must not refetch");
+    const healed = await db.query<{ provider_doc_id: string; published_at: Date | null }>(
+      `select provider_doc_id, published_at from documents order by provider_doc_id desc`,
+    );
+    assert.deepEqual(
+      healed.rows.map((d) => ({ provider_doc_id: d.provider_doc_id, published_at: d.published_at?.toISOString() ?? null })),
+      [
+        { provider_doc_id: "0000002488-26-000010", published_at: "2026-05-01T00:00:00.000Z" },
+        { provider_doc_id: "0000002488-26-000008", published_at: "2026-04-15T12:34:56.000Z" },
+      ],
+    );
   },
 );
 

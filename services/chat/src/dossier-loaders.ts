@@ -7,9 +7,11 @@
 
 import { guidanceRecord, type StoredFigure, type StoredRelease } from "../../evidence/src/guidance-record.ts";
 import { citableClaimSql } from "../../evidence/src/citable-claim.ts";
+import type { EventType } from "../../evidence/src/event-repo.ts";
 import { factActiveSql, factKnownAtSql, factVisibleAtSql } from "../../evidence/src/fact-activity.ts";
 import { loadLatestFilingClaims, loadPeriodClaimEvidence } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
+import { sourceDisclosure } from "../../evidence/src/source-disclosure.ts";
 import { createEvidenceFinancialPort } from "../../financial-engine/src/evidence-adapter.ts";
 import { selectPrice } from "../../financial-engine/src/select-price.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
@@ -1064,4 +1066,146 @@ export async function searchIssuerDocuments(db: QueryExecutor, read: IssuerRead 
     [read.issuer_id, read.as_of, read.user_id, read.query?.replace(/[\\%_]/gu, "\\$&") ?? null, read.kinds ?? null, Math.min(read.limit ?? LIST_LIMIT, 50)],
   );
   return rows.map((row) => ({ ...row, published_at: row.published_at === null ? null : iso(row.published_at) }));
+}
+
+export const CATALYST_LOOKBACK_DAYS = Object.freeze({ min: 7, max: 365, fallback: 180 });
+export const CATALYST_LIMIT = Object.freeze({ min: 1, max: 25, fallback: 12 });
+const CATALYST_PREDICATES = ["management.explanation.%", "guidance.%", "kpi.commentary", "segment.commentary", "management.tone", "material_event.%"];
+const CATALYST_DOCUMENT_KINDS = ["article", "press_release", "transcript"];
+const CATALYST_FORMS = ["10-Q", "10-Q/A", "8-K", "8-K/A"];
+const CATALYST_EVENT_TYPES: ReadonlyArray<EventType> = [
+  "earnings_release", "guidance_update", "m_and_a", "product_launch", "lawsuit", "rating_change", "dividend", "split",
+  "officer_change", "restatement", "material_agreement", "bankruptcy", "delisting", "auditor_change", "material_event",
+];
+
+type CatalystSource = Readonly<{ provider: string; url: string | null; source_disclosure: string | null }>;
+type CatalystEventSource = Readonly<{ url: string; source_disclosure: string | null }>;
+export type CatalystClaimRow = ClaimRow & CatalystSource & Readonly<{ document_kind: string; document_title: string | null }>;
+export type CatalystEventRow = Readonly<{
+  event_id: string; event_type: string; occurred_at: string; form: string | null; item_code: string | null;
+  sources: ReadonlyArray<CatalystEventSource>; claims: ReadonlyArray<CatalystClaimRow>;
+}>;
+export type CatalystDocumentRow = IssuerDocument & CatalystSource;
+export type RecentCatalystsResult = Readonly<{
+  lookback_days: number;
+  claims: ReadonlyArray<CatalystClaimRow>;
+  events: ReadonlyArray<CatalystEventRow>;
+  documents: ReadonlyArray<CatalystDocumentRow>;
+}>;
+
+type CatalystClaimDbRow = Omit<CatalystClaimRow, "published_at" | "period" | "source_disclosure"> & { published_at: Date | null; license_class: string };
+type CatalystEventDbRow = Omit<CatalystEventRow, "occurred_at" | "sources" | "claims"> & {
+  occurred_at: Date; claim_ids: string[]; sources: Array<{ url: string; provider: string; license_class: string }>;
+};
+
+const bounded = (value: number | undefined, range: Readonly<{ min: number; max: number; fallback: number }>) =>
+  value !== undefined && Number.isInteger(value) ? Math.min(Math.max(value, range.min), range.max) : range.fallback;
+
+const catalystPeriod = (kind: string, title: string | null, published: string | null) =>
+  `${kind === "filing" ? `${title ?? "filing"} filed` : `${kind.replaceAll("_", " ")} published`} ${published?.slice(0, 10) ?? "undated"}`;
+
+const catalystFiledJoin = (issuer: string, cutoff: string) => `left join lateral (
+       select min(e.occurred_at) as filed_at
+         from events e
+         join event_subjects es on es.event_id = e.event_id
+        where d.kind = 'filing' and d.published_at is null
+          and es.subject_kind = 'issuer' and current_issuer_id(es.subject_id) = current_issuer_id(${issuer})
+          and e.source_ids ? d.source_id::text
+          and e.status <> 'canceled'
+          and e.payload_json->>'form' = d.title
+          and (e.payload_json->>'accession' is null or e.payload_json->>'accession' = d.provider_doc_id)
+          and e.occurred_at <= ${cutoff}
+          and e.created_at <= ${cutoff} and es.created_at <= ${cutoff}
+       ) f on true`;
+const CATALYST_DATED = "case when d.kind = 'filing' then coalesce(d.published_at, f.filed_at) else coalesce(d.published_at, d.created_at) end";
+
+async function catalystClaims(db: QueryExecutor, read: IssuerRead, filter: string, params: ReadonlyArray<unknown>, limit: number): Promise<CatalystClaimRow[]> {
+  const { rows } = await db.query<CatalystClaimDbRow>(
+    `select c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, d.source_id::text as document_source_id, c.document_id::text as document_id,
+            c.predicate, c.text_canonical as text, coalesce(d.published_at, f.filed_at) as published_at, d.kind::text as document_kind, d.title as document_title,
+            s.provider, s.license_class, s.canonical_url as url
+       from claims c
+       join documents d on d.document_id = c.document_id
+       join sources s on s.source_id = c.reported_by_source_id
+       ${catalystFiledJoin("$4::uuid", "$1::timestamptz")}
+      where ${citableClaimSql("$2::uuid", "$1::timestamptz")}
+        and d.created_at <= $1::timestamptz
+        and (${CATALYST_DATED} is null or ${CATALYST_DATED} <= $1::timestamptz)
+        and ${filter}
+      order by ${CATALYST_DATED} desc, c.claim_id
+      limit $3::int`,
+    [read.as_of, read.user_id, limit, read.issuer_id, ...params],
+  );
+  return rows.map(({ license_class, published_at, ...row }) => {
+    const published = published_at === null ? null : iso(published_at);
+    return { ...row, published_at: published, period: catalystPeriod(row.document_kind, row.document_title, published), source_disclosure: sourceDisclosure({ provider: row.provider, license_class }) };
+  });
+}
+
+export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & Readonly<{ lookback_days?: number; limit?: number }>): Promise<RecentCatalystsResult> {
+  const lookbackDays = bounded(read.lookback_days, CATALYST_LOOKBACK_DAYS);
+  const limit = bounded(read.limit, CATALYST_LIMIT);
+  const recentClaims = () => catalystClaims(db, read,
+    `exists (select 1 from claim_arguments ca where ca.claim_id = c.claim_id and ca.role = 'subject' and ca.subject_kind = 'issuer'
+               and current_issuer_id(ca.subject_id) = current_issuer_id($4::uuid) and ca.created_at <= $1::timestamptz)
+        and ${CATALYST_DATED} <= $1::timestamptz
+        and ${CATALYST_DATED} > $1::timestamptz - make_interval(days => $5::int)
+        and c.predicate not like 'business.%' and c.predicate <> 'risk.factor'
+        and (c.predicate like any($6::text[]) or d.kind::text = any($7::text[]) or (d.kind = 'filing' and d.title = any($8::text[])))`,
+    [lookbackDays, CATALYST_PREDICATES, CATALYST_DOCUMENT_KINDS, CATALYST_FORMS], limit);
+  const recentEvents = async () => (await db.query<CatalystEventDbRow>(
+    `select e.event_id::text as event_id, e.event_type, e.occurred_at, e.payload_json->>'form' as form, e.payload_json->>'item_code' as item_code,
+            array(select x from jsonb_array_elements_text(e.source_claim_ids) x order by x) as claim_ids, src.sources
+       from events e
+      cross join lateral (
+            select bool_and(s.user_id is null or s.user_id is not distinct from $3::uuid) as visible,
+                   coalesce(jsonb_agg(jsonb_build_object('url', s.canonical_url, 'provider', s.provider, 'license_class', s.license_class) order by s.canonical_url, s.source_id)
+                              filter (where s.canonical_url is not null), '[]'::jsonb) as sources
+              from jsonb_array_elements_text(e.source_ids) x join sources s on s.source_id = x::uuid) src
+      where exists (select 1 from event_subjects es where es.event_id = e.event_id and es.subject_kind = 'issuer'
+                      and current_issuer_id(es.subject_id) = current_issuer_id($1::uuid) and es.created_at <= $2::timestamptz)
+        and src.visible
+        and e.status <> 'canceled'
+        and e.event_type = any($4::text[])
+        and e.occurred_at <= $2::timestamptz
+        and e.occurred_at > $2::timestamptz - make_interval(days => $5::int)
+        and e.created_at <= $2::timestamptz
+      order by e.occurred_at desc, e.event_id
+      limit $6::int`,
+    [read.issuer_id, read.as_of, read.user_id, CATALYST_EVENT_TYPES, lookbackDays, limit],
+  )).rows;
+  const recentDocuments = async () => (await db.query<Omit<CatalystDocumentRow, "published_at" | "source_disclosure"> & { published_at: Date | null; license_class: string }>(
+    `select d.document_id::text as document_id, d.source_id::text as source_id, d.kind::text as kind, d.title, coalesce(d.published_at, f.filed_at) as published_at,
+            d.provider_doc_id as accession, s.canonical_url as url, s.provider, s.license_class
+       from documents d
+       join sources s on s.source_id = d.source_id
+       ${catalystFiledJoin("$1::uuid", "$2::timestamptz")}
+      where exists (select 1 from mentions m where m.document_id = d.document_id and m.subject_kind = 'issuer' and m.prominence in ('headline', 'lead')
+                      and current_issuer_id(m.subject_id) = current_issuer_id($1::uuid) and m.created_at <= $2::timestamptz)
+        and d.deleted_at is null and d.parse_status <> 'superseded'
+        and ${CATALYST_DATED} <= $2::timestamptz
+        and ${CATALYST_DATED} > $2::timestamptz - make_interval(days => $4::int)
+        and d.created_at <= $2::timestamptz
+        and (s.user_id is null or s.user_id = $3::uuid)
+        and (d.kind::text = any($5::text[]) or (d.kind = 'filing' and d.title = any($6::text[])))
+      order by ${CATALYST_DATED} desc, d.document_id
+      limit $7::int`,
+    [read.issuer_id, read.as_of, read.user_id, lookbackDays, CATALYST_DOCUMENT_KINDS, CATALYST_FORMS, limit],
+  )).rows.map(({ license_class, published_at, ...row }) => ({ ...row, published_at: published_at === null ? null : iso(published_at), source_disclosure: sourceDisclosure({ provider: row.provider, license_class }) }));
+  const [claims, events, documents] = canParallelize(db)
+    ? await Promise.all([recentClaims(), recentEvents(), recentDocuments()])
+    : [await recentClaims(), await recentEvents(), await recentDocuments()];
+  const linkedIds = [...new Set(events.flatMap((event) => event.claim_ids))];
+  const linked = new Map((linkedIds.length === 0 ? [] : await catalystClaims(db, read, "c.claim_id = any($5::uuid[])", [linkedIds], linkedIds.length)).map((row) => [row.claim_id, row]));
+  return {
+    lookback_days: lookbackDays,
+    claims,
+    events: events.map(({ claim_ids, occurred_at, sources, ...event }) => ({
+      ...event,
+      occurred_at: iso(occurred_at),
+      sources: sources.map(({ url, provider, license_class }) => ({ url, source_disclosure: sourceDisclosure({ provider, license_class }) })),
+      claims: claim_ids.flatMap((id) => linked.get(id) ?? []),
+    })),
+    documents,
+  };
 }
