@@ -52,7 +52,7 @@ const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|v
 // Accounting parentheses only match when balanced around the number, never eating an opening "(" of "(74.4% [D1] vs ...)".
 // Optional whitespace only follows "$" (never bare digits), so table pipes and colons keep their space.
 // Not the second end of a range ("46.88%-47.18%"): a sign right after a digit or % is a dash.
-const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|bps\b|basis points?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
+const SUFFIX = String.raw`%|x\b|×|pp\b|percentage points?\b|[Bb][Pp][Ss]\b|[Bb][Aa][Ss][Ii][Ss]\s+[Pp][Oo][Ii][Nn][Tt][Ss]?\b|[KMBT]\b|thousand\b|million\b|billion\b|trillion\b|bn\b|mn\b`;
 const DIGITS = String.raw`\d+(?:,\d{3})*(?:\.\d+)?`;
 const NUMBER_CORE = String.raw`(?<![\w.%)])(?<token>(?:(?<paren>\((?:(?:US)?(?<p_dollar>\$)\s?)?(?<p_digits>${DIGITS})(?:\s?(?<p_suffix>${SUFFIX}))?\))|(?<sign>[+\-−])?(?:(?:US)?(?<dollar>\$)\s?)?(?<digits>${DIGITS})(?:\s?(?<suffix>${SUFFIX}))?))(?![\w%]|-[A-Za-z])(?<trail>\*{1,2}|_{1,2}|` + "`" + String.raw`)?`;
 const NUMBER = new RegExp(`${NUMBER_CORE}\\s*$`, "u");
@@ -81,7 +81,7 @@ const CLOSE_QUOTES = /^\s*["”'’]/u;
 const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
 const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+[.)])\s+)?$/iu;
 const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+[.)])\s+)/u;
-const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\b[A-Za-z])[.!?]\s+/gu;
+const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\.[A-Za-z])[.!?]\s+/gu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
   K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
@@ -134,6 +134,10 @@ function rewindSentence(segments: CitationSegment[]): void {
   while (segments.length > 0) {
     const last = segments.at(-1)!;
     if (last.type !== "text") {
+      if (last.ref_kind === "claim" && last.format && /[.!?]["”]?$/u.test(last.format.trim())) {
+        segments.push({ type: "text", text: " " });
+        return;
+      }
       segments.pop();
       continue;
     }
@@ -202,7 +206,8 @@ function parseWrittenGroups(groups: Record<string, string | undefined>): Written
   const magnitude = multiplyRationals(base, scale)!;
   const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
   const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
-  const kind = suffix === "%" ? "percent" : suffix.startsWith("p") ? "pp" : suffix === "bps" || suffix.startsWith("basis") ? "bps" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
+  const lowerSuffix = suffix.toLowerCase();
+  const kind = suffix === "%" ? "percent" : lowerSuffix.startsWith("p") ? "pp" : lowerSuffix === "bps" || lowerSuffix.startsWith("basis") ? "bps" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
   return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren), dollar };
 }
 
@@ -397,7 +402,8 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
 
   let at = 0;
   for (const match of markdown.matchAll(TAG)) {
-    let before = markdown.slice(at, match.index);
+    const rawBefore = markdown.slice(at, match.index);
+    let before = rawBefore;
     let after = match.index + match[0].length;
     const ids = match[0].match(TAG_ID)!;
     const known = ids.flatMap((id) => {
@@ -503,7 +509,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     }
     const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
     const mismatchedFigure = cite?.mode === "inline" && surviving.length > 0
-      ? unsupportedClaimFigure(before, surviving, numeric)
+      ? unsupportedClaimFigure(rawBefore, surviving, numeric)
       : null;
     quoted.forEach((claim, index) => {
       if (quoting && index > 0) out.push({ type: "text", text: "; " });

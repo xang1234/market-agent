@@ -127,9 +127,11 @@ test("a claim tag set off as a quote shows the claim once, in full", () => {
   const flippedSign = resolveDossierCitations('Management disputed the statement "Operating cash flow was +$800M." [C3].', extraDossier);
   assert.equal(plain(flippedSign.segments), 'Management disputed the statement "Operating cash flow was +$800M.".');
   assert.deepEqual(flippedSign.claim_refs, []);
-  const wrongBps = resolveDossierCitations("Cost cuts lifted margins by 15 basis points [C4].", extraDossier);
-  assert.deepEqual(wrongBps.claim_refs, []);
-  assert.deepEqual(wrongBps.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C4"]]);
+  for (const wrongBpsInput of ["Cost cuts lifted margins by 15 basis points [C4].", "Cost cuts lifted margins by 15 BPS [C4].", "Cost cuts lifted margins by 15 Basis Points [C4]."]) {
+    const wrongBps = resolveDossierCitations(wrongBpsInput, extraDossier);
+    assert.deepEqual(wrongBps.claim_refs, [], wrongBpsInput);
+    assert.deepEqual(wrongBps.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C4"]], wrongBpsInput);
+  }
   const coarseBillion = resolveDossierCitations("Charges were $501 million [C4].", extraDossier);
   assert.deepEqual(coarseBillion.claim_refs, []);
   assert.deepEqual(coarseBillion.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C4"]]);
@@ -137,6 +139,10 @@ test("a claim tag set off as a quote shows the claim once, in full", () => {
   assert.equal(plain(mixedWrong.segments), "Export controls led to $80M in charges, while margin fell to 74.4%.");
   assert.deepEqual(mixedWrong.claim_refs, []);
   assert.deepEqual(mixedWrong.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
+  const mixedAfterNum = resolveDossierCitations("Margin was 74.4% and export controls drove $80M in inventory charges [D1, C1].", DOSSIER);
+  assert.equal(plain(mixedAfterNum.segments), "Margin was 74.4% and export controls drove $80M in inventory charges.");
+  assert.deepEqual(mixedAfterNum.claim_refs, []);
+  assert.deepEqual(mixedAfterNum.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
   // A contradicted figure in a paraphrased clause never keeps a verified inline claim chip.
   const wrongFigure = resolveDossierCitations("Export controls drove roughly $80M in inventory charges [C1].", DOSSIER);
   assert.equal(plain(wrongFigure.segments), "Export controls drove roughly $80M in inventory charges.");
@@ -150,6 +156,12 @@ test("a dropped inline claim removes its paraphrased clause, and an unsealable c
   assert.doesNotMatch(plain(dropped.segments), /800M/u);
   const droppedUs = resolveDossierCitations("Export controls caused inventory charges in the U.S. [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
   assert.equal(plain(droppedUs.segments), "(a quote is left out here: it is no longer citable).");
+  const droppedAfterRegionA = resolveDossierCitations("Sales shifted to region A. Export controls drove $800M in charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedAfterRegionA.segments), "Sales shifted to region A. (a quote is left out here: it is no longer citable).");
+  const punctuatedC2: DossierEntry = { ...(ENTRIES[6] as Extract<DossierEntry, { kind: "claim" }>), text: "We depend on third-party foundries." };
+  const afterQuoteDossier: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, ["C2", punctuatedC2]]) };
+  const droppedAfterQuote = resolveDossierCitations("Management said: [C2]. Export controls drove $800M in inventory charges [C1].", afterQuoteDossier, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedAfterQuote.segments), "Management said: {We depend on third-party foundries.} (a quote is left out here: it is no longer citable).");
   const droppedAcrossFact = resolveDossierCitations("Revenue grew. Export controls drove inventory charges of $62.1B [F1] in Q4 FY2026 [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
   assert.equal(plain(droppedAcrossFact.segments), "Revenue grew. (a quote is left out here: it is no longer citable).");
   const droppedMixed = resolveDossierCitations("Margin fell to 74.4% [D1, C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
