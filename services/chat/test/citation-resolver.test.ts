@@ -492,3 +492,42 @@ test("a label figure counts only beside its unit's words, an aside qualifies onl
   const reordered = resolveDossierCitations("Values: [F1] [F2,F1].", DOSSIER);
   assert.deepEqual([plain(reordered.segments), reordered.warnings], ["Values: {$62.10B} {$46.20B}.", []]);
 });
+
+test("scaled non-dollar counts match expanded plain counts in inline claim checks, without blurring dollar amounts (#840)", () => {
+  const scaledClaim: DossierEntry = {
+    kind: "claim", id: "C20", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "business.customers", ...base, period: "10-K", published_at: null, text: "We serve 10 million customers worldwide.",
+  };
+  const plainClaim: DossierEntry = {
+    kind: "claim", id: "C21", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "business.customers", ...base, period: "10-K", published_at: null, text: "We serve 10,000,000 customers worldwide.",
+  };
+  const dollarClaim: DossierEntry = {
+    kind: "claim", id: "C22", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "risk.factor", ...base, period: "10-K", published_at: null, text: "We recorded $10 million in restructuring charges.",
+  };
+  const custom: TurnDossier = {
+    as_of: DOSSIER.as_of, companies: [], chart_blocks: [],
+    entries: new Map([...DOSSIER.entries, [scaledClaim.id, scaledClaim], [plainClaim.id, plainClaim], [dollarClaim.id, dollarClaim]]),
+  };
+
+  const expanded = resolveDossierCitations("It serves 10,000,000 customers [C20].", custom);
+  assert.deepEqual(expanded.warnings, []);
+  assert.deepEqual(expanded.claim_refs, [CLAIM_ID]);
+
+  const compressed = resolveDossierCitations("It serves 10 million customers [C21].", custom);
+  assert.deepEqual(compressed.warnings, []);
+  assert.deepEqual(compressed.claim_refs, [CLAIM_ID]);
+
+  const wrongCount = resolveDossierCitations("It serves 1,000,000 customers [C20].", custom);
+  assert.deepEqual(wrongCount.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C20"]]);
+  assert.deepEqual(wrongCount.claim_refs, []);
+
+  const dollarToCount = resolveDossierCitations("It serves 10,000,000 customers [C22].", custom);
+  assert.deepEqual(dollarToCount.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C22"]]);
+  assert.deepEqual(dollarToCount.claim_refs, []);
+
+  const dollarToScaledCount = resolveDossierCitations("It serves 10 million customers [C22].", custom);
+  assert.deepEqual(dollarToScaledCount.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C22"]]);
+  assert.deepEqual(dollarToScaledCount.claim_refs, []);
+});

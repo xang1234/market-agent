@@ -157,7 +157,9 @@ function extractFigures(text: string): Written[] {
 }
 
 function figuresMatch(written: Written, stored: Written): boolean {
-  if (written.kind !== stored.kind || rationalSign(written.value) !== rationalSign(stored.value)) return false;
+  const sameUnit = written.kind === stored.kind
+    || (!written.dollar && !stored.dollar && (written.kind === "money" || written.kind === "plain") && (stored.kind === "money" || stored.kind === "plain"));
+  if (!sameUnit || written.dollar !== stored.dollar || rationalSign(written.value) !== rationalSign(stored.value)) return false;
   return compareRationals(abs(subtractRationals(written.value, stored.value)!), written.halfUnit) <= 0;
 }
 
