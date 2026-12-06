@@ -25,10 +25,6 @@ const ALL_CATALOG_KINDS = [
   ...TRUST_PROVENANCE_BLOCK_KINDS,
 ]
 
-// Kinds the schema still accepts that nothing renders: financial-core's contract
-// tests validate them against the schema until financial-core drops them.
-const UNRENDERED_SCHEMA_KINDS = ['financial_answer', 'call']
-
 type BlockSchemaShape = {
   $defs: Record<string, { allOf?: Array<{ properties?: { kind?: { const?: string } } }> }> & {
     Block: { oneOf: Array<{ $ref: string }> }
@@ -56,7 +52,7 @@ function extractRegisteredKinds(filename: string): string[] {
 
 test('typed kind-group constants match the canonical schema enum exactly', () => {
   assert.deepEqual(
-    [...ALL_CATALOG_KINDS, ...UNRENDERED_SCHEMA_KINDS].sort(),
+    [...ALL_CATALOG_KINDS].sort(),
     schemaBlockKinds().sort(),
     'typed kind groups in types.ts must equal the schema enum — schema/types drift',
   )
