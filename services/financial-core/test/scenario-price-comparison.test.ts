@@ -12,7 +12,7 @@ import {
   type ComparisonGap,
   type ComparisonInput,
   type StoredClose,
-} from "../src/index.ts";
+} from "../src/scenario-price-comparison.ts";
 
 const LISTING = "5f000000-0000-4000-8000-0000000003e1";
 const POLYGON = "00000000-0000-4000-a000-000000000009";

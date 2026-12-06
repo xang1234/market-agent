@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { readFileSync, writeFileSync } from "node:fs";
 import test from "node:test";
 import Ajv2020 from "ajv/dist/2020.js";
-import { compareScenarioToPrice, type ComparisonContent, type ComparisonInput } from "../src/index.ts";
+import { compareScenarioToPrice, type ComparisonContent, type ComparisonInput } from "../src/scenario-price-comparison.ts";
 
 const SCHEMA = JSON.parse(readFileSync(new URL("../../../spec/finance_research_block_schema.json", import.meta.url), "utf8"));
 const WEB_FIXTURE = new URL("../../../web/src/blocks/scenarioPriceComparison.fixture.json", import.meta.url);

@@ -8,7 +8,6 @@
 // zone. A plan has one cutoff instant and each listing one R, so a company's
 // restated inputs are always comparable. Exact.
 
-import { canonicalJson } from "./canonical.ts";
 import {
   SPLIT_ADJUSTMENT_VERSION,
   type DecimalString,
@@ -20,7 +19,7 @@ import {
 } from "./contracts.ts";
 import type { MetricValueKind } from "./definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText, parseFinancialDecimal, type ExactDecimal } from "./exact-decimal.ts";
-import { isKnownTimeZone, localDateOf } from "./public-time.ts";
+import { localDateOf } from "./public-time.ts";
 import {
   addRationals,
   compareRationals,
@@ -219,33 +218,6 @@ export function sumWithinRounding(stated: RoundedFigure, sum: ExactDecimal, term
   const total = rationalFromDecimal(sum);
   const difference = value === null || total === null ? null : subtractRationals(value, total);
   return difference !== null && tolerance !== null && withinEitherWay(difference, tolerance) === true;
-}
-
-/**
- * The value a bound adjustment proves for `native`: its reference date must be
- * the plan's knowledge cutoff dated in the listing's time zone, and its value
- * the restatement of exactly its own splits to that date.
- */
-export function checkSplitAdjustment(
-  adjustment: SplitAdjustmentV2,
-  native: ExactRational,
-  valueKind: MetricValueKind,
-  knowledgeCutoff: IsoDateTime,
-): { ok: true; value: ExactRational } | { ok: false; code: "split_reference_mismatch" | "split_adjustment_mismatch" } {
-  if (!isKnownTimeZone(adjustment.listing_timezone) || adjustment.reference_date !== splitReferenceDate(knowledgeCutoff, adjustment.listing_timezone)) {
-    return { ok: false, code: "split_reference_mismatch" };
-  }
-  const recomputed = restateToReference({
-    native,
-    value_kind: valueKind,
-    as_filed_on: adjustment.as_filed_on,
-    reference_date: adjustment.reference_date,
-    listing_id: adjustment.listing_id,
-    listing_timezone: adjustment.listing_timezone,
-    splits: adjustment.splits,
-  });
-  if (!recomputed.ok || canonicalJson(recomputed.adjustment) !== canonicalJson(adjustment)) return { ok: false, code: "split_adjustment_mismatch" };
-  return { ok: true, value: recomputed.value };
 }
 
 /** Whether a stock split restates this kind of value: per-share values, prices, and share counts. */

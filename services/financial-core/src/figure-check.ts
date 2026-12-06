@@ -6,7 +6,6 @@
 // ponytail: float arithmetic with a precision tolerance. It judges prose against data and
 // publishes no value, so it stays off rational.ts.
 
-import type { PresentedPayload } from "./presentation.ts";
 import { endsInHedge } from "./hedge.ts";
 
 // --- numerals ----------------------------------------------------------------------
@@ -105,29 +104,6 @@ export const statedFigures = (text: string): Numeral[] =>
 // up 3.3 points is 0.033, never a percent) or a ratio (a multiple).
 export type Quantity = Readonly<{ kind: "amount" | "fraction" | "points" | "ratio"; value: number }>;
 
-// An engine result's value as the figure check reads it, in chat's packet and at the seal.
-// A ratio reads as a multiple exactly when the presentation wrote it as one
-// (readsAsMultiple, so "3.5x" in full); the plan that decides it can be absent here. A
-// percent moves its decimal point ("74.4e-2"), so 74.4% reads as the double nearest 0.744,
-// not 74.4 / 100.
-export function presentedQuantity(presented: Extract<PresentedPayload, { kind: "value" }>): Quantity {
-  const value = Number(presented.value);
-  switch (presented.unit.kind) {
-    case "ratio":
-      return { kind: presented.full_text.endsWith("x") ? "ratio" : "fraction", value };
-    case "percent":
-      return { kind: "fraction", value: Number(`${presented.value}e-2`) };
-    case "percentage_points":
-      return { kind: "points", value: Number(`${presented.value}e-2`) };
-    case "basis_points":
-      return { kind: "fraction", value: Number(`${presented.value}e-4`) };
-    case "currency":
-    case "currency_per_share":
-    case "shares":
-    case "count":
-      return { kind: "amount", value };
-  }
-}
 export const DERIVATIONS = ["margin", "growth", "difference", "ratio", "share_of_total", "sum", "lowest", "highest", "floor", "ceiling"] as const;
 export type Derivation = (typeof DERIVATIONS)[number];
 // The values in add, less those in subtract, over the sum of those in over when it is

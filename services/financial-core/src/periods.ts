@@ -26,17 +26,6 @@ export function periodDays(period: PeriodIdentity): number | null {
   return dayNumber(period.end) - dayNumber(period.start) + 1;
 }
 
-/**
- * Two periods, each in its own fiscal calendar, cover mostly the same months:
- * their ends lie at most half the shorter period apart. Any two calendars
- * have periods that close, so a wider gap means one is a period ahead.
- */
-export function coverSameMonths(left: Pick<PeriodIdentity, "start" | "end">, right: Pick<PeriodIdentity, "start" | "end">): boolean {
-  if (left.start === null || right.start === null) return false;
-  const days = Math.min(dayNumber(left.end) - dayNumber(left.start), dayNumber(right.end) - dayNumber(right.start)) + 1;
-  return 2 * Math.abs(dayNumber(left.end) - dayNumber(right.end)) <= days;
-}
-
 // A 52/53-week year ends on one weekday in a 7-day window, so its end sits at
 // most 6 days off the same date a year earlier; a 14-week quarter sits 7 days
 // off three calendar months. A moved fiscal year end shifts it by a month or more.
@@ -78,41 +67,7 @@ export function classifyDuration(period: PeriodIdentity): "instant" | "quarter" 
   return "other";
 }
 
-export function periodsIdentical(left: PeriodIdentity, right: PeriodIdentity): boolean {
-  return (
-    left.kind === right.kind &&
-    left.start === right.start &&
-    left.end === right.end &&
-    left.fiscal_year === right.fiscal_year &&
-    left.fiscal_period === right.fiscal_period &&
-    left.calendar_version === right.calendar_version
-  );
-}
-
-/** Instants overlap only when equal; durations when their day ranges intersect. */
-export function periodsOverlap(left: PeriodIdentity, right: PeriodIdentity): boolean {
-  const [leftStart, leftEnd] = dayRange(left);
-  const [rightStart, rightEnd] = dayRange(right);
-  return leftStart <= rightEnd && rightStart <= leftEnd;
-}
-
-/** True when `later` starts the day after `earlier` ends. */
-export function periodsContiguous(earlier: PeriodIdentity, later: PeriodIdentity): boolean {
-  if (earlier.kind !== "duration" || later.kind !== "duration" || later.start === null) return false;
-  return dayNumber(later.start) === dayNumber(earlier.end) + 1;
-}
-
-export function comparePeriodEnds(left: PeriodIdentity, right: PeriodIdentity): -1 | 0 | 1 {
-  const difference = dayNumber(left.end) - dayNumber(right.end);
-  return difference < 0 ? -1 : difference > 0 ? 1 : 0;
-}
-
 export function dayNumber(date: IsoDate): number {
   const [year, month, day] = date.split("-").map(Number);
   return Date.UTC(year!, month! - 1, day!) / DAY_MS;
-}
-
-function dayRange(period: PeriodIdentity): [number, number] {
-  const end = dayNumber(period.end);
-  return [period.kind === "instant" || period.start === null ? end : dayNumber(period.start), end];
 }

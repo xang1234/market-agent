@@ -233,7 +233,7 @@ async function coreFilesNeedingDependencies(): Promise<Set<string>> {
 
 test("every CI job whose service reaches financial-core's dependencies installs them", async () => {
   const needs = await coreFilesNeedingDependencies();
-  assert.ok(needs.has("services/financial-core/src/index.ts"), "the package entry point needs its dependencies");
+  assert.ok(needs.has("services/financial-core/src/validate.ts") && needs.has("services/financial-core/src/numeric-policy.ts"), "the ajv and decimal.js importers need their dependencies");
   const workflow = await read(".github/workflows/ci.yml");
   const packages = [
     ...(await readdir(join(REPO_ROOT, "services"))).filter((name) => name !== "financial-core").map((name) => `services/${name}`),
