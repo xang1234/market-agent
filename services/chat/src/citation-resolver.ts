@@ -44,7 +44,8 @@ export type ResolveOptions = Readonly<{
 
 const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
 const NUMERIC_TAG = String.raw`\[\s*[FDP]\d+(?:\s*,\s*[FDP]\d+)*\s*\]`;
-const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
+const CLAIM_TAG = String.raw`\[\s*C\d+(?:\s*,\s*C\d+)*\s*\]`;
+const TAG = new RegExp(`${NUMERIC_TAG}(?:[ \\t]*${NUMERIC_TAG})+|${CLAIM_TAG}(?:[ \\t]*${CLAIM_TAG})+|\\[\\s*[FDCP]\\d+(?:\\s*,\\s*[FDCP]\\d+)*\\s*\\]`, "gu");
 const TAG_ID = /[FDCP]\d+/gu;
 const ABSENCE = /\b(?:not\s+(?:shown|on\s+file|available|reported|provided|computed|disclosed|derived|known|applicable)|no\s+[\w\s-]{1,32}\bon\s+file|unavailable|missing|absent|omitted|n\/a)\b/iu;
 const EXPECTS_VALUE = /(?:[:=]|(?:\b(?:of|at|was|is|were|are|to|by|from|versus|vs\.?|against|near|around|about|above|below|under|over|exceeded|reached)))\s*$/iu;
@@ -81,7 +82,8 @@ const CLOSE_QUOTES = /^\s*["”'’]/u;
 const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
 const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+[.)])\s+)?$/iu;
 const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+[.)])\s+)/u;
-const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\.[A-Za-z])[.!?]\s+/gu;
+const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\b[A-Z])(?<!\.[A-Za-z])[.!?]\s+|(?<=\b[A-Z])[.!?]\s+(?=[A-Z][A-Za-z]*\s+[a-z])/gu;
+const LABEL_NUMBER_PREFIX = /\b(?:Form|Item|Note|Part|Section|Rule|ASC|Topic|Tier|Class|Series|Phase|Step|Chapter|Quarter|FY|Q)\s*$/iu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
   K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
@@ -155,16 +157,47 @@ function rewindSentence(segments: CitationSegment[]): void {
   }
 }
 
+function sentenceHasSurvivingInlineClaim(segments: ReadonlyArray<CitationSegment>): boolean {
+  for (let i = segments.length - 1; i >= 0; i -= 1) {
+    const seg = segments[i]!;
+    if (seg.type === "ref") {
+      if (seg.ref_kind === "claim") {
+        if (!seg.format) return true;
+        if (/[.!?]["”]?$/u.test(seg.format.trim())) return false;
+      }
+      continue;
+    }
+    if (clauseStartOf(seg.text) > 0) return false;
+  }
+  return false;
+}
+
+function unverifiedTailText(segments: ReadonlyArray<CitationSegment>, verifiedSegIdx: number, verifiedCharIdx: number, current: string): string {
+  const parts: string[] = [];
+  for (let i = Math.max(0, verifiedSegIdx); i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (seg.type !== "text") continue;
+    parts.push(i === verifiedSegIdx ? seg.text.slice(verifiedCharIdx) : seg.text);
+  }
+  parts.push(current);
+  return parts.join("");
+}
+
 function extractFigures(text: string): Written[] {
+  const listLead = LINE_LIST_PREFIX.exec(text)?.[0].length ?? 0;
   const dateSpans = [...text.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [span.index, span.index + span[0].length] as const);
   const figures: Written[] = [];
   for (const match of text.matchAll(NUMBER_ANY)) {
     const start = match.index;
     const end = start + match[0].length;
+    if (start < listLead) continue;
     if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
     if (ENDS_WITH_DATE_OR_PERIOD.test(text.slice(0, end))) continue;
     const written = match.groups ? parseWrittenGroups(match.groups) : null;
-    if (!written || written.kind === "plain") continue;
+    if (!written) continue;
+    if (written.kind === "plain") {
+      if (CALENDAR_YEAR.test(written.token) || LABEL_NUMBER_PREFIX.test(text.slice(0, start))) continue;
+    }
     figures.push(written);
   }
   return figures;
@@ -175,8 +208,8 @@ function figuresMatch(written: Written, stored: Written): boolean {
   return compareRationals(abs(subtractRationals(written.value, stored.value)!), written.halfUnit) <= 0;
 }
 
-function unsupportedClaimFigure(before: string, claims: ReadonlyArray<Readonly<{ text: string }>>, numeric: ReadonlyArray<Numeric>): Written | null {
-  const clauseFigures = extractFigures(before.slice(clauseStartOf(before)));
+function unsupportedClaimFigure(clauseText: string, claims: ReadonlyArray<Readonly<{ text: string }>>, numeric: ReadonlyArray<Numeric>): Written | null {
+  const clauseFigures = extractFigures(clauseText.slice(clauseStartOf(clauseText)));
   if (clauseFigures.length === 0) return null;
   const claimFigures = claims.flatMap((claim) => extractFigures(claim.text));
   return clauseFigures.find((figure) =>
@@ -401,9 +434,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
   };
 
   let at = 0;
+  let verifiedSegIdx = 0;
+  let verifiedCharIdx = 0;
   for (const match of markdown.matchAll(TAG)) {
-    const rawBefore = markdown.slice(at, match.index);
-    let before = rawBefore;
+    let before = markdown.slice(at, match.index);
     let after = match.index + match[0].length;
     const ids = match[0].match(TAG_ID)!;
     const known = ids.flatMap((id) => {
@@ -495,12 +529,14 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     if (cite !== null) before = cite.before;
     const isDropped = (claim: Extract<DossierEntry, { kind: "claim" }>) => withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id);
     const allDropped = quoted.length > 0 && quoted.every(isDropped);
-    // An inline citation backs its clause: when every backing claim was dropped, remove that clause so no withdrawn paraphrase survives.
+    // An inline citation backs its clause: when every backing claim was dropped and no earlier claim in the sentence survives, remove that clause.
     if (cite?.mode === "inline" && out.length === 0) {
       if (allDropped) {
         if (clauseStartOf(before) > 0) before = stripInlineClause(before);
-        else {
+        else if (!sentenceHasSurvivingInlineClaim(segments)) {
           rewindSentence(segments);
+          verifiedSegIdx = segments.length;
+          verifiedCharIdx = 0;
           before = LINE_LIST_PREFIX.exec(before)?.[1] ?? "";
         }
       } else {
@@ -508,9 +544,12 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       }
     }
     const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
+    const resolvedClause = before + out.map((seg) => (seg.type === "text" ? seg.text : seg.format ?? "")).join("");
+    const claimScanText = unverifiedTailText(segments, verifiedSegIdx, verifiedCharIdx, resolvedClause);
     const mismatchedFigure = cite?.mode === "inline" && surviving.length > 0
-      ? unsupportedClaimFigure(rawBefore, surviving, numeric)
+      ? unsupportedClaimFigure(claimScanText, surviving, numeric)
       : null;
+    let verifiedTag = numeric.length > 0;
     quoted.forEach((claim, index) => {
       if (quoting && index > 0) out.push({ type: "text", text: "; " });
       if (isDropped(claim)) {
@@ -533,6 +572,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         warnings.push({ kind: "unsealable", id: claim.id, detail: `wrote ${mismatchedFigure.token} beside ${claim.id}, whose text states no matching figure, so its citation was dropped` });
         return;
       }
+      verifiedTag = true;
       claims.add(claim.claim_id);
       sources.add(claim.source_id);
       if (claim.document_source_id) sources.add(claim.document_source_id);
@@ -555,6 +595,11 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     }
     text(before);
     for (const segment of out) segment.type === "text" ? text(segment.text) : segments.push(segment);
+    if (verifiedTag) {
+      const last = segments.at(-1);
+      verifiedSegIdx = Math.max(0, segments.length - 1);
+      verifiedCharIdx = last?.type === "text" ? last.text.length : 0;
+    }
     at = after;
   }
   text(markdown.slice(at));
