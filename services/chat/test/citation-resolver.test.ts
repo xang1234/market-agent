@@ -132,6 +132,15 @@ test("a claim tag set off as a quote shows the claim once, in full", () => {
     assert.deepEqual(wrongBps.claim_refs, [], wrongBpsInput);
     assert.deepEqual(wrongBps.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C4"]], wrongBpsInput);
   }
+  const equivalentPp = resolveDossierCitations("Cost cuts lifted margins by 1.5 percentage points [C4].", extraDossier);
+  assert.deepEqual(equivalentPp.claim_refs, [CLAIM_ID]);
+  assert.deepEqual(equivalentPp.warnings, []);
+  const regionASentence = resolveDossierCitations("Sales rose $10M in region A. Export controls drove $800M in inventory charges [C1].", DOSSIER);
+  assert.deepEqual(regionASentence.claim_refs, [CLAIM_ID]);
+  assert.deepEqual(regionASentence.warnings, []);
+  const wrongBeforeVerifiedFact = resolveDossierCitations("Export controls caused $80M in charges and revenue was $62.1B [F1] [C1].", DOSSIER);
+  assert.deepEqual(wrongBeforeVerifiedFact.claim_refs, []);
+  assert.deepEqual(wrongBeforeVerifiedFact.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C1"]]);
   const coarseBillion = resolveDossierCitations("Charges were $501 million [C4].", extraDossier);
   assert.deepEqual(coarseBillion.claim_refs, []);
   assert.deepEqual(coarseBillion.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C4"]]);
@@ -185,6 +194,9 @@ test("a dropped inline claim marks its clause unverified without erasing surroun
   assert.equal(plain(droppedAdjacent.segments), "Foundry dependence creates supply risk[cite].");
   assert.deepEqual(droppedAdjacent.claim_refs, [CLAIM_ID]);
   assert.deepEqual(droppedAdjacent.warnings.map((w) => [w.kind, w.id]), [["dropped_claim", "C2"]]);
+  const droppedRejectedCoCite = resolveDossierCitations("Export controls drove $800M in inventory charges [C1] [C2].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(droppedRejectedCoCite.segments), "Export controls drove $800M in inventory charges (unverified: cited source was withdrawn).");
+  assert.deepEqual(droppedRejectedCoCite.claim_refs, []);
   const droppedRegionA = resolveDossierCitations("Sales shifted to region A. Q4 charges reached $800M [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
   assert.equal(plain(droppedRegionA.segments), "Sales shifted to region A. Q4 charges reached $800M (unverified: cited source was withdrawn).");
   const droppedMixed = resolveDossierCitations("Export controls caused charges of $62.1B [F1, C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });

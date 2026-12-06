@@ -9,7 +9,7 @@
 // not hold is dropped, never shown.
 
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
-import { compareRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "./chat-ids.ts";
 import type { DroppedClaims } from "./coordinator.ts";
 import type { DossierEntry, DossierUnit, FactBinding, TurnDossier } from "./dossier.ts";
@@ -82,7 +82,8 @@ const CLOSE_QUOTES = /^\s*["”'’]/u;
 const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
 const QUOTE_INTRO = /(?::(?:\*{1,2}|_{1,2})?|\b(?:said|says|stated|warned|warns|noted|wrote|writes|added|explained|explains|disclosed|discloses|reported|commented)\s)\s*$|(?:^|\n)\s*(?:(?:[-*+>]|\d+[.)])\s+)?$/iu;
 const LINE_LIST_PREFIX = /^(\s*(?:[-*+>]|\d+[.)])\s+)/u;
-const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\b[A-Z])(?<!\.[A-Za-z])[.!?]\s+/gu;
+const CLAUSE_BREAK = /\n|\|\s*|;\s*|(?<!\.[A-Za-z])[.!?]\s+/gu;
+const SINGLE_CAP_BREAK = /\b[A-Z][.!?]\s+$/u;
 const LABEL_NUMBER_PREFIX = /\b(?:Form|Item|Note|Part|Section|Rule|ASC|Topic|Tier|Class|Series|Phase|Step|Chapter|Quarter|FY|Q)\s*$/iu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
@@ -123,21 +124,16 @@ function quotesVerbatim(copy: string, claim: string): boolean {
   return stored.length > 0 && normQuote(copy) === stored;
 }
 
-function clauseStartOf(before: string): number {
-  let start = 0;
-  for (const match of before.matchAll(CLAUSE_BREAK)) start = match.index + match[0].length;
-  return start;
-}
-
-function unverifiedTailText(segments: ReadonlyArray<CitationSegment>, verifiedSegIdx: number, verifiedCharIdx: number, current: string): string {
-  const parts: string[] = [];
-  for (let i = Math.max(0, verifiedSegIdx); i < segments.length; i += 1) {
-    const seg = segments[i]!;
-    if (seg.type !== "text") continue;
-    parts.push(i === verifiedSegIdx ? seg.text.slice(verifiedCharIdx) : seg.text);
+function claimClauseSlice(text: string): string {
+  const breaks = [...text.matchAll(CLAUSE_BREAK)].map((match) => ({
+    end: match.index + match[0].length,
+    singleCap: SINGLE_CAP_BREAK.test(text.slice(Math.max(0, match.index - 2), match.index + match[0].length)),
+  }));
+  for (let i = breaks.length - 1; i >= 0; i -= 1) {
+    const brk = breaks[i]!;
+    if (!brk.singleCap || extractFigures(text.slice(brk.end)).length > 0) return text.slice(brk.end);
   }
-  parts.push(current);
-  return parts.join("");
+  return text;
 }
 
 function extractFigures(text: string): Written[] {
@@ -166,7 +162,7 @@ function figuresMatch(written: Written, stored: Written): boolean {
 }
 
 function unsupportedClaimFigure(clauseText: string, claims: ReadonlyArray<Readonly<{ text: string }>>, numeric: ReadonlyArray<Numeric>): Written | null {
-  const clauseFigures = extractFigures(clauseText.slice(clauseStartOf(clauseText)));
+  const clauseFigures = extractFigures(claimClauseSlice(clauseText));
   if (clauseFigures.length === 0) return null;
   const claimFigures = claims.flatMap((claim) => extractFigures(claim.text));
   return clauseFigures.find((figure) =>
@@ -180,7 +176,9 @@ function exact(text: string): ExactRational | null {
   return parsed.ok ? rationalFromDecimal(parsed.value) : null;
 }
 
-type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "bps" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
+const HUNDRED = exact("100")!;
+
+type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
 function parseWrittenGroups(groups: Record<string, string | undefined>): Written | null {
   const rawDigits = groups.p_digits ?? groups.digits;
@@ -193,11 +191,14 @@ function parseWrittenGroups(groups: Record<string, string | undefined>): Written
   const multiplier = MULTIPLIERS[suffix] ?? 1n;
   const scale = exact(multiplier.toString())!;
   const negative = Boolean(groups.paren) || groups.sign === "-" || groups.sign === "−";
-  const magnitude = multiplyRationals(base, scale)!;
-  const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
-  const halfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
   const lowerSuffix = suffix.toLowerCase();
-  const kind = suffix === "%" ? "percent" : lowerSuffix.startsWith("p") ? "pp" : lowerSuffix === "bps" || lowerSuffix.startsWith("basis") ? "bps" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
+  const isBps = lowerSuffix === "bps" || lowerSuffix.startsWith("basis");
+  const rawMagnitude = multiplyRationals(base, scale)!;
+  const magnitude = isBps ? divideRationals(rawMagnitude, HUNDRED)! : rawMagnitude;
+  const places = digits.includes(".") ? digits.length - digits.indexOf(".") - 1 : 0;
+  const rawHalfUnit = multiplyRationals(exact(`0.${"0".repeat(places)}5`)!, scale)!;
+  const halfUnit = isBps ? divideRationals(rawHalfUnit, HUNDRED)! : rawHalfUnit;
+  const kind = suffix === "%" ? "percent" : lowerSuffix.startsWith("p") || isBps ? "pp" : suffix === "x" || suffix === "×" ? "multiple" : dollar || multiplier !== 1n ? "money" : "plain";
   return { token: groups.token!, trail: groups.trail ?? "", value: negative ? subtractRationals(exact("0")!, magnitude)! : magnitude, halfUnit, kind, paren: Boolean(groups.paren), dollar };
 }
 
@@ -391,8 +392,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
   };
 
   let at = 0;
-  let verifiedSegIdx = 0;
-  let verifiedCharIdx = 0;
+  let unverifiedClause = "";
   for (const match of markdown.matchAll(TAG)) {
     let before = markdown.slice(at, match.index);
     let after = match.index + match[0].length;
@@ -406,6 +406,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const quoted = known.filter((entry): entry is Extract<DossierEntry, { kind: "claim" }> => entry.kind === "claim");
     const out: CitationSegment[] = [];
     let incompatibleNumericCorrection: Written | null = null;
+    let unverifiedOut = "";
 
     if (numeric.length > 0) {
       const rawWritten = writtenNumber(before);
@@ -425,7 +426,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         before = prefix;
         out.push(numericSegment(inline.entry, inline.written.token.trim()));
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
-        if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+        if (trimmedTail !== "") {
+          out.push({ type: "text", text: trimmedTail });
+          unverifiedOut = trimmedTail;
+        }
         numeric.filter((entry) => entry !== inline.entry).forEach(provenance);
       } else if (clause?.unmatched) {
         // A wrong figure earlier in the same clause ("$130M in FY2025 [F1]", "$130M last quarter [F1]")
@@ -441,7 +445,10 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         before = prefix;
         out.push(numericSegment(owner, expected));
         if (wrong.written.trail !== "") out.push({ type: "text", text: wrong.written.trail });
-        if (trimmedTail !== "") out.push({ type: "text", text: trimmedTail });
+        if (trimmedTail !== "") {
+          out.push({ type: "text", text: trimmedTail });
+          unverifiedOut = trimmedTail;
+        }
         numeric.filter((entry) => entry !== owner).forEach(provenance);
       } else if (written === null && (calendarYear || ENDS_WITH_DATE_OR_PERIOD.test(before))) {
         // A tag right after a date, calendar year, or fiscal period label attaches provenance only when that period matches the entry.
@@ -490,12 +497,11 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const isDropped = (claim: Extract<DossierEntry, { kind: "claim" }>) => withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id);
     if (cite?.mode === "inline" && out.length === 0) before = before.replace(/[ \t]+$/u, "");
     const surviving = quoted.filter((claim) => !isDropped(claim) && UUID_V4.test(claim.claim_id));
-    const resolvedClause = before + out.map((seg) => (seg.type === "text" ? seg.text : seg.format ?? "")).join("");
-    const claimScanText = unverifiedTailText(segments, verifiedSegIdx, verifiedCharIdx, resolvedClause);
+    const claimScanText = unverifiedClause + before + (numeric.length > 0 ? ` ${unverifiedOut}` : "");
     const mismatchedFigure = cite?.mode === "inline" && surviving.length > 0
       ? (incompatibleNumericCorrection ?? unsupportedClaimFigure(claimScanText, surviving, numeric))
       : null;
-    let verifiedTag = numeric.length > 0;
+    const emittedSurviving = surviving.length > 0 && mismatchedFigure === null;
     quoted.forEach((claim, index) => {
       if (quoting && index > 0) out.push({ type: "text", text: "; " });
       if (isDropped(claim)) {
@@ -504,7 +510,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
           before = before.replace(QUOTED_COPY, "");
         }
         warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
-        if (!quoting && surviving.length > 0) return;
+        if (!quoting && emittedSurviving) return;
         const last = out.at(-1);
         const lead = last === undefined ? before : last.type === "text" ? last.text : null;
         const notice = quoting ? DROPPED_TEXT[why] : DROPPED_INLINE_TEXT[why];
@@ -520,7 +526,6 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         warnings.push({ kind: "unsealable", id: claim.id, detail: `wrote ${mismatchedFigure.token} beside ${claim.id}, whose text states no matching figure, so its citation was dropped` });
         return;
       }
-      verifiedTag = true;
       claims.add(claim.claim_id);
       sources.add(claim.source_id);
       if (claim.document_source_id) sources.add(claim.document_source_id);
@@ -543,11 +548,11 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     }
     text(before);
     for (const segment of out) segment.type === "text" ? text(segment.text) : segments.push(segment);
-    if (verifiedTag) {
-      const last = segments.at(-1);
-      verifiedSegIdx = Math.max(0, segments.length - 1);
-      verifiedCharIdx = last?.type === "text" ? last.text.length : 0;
-    }
+    const lastOut = out.at(-1);
+    const endedQuote = quoting && lastOut !== undefined && /[.!?]["”]?$/u.test((lastOut.type === "ref" ? lastOut.format ?? "" : lastOut.text).trim());
+    unverifiedClause = endedQuote || (cite?.mode === "inline" && emittedSurviving)
+      ? ""
+      : claimClauseSlice(claimScanText);
     at = after;
   }
   text(markdown.slice(at));
