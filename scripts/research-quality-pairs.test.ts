@@ -152,6 +152,8 @@ test("each cited figure carries a packet-local number that says what it points a
           { type: "ref", ref_kind: "claim", ref_id: "6d499c74-bc94-43d6-8468-ae34d0becda2", format: "export controls cost $800M" },
           { type: "text", text: "; " },
           { type: "ref", ref_kind: "fact", ref_id: "aaaaaaaa-0000-4000-8000-000000000000", format: "$1B" },
+          { type: "text", text: "; charges hit margins" },
+          { type: "ref", ref_kind: "claim", ref_id: "7e499c74-bc94-43d6-8468-ae34d0becda2", source_label: "AMD, FY2025: Export controls cost $800M." },
           { type: "text", text: "." },
         ],
       },
@@ -161,7 +163,7 @@ test("each cited figure carries a packet-local number that says what it points a
   const candidate = runOf("2026-10-02T000000", "candrev1111111111bbbb", { "single-latest-quarter": [cited] });
   const { packet } = paired(7, "p", { ...baseline, planned: ["single-latest-quarter"] }, { ...candidate, planned: ["single-latest-quarter"] });
   const answer = [
-    "Revenue was **USD 130.5B**[1]; the quarter's was **$57.0B**[2]. AMD said **export controls cost $800M**[3]; **$1B**[4].",
+    "Revenue was **USD 130.5B**[1]; the quarter's was **$57.0B**[2]. AMD said **export controls cost $800M**[3]; **$1B**[4]; charges hit margins[5].",
     "",
     "_Block sources: S2._",
     "",
@@ -171,6 +173,7 @@ test("each cited figure carries a packet-local number that says what it points a
     "- [2] **$57.0B**: fact: Q4 2026 (2025-10-27 to 2026-01-25), currency, as of 2026-09-01T00:00:00.000Z",
     "- [3] **export controls cost $800M**: filed claim, quoted as shown",
     "- [4] **$1B**: fact with no binding in its block",
+    "- [5] AMD, FY2025: Export controls cost $800M.: filed claim",
   ].join("\n");
   for (const side of ["A", "B"]) {
     assert.ok(packet.includes(`### Answer ${side}\n\n**Q:** Analyze NVDA's latest quarter.\n\n*Engine answer: all 1 requested results verified*\n\n_Block sources: S1._\n\n${answer}\n`), packet);

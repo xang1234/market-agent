@@ -55,6 +55,11 @@ test("blocks render for scoring: cited figures bold, tables as tables, the rest 
     "Revenue was **$57.0B**.",
   );
   assert.equal(
+    renderBlock({ kind: "rich_text", segments: [{ type: "text", text: "Charges hit margins" }, { type: "ref", ref_kind: "claim", ref_id: "c1", source_label: "AMD, FY2025: Export controls cost $800M." }, { type: "text", text: "." }] }),
+    "Charges hit margins.",
+    "a claim cited inline shows no empty bold",
+  );
+  assert.equal(
     renderBlock({ kind: "rich_text", segments: [{ type: "text", text: "Revenue " }, { type: "mention", format: "NVDA" }, { type: "text", text: "." }] }),
     "Revenue [mention segment not shown].",
   );
