@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { buildDossierRichTextBlock, chartSeriesRefs, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, claimCitation, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
 import { buildTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
 import { AS_OF, companyRead, ok, PRICE_SOURCE as PERF_SOURCE, quarter, SOURCE as FILED_SOURCE } from "./dossier-fixtures.ts";
 
@@ -31,7 +31,7 @@ const ENTRIES: ReadonlyArray<DossierEntry> = [
 
 const DOSSIER: TurnDossier = { as_of: "2026-09-01T00:00:00.000Z", companies: [], entries: new Map(ENTRIES.map((entry) => [entry.id, entry])), chart_blocks: [] };
 const refs = (segments: ReadonlyArray<{ type: string }>) => segments.filter((segment) => segment.type === "ref");
-const plain = (segments: ReadonlyArray<{ type: string; text?: string; format?: string }>) => segments.map((segment) => segment.text ?? `{${segment.format}}`).join("");
+const plain = (segments: ReadonlyArray<{ type: string; text?: string; format?: string }>) => segments.map((segment) => segment.text ?? (segment.format === undefined ? "[cite]" : `{${segment.format}}`)).join("");
 
 test("a fact tag binds the number before it as a fact chip, keeping the writer's rounding", () => {
   const resolved = resolveDossierCitations("Revenue reached $62.1B [F1] in the quarter.", DOSSIER);
@@ -82,7 +82,55 @@ test("a bracket of several ids binds the number for the one it states and seals 
   assert.deepEqual(resolved.warnings, []);
   assert.deepEqual(new Set(resolved.provenance_fact_refs), new Set([OTHER_FACT, FACT_ID]));
   const mixed = resolveDossierCitations("Margin fell to 74.4% [D1, C1]", DOSSIER);
-  assert.equal(plain(mixed.segments), "Margin fell to 74.4% {Export controls led to approximately $800 million in inventory charges.}");
+  assert.equal(plain(mixed.segments), "Margin fell to 74.4%[cite]", "a claim beside a figure cites it inline");
+});
+
+const C1_LABEL = "NVDA, quarter ended 2025-06-28: Export controls led to approximately $800 million in inventory charges.";
+
+test("a claim tag after a paraphrase cites it inline, against the clause, with its provenance as the label", () => {
+  const resolved = resolveDossierCitations("Export-control exposure has already cost it about $800 million in charges [C1].", DOSSIER);
+  assert.deepEqual(resolved.segments, [
+    { type: "text", text: "Export-control exposure has already cost it about $800 million in charges" },
+    { type: "ref", ref_kind: "claim", ref_id: CLAIM_ID, source_label: C1_LABEL },
+    { type: "text", text: "." },
+  ]);
+  assert.deepEqual(resolved.claim_refs, [CLAIM_ID]);
+  assert.deepEqual(resolved.warnings, []);
+  assert.equal(plain(resolveDossierCitations("Risks: export controls and foundry dependence [C1, C2].", DOSSIER).segments), "Risks: export controls and foundry dependence[cite][cite].", "several inline citations sit side by side");
+  assert.equal(plain(resolveDossierCitations('Management called it "approximately $800 million" [C1].', DOSSIER).segments), 'Management called it "approximately $800 million"[cite].', "a short quoted phrase is the writer's own and stays");
+});
+
+test("a claim tag set off as a quote shows the claim once, in full", () => {
+  const quote = `{Export controls led to approximately $800 million in inventory charges.}`;
+  for (const [markdown, shown] of [
+    ['Management said "Export controls led to approximately $800 million in inventory charges." [C1]', `Management said ${quote}`],
+    ["It noted “export controls led to about $800 million in inventory charges” [C1].", `It noted ${quote}`],
+    ["Management said: [C1]", `Management said: ${quote}`],
+    ["NVDA warned [C2].", "NVDA warned {We depend on third-party foundries}."],
+    ["Key risks:\n- [C2]\n> [C1]", `Key risks:\n- {We depend on third-party foundries}\n> ${quote}`],
+    ["Management said: [C1, C2]", `Management said: ${quote}; {We depend on third-party foundries}`],
+  ] as const) {
+    const resolved = resolveDossierCitations(markdown, DOSSIER);
+    assert.equal(plain(resolved.segments), shown, markdown);
+    assert.ok(refs(resolved.segments).every((segment) => "source_label" in segment), markdown);
+  }
+});
+
+test("a dropped or unsealable claim never runs into the word before it", () => {
+  const dropped = resolveDossierCitations("It took inventory charges [C1].", DOSSIER, { dropped: { withdrawn: [CLAIM_ID], unchecked: [] } });
+  assert.equal(plain(dropped.segments), "It took inventory charges (a quote is left out here: it is no longer citable).");
+  const loose: DossierEntry = { ...(ENTRIES[5] as Extract<DossierEntry, { kind: "claim" }>), id: "C9", claim_id: "not-a-uuid" };
+  const dossier: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, [loose.id, loose]]) };
+  assert.equal(plain(resolveDossierCitations("It took inventory charges [C9].", dossier).segments), "It took inventory charges.");
+  assert.equal(plain(resolveDossierCitations("Management said: [C9]", dossier).segments), "Management said: Export controls led to approximately $800 million in inventory charges.");
+});
+
+test("claimCitation reads a quote from its boundary or quotation marks, and an inline citation otherwise", () => {
+  const claim = "We depend on third-party foundries";
+  assert.deepEqual(claimCitation('He said "', 'He said "', '"', claim), { mode: "quote", before: 'He said "' });
+  assert.equal(claimCitation("Revenue $62.1B [F1] ", " ", ".", claim).mode, "inline", "a tag after another tag is not at a line start");
+  assert.equal(claimCitation("as disclosed in ", "as disclosed in ", ".", claim).mode, "inline");
+  assert.deepEqual(claimCitation('It said "we depend on third-party suppliers" ', 'It said "we depend on third-party suppliers" ', "", claim), { mode: "quote", before: "It said " });
 });
 
 test("a claim tag quotes the claim, without doubled quotation marks or a doubled period", () => {
@@ -126,7 +174,7 @@ test("the block carries only RefSegment keys the block schema allows, and the se
   const allowed = new Set(Object.keys(schema.$defs.RefSegment.properties));
   const { block } = buildDossierRichTextBlock({
     snapshot_id: "5a111111-1111-4111-8111-111111111111", as_of: DOSSIER.as_of, dossier: DOSSIER,
-    markdown: "Revenue $62.1B [F1], margin 74.4% [D1]; management said [C1] Up 12.5% [P1].", includeSeriesRefs: new Set([SERIES_REF]),
+    markdown: "Revenue $62.1B [F1], margin 74.4% [D1]; management said [C1] Up 12.5% [P1] on foundry supply [C2].", includeSeriesRefs: new Set([SERIES_REF]),
   });
   for (const segment of block.segments as Array<Record<string, unknown>>) {
     if (segment.type === "ref") for (const key of Object.keys(segment)) assert.ok(allowed.has(key), key);

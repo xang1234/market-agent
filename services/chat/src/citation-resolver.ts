@@ -1,7 +1,8 @@
 // The dossier's inline citations as sealed refs, with no
-// model call. A writer cites a figure as "$62.10B [F1]" and quotes a claim as
-// "[C3]"; this turns each tag into a rich_text ref segment the snapshot seal
-// verifies (fact, claim and series refs, Path A), and collects what the seal
+// model call. A writer cites a figure as "$62.10B [F1]", quotes a claim as
+// "said: [C3]" and cites one after its paraphrase as "charges [C3]."; this
+// turns each tag into a rich_text ref segment the snapshot seal verifies
+// (fact, claim and series refs, Path A), and collects what the seal
 // needs: the facts and their bindings, sources, claims, documents and price
 // series. A figure the writer got wrong never keeps a verified chip: it shows
 // the dossier's value instead, and the warning says so. A tag the dossier does
@@ -15,7 +16,7 @@ import type { DossierEntry, DossierUnit, FactBinding, TurnDossier } from "./doss
 
 export type TextSegment = Readonly<{ type: "text"; text: string }>;
 // Only the keys blockSchema.json's RefSegment allows.
-export type RefSegment = Readonly<{ type: "ref"; ref_kind: "fact" | "claim" | "series"; ref_id: string; format: string }>;
+export type RefSegment = Readonly<{ type: "ref"; ref_kind: "fact" | "claim" | "series"; ref_id: string; format?: string; source_label?: string }>;
 export type CitationSegment = TextSegment | RefSegment;
 
 export type CitationWarning = Readonly<{
@@ -77,6 +78,9 @@ const ENDS_WITH_DATE_OR_PERIOD = new RegExp(
 const CALENDAR_YEAR = /^(?:19|20)\d{2}$/u;
 const OPEN_QUOTES = /["“'‘]\s*$/u;
 const CLOSE_QUOTES = /^\s*["”'’]/u;
+const QUOTED_COPY = /["“]([^"”\n]+)["”]\s*$/u;
+const QUOTE_INTRO = /(?::|\b(?:said|says|stated|states|warned|warns|noted|notes|wrote|writes|added|adds|explained|explains|disclosed|discloses|reported|reports|commented|comments)\s)\s*$|(?:^|\n)\s*(?:[-*+>]\s*)?$/iu;
+const WORDS = /[\p{L}\p{N}]+/gu;
 
 const MULTIPLIERS: Readonly<Record<string, bigint>> = {
   K: 10n ** 3n, thousand: 10n ** 3n, M: 10n ** 6n, million: 10n ** 6n, mn: 10n ** 6n,
@@ -87,6 +91,26 @@ const DROPPED_TEXT = {
   withdrawn: "(a quote is left out here: it is no longer citable)",
   unchecked: "(a quote is left out here: it was being updated, so it could not be checked)",
 } as const;
+
+type ClaimCitation = Readonly<{ mode: "quote" | "inline"; before: string }>;
+
+/**
+ * How a claim tag reads: a quote when it is wrapped in quotation marks, set off by a colon, a
+ * quote-introducing verb or a line start, or follows a quoted copy of most of the claim, which
+ * gives way to the quote itself; else an inline citation of the clause before it.
+ */
+export function claimCitation(lead: string, before: string, rest: string, claim: string): ClaimCitation {
+  if (OPEN_QUOTES.test(before) && CLOSE_QUOTES.test(rest)) return { mode: "quote", before };
+  const copy = QUOTED_COPY.exec(before);
+  if (copy) return quotesMostOf(copy[1]!, claim) ? { mode: "quote", before: before.slice(0, copy.index) } : { mode: "inline", before };
+  return { mode: QUOTE_INTRO.test(lead) ? "quote" : "inline", before };
+}
+
+function quotesMostOf(copy: string, claim: string): boolean {
+  const written = new Set(copy.toLowerCase().match(WORDS));
+  const words = claim.toLowerCase().match(WORDS) ?? [];
+  return words.length > 0 && words.filter((word) => written.has(word)).length >= 0.7 * words.length;
+}
 
 function exact(text: string): ExactRational | null {
   const parsed = parseDerivedDecimalText(text);
@@ -389,31 +413,43 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       if (/^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length) before = before.trimEnd();
     }
 
+    const cite: ClaimCitation | null = quoted.length === 0 ? null
+      : numeric.length > 0 ? { mode: "inline", before }
+      : claimCitation(markdown.slice(0, match.index), before, markdown.slice(after), quoted[0]!.text);
+    const quoting = cite?.mode === "quote";
+    if (cite !== null) before = cite.before;
+    // An inline citation sits right against the clause it backs: "charges [C1]." reads "charges[1].".
+    if (cite?.mode === "inline" && out.length === 0) before = before.replace(/[ \t]+$/u, "");
     quoted.forEach((claim, index) => {
-      if (index > 0 || out.length > 0) out.push({ type: "text", text: out.length > 0 && index === 0 ? " " : "; " });
+      if (quoting && index > 0) out.push({ type: "text", text: "; " });
       if (withdrawn.has(claim.claim_id) || unchecked.has(claim.claim_id)) {
         const why = withdrawn.has(claim.claim_id) ? "withdrawn" : "unchecked";
         if (index === 0 && out.length === 0) {
           // If the writer repeated the quote inline right before [C1] ('Management said "Demand grew." [C1]'), remove that copy too.
-          before = before.replace(/(?:["“][^"”\n]+["”])\s*$/u, "");
+          before = before.replace(QUOTED_COPY, "");
         }
         warnings.push({ kind: "dropped_claim", id: claim.id, detail: `the seal left the claim out: ${why}` });
-        out.push({ type: "text", text: DROPPED_TEXT[why] });
+        const last = out.at(-1);
+        const lead = last === undefined ? before : last.type === "text" ? last.text : null;
+        out.push({ type: "text", text: `${lead !== null && /(?:^|\s)$/u.test(lead) ? "" : " "}${DROPPED_TEXT[why]}` });
         return;
       }
       if (!UUID_V4.test(claim.claim_id)) {
-        warnings.push({ kind: "unsealable", id: claim.id, detail: "its claim id is not a UUIDv4, so it is quoted as plain text" });
-        out.push({ type: "text", text: claim.text });
+        warnings.push({ kind: "unsealable", id: claim.id, detail: quoting ? "its claim id is not a UUIDv4, so it is quoted as plain text" : "its claim id is not a UUIDv4, so its citation was dropped" });
+        if (quoting) out.push({ type: "text", text: claim.text });
         return;
       }
       claims.add(claim.claim_id);
       sources.add(claim.source_id);
       if (claim.document_source_id) sources.add(claim.document_source_id);
       if (UUID_V4.test(claim.document_id)) documents.add(claim.document_id);
-      out.push({ type: "ref", ref_kind: "claim", ref_id: claim.claim_id, format: claim.text });
+      const source_label = `${claim.company}, ${claim.period}: ${claim.text}`;
+      out.push(quoting
+        ? { type: "ref", ref_kind: "claim", ref_id: claim.claim_id, format: claim.text, source_label }
+        : { type: "ref", ref_kind: "claim", ref_id: claim.claim_id, source_label });
     });
 
-    if (quoted.length > 0 && numeric.length === 0) {
+    if (quoting) {
       // A quote the writer wrapped in quotation marks keeps only the chip's.
       if (OPEN_QUOTES.test(before) && CLOSE_QUOTES.test(markdown.slice(after))) {
         before = before.replace(OPEN_QUOTES, "");
@@ -421,7 +457,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
       }
       // A quote that ends its own sentence needs no second period.
       const last = out.at(-1)!;
-      if (/[.!?]["”]?$/u.test((last.type === "ref" ? last.format : last.text).trim()) && markdown[after] === ".") after += 1;
+      if (/[.!?]["”]?$/u.test((last.type === "ref" ? last.format ?? "" : last.text).trim()) && markdown[after] === ".") after += 1;
     }
     text(before);
     for (const segment of out) segment.type === "text" ? text(segment.text) : segments.push(segment);
