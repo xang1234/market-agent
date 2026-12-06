@@ -8,7 +8,7 @@ import test from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import type { ControlledRouter, LlmChatRequest, LlmToolCall, LlmUsage } from "../../llm/src/router.ts";
-import { cachedAnalystRunner, shippedCharts, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { cachedAnalystRunner, resolveAnalystReasoning, shippedCharts, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import { buildTurnDossier } from "../src/dossier.ts";
@@ -436,6 +436,28 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(outcome, "model_failed");
     assert.ok(Date.now() - started < 2_000, "aborted promptly on turn deadline");
   });
+
+  await t.test("medium reasoning forwards reasoning='medium' and expands maxTokens to 8192", async () => {
+    let seen: LlmChatRequest | undefined;
+    const router = scripted([(request) => {
+      seen = request;
+      return { text: "NVDA has strong margins." };
+    }]);
+    await agentOf(router, { reasoning: () => "medium" })({
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "How does NVDA look?", subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" } as never),
+    });
+    assert.equal(seen?.reasoning, "medium");
+    assert.equal(seen?.maxTokens, 8192);
+  });
+});
+
+test("resolveAnalystReasoning defaults to low, accepts valid levels, and rejects unknown values", () => {
+  assert.equal(resolveAnalystReasoning({}), "low");
+  assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "  " }), "low");
+  assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "Medium" }), "medium");
+  assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "high" }), "high");
+  assert.throws(() => resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "med" }), /CHAT_ANALYST_REASONING/u);
 });
 
 test("an answer citing only a YTD return spread ships the chart and the series specs the spread rests on", () => {

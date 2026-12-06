@@ -20,7 +20,7 @@ fi
 # stack) can move off the dev ports without editing .env.dev, and so does
 # ENABLE_UNOFFICIAL_DEV_PROVIDERS, so a recapture can turn the sidecar off.
 CALLER_SWITCHES=()
-for switch in DEV_PROFILE DEV_NO_KEYS DEV_MODE WEB_PORT DEV_POSTGRES_PORT ENABLE_UNOFFICIAL_DEV_PROVIDERS; do
+for switch in DEV_PROFILE DEV_NO_KEYS DEV_MODE WEB_PORT DEV_POSTGRES_PORT ENABLE_UNOFFICIAL_DEV_PROVIDERS CHAT_ANALYST_REASONING; do
   if [[ -n "${!switch+set}" ]]; then
     CALLER_SWITCHES+=("$switch=${!switch}")
   fi
@@ -540,8 +540,8 @@ launch_env_pattern() {
   case "$1" in
     web) printf '^VITE_' ;;
     # DEV_MODE switches app between live services and the UI-mode replay.
-    app) printf '^(VITE_|DEV_MODE=|DEV_REPLAY_FILE=|DEV_CAPTURE_FILE=|CHAT_TRACE_DIR=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
-    chat) printf '^(CHAT_TRACE_DIR=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
+    app) printf '^(VITE_|DEV_MODE=|DEV_REPLAY_FILE=|DEV_CAPTURE_FILE=|CHAT_TRACE_DIR=|CHAT_ANALYST_REASONING=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
+    chat) printf '^(CHAT_TRACE_DIR=|CHAT_ANALYST_REASONING=|CHECK_LITELLM_MODEL=|%s)' "$llm" ;;
     dev-api) printf '^(%s)' "$llm" ;;
     *) return 1 ;;
   esac
