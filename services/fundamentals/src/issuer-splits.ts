@@ -60,7 +60,6 @@ export const ISSUER_KEYED_ROWS: ReadonlyArray<{
   { table: "ir_document_assets", id: "issuer_id", unique: ["canonical_url"] },
   // Each class of a filing's position is a distinct CUSIP, which sec-13f-resolve.ts sums per issuer.
   { table: "institutional_holdings", id: "issuer_id", unique: ["filer_cik", "filing_period"], combine: { shares: "k.shares + d.shares", value_usd: "k.value_usd + d.value_usd" } },
-  { table: "screener_certified_valuations", id: "issuer_id", unique: ["valuation"] },
   // The newest filing either issuer downloaded: an older download must not re-infer what it refuted (#342).
   { table: "sec_issuer_downloads", id: "issuer_id", unique: [], combine: { newest_filed: "greatest(k.newest_filed, d.newest_filed)" } },
   { table: "consensus_captures", id: "issuer_id", unique: ["source_id", "captured_on", "field_key"], appendOnly: true },
@@ -80,7 +79,6 @@ export const ISSUER_KEYED_ROWS: ReadonlyArray<{
   { table: "entity_impacts", id: "subject_id", kind: "subject_kind" },
   { table: "event_subjects", id: "subject_id", kind: "subject_kind" },
   { table: "watchlist_members", id: "subject_id", kind: "subject_kind", unique: ["watchlist_id"] },
-  { table: "portfolio_holdings", id: "subject_id", kind: "subject_kind" },
   {
     table: "theme_memberships",
     id: "subject_id",

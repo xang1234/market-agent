@@ -1,8 +1,8 @@
 -- Dev-only mock user matching DEFAULT_MOCK_SESSION in
 -- web/src/shell/AuthContext.tsx. The dev AuthProvider stores this UUID in
 -- React state on "Sign in" but does not write to the DB itself, so the
--- FK-enforced user-scoped surfaces (watchlists, chat_threads, portfolios,
--- agents, run_activities) need this row to exist for the mock session to
+-- FK-enforced user-scoped surfaces (watchlists, chat_threads,
+-- run_activities) need this row to exist for the mock session to
 -- round-trip. The `users_default_manual_watchlist` trigger then creates the
 -- default manual watchlist with is_default=true automatically.
 --

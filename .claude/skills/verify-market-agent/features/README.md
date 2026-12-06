@@ -15,7 +15,6 @@ The maintained source for proving user-facing behavior on the dev stack (`DEV_MO
 | Issuer identity and CIK discovery | [identity-and-cik.md](identity-and-cik.md) |
 | Weekly reference import | [reference-import.md](reference-import.md) |
 | Chat conversations: subjects, tools, timing, lag, usage | [chat-scorecard.md](chat-scorecard.md) |
-| Agents page: thesis conditions, assessment history | [agents-monitor.md](agents-monitor.md) |
 
 ## Reporting
 

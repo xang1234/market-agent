@@ -13,17 +13,7 @@ export async function snapshotHasCurrentReachability(db: QueryExecutor, snapshot
   assertUuidV4(snapshotId, "snapshot_id");
   const { rows } = await db.query<{ reachable: boolean }>(
     `select exists (select 1 from chat_messages where snapshot_id=coalesce(s.parent, $1::uuid))
-       or s.parent is null and exists (
-       select 1 from analyze_template_runs where snapshot_id=$1::uuid
-       union all
-       select 1 from findings where snapshot_id=$1::uuid
-       union all
-       select 1 from agent_thesis_assessments where snapshot_id=$1::uuid
-       union all
-       select 1 from grid_cells where snapshot_id=$1::uuid
-       union all
-       select 1 from discovery_candidates where snapshot_id=$1::uuid
-     ) as reachable
+       or s.parent is null and exists (select 1 from discovery_candidates where snapshot_id=$1::uuid) as reachable
      from (select (select parent_snapshot from snapshots where snapshot_id=$1::uuid) as parent) s`,
     [snapshotId],
   );

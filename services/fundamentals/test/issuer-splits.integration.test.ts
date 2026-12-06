@@ -277,7 +277,7 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
   await db.query(`update issuers set sector = 'Communication Services', former_names = '["Google Inc."]' where issuer_id = $1`, [id(2)]);
   const vendor = await insertSource(db, "xang1234_stock_screener");
   await insertFact(db, id(2), vendor);
-  // Each issuer holds its own reading of one profile field from one source, its own companyfacts download, and its own certified P/E.
+  // Each issuer holds its own reading of one profile field from one source, and its own companyfacts download.
   await db.query(
     `insert into issuer_profile_enrichments (issuer_id, field_name, field_value, source_id, provider, retrieved_at)
      values ($1, 'industry', 'Internet Content & Information', $3, 'vendor', now()), ($2, 'industry', 'Interactive Media', $3, 'vendor', now())`,
@@ -285,13 +285,6 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
   );
   // The dropped issuer's download is the newer one: its date is the watermark that keeps an older download from re-inferring (#342).
   await db.query(`insert into sec_issuer_downloads (issuer_id, newest_filed) values ($1, '2026-07-24'), ($2, '2026-10-29')`, [id(1), id(2)]);
-  // A certified valuation's snapshot and run play no part in a merge.
-  await withoutForeignKeys(
-    db,
-    `insert into screener_certified_valuations (issuer_id, valuation, knowledge_cutoff, session_date, value, snapshot_id, financial_run_id, financial_unit_id)
-     values ($1, 'pe_ratio', now(), '2026-11-06', 25, gen_random_uuid(), gen_random_uuid(), 'pe'), ($2, 'pe_ratio', now(), '2026-11-06', 24, gen_random_uuid(), gen_random_uuid(), 'pe')`,
-    [id(1), id(2)],
-  );
   const { rows: [user] } = await db.query<{ user_id: string }>(`insert into users (email) values ('owner@example.com') returning user_id::text as user_id`);
   const { rows: lists } = await db.query<{ watchlist_id: string }>(
     `insert into watchlists (user_id, name, mode) values ($1, 'Both', 'manual'), ($1, 'GOOG only', 'manual') returning watchlist_id::text as watchlist_id`,
@@ -354,13 +347,11 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
   const { rows: aliases } = await db.query(`select normalized_name from issuer_aliases where issuer_id = $1 order by 1`, [id(1)]);
   assert.deepEqual(aliases.map((alias) => alias.normalized_name), ["alphabet inc", "alphabet inc class a capital stock", "alphabet inc class a common stock", "google inc"]);
   const { rows: kept } = await db.query(
-    `select 'certified P/E' as row, issuer_id::text as issuer_id, value::text as value from screener_certified_valuations
-     union all select 'download', issuer_id::text, newest_filed::text from sec_issuer_downloads
+    `select 'download' as row, issuer_id::text as issuer_id, newest_filed::text as value from sec_issuer_downloads
      union all select 'industry', issuer_id::text, field_value from issuer_profile_enrichments
      order by 1`,
   );
   assert.deepEqual(kept, [
-    { row: "certified P/E", issuer_id: id(1), value: "25" },
     { row: "download", issuer_id: id(1), value: "2026-10-29" },
     { row: "industry", issuer_id: id(1), value: "Internet Content & Information" },
   ]);
