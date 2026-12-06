@@ -102,13 +102,11 @@ install_node_packages() {
   ensure_install "$ROOT/services/observability"
   ensure_install "$ROOT/services/snapshot"
   ensure_install "$ROOT/services/summary"
-  ensure_install "$ROOT/services/tools"
   ensure_install "$ROOT/services/llm"
   # Imported as sources by chat and others; resolves ajv/decimal.js from its own node_modules.
   ensure_install "$ROOT/services/financial-core"
   # Nothing the stack runs needs these; their own tests and type checks do.
   ensure_install "$ROOT/services/app"
-  ensure_install "$ROOT/services/screener-artifacts"
   ensure_install "$ROOT/services/shared"
 }
 
@@ -789,28 +787,8 @@ status() {
     fi
   done
   printf "snapshot  %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
-  printf "tools     %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
   printf "observability %-3s %s\n" "library" "run-activity primitives exposed via chat"
   printf "summary   %-8s %s\n" "library" "shared package; no standalone dev HTTP server"
-}
-
-# The weekly-reference import (#255) against this stack's database: the one
-# scheduled ingestion path. Extra args pass through (--force, --status). The
-# bundle carries no CIK, so each import is followed by a fill from SEC's
-# company_tickers.json (services/fundamentals/src/cik-fill.ts), cached a day, and
-# a merge of each issuer split from its company's SEC issuer (issuer-splits.ts).
-reference_import() {
-  if [[ "$(container_status postgres)" != "running" ]]; then
-    echo "postgres is not running; start it with ./scripts/dev-shell.sh up" >&2
-    return 1
-  fi
-  (cd "$ROOT/services/screener-artifacts" && \
-    SCREENER_ARTIFACTS_ENABLE=true SCREENER_ARTIFACTS_MARKETS="${SCREENER_ARTIFACTS_MARKETS:-US}" \
-    npm run --silent job:weekly-reference -- "$@") || return
-  [[ "${1:-}" == "--status" ]] && return 0
-  mkdir -p "$ROOT/.dev"
-  (cd "$ROOT/services/fundamentals" && npm run --silent fill:ciks -- --file "$ROOT/.dev/company_tickers.json" &&
-    npm run --silent repair:issuer-splits -- --file "$ROOT/.dev/company_tickers.json")
 }
 
 # The daily earnings-release run against this stack's database (launchd runs it;
@@ -994,10 +972,9 @@ case "${1:-}" in
   status) status ;;
   # Re-records services/app/fixtures/golden-conversation.replay.json (docs/development.md).
   recapture) recapture ;;
-  reference-import) shift; reference_import "$@" ;;
   daily-releases) daily_releases ;;
   *)
-    echo "Usage: [DEV_PROFILE=chat|full] ./scripts/dev-shell.sh <up|down|status|install|recapture|reference-import [--force|--status]|daily-releases>" >&2
+    echo "Usage: [DEV_PROFILE=chat|full] ./scripts/dev-shell.sh <up|down|status|install|recapture|daily-releases>" >&2
     exit 1
     ;;
 esac

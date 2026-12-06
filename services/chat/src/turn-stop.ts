@@ -32,11 +32,6 @@ export class TurnStop {
     return this.#controller.signal;
   }
 
-  /** Already settled: a turn holds nothing its stop must free before the thread's next turn. */
-  get released(): Promise<void> {
-    return Promise.resolve();
-  }
-
   /** Stops the turn unless its answer is being saved and aborts the model calls it made; returns the state after. */
   stop(): TurnStopState {
     if (this.#state === "running") {

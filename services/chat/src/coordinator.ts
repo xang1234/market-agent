@@ -1,5 +1,4 @@
 import { answerMessageId, contentHashForText, scopeClarificationBlockId, stableUuid } from "./chat-ids.ts";
-import { ANALYST_AGENT_BUNDLE_ID } from "./bundle-routing.ts";
 import { companyKey, subjectMentionsIn } from "./subject-extraction.ts";
 import {
   createChatSseSequencer,
@@ -956,8 +955,8 @@ class MutableChatTurnHandle implements ChatTurnHandle {
     if (this.#terminal !== null) return this.#terminal.type === "turn.stopped" ? "stopped" : "ended";
     if (this.#stop.stop() === "saving") return "saving";
     this.#emit("turn.stopped");
-    // A stopped turn holds nothing its stop must free (TurnStop.released), so the thread's next turn can start at once.
-    void this.#stop.released.then(() => this.#stopped.resolve());
+    // A stopped turn holds nothing its stop must free, so the thread's next turn can start at once.
+    this.#stopped.resolve();
     return "stopped";
   }
 
@@ -1066,6 +1065,8 @@ class MutableChatTurnHandle implements ChatTurnHandle {
   }
 }
 
+// The bundle_id every chat turn reports on its events and tool calls.
+export const ANALYST_AGENT_BUNDLE_ID = "analyst_agent";
 export const MAX_TURN_SUBJECTS = 5;
 
 type Unresolved = Exclude<ChatSubjectPreResolution, ChatResolvedSubjectPreResolution>;

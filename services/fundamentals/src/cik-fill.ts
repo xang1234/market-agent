@@ -1,8 +1,7 @@
 // Fills the CIK of every issuer that lacks one from SEC's company_tickers.json,
-// matched by the tickers of the issuer's active US listings. The weekly reference
-// import carries names but no CIK, and fundamentals reads SEC facts only for an
-// issuer with one, so it runs after each import (scripts/dev-shell.sh
-// reference-import).
+// matched by the tickers of the issuer's active US listings. The retired weekly
+// reference import made issuers with names but no CIK, and fundamentals reads SEC
+// facts only for an issuer with one.
 //
 //   DATABASE_URL=... SEC_EDGAR_USER_AGENT=... npm run fill:ciks [-- --file company_tickers.json]
 //

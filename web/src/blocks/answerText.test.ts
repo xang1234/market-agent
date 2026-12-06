@@ -188,3 +188,18 @@ test('a tilde a figure, a struck one or its reason states is escaped, so the str
     '\\~$62B, not ~~\\~$72B~~ (the sources give \\~$62B)',
   )
 })
+
+// Codex on #844: a saved answer's retired financial_answer or call block copied as "[In the app: …]",
+// though the app no longer shows it.
+test('a block kind the app cannot show copies as unavailable, while a chart it shows names itself', () => {
+  const retired = (kind: string) => ({ ...lineChartFixture, id: kind, kind, title: 'NVDA revenue' })
+  assert.equal(
+    answerText([lineChartFixture, retired('financial_answer'), { ...retired('call'), title: undefined }, retired('not_a_kind')]),
+    [
+      '[In the app: Revenue trajectory]',
+      "[Unavailable: the app can't show this financial answer block]",
+      "[Unavailable: the app can't show this call block]",
+      "[Unavailable: the app can't show this not a kind block]",
+    ].join('\n\n'),
+  )
+})

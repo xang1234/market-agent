@@ -93,7 +93,7 @@ Verification commands for this slice:
 
 ```bash
 cd services/evidence
-node --experimental-strip-types --test test/issuer-ir-provider.test.ts test/issuer-ir-ingest.test.ts test/extract-tools.test.ts test/local-runtime-evidence.test.ts
+node --experimental-strip-types --test test/issuer-ir-provider.test.ts test/issuer-ir-ingest.test.ts test/local-runtime-evidence.test.ts
 ```
 
 ## GDELT Public News Discovery
