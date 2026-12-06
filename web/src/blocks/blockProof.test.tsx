@@ -8,7 +8,7 @@ import type { ChatMessage } from '../chat/messageTypes.ts'
 import { MessageItem } from '../chat/MessageItem.tsx'
 import { blockPropsAreEqual } from './blockMemoization.ts'
 import { proofLabels, proofRows, type BlockProof } from './blockProof.ts'
-import { disclosureFixture, financialAnswerFixture, metricsComparisonFixture, newsClusterFixture, richTextFixture } from './fixtures.ts'
+import { disclosureFixture, metricsComparisonFixture, newsClusterFixture, richTextFixture } from './fixtures.ts'
 import { BlockRegistryProvider, BlockView, createDefaultBlockRegistry } from './index.ts'
 import type { Block } from './types.ts'
 
@@ -19,7 +19,6 @@ const UNPROVEN: BlockProof = { evidence: 'unknown', calculation: 'not_verified',
 const inspector: EvidenceInspectorContextValue = {
   openInspection() {},
   openBlockInspection() {},
-  openFinancialResult() {},
   closeInspection() {},
 }
 
@@ -39,43 +38,34 @@ test('an ordinary source-linked table is labelled source-linked, never a verifie
   assert.ok(!html.includes('Verified calculation') && !html.includes('Legacy output'))
 })
 
-test('a certified financial answer shows verified arithmetic and public-by-cutoff proof', () => {
-  const html = render(<BlockView block={financialAnswerFixture as Block} proof={CERTIFIED} />)
-  assert.equal(count(html, 'Verified calculation'), 1)
-  assert.equal(count(html, 'Public by cutoff'), 1)
-})
-
-test('in a mixed message, only the certified result carries its claims', () => {
+test('in a mixed message, only the source-linked table carries a claim', () => {
   const message: ChatMessage = {
     message_id: 'm1',
     thread_id: 't1',
     role: 'assistant',
-    snapshot_id: financialAnswerFixture.snapshot_id,
-    blocks: [richTextFixture as Block, financialAnswerFixture as Block, metricsComparisonFixture as Block],
+    snapshot_id: metricsComparisonFixture.snapshot_id,
+    blocks: [richTextFixture as Block, metricsComparisonFixture as Block],
     content_hash: 'h',
     created_at: '2026-06-02T00:00:00.000Z',
     block_proofs: {
       [richTextFixture.id]: UNPROVEN,
-      [financialAnswerFixture.id]: CERTIFIED,
       [metricsComparisonFixture.id]: LINKED,
     },
   }
   const html = render(<MessageItem message={message} onMeasure={() => {}} />)
-  assert.equal(count(html, 'Verified calculation'), 1)
-  assert.equal(count(html, 'Public by cutoff'), 1)
   assert.equal(count(html, 'Source-linked<'), 1, 'the table, labelled exactly source-linked')
-  const narrative = html.slice(0, html.indexOf('block-financial-answer'))
+  const narrative = html.slice(0, html.indexOf(`block-shell-${metricsComparisonFixture.id}`))
   assert.ok(!narrative.includes('data-verification='), 'commentary citing nothing claims nothing')
 })
 
-test("an engine answer's analyst commentary is shown apart from it, with no verified badge of its own", () => {
+test("an engine answer's stored analyst commentary is labelled as commentary, its result a plain figure", () => {
   const commentary = {
     id: 'commentary-m1',
     kind: 'rich_text',
-    snapshot_id: financialAnswerFixture.snapshot_id,
+    snapshot_id: richTextFixture.snapshot_id,
     data_ref: { kind: 'rich_text', id: 'commentary-m1' },
     source_refs: [],
-    as_of: financialAnswerFixture.as_of,
+    as_of: richTextFixture.as_of,
     analyst_commentary: true,
     segments: [
       { type: 'text', text: "AAPL's revenue was " },
@@ -87,24 +77,19 @@ test("an engine answer's analyst commentary is shown apart from it, with no veri
     message_id: 'm1',
     thread_id: 't1',
     role: 'assistant',
-    snapshot_id: financialAnswerFixture.snapshot_id,
-    blocks: [financialAnswerFixture as Block, commentary],
+    snapshot_id: richTextFixture.snapshot_id,
+    blocks: [commentary],
     content_hash: 'h',
     created_at: '2026-06-02T00:00:00.000Z',
-    block_proofs: { [financialAnswerFixture.id]: CERTIFIED, [commentary.id]: UNPROVEN },
+    block_proofs: { [commentary.id]: UNPROVEN },
   }
   const html = render(<MessageItem message={message} onMeasure={() => {}} />)
-  assert.equal(count(html, 'Verified calculation'), 1)
-  const commentaryHtml = html.slice(html.indexOf('block-rich-text-commentary-m1'))
-  assert.ok(commentaryHtml.includes('>Analyst commentary<'), 'labelled as commentary')
-  assert.ok(!commentaryHtml.includes('Verified calculation') && !commentaryHtml.includes('data-verification='), 'it claims nothing of its own')
+  assert.ok(html.includes('>Analyst commentary<'), 'labelled as commentary')
+  assert.ok(html.includes('USD 391,035,000,000.00') && !html.includes('data-inspect-result='), 'the result shows as text, with no calculation to open')
+  assert.ok(!html.includes('Verified calculation') && !html.includes('data-verification='), 'it claims nothing of its own')
 })
 
 test('a forged status cannot upgrade what the server established', () => {
-  // A certified-looking answer the server did not certify.
-  const forged = render(<BlockView block={financialAnswerFixture as Block} proof={UNPROVEN} />)
-  assert.ok(forged.includes('Not verified') && !forged.includes('Verified calculation'))
-  assert.ok(forged.includes('data-certified="false"'))
   // A status written into the block's own JSON is ignored: the label is the server's.
   const claimed = { ...metricsComparisonFixture, proof: CERTIFIED } as unknown as Block
   const html = render(<BlockView block={claimed} proof={UNPROVEN} />)
@@ -137,26 +122,16 @@ test('evidence-bearing kinds without a default label still show their proof; not
   assert.ok(!render(<BlockView block={disclosureFixture as Block} proof={UNPROVEN} />).includes('data-verification='))
 })
 
-test('a newer financial format still shows the server claims, without calling unverified values verified', () => {
-  const newer = { ...financialAnswerFixture, financial: { presentation_version: 'financial-presentation.v99' } } as unknown as Block
-  const certified = render(<BlockView block={newer} proof={CERTIFIED} />)
-  assert.ok(certified.includes('Verified calculation') && certified.includes('Public by cutoff'))
-  assert.ok(!certified.includes('data-inspect-result='), 'no values are shown')
-  const uncertified = render(<BlockView block={newer} proof={UNPROVEN} />)
-  assert.ok(uncertified.includes('Not verified') && !uncertified.includes('Verified calculation'))
-  assert.ok(!uncertified.includes('verified financial answer'))
-})
-
 test("a nested block never reads its parent's proof", () => {
   const section = {
     ...richTextFixture,
     id: 'section',
     kind: 'section',
     title: 'Results',
-    children: [financialAnswerFixture],
+    children: [metricsComparisonFixture],
   } as unknown as Block
   const html = render(<BlockView block={section} proof={UNPROVEN} />)
-  assert.ok(html.includes('data-certified="true"'), 'the unassessed child keeps its own default')
+  assert.ok(html.includes('Legacy output'), 'the unassessed child keeps its own default')
   assert.ok(!html.includes('Not verified'))
 })
 
@@ -165,12 +140,12 @@ test('a block the server sent no proof for, in an assessed message, is unproven'
     message_id: 'm2',
     thread_id: 't1',
     role: 'assistant',
-    snapshot_id: financialAnswerFixture.snapshot_id,
-    blocks: [financialAnswerFixture as Block],
+    snapshot_id: metricsComparisonFixture.snapshot_id,
+    blocks: [metricsComparisonFixture as Block],
     content_hash: 'h2',
     created_at: '2026-06-02T00:00:00.000Z',
     block_proofs: {},
   }
   const html = render(<MessageItem message={message} onMeasure={() => {}} />)
-  assert.ok(html.includes('Not verified') && !html.includes('Verified calculation'))
+  assert.ok(html.includes('Not verified') && !html.includes('Legacy output'))
 })

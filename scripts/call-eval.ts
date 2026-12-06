@@ -132,11 +132,17 @@ export function stanceLeaks(answers: Readonly<Record<string, string>>): string[]
   return Object.entries(answers).flatMap(([name, text]) => STANCE_WORDS.test(text) ? [name] : []);
 }
 
-const WEB_FIXTURES = ["financialAnswer", "financialAnswer.fiscalCalendars", "financialAnswer.scenarios", "financialAnswer.v1", "scenarioPriceComparison"];
+const FIXTURES = {
+  financialAnswer: "../services/financial-core/test/block-fixtures/financialAnswer.fixture.json",
+  "financialAnswer.fiscalCalendars": "../services/financial-core/test/block-fixtures/financialAnswer.fiscalCalendars.fixture.json",
+  "financialAnswer.scenarios": "../services/financial-core/test/block-fixtures/financialAnswer.scenarios.fixture.json",
+  "financialAnswer.v1": "../services/financial-core/test/block-fixtures/financialAnswer.v1.fixture.json",
+  scenarioPriceComparison: "../web/src/blocks/scenarioPriceComparison.fixture.json",
+};
 
 /** The server's factual answers on file: the financial answer and comparison fixtures it generated, and the scenario disclosure. */
 export function factualAnswers(): Record<string, string> {
-  const fixtures = Object.fromEntries(WEB_FIXTURES.map((name) => [name, readFileSync(new URL(`../web/src/blocks/${name}.fixture.json`, import.meta.url), "utf8")]));
+  const fixtures = Object.fromEntries(Object.entries(FIXTURES).map(([name, path]) => [name, readFileSync(new URL(path, import.meta.url), "utf8")]));
   return { ...fixtures, scenario_disclosure: SCENARIO_DISCLOSURE };
 }
 

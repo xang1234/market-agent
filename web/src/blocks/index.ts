@@ -3,7 +3,6 @@ export type {
   AnalystDistributionBucket,
   BaseBlock,
   Block,
-  FinancialLaneBlockKind,
   ChartComparisonBlock,
   ChartComparisonBlockKind,
   DataRef,
@@ -14,10 +13,6 @@ export type {
   EpsSurpriseQuarter,
   FilingItem,
   FilingsListBlock,
-  FinancialAnswerBlock,
-  FinancialAnswerContent,
-  FinancialPresentation,
-  FinancialPresentedResult,
   FindingCardBlock,
   FindingSeverity,
   InteractiveSpec,
@@ -58,7 +53,6 @@ export type {
   XAxisType,
 } from './types.ts'
 export {
-  FINANCIAL_LANE_BLOCK_KINDS,
   CHART_COMPARISON_BLOCK_KINDS,
   DISCLOSURE_TIERS,
   FINDING_SEVERITIES,
@@ -68,7 +62,6 @@ export {
   RESEARCH_EVIDENCE_BLOCK_KINDS,
   STREAMING_DATA_REF_KIND,
   SUBJECT_KINDS,
-  SUPPORTED_FINANCIAL_PRESENTATION_VERSION,
   TRUST_PROVENANCE_BLOCK_KINDS,
   X_AXIS_TYPES,
 } from './types.ts'

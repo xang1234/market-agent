@@ -92,17 +92,3 @@ test('settled for a page that was popped or replaced leaves the stack as it is',
 
   assert.equal(next, stack)
 })
-
-test('settled updates a financial page with its calculation load', () => {
-  const stack: InspectorStack = [{ kind: 'financial', request: 4, load: { kind: 'loading', resultId: 'result-1' } }]
-
-  const next = inspectorStackReducer(stack, {
-    type: 'settled',
-    request: 4,
-    settlement: { kind: 'financial', load: { kind: 'error', resultId: 'result-1', message: 'This calculation is not available to inspect.' } },
-  })
-
-  assert.deepEqual(next, [
-    { kind: 'financial', request: 4, load: { kind: 'error', resultId: 'result-1', message: 'This calculation is not available to inspect.' } },
-  ])
-})

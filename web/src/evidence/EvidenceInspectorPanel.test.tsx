@@ -31,7 +31,6 @@ const GROWTH: FigureSegment = {
 const INSPECTOR = (opened: unknown[]): EvidenceInspectorContextValue => ({
   openInspection(input) { opened.push(['evidence', input]) },
   openBlockInspection() {},
-  openFinancialResult(resultId, shown) { opened.push(['result', resultId, shown]) },
   closeInspection() {},
 })
 
@@ -59,11 +58,10 @@ test('a derived figure\'s page reads its operands in order, each source in its p
     assert.equal(panel.querySelector('h2 + p')!.textContent, 'Growth, computed from 2 sources')
     assert.deepEqual([...panel.querySelectorAll('ol[aria-label="Calculation"] > li')].map((item) => item.textContent), ['From $39.3B, Q4 FY2025', 'To $62.1B, Q4 FY2026'])
     assert.deepEqual([...panel.querySelectorAll('ul[aria-label="Also cited"] button')].map((button) => button.textContent), ['Revenue rose 58% from a year ago.'])
-    for (const button of panel.querySelectorAll<HTMLButtonElement>('button[data-inspect-result], ul[aria-label="Also cited"] button')) await act(async () => button.click())
+    assert.equal(panel.querySelectorAll('ol[aria-label="Calculation"] button').length, 0, 'a result source is text, with no calculation to open')
+    for (const button of panel.querySelectorAll<HTMLButtonElement>('ul[aria-label="Also cited"] button')) await act(async () => button.click())
   })
   assert.deepEqual(opened, [
-    ['result', YEAR_AGO, { subject: null, measure: null, period: 'Q4 FY2025', value: '$39.3B' }],
-    ['result', RESULT, { subject: null, measure: null, period: 'Q4 FY2026', value: '$62.1B' }],
     ['evidence', { snapshotId: SNAPSHOT_ID, ref: { kind: 'claim', id: CLAIM }, shownAs: 'Revenue rose 58% from a year ago.' }],
   ])
 })

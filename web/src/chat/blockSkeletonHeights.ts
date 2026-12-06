@@ -22,9 +22,7 @@ export const SKELETON_HEIGHT_BY_KIND: Record<string, string> = {
   sources: 'h-20',
   disclosure: 'h-12',
   section: 'h-24',
-  financial_answer: 'h-40',
   scenario_price_comparison: 'h-56',
-  call: 'h-56',
 }
 
 export const DEFAULT_SKELETON_HEIGHT = 'h-12'

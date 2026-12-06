@@ -1,7 +1,5 @@
 import { useEffect, useRef } from 'react'
 
-import { FinancialResultInspector } from '../blocks/renderers/FinancialResultInspector.tsx'
-import { financialHeading } from '../blocks/financialInspection.ts'
 import type { FigureDerivation, FigureOperand, FigureSegment, SourceRef } from '../blocks/types.ts'
 import { Skeleton } from '../ui/Skeleton.tsx'
 import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from './evidenceInspectorContext.ts'
@@ -98,7 +96,7 @@ export function EvidenceInspectorPanel({
 
   return (
     <aside
-      aria-label={page.kind === 'financial' ? 'Verified calculation inspector' : 'Evidence inspector'}
+      aria-label="Evidence inspector"
       className="flex h-full w-[420px] max-w-full shrink-0 flex-col border-l border-line bg-surface"
       onKeyDown={(event) => {
         if (event.key === 'Escape') onClose()
@@ -162,9 +160,6 @@ export function EvidenceInspectorPanel({
 }
 
 function PageBody({ page }: { page: InspectorPage }) {
-  if (page.kind === 'financial') {
-    return <FinancialResultInspector load={page.load} shown={page.shown} />
-  }
   if (page.kind === 'block') return <BlockInspectionBody inspection={page.inspection} />
   if (page.kind === 'figure') return <FigureSources snapshotId={page.snapshotId} figure={page.figure} />
   if (page.load.kind === 'loading') return <Skeleton label="Loading evidence" className="h-40" />
@@ -173,7 +168,6 @@ function PageBody({ page }: { page: InspectorPage }) {
 }
 
 function pageTitle(page: InspectorPage): string {
-  if (page.kind === 'financial') return heading(page).title
   if (page.kind === 'block') return page.inspection.title
   if (page.kind === 'figure') return figureText(page.figure)
   if (page.shownAs) return page.shownAs
@@ -181,7 +175,6 @@ function pageTitle(page: InspectorPage): string {
 }
 
 function pageSubtitle(page: InspectorPage): string {
-  if (page.kind === 'financial') return heading(page).subtitle
   if (page.kind === 'block') return joinParts(['Block', datePart(page.inspection.rows)])
   if (page.kind === 'figure') {
     const used = operandSources(page.figure)
@@ -194,10 +187,6 @@ function pageSubtitle(page: InspectorPage): string {
     inspection.related_refs.find((ref) => ref.kind === 'source')?.label ??
     null
   return joinParts([REF_KIND_NAMES[inspection.kind], provider, datePart(inspection.rows)])
-}
-
-function heading(page: Extract<InspectorPage, { kind: 'financial' }>) {
-  return financialHeading(page.shown, page.load.kind === 'ready' ? page.load.inspection : null)
 }
 
 function datePart(rows: ReadonlyArray<EvidenceInspectionRow>): string | null {

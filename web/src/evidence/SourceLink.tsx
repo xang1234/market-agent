@@ -3,30 +3,17 @@ import type { ReactElement, ReactNode } from 'react'
 import type { FigureSegment, SourceRef } from '../blocks/types.ts'
 import { InspectableRef } from './InspectableRef.tsx'
 import { figureText } from './readable.ts'
-import { InspectableResult } from './InspectableResult.tsx'
 import { useEvidenceInspector } from './useEvidenceInspector.ts'
 
 // A value as the text reads it, with no padding or fill: either would show as a
 // space before the punctuation after it (#303).
 export const REF_CLASS = 'rounded text-left text-fg-soft underline decoration-dotted underline-offset-2'
 
-// A figure's source (#800): an engine result opens its verified calculation, headed by
-// its measure and period like any result chip, with text as the value shown; any other
-// source opens its evidence, headed with text. label names a control whose children are
-// not text (a citation number).
+// A figure's source (#800): an engine result shows as text, since nothing serves its
+// calculation any more; any other source opens its evidence, headed with text. label
+// names a control whose children are not text (a citation number).
 export function SourceLink({ snapshotId, source, text, label, children }: { snapshotId: string; source: SourceRef; text: string; label?: string; children: ReactNode }): ReactElement {
-  if (source.ref_kind === 'result') {
-    return (
-      <InspectableResult
-        resultId={source.ref_id}
-        label={source.period ? `${text}, ${source.period}` : text}
-        shown={{ subject: null, measure: null, period: source.period ?? null, value: text }}
-        className={REF_CLASS}
-      >
-        {children}
-      </InspectableResult>
-    )
-  }
+  if (source.ref_kind === 'result') return <>{children}</>
   return (
     <InspectableRef snapshotId={snapshotId} inspectionRef={{ kind: source.ref_kind, id: source.ref_id }} shownAs={text} label={label} className={REF_CLASS}>
       {children}
