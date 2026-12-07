@@ -118,6 +118,15 @@ test("a figure claimed for several periods passes only when every period matches
     expected: 7_685e6,
     reason: "wrong for 1 of 2 periods: Q2 FY2025 ($7.7B)",
   }, "a reported figure names each period's own source");
+  assert.deepEqual(check("54.0%", claimed(q4, q3, q3)), {
+    verdict: "wrong",
+    expected: 4_953 / 9_246 * 100,
+    reason: "wrong for 1 of 2 periods: Q3 FY2025 (53.6%)",
+  }, "duplicate entries in also are collapsed before counting");
+  assert.deepEqual(check("$7.4B", reported("n1", revenue(2025, "Q1").source, { also: [{ period: "Q2 FY2025", source: null, operands: [of(ref("AMD", "revenue", 2025, "Q2"))] }] })), {
+    verdict: "not_checkable",
+    reason: "Q2 FY2025: reported, but no source given",
+  }, "a reported figure with operands but no source explains the missing source");
 });
 
 test("the labeller sees each numeral marked by its id", () => {

@@ -313,7 +313,8 @@ function asLabel(figure: LabelledFigure): FigureLabel<GoldenRef> | string {
     if (figure.derivation === "difference" && figure.operands.some(chargeAlone)) return "a difference from the filed charge alone";
     return { basis: "derived", derivation: figure.derivation, operands: figure.operands, sign, scale };
   }
-  return figure.source === null ? offFile : { basis: "reported", source: figure.source, sign, scale };
+  if (figure.source === null) return figure.operands.length > 0 ? "reported, but no source given" : offFile;
+  return { basis: "reported", source: figure.source, sign, scale };
 }
 
 type Judged<V extends Verdict = Verdict> = { period: string; label: FigureLabel<GoldenRef> | null; verdict: V };
@@ -327,7 +328,14 @@ const isWrong = (judged: Judged): judged is Judged<Extract<Verdict, { kind: "wro
 // passed on the others.
 export function verdictFor(numeral: Numeral, figure: LabelledFigure | undefined, values: ValueOf<GoldenRef> = valueOf): Checked {
   if (!figure) return { verdict: "not_checkable", reason: "the labeller skipped it" };
-  const periods: Judged[] = [figure, ...(figure.also ?? []).map((claim) => ({ ...figure, ...claim }))].map((claim) => {
+  const seen = new Set<string>();
+  const claims = [figure, ...(figure.also ?? []).map((claim) => ({ ...figure, ...claim }))].filter((claim) => {
+    const key = JSON.stringify([claim.period, claim.source, claim.operands]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+  const periods: Judged[] = claims.map((claim) => {
     const label = asLabel(claim);
     return typeof label === "string"
       ? { period: claim.period, label: null, verdict: { kind: "not_checkable", reason: label } }
@@ -535,6 +543,9 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
         const saved = JSON.parse(readFileSync(path, "utf8")) as FiguresFile;
         if (typeof saved?.run !== "string" || !Array.isArray(saved.turns)) throw new Refusal(`${path} isn't a <run>.figures.json`);
         const file = rejudge(saved, dataset);
+        if (saved.checkedAgainst.datasetRevision !== file.checkedAgainst.datasetRevision) {
+          console.log(`note: ${saved.run} was checked against ${saved.checkedAgainst.datasetRevision.slice(0, 12)}; rejudged against ${file.checkedAgainst.datasetRevision.slice(0, 12)}`);
+        }
         writeFileSync(path, `${JSON.stringify(file, null, 2)}\n`);
         console.log([...summaryLines(file), `  ${path}`].join("\n"));
       }

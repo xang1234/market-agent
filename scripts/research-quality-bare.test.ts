@@ -365,12 +365,35 @@ test("a web run searches with no data, continues a paused turn, records its sear
   assert.match(packet, /NVIDIA's revenue was \$57\.0B in Q3 FY2026\./u);
 });
 
-test("a web turn still paused after the last continuation is kept as it stands", async () => {
+test("a web turn still paused after the last continuation is recorded as missing_answer and skips later turns", async () => {
   const dir = await mkdtemp(join(tmpdir(), "web-"));
   let calls = 0;
   const call: CallMessages = async () => (calls += 1, callMessages({}, { apiKey: "k", fetch: fakeFetch([() => new Response(pausedSearch())]).send }));
-  const { record } = await runBare({ web: { maxUses: 5 }, suite: getEvalSuite("legacy-v0"), call, dir, now: new Date("2026-12-07T15:00:01Z"), log: () => {} });
+  const { record } = await runBare({ web: { maxUses: 5 }, suite: getEvalSuite("legacy-v0"), call, dir, now: new Date("2026-12-08T02:00:01Z"), log: () => {} });
   const first = record.questions[0]!.turns[0]!;
-  assert.equal(calls, LEGACY_QUESTIONS.flatMap((q) => q.turns).length * (CONTINUATIONS + 1), "each turn: one call and CONTINUATIONS more");
-  assert.deepEqual([first.outcome, first.stopReason, first.usage?.llm_calls, first.webSearches], ["completed", "pause_turn", CONTINUATIONS + 1, CONTINUATIONS + 1]);
+  // Only turn 1 of each question runs; follow-up turns after missing_answer are skipped.
+  assert.equal(calls, LEGACY_QUESTIONS.length * (CONTINUATIONS + 1), "turn 1 of each question: one call and CONTINUATIONS more");
+  assert.deepEqual([first.outcome, first.stopReason, first.answeredBy, first.usage?.llm_calls, first.webSearches], ["missing_answer", "pause_turn", null, CONTINUATIONS + 1, CONTINUATIONS + 1]);
+  const multiTurn = record.questions.find((q) => q.turns.length > 1)!;
+  assert.equal(multiTurn.turns[1]!.outcome, "skipped", "follow-up turns aren't sent after an unfinished paused turn");
+});
+
+test("the web arm dates 'Today is' by America/New_York trading session, not UTC, and keeps prior usage if a continuation fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "web-ny-"));
+  const systems: string[] = [];
+  let attempt = 0;
+  const call: CallMessages = async (body) => {
+    systems.push(body.system as string);
+    attempt += 1;
+    if (attempt === 1) return callMessages({}, { apiKey: "k", fetch: fakeFetch([() => new Response(pausedSearch())]).send });
+    return { ok: false, outcome: "provider_error", status: 503, error: "overloaded" };
+  };
+  const singleQuestionSuite = { ...getEvalSuite("legacy-v0"), questions: [LEGACY_QUESTIONS[0]!] };
+  // 2026-12-08T02:00:00Z is 2026-12-07 21:00 EST in America/New_York.
+  const { record } = await runBare({ web: { maxUses: 5 }, suite: singleQuestionSuite, call, dir, now: new Date("2026-12-08T02:00:00Z"), log: () => {} });
+  assert.ok(systems[0]!.endsWith("Today is 2026-12-07."), "late-evening UTC stays on the Eastern trading date");
+  const turn = record.questions[0]!.turns[0]!;
+  assert.equal(turn.outcome, "provider_error");
+  assert.deepEqual(turn.usage, { input_tokens: 2000, output_tokens: 120, llm_calls: 1 }, "billed tokens from the paused call are kept");
+  assert.equal(turn.webSearches, 1);
 });

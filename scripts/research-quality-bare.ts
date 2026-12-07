@@ -342,9 +342,9 @@ export type Effort = (typeof EFFORTS)[number];
 export const WEB_SEARCH_TOOL = { type: "web_search_20250305", name: "web_search" } as const;
 export const DEFAULT_MAX_USES = 5;
 // A turn the API pauses mid-search (stop reason pause_turn) is sent back as it stands to go
-// on, at most this many times; a turn still paused then is kept as it stands, its stop
-// reason pause_turn. max_uses bounds each request, so a turn searches at most
-// (CONTINUATIONS + 1) × max_uses times.
+// on, at most this many times; a turn still paused then is recorded as missing_answer
+// with stop reason pause_turn so a truncated stub isn't scored or resent. max_uses bounds
+// each request, so a turn searches at most (CONTINUATIONS + 1) × max_uses times.
 export const CONTINUATIONS = 3;
 
 // A web turn also records the searches the API billed and the pages its answer cites.
@@ -388,13 +388,16 @@ const totalUsage = (usages: ReadonlyArray<Usage>): Usage => {
 const citedUrls = (content: ReadonlyArray<ContentBlock>) => [...new Set(content.flatMap((block) =>
   block.type === "text" ? ((block.citations as Array<{ url?: unknown }> | null | undefined) ?? []).flatMap(({ url }) => (typeof url === "string" ? [url] : [])) : []))];
 
+// US market calendar date (YYYY-MM-DD in America/New_York) so runs after 8 pm ET don't advance a day early.
+const tradingDay = (date: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(date);
+
 // One conversation per question, its turns sent in order. Files are created exclusively
 // and rewritten after each question, as the app runner's are, so an error late in the run
 // keeps every answer before it. A turn after one that failed isn't sent.
 export async function runBare({ model: flag, effort, web, suite = getEvalSuite(), call, dir = BLIND_RUNS_DIR, now = new Date(), log = console.log }: BareRunOptions): Promise<{ record: BareRunRecord; file: string }> {
   const { channel, model } = bareModel(flag);
   const provenance = runProvenance(ROOT, ROOT, suite);
-  const brief = web ? { today: day(now.toISOString()) } : dataBrief();
+  const brief = web ? { today: tradingDay(now) } : dataBrief();
   const tools = web && [{ ...WEB_SEARCH_TOOL, max_uses: web.maxUses }];
   const stamp = runStamp(now);
   const record: BareRunRecord = {
@@ -457,15 +460,28 @@ export async function runBare({ model: flag, effort, web, suite = getEvalSuite()
           save();
           throw new Refusal(`the Messages API refused the request (${result.error}); ${record.questions.length} questions kept in ${file}`);
         }
+        const prior = usages.length > 0 ? totalUsage(usages) : null;
+        const priorUsage = prior ? (({ web_search_requests: _searches, ...rest }) => ({ ...rest, llm_calls: usages.length }))(prior) : null;
         log(`${result.outcome}  ${question.id}: ${turn.message}  (${(elapsedMs / 1000).toFixed(1)}s): ${result.error}`);
-        turns.push({ message: turn.message, outcome: result.outcome, blocks: [], elapsedMs, answeredBy: null, usage: null, stopReason: null, thinkingBlocks: 0 });
+        turns.push({
+          message: turn.message,
+          outcome: result.outcome,
+          blocks: [],
+          elapsedMs,
+          answeredBy: null,
+          usage: priorUsage,
+          stopReason: null,
+          thinkingBlocks: 0,
+          ...(web && prior ? { webSearches: prior.web_search_requests ?? 0 } : {}),
+        });
         continue;
       }
       const content = [...paused, ...result.content];
       const text = answerText(content);
       const { web_search_requests: searches = 0, ...usage } = totalUsage([...usages, result.usage]);
       // A refusal is the model declining, as chat counts it (services/llm pi-adapter).
-      const outcome = result.stopReason === "refusal" ? "provider_error" : text === "" ? "missing_answer" : "completed";
+      // A turn still paused after the last continuation is incomplete, not a finished answer.
+      const outcome = result.stopReason === "refusal" ? "provider_error" : result.stopReason === "pause_turn" || text === "" ? "missing_answer" : "completed";
       messages.push({ role: "assistant", content });
       log(`${outcome}  ${question.id}: ${turn.message}  (${(elapsedMs / 1000).toFixed(1)}s, ${usage.input_tokens} in / ${usage.output_tokens} out${web ? `, ${searches} searches` : ""}, ${result.stopReason})`);
       turns.push({

@@ -197,16 +197,22 @@ turn records its `thinkingBlocks`. A turn is retried once on a 429, a 5xx, an ov
 connection, then recorded as `provider_error`. A refused key, model or request stops the run.
 
 To run the web arm, add `--web [--max-uses N]` to `run`. Each request carries the `web_search_20250305` tool with
-`max_uses` N (default 5) and no data brief, so its `request` records `"tools"` and `"data_brief_sha256": null`, and
+`max_uses` N (default 5; pinned to the 20250305 schema so turns don't require the 20260209 code-execution container
+protocol) and no data brief, so its `request` records `"tools"` and `"data_brief_sha256": null`, and
 the record says `"arm": "web"`. The system prompt is the same suite instructions with "find" in place of "on file",
-a rule to search for figures and name each one's source in place of the rule to use only the data, and the day the
-run starts (`Today is <UTC date>`), since a question such as "at today's price" needs it. When the API pauses a
-turn mid-search (`pause_turn`), the turn is sent back as it stands, up to 3 times; a turn still paused then is kept
-with stop reason `pause_turn`. A turn's answer is its text blocks in order, a paragraph break where a search came
-between them. Each web turn records `webSearches` (the searches the API billed) and `citedUrls` (the pages its text
-cites, once each), and its usage sums every call, with `llm_calls` the number of calls. The pairing packet shows
-none of these. The run's cost covers tokens only, not the per-search fee. Its provenance still names this checkout's
-golden dataset, so the pair tool takes it against an app run of the same commit.
+a rule to search for figures and name each one's source in place of the rule to use only the data, and the US market
+day the run starts (`Today is <America/New_York date>`), since a question such as "at today's price" needs it.
+Because the web arm searches live data as of that day rather than the frozen `2026-09-01` golden dataset, pair a web
+run against a live-data app run made the same day when comparing current-date questions ("latest quarter", "at today's
+price"). When the API pauses a turn mid-search (`pause_turn`), the turn is sent back as it stands, up to 3 times; a
+turn still paused then is recorded as `missing_answer` with stop reason `pause_turn` (so a truncated pre-search stub
+isn't scored or resent, and later turns skip). A turn's answer is its text blocks in order, a paragraph break where a
+search came between them. Each web turn records `webSearches` (the searches the API billed) and `citedUrls` (the pages
+its text cites, once each), and its usage sums every call, with `llm_calls` the number of calls. The pairing packet
+shows none of these. The run's cost covers tokens only, not Anthropic's per-search fee ($10 per 1k searches). Its
+provenance still names this checkout's golden dataset, so the pair tool takes it against an app run of the same commit.
+Before a full paid eval run, run a one-question live smoke check (one multi-turn web question plus `check`) to confirm
+live schema compilation and multi-turn web block round-trips.
 
 To check figures, run
 `node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>... [--companyfacts <dir>]` with
