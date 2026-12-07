@@ -9,6 +9,7 @@ import { missingExpectations, READER_CORPUS } from "./reader-corpus-check.ts";
 const REPO_ROOT = dirname(dirname(new URL(import.meta.url).pathname));
 const RELEASE_FIGURES = "services/evidence/src/release-figures.ts";
 const NON_GAAP = "services/evidence/src/reader/non-gaap-reconciliation-extractor.ts";
+const NUMERALS = "services/financial-core/src/figure-numerals.ts";
 
 test("a reader changed without its expected file fails, naming the rule", () => {
   const [problem, ...rest] = missingExpectations([RELEASE_FIGURES, "services/evidence/test/release-figures.test.ts"]);
@@ -27,6 +28,14 @@ test("a reader changed with only new corpus inputs passes", () => {
   assert.deepEqual(missingExpectations([RELEASE_FIGURES, "services/evidence/test/reader-corpus/release-figure-sentences.tsv"]), []);
   assert.deepEqual(missingExpectations([NON_GAAP, "services/evidence/test/reader-corpus/releases/0000000000-26-000001.htm"]), []);
   assert.equal(missingExpectations([NON_GAAP, "services/evidence/test/reader-corpus/releases-old/x.htm"]).length, 1, "a sibling folder is not the corpus");
+});
+
+test("the figure check's numeral reader and its hedge words are registered, and its verdicts are not (#808)", () => {
+  assert.match(missingExpectations([NUMERALS])[0]!, /figure-numerals\.ts changed but its corpus did not\..*figure-numeral-readings\.txt/u);
+  assert.equal(missingExpectations(["services/financial-core/src/hedge.ts"]).length, 1);
+  assert.deepEqual(missingExpectations([NUMERALS, "services/evidence/test/reader-corpus/figure-numeral-readings.txt"]), []);
+  assert.deepEqual(missingExpectations([NUMERALS, "services/evidence/test/reader-corpus/answer-lines.txt"]), [], "a new answer line is a corpus input");
+  assert.deepEqual(missingExpectations(["services/financial-core/src/figure-check.ts"]), [], "a verdict-only change reads no prose");
 });
 
 test("every reader and expected file the check names exists", () => {

@@ -266,8 +266,8 @@ test("a text's figures are its numerals but dates and the digits of a name", () 
 
 test("a numeral states the quantity writtenAs would write it as", () => {
   const stated = (text: string) => statedQuantity(numeral(text));
-  assert.deepEqual(stated("$800 million"), amount(800e6));
-  assert.deepEqual(stated("-$134.0M"), amount(-134e6));
+  assert.deepEqual(stated("$800 million"), { ...amount(800e6), currency: "USD" });
+  assert.deepEqual(stated("-$134.0M"), { ...amount(-134e6), currency: "USD" });
   assert.deepEqual(stated("12.5%"), { kind: "fraction", value: 0.125 });
   assert.deepEqual(stated("3.1 points"), { kind: "points", value: 0.031 }, "a change in points (#812)");
   assert.deepEqual(stated("120 bps"), { kind: "fraction", value: 0.012 });
@@ -420,4 +420,90 @@ test("an underscore ends a numeral's suffix and lets a sign start one, as in Mar
   const [margin] = enumerateNumerals("above _-10%_");
   assert.deepEqual([margin!.text, margin!.value, margin!.signed], ["-10%", -10, true]);
   assert.deepEqual(enumerateNumerals("FY2026 at 5Bay").map((numeral) => numeral.text), ["2026", "5"], "a letter still ends no suffix");
+});
+
+// #818: a range's upper end after a multiple read as negative, and "1 basis point" as a plain amount.
+test("a hyphen after a multiple is a range dash, and one basis point is a basis point", () => {
+  assert.deepEqual(enumerateNumerals("Gross margin guidance is 65%-70%.").map((n) => [n.text, n.value, n.signed]), [["65%", 65, false], ["70%", 70, false]]);
+  assert.deepEqual(enumerateNumerals("trading at 3×-4× sales").map((n) => [n.text, n.value, n.signed]), [["3×", 3, false], ["4×", 4, false]]);
+  for (const text of ["1 basis point", "1 basis points", "25 basis points"]) assert.equal(numeral(text).unit, "bps", text);
+  assert.deepEqual(statedQuantity(numeral("1 basis point")), { kind: "fraction", value: 0.0001 });
+});
+
+// #826: "$55.2B" verified against JPY 55.2B, and a sum of a JPY and a USD amount.
+test("a numeral names the currency its symbol or code gives, and a bare number names none", () => {
+  const currencies = enumerateNumerals("$5B, US$500M, HK$3.1B, S$400M, C$200M, A$1B, €20 million, £3M, ¥55.2B, JPY 55.2B, RMB 10B, CHF 5M, -€5M and 55.2B")
+    .map((n) => [n.text, n.currency ?? null]);
+  assert.deepEqual(currencies, [
+    ["$5B", "USD"], ["US$500M", "USD"], ["HK$3.1B", "HKD"], ["S$400M", "SGD"], ["C$200M", "CAD"], ["A$1B", "AUD"], ["€20 million", "EUR"], ["£3M", "GBP"],
+    ["¥55.2B", "JPY"], ["JPY 55.2B", "JPY"], ["RMB 10B", "CNY"], ["CHF 5M", "CHF"], ["-€5M", "EUR"], ["55.2B", null],
+  ]);
+  assert.deepEqual([numeral("-€5M").value, numeral("-€5M").signed], [-5e6, true]);
+  assert.deepEqual(enumerateNumerals("trace ab12-cad2-ef, usd 5, a$5B").map((n) => [n.text, n.currency ?? null]), [["12", null], ["2", null], ["5", null], ["$5B", "USD"]], "a code is read in capitals only");
+  assert.deepEqual(enumerateNumerals("$5 Billion, 3 BPS, 2.5X, 12 Percentage Points").map((n) => [n.unit, n.value]), [["amount", 5e9], ["bps", 3], ["multiple", 2.5], ["points", 12]], "a unit word reads in any case");
+  assert.deepEqual(statedQuantity(numeral("€20 million")), { kind: "amount", value: 20e6, currency: "EUR" });
+  assert.deepEqual(statedQuantity(numeral("20 million")), amount(20e6), "a bare number states no currency");
+});
+
+const yen = (value: number): Quantity => ({ kind: "amount", value, currency: "JPY" });
+const usd = (value: number): Quantity => ({ kind: "amount", value, currency: "USD" });
+
+test("an amount in one currency never matches an amount in another, and a bare number takes its data's", () => {
+  const data = (quantity: Quantity) => () => quantity;
+  const judge = (text: string, quantity: Quantity) => verdictFor(numeral(text), reported("r"), data(quantity));
+  assert.deepEqual(judge("$55.2B", yen(55.2e9)), { kind: "wrong", expected: yen(55.2e9) });
+  assert.deepEqual(judge("US$55.2B", yen(55.2e9)), { kind: "wrong", expected: yen(55.2e9) });
+  assert.deepEqual(verdictFor(enumerateNumerals("about $55.2B")[0]!, reported("r"), data(yen(55.2e9))), { kind: "wrong", expected: yen(55.2e9) }, "hedged or not");
+  assert.deepEqual(judge("JPY 55.2B", yen(55.2e9)), { kind: "matched" });
+  assert.deepEqual(judge("¥55.2B", yen(55.2e9)), { kind: "matched" });
+  assert.deepEqual(judge("55.2B", yen(55.2e9)), { kind: "matched" }, "a bare number takes its data's currency");
+  assert.deepEqual(judge("$55.2B", usd(55.2e9)), { kind: "matched" });
+  assert.deepEqual(judge("$55.2B", amount(55.2e9)), { kind: "matched" }, "data that names no currency compares by value, as before");
+  assert.equal(atPrecisionOf(numeral("$55.2B"), yen(55.2e9)), "JPY 55.2B", "a correction names the data's currency");
+  assert.equal(atPrecisionOf(numeral("55.3B"), yen(55.2e9)), "55.2B");
+});
+
+test("a currency symbol states an amount, never a percent, points or a multiple", () => {
+  const data = (quantity: Quantity) => () => quantity;
+  const judge = (text: string, quantity: Quantity) => verdictFor(numeral(text), reported("r"), data(quantity));
+  assert.deepEqual(judge("$74.4", { kind: "fraction", value: 0.744 }), { kind: "not_checkable", reason: "a reported fraction shown as a USD amount" });
+  assert.equal(judge("$3.3", { kind: "points", value: 0.033 }).kind, "not_checkable");
+  assert.equal(judge("$6.1", { kind: "ratio", value: 6.1 }).kind, "not_checkable");
+  assert.deepEqual(judge("74.4", { kind: "fraction", value: 0.744 }), { kind: "matched" }, "a bare table cell still reads as a percent");
+  const q4 = [of("NVDA gross profit Q4 FY2026"), of("NVDA revenue Q4 FY2026")];
+  assert.equal(check("$74.4", derived("margin", q4)).kind, "not_checkable", "Gemini on #800: \"$74.4\" matched a 74.4% margin");
+});
+
+test("a derivation never combines amounts in different currencies", () => {
+  const mixed: ValueOf<string> = (ref) => ({ jp: yen(55.2e9), jp2: yen(50e9), us: usd(62.1e9), us2: usd(57e9), bare: amount(1e9) } as Record<string, Quantity>)[ref];
+  const of2 = (a: string, b: string) => [of(a), of(b)];
+  for (const derivation of ["margin", "share_of_total", "growth", "ratio", "difference", "sum", "lowest", "highest", "floor", "ceiling"] as const) {
+    assert.match(String(derive(derived(derivation, of2("jp", "us")), mixed)), /different currencies/u, derivation);
+  }
+  assert.equal(derive(derived("sum", [total(["jp", "us"])]), mixed), "an operand mixes currencies");
+  assert.equal(derive(derived("margin", [of("jp", "us")]), mixed), "an operand mixes currencies", "a JPY profit over a USD revenue");
+  assert.deepEqual(derive(derived("sum", of2("us", "us2")), mixed), usd(119.1e9));
+  assert.deepEqual(derive(derived("difference", of2("jp", "jp2")), mixed), yen(5.2e9));
+  assert.deepEqual(derive(derived("sum", of2("jp", "bare")), mixed), yen(56.2e9), "an amount that names no currency takes the others'");
+  assert.deepEqual(derive(derived("growth", of2("jp2", "jp")), mixed), { kind: "fraction", value: 0.104 });
+  assert.deepEqual(verdictFor(numeral("$5.2B"), derived("difference", of2("jp", "jp2")), mixed), { kind: "wrong", expected: yen(5.2e9) });
+  assert.deepEqual(verdictFor(numeral("$40B"), derived("floor", of2("jp", "jp2")), mixed), { kind: "wrong", expected: yen(50e9) }, "a bound in another currency");
+  assert.deepEqual(verdictFor(numeral("¥40B"), derived("floor", of2("jp", "jp2")), mixed), { kind: "derived_ok" });
+  const sources = [yen(55.2e9), usd(55.2e9)];
+  assert.equal(linkedVerdict({ text: "$110.4B", sources, derivation: "sum", operands: [0, 1].map((index) => ({ add: [index], subtract: [], over: null })) }, (index) => sources[index]).kind, "not_checkable");
+  assert.equal(linkedVerdict({ text: "$55.2B", sources: [sources[0]] }, (index) => sources[index]).kind, "wrong");
+});
+
+// #811: digits of names and dates listed as claim figures, and letter-prefixed currencies missed.
+test("a claim's figures leave out the digits of a form, a name, a year and a day, and keep a letter-prefixed currency", () => {
+  const stated = (text: string) => statedFigures(text).map((figure) => figure.text);
+  assert.deepEqual(stated("Non-GAAP gross margin is estimated to be 43% inclusive of approximately $800 million in charges for inventory and related reserves due to the new export controls as previously disclosed in AMD's Current Report on Form 8-K filed on April 16, 2025."), ["43%", "$800 million"]);
+  assert.deepEqual(stated("For the first quarter of 2026, AMD expects revenue to be approximately $9.8 billion, plus or minus $300 million."), ["$9.8 billion", "$300 million"]);
+  assert.deepEqual(stated("Revenue ex-53rd week was $7.7 billion."), ["$7.7 billion"]);
+  assert.deepEqual(stated("As of September 26, 2026, the Company had approximately 167,000 full-time equivalent employees."), ["167,000"]);
+  assert.deepEqual(stated("Our 5G business earned $800 million."), ["$800 million"]);
+  assert.deepEqual(stated("the 10-K shows 7.2x, and the 10-Q 6.1x"), ["7.2x", "6.1x"]);
+  assert.deepEqual(stated("COVID-19 cut 10% of output"), ["10%"]);
+  assert.deepEqual(statedFigures("Sales of HK$3.1B, a S$400M loss, US$500M and C$200M.").map((figure) => [figure.text, figure.currency]), [["HK$3.1B", "HKD"], ["S$400M", "SGD"], ["US$500M", "USD"], ["C$200M", "CAD"]]);
+  assert.deepEqual(stated("We have 2,025 stores, 31 plants, 12.5 points of share, a 50%-owned venture, $2025 of cash and 1,950 employees."), ["2,025", "31", "12.5 points", "50%", "$2025", "1,950"], "a figure that looks like a year or a day but is written as an amount stays");
 });

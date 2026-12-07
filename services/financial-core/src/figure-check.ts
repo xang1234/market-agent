@@ -1,108 +1,23 @@
-// The figure check's core (#781, #800): every numeral a text states, and each one's
-// verdict against the values its label points at. Generic over the pointer R: the eval
+// The figure check's core (#781, #800): each numeral's verdict against the values its label
+// points at, its numerals read by figure-numerals.ts. Generic over the pointer R: the eval
 // points at the golden dataset, and chat is to point at its evidence packet. A labeller
 // decides what each numeral is; this module only reads numerals and compares.
 //
 // ponytail: float arithmetic with a precision tolerance. It judges prose against data and
 // publishes no value, so it stays off rational.ts.
 
-import { endsInHedge } from "./hedge.ts";
+import { enumerateNumerals, NUMBER, stepOf, type Numeral, type NumeralUnit } from "./figure-numerals.ts";
 
-// --- numerals ----------------------------------------------------------------------
-
-export type NumeralId = string & { readonly brand: "NumeralId" };
-// amount: a plain number, a currency amount or one with a B/M/K scale; points:
-// percentage points; bps: basis points; multiple: 3.2x.
-export type NumeralUnit = "amount" | "percent" | "points" | "bps" | "multiple" | "date";
-export type Numeral = Readonly<{
-  // n1, n2... in the order the text states them.
-  id: NumeralId;
-  text: string;
-  start: number;
-  end: number;
-  // As written, its own scale applied; negative only when the text gives it a sign.
-  value: number;
-  // The precision the text claims, scaled like value: one unit of its last digit, a whole
-  // number's trailing zeros not counted ("$200B": $100B).
-  step: number;
-  // One unit of the last digit as written, trailing zeros counted ("$200B": $1B).
-  place: number;
-  unit: NumeralUnit;
-  // The text carries a sign, minus or plus. Parentheses don't sign a number: in prose they
-  // hold an aside ("previous close ($176.10)") far more often than an accounting negative.
-  signed: boolean;
-  // The text carries its own B/M/K scale, so a table's "in millions" doesn't apply.
-  scaled: boolean;
-  // A hedge right before it ("about", "roughly", "nearly", "~"): it claims no exact value.
-  hedged: boolean;
-}>;
-
-const NUMBER = String.raw`\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?|\.\d+`;
-// A word suffix ends where no letter or digit follows, so an underscore, as in Markdown italics
-// ("_$62.1B_"), ends it as a space would.
-const END = String.raw`(?![\p{L}\p{N}])`;
-const SUFFIX = String.raw`\s?(?:%|percent${END}|percentage points?${END}|pp${END}|ppts?${END}|points?${END}|bps${END}|bp${END}|basis points${END}|trillion${END}|billion${END}|million${END}|thousand${END}|tn${END}|bn${END}|mn${END}|mm${END}|[tbmk]${END})|(?:x${END}|×)`;
-const NUMERAL = new RegExp(
-  String.raw`(?<date>\d{4}-\d{2}-\d{2}(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?Z?)?)`
-  + String.raw`|(?<sign>(?<![\p{L}\p{N}.%\]])[-−+](?=(?:US)?\$?\d|\.\d))?(?:US)?\$?(?<number>${NUMBER})(?<suffix>${SUFFIX})?`,
-  "giu",
-);
-const SCALES: Record<string, number> = { t: 1e12, tn: 1e12, trillion: 1e12, b: 1e9, bn: 1e9, billion: 1e9, m: 1e6, mn: 1e6, mm: 1e6, million: 1e6, k: 1e3, thousand: 1e3 };
-
-function unitOf(suffix: string): { unit: NumeralUnit; scale: number } {
-  const word = suffix.trim().toLowerCase();
-  if (word === "") return { unit: "amount", scale: 1 };
-  if (word === "%" || word === "percent") return { unit: "percent", scale: 1 };
-  if (word === "x" || word === "×") return { unit: "multiple", scale: 1 };
-  if (word === "bps" || word === "bp" || word === "basis points") return { unit: "bps", scale: 1 };
-  if (word in SCALES) return { unit: "amount", scale: SCALES[word]! };
-  return { unit: "points", scale: 1 };
-}
-
-// The last digit's place, a whole number's trailing zeros read as not significant ("$60B",
-// "60%" round to tens), so "$200B" matches 209.9B; a strict reading would flag every round
-// number a model writes. verdictFor caps the rounding at a tenth of the data (#816).
-function stepOf(digits: string): number {
-  const [whole, fraction] = digits.replaceAll(",", "").split(".");
-  if (fraction !== undefined) return 10 ** -fraction.length;
-  const significant = whole!.replace(/0+$/u, "");
-  return significant === "" ? 1 : 10 ** (whole!.length - significant.length);
-}
-
-// Every numeral in the text, in order, with ids n1, n2... An ISO date or timestamp is one
-// numeral; digits inside a word (FY2026, Q4, MI308) are numerals too, for the labeller.
-export function enumerateNumerals(text: string): Numeral[] {
-  return [...text.matchAll(NUMERAL)].map((match, i) => {
-    const groups = match.groups!;
-    const base = {
-      id: `n${i + 1}` as NumeralId,
-      text: match[0],
-      start: match.index,
-      end: match.index + match[0].length,
-      hedged: endsInHedge(text.slice(0, match.index)),
-    };
-    if (groups.date) return { ...base, value: Number.NaN, step: Number.NaN, place: Number.NaN, unit: "date" as const, signed: false, scaled: false };
-    const digits = groups.number!;
-    const { unit, scale } = unitOf(groups.suffix ?? "");
-    const signed = groups.sign !== undefined;
-    const magnitude = Number(digits.replaceAll(",", "")) * scale;
-    const place = 10 ** -(digits.split(".")[1]?.length ?? 0);
-    return { ...base, value: signed && groups.sign !== "+" ? -magnitude : magnitude, step: stepOf(digits) * scale, place: place * scale, unit, signed, scaled: scale !== 1 };
-  });
-}
-
-// The figures a source's text states, in order: its numerals but dates and the digits of a
-// name ("MI308", "FY2026", "Q2"), which no answer cites as a figure. A claim's k-th figure
-// is entry k - 1, in chat's evidence packet and at the seal (#800).
-export const statedFigures = (text: string): Numeral[] =>
-  enumerateNumerals(text).filter((numeral) => numeral.unit !== "date" && !/\p{L}$/u.test(text.slice(0, numeral.start)));
+// The reader is its own module, registered with its corpus (#808); its exports stay here too.
+export { enumerateNumerals, statedFigures, type Numeral, type NumeralId, type NumeralUnit } from "./figure-numerals.ts";
 
 // --- labels ------------------------------------------------------------------------
 
 // A value as the data holds it: an amount (dollars, shares), a fraction (a margin, a
 // growth rate, a share), points (a change between two fractions, as a fraction: a margin
-// up 3.3 points is 0.033, never a percent) or a ratio (a multiple).
-export type Quantity = Readonly<{ kind: "amount" | "fraction" | "points" | "ratio"; value: number }>;
+// up 3.3 points is 0.033, never a percent) or a ratio (a multiple). An amount may name its
+// ISO 4217 currency; one that names none compares by value with any (#826).
+export type Quantity = Readonly<{ kind: "amount" | "fraction" | "points" | "ratio"; value: number; currency?: string }>;
 
 export const DERIVATIONS = ["margin", "growth", "difference", "ratio", "share_of_total", "sum", "lowest", "highest", "floor", "ceiling"] as const;
 export type Derivation = (typeof DERIVATIONS)[number];
@@ -146,7 +61,7 @@ export function writtenAs({ kind, value }: Quantity, unit: NumeralUnit): number[
 
 // The quantity a numeral states, as writtenAs would write it: a percent, points or basis
 // points as a fraction, a multiple as a ratio, anything else as an amount. A date states none.
-export function statedQuantity({ unit, value }: Numeral): Quantity | undefined {
+export function statedQuantity({ unit, value, currency }: Numeral): Quantity | undefined {
   switch (unit) {
     case "date":
       return undefined;
@@ -161,7 +76,7 @@ export function statedQuantity({ unit, value }: Numeral): Quantity | undefined {
     case "multiple":
       return { kind: "ratio", value };
     case "amount":
-      return { kind: "amount", value };
+      return inCurrency({ kind: "amount", value }, currency);
   }
 }
 
@@ -178,14 +93,25 @@ export const withinPrecision = (shown: number, actual: number, step: number) =>
 
 const oneKind = (values: ReadonlyArray<Quantity>) => new Set(values.map((value) => value.kind)).size <= 1;
 
+// The currency the amounts among values name: undefined when none names one, null when two
+// name different ones, which no derivation combines (#826).
+function currencyOf(values: ReadonlyArray<Quantity>): string | undefined | null {
+  const named = new Set(values.flatMap((value) => (value.kind === "amount" && value.currency !== undefined ? [value.currency] : [])));
+  return named.size > 1 ? null : [...named][0];
+}
+const inCurrency = (quantity: Quantity, currency: string | null | undefined): Quantity =>
+  quantity.kind === "amount" && currency ? { ...quantity, currency } : quantity;
+
 function operandValue<R>(operand: Operand<R>, valueOf: ValueOf<R>): Quantity | string {
   const read = (refs: ReadonlyArray<R>) => refs.map(valueOf);
   const [add, subtract, over] = [read(operand.add), read(operand.subtract), read(operand.over ?? [])];
   const known = (values: ReadonlyArray<Quantity | undefined>): values is Quantity[] => values.every((value) => value !== undefined);
   if (add.length === 0 || !known(add) || !known(subtract) || !known(over)) return "an operand isn't in the data";
   if (!oneKind([...add, ...subtract]) || !oneKind(over)) return "an operand mixes amounts and ratios";
+  const currency = currencyOf([...add, ...subtract, ...over]);
+  if (currency === null) return "an operand mixes currencies";
   const value = add.reduce((sum, term) => sum + term.value, 0) - subtract.reduce((sum, term) => sum + term.value, 0);
-  if (operand.over === null) return { kind: add[0]!.kind, value };
+  if (operand.over === null) return inCurrency({ kind: add[0]!.kind, value }, currency);
   const denominator = over.reduce((sum, term) => sum + term.value, 0);
   return denominator === 0 ? "it divides by zero" : { kind: "fraction", value: value / denominator };
 }
@@ -214,8 +140,10 @@ export function derive<R>(label: Extract<FigureLabel<R>, { basis: "derived" }>, 
     if (failed !== undefined) return failed;
     const read = isExtreme(derivation) ? quantities.map((quantity, i) => asRanged(operands[i]!, quantity)) : quantities;
     if (!oneKind(read)) return `a ${derivation} of ratios and amounts`;
+    const currency = currencyOf(read);
+    if (currency === null) return `a ${derivation} of amounts in different currencies`;
     const terms = read.map((term) => term.value);
-    return { kind: read[0]!.kind, value: derivation === "sum" ? terms.reduce((sum, term) => sum + term, 0) : EXTREMES[derivation](...terms) };
+    return inCurrency({ kind: read[0]!.kind, value: derivation === "sum" ? terms.reduce((sum, term) => sum + term, 0) : EXTREMES[derivation](...terms) }, currency);
   }
   const level = derivation === "margin" || derivation === "share_of_total" || derivation === "ratio";
   if (level && operands.length === 1 && operands[0]!.over?.length) {
@@ -225,6 +153,8 @@ export function derive<R>(label: Extract<FigureLabel<R>, { basis: "derived" }>, 
   if (failed !== undefined) return failed;
   const [a, b] = quantities as [Quantity, Quantity];
   if (derivation === "difference" && a.kind !== b.kind) return "a difference between a ratio and an amount";
+  const currency = currencyOf([a, b]);
+  if (currency === null) return `a ${derivation} of amounts in different currencies`;
   // A difference between two fractions is a change, in points, unless both are shares of one
   // total: gross margin less operating margin is operating costs' share of revenue.
   const total = (operand: Operand<R>) => operand.over?.reduce((sum, ref) => sum + valueOf(ref)!.value, 0);
@@ -235,7 +165,7 @@ export function derive<R>(label: Extract<FigureLabel<R>, { basis: "derived" }>, 
     share_of_total: { kind: "fraction", value: a.value / b.value },
     growth: { kind: "fraction", value: (b.value - a.value) / Math.abs(a.value) },
     ratio: { kind: "ratio", value: a.value / b.value },
-    difference: { kind: a.kind === "fraction" && !share ? "points" : a.kind, value: a.value - b.value },
+    difference: inCurrency({ kind: a.kind === "fraction" && !share ? "points" : a.kind, value: a.value - b.value }, currency),
   }[derivation] as Quantity;
   return Number.isFinite(result.value) ? result : "it divides by zero";
 }
@@ -269,6 +199,15 @@ const tableScale = (numeral: Numeral, scale: Scale) => (numeral.unit === "amount
 export const wordSign = (label: FigureLabel<unknown>): Sign =>
   label.basis === "off_file" || (label.basis === "derived" && ["margin", "share_of_total", "ratio", "difference", "floor", "ceiling"].includes(label.derivation)) ? null : label.sign;
 
+// A numeral that names its currency states an amount in it (#826): never a percent, points
+// or a multiple ("$74.4" is no 74.4% margin), and never an amount the data holds in another
+// currency, which is wrong at any value. null leaves the verdict to the value.
+function namedCurrency(numeral: Numeral, expected: Quantity, what: string): Verdict | null {
+  if (numeral.currency === undefined) return null;
+  if (expected.kind !== "amount") return { kind: "not_checkable", reason: `a ${what} shown as a ${numeral.currency} amount` };
+  return expected.currency === undefined || expected.currency === numeral.currency ? null : { kind: "wrong", expected };
+}
+
 // One numeral's verdict. It matches within half its step: a round figure ("$200B") rounds at
 // its last nonzero digit, but never further than a tenth of the data ("$100B" is not 62.1B)
 // nor finer than its last digit as written. It is near within one and a half units of its
@@ -289,6 +228,8 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
   const bySign = numeral.signed || sign !== null;
   const fits = (actual: number, places: number) => withinPrecision(bySign ? shown : Math.abs(shown), bySign ? actual : Math.abs(actual), places);
   const judged = (expected: Quantity, what: string, ok: "matched" | "derived_ok"): Verdict => {
+    const named = namedCurrency(numeral, expected, what);
+    if (named !== null) return named;
     const options = writtenAs(expected, numeral.unit);
     if (options.length === 0) return { kind: "not_checkable", reason: `a ${what} shown as ${numeral.unit}` };
     if (expected.kind === "points" && numeral.unit === "percent") return { kind: "wrong", expected };
@@ -307,6 +248,9 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
   const values = boundOperands(label, valueOf);
   const [{ kind }] = values as [Quantity];
   if (!oneKind(values)) return { kind: "not_checkable", reason: `a ${label.derivation} over changes and levels` };
+  const what = `${label.derivation} over ${kind === "points" ? kind : `${kind}s`}`;
+  const named = namedCurrency(numeral, result, what);
+  if (named !== null) return named;
   // An unsigned bound over amounts that are losses, or break even, reads two ways: "losses
   // stayed under $200M" bounds their size, "operating income stayed above $100M" their value.
   // It reads no word, so it judges neither; a bound otherwise compares signed, as "above 5%"
@@ -316,7 +260,7 @@ export function verdictFor<R>(numeral: Numeral, label: FigureLabel<R>, valueOf: 
   // One written form for every operand: a bare number bounds only amounts, since "10" may be
   // 10% or 0.10.
   const written = values.map((value) => writtenAs(value, numeral.unit));
-  if (written.some((options) => options.length !== 1)) return { kind: "not_checkable", reason: `a ${label.derivation} over ${kind === "points" ? kind : `${kind}s`} shown as ${numeral.unit}` };
+  if (written.some((options) => options.length !== 1)) return { kind: "not_checkable", reason: `a ${what} shown as ${numeral.unit}` };
   const bound = numeral.value * scale;
   // How far each operand passes the bound: below a floor, above a ceiling.
   const past = written.map(([value]) => (label.derivation === "floor" ? bound - value! : value! - bound));
@@ -354,7 +298,8 @@ export function atPrecisionOf(numeral: Numeral, expected: Quantity, label: Figur
   const turned = words !== null && (words === "-") !== (value < 0);
   const sign = rounded === 0 ? "" : value < 0 ? (signed || turned ? minus : "") : numeral.text.startsWith("+") || turned ? "+" : "";
   const unit = expected.kind === "points" && numeral.unit === "percent" ? " percentage points" : numeral.text.slice(digits.index + digits[0].length);
-  return `${sign}${numeral.text.slice(numeral.signed ? 1 : 0, digits.index)}${written}${unit}`;
+  const other = expected.currency !== undefined && numeral.currency !== undefined && expected.currency !== numeral.currency;
+  return `${sign}${other ? `${expected.currency} ` : numeral.text.slice(numeral.signed ? 1 : 0, digits.index)}${written}${unit}`;
 }
 
 // --- linked figures ------------------------------------------------------------------
