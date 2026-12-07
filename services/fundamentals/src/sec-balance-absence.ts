@@ -9,7 +9,7 @@
 // none, has no line for any other component on that side.
 
 import { BALANCE_COMPONENTS, explainsAbsence } from "../../financial-core/src/definitions.ts";
-import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecEdgarFetcher } from "./sec-edgar.ts";
+import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
 
@@ -79,6 +79,56 @@ const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
 
 const OPTIONAL_COMPONENTS = BALANCE_COMPONENTS.filter((component) => !component.required);
+
+/** A balance line a later filing first states for a 10-K's balance date, with that filing's token. */
+export type SecLaterBalanceLine = Readonly<{ metric_key: string; token: SecSourceToken }>;
+
+const LATER_BALANCE_FORMS: ReadonlySet<string> = new Set(["10-K", "10-K/A", "10-Q", "10-Q/A"]);
+
+/**
+ * The optional balance components a 10-K's balance statement lacks that a
+ * later filing states for that statement's own date (#807): a 10-K/A, a 10-Q's
+ * comparative balance sheet, or the next 10-K's. NVDA's FY2026 10-K tags its
+ * marketable securities with a company concept that holds equity securities
+ * too; its FY2027 10-Qs state the debt securities alone for the same date. Each
+ * line comes from the first filing to state it, by filing date then accession,
+ * with one lossless token, so it is that filing's original disclosure, dated by
+ * it. A component the 10-K's own lines include, exclude, or sit inside
+ * (explainsAbsence, either way) stays the 10-K's.
+ */
+export function secLaterBalanceLines(
+  facts: SecCompanyFacts,
+  balance: Readonly<{ date: string; accessionNumber: string; filed: string; lines: ReadonlySet<string> }>,
+): SecLaterBalanceLine[] {
+  const reported = BALANCE_COMPONENTS.filter((component) => balance.lines.has(component.metric_key));
+  return OPTIONAL_COMPONENTS.flatMap((component) => {
+    if (balance.lines.has(component.metric_key) || reported.some((other) => explainsAbsence(other, component) || explainsAbsence(component, other))) return [];
+    for (const [concept, metricKey] of Object.entries(US_GAAP_TO_METRIC_KEY)) {
+      if (metricKey !== component.metric_key) continue;
+      const first = firstLaterStatement(facts.facts["us-gaap"]?.[concept]?.units.USD ?? [], balance);
+      if (first) return [{ metric_key: metricKey, token: { token: first.val_token!, concept, unit: "USD", accn: first.accn, form: first.form, filed: first.filed, start: null, end: balance.date } }];
+    }
+    return [];
+  });
+}
+
+// A filing stating two figures for the date, or one without its token, is
+// skipped, as the restatement walk skips it (periodStatements).
+function firstLaterStatement(
+  values: ReadonlyArray<SecConceptValue>,
+  balance: Readonly<{ date: string; accessionNumber: string; filed: string }>,
+): SecConceptValue | undefined {
+  const byFiling = new Map<string, SecConceptValue[]>();
+  for (const value of values) {
+    if (value.start !== undefined || value.end !== balance.date || !LATER_BALANCE_FORMS.has(value.form)) continue;
+    if (value.accn === balance.accessionNumber || value.filed < balance.filed) continue;
+    byFiling.set(value.accn, [...(byFiling.get(value.accn) ?? []), value]);
+  }
+  return [...byFiling.values()]
+    .filter((stated) => stated[0]!.val_token !== undefined && stated.every((value) => value.val_token === stated[0]!.val_token))
+    .map((stated) => stated[0]!)
+    .sort((left, right) => left.filed.localeCompare(right.filed) || left.accn.localeCompare(right.accn))[0];
+}
 
 /**
  * Records the optional balance components a 10-K's balance sheet proves absent

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { recordSecBalanceAbsences, secBalanceSheetFace, secMetaLinksUrl } from "../src/sec-balance-absence.ts";
-import { sourceIdForAccession, type SecCompanyFacts } from "../src/sec-edgar.ts";
+import { recordSecBalanceAbsences, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl } from "../src/sec-balance-absence.ts";
+import { sourceIdForAccession, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
 // The FY2026 10-Ks' MetaLinks.json, cut to their statement roles: MSFT's and
@@ -167,4 +167,59 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
     },
   );
   assert.equal(fkWarnings.length, 1);
+});
+
+// NVDA's own download, cut to the concepts read here: its FY2026 10-K tags its
+// marketable securities with a company concept, and its FY2027 10-Qs state the
+// debt securities alone for the same date (#807).
+const NVDA_FACTS = JSON.parse(await readFile(new URL("./nvda-fy2026.companyfacts.json", import.meta.url), "utf8")) as SecCompanyFacts;
+const NVDA_K26 = { date: "2026-01-25", accessionNumber: "0001045810-26-000021", filed: "2026-02-25" };
+const NVDA_K26_LINES = new Set(["total_assets", "total_liabilities", "total_equity", "cash_and_equivalents", "long_term_debt_current", "long_term_debt_noncurrent", "debt_current"]);
+
+test("a line the 10-K lacks comes from the first later filing that states the 10-K's own balance date, dated and located by that filing (#807)", () => {
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: NVDA_K26_LINES }), [{
+    metric_key: "debt_securities_current",
+    token: { token: "39065000000", concept: "DebtSecuritiesCurrent", unit: "USD", accn: "0001045810-26-000052", form: "10-Q", filed: "2026-05-20", start: null, end: "2026-01-25" },
+  }], "the FY2027 Q1 10-Q, not the Q2 one that repeats it; equity securities are no component");
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: new Set([...NVDA_K26_LINES, "debt_securities_current"]) }), [], "a line the 10-K reports stays the 10-K's");
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: new Set([...NVDA_K26_LINES, "marketable_securities_current"]) }), [],
+    "a line the 10-K's own line excludes would read the same balance twice");
+  const k25Lines = new Set([...NVDA_K26_LINES, "marketable_securities_current", "commercial_paper"]);
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { date: "2025-01-26", accessionNumber: "0001045810-25-000023", filed: "2025-02-26", lines: k25Lines }), [],
+    "FY2025's 10-K tagged its marketable securities, so no later filing adds a line");
+});
+
+// One concept's values for a December year: the FY2025 10-K and whatever later filings state.
+function factsOf(concept: string, values: ReadonlyArray<Omit<SecConceptValue, "val">>): SecCompanyFacts {
+  return { cik: 1, entityName: "Recovery Corp", facts: { "us-gaap": { [concept]: { label: "", description: "", units: { USD: values.map((value) => ({ ...value, val: Number(value.val_token) })) } } } } };
+}
+const K25 = { accn: "0000000001-26-000010", fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-20" };
+const K25A = { accn: "0000000001-26-000030", fy: 2025, fp: "FY", form: "10-K/A", filed: "2026-04-15" };
+const Q1 = { accn: "0000000001-26-000040", fy: 2026, fp: "Q1", form: "10-Q", filed: "2026-05-05" };
+const Q2 = { accn: "0000000001-26-000050", fy: 2026, fp: "Q2", form: "10-Q", filed: "2026-08-05" };
+const DEC = { date: "2025-12-31", accessionNumber: K25.accn, filed: K25.filed, lines: new Set(["cash_and_equivalents", "long_term_debt_noncurrent"]) };
+
+test("a balance first reported in a 10-K/A is that amendment's, before any 10-Q repeats it; a 10-Q's own quarter, or a filing stating two figures, is never one (#807)", () => {
+  const paper = [
+    { ...K25A, end: "2025-12-31", val_token: "750000000" },
+    { ...Q1, end: "2025-12-31", val_token: "750000000" },
+    { ...Q1, end: "2026-03-31", val_token: "500000000" },
+  ];
+  const expected = [{ metric_key: "commercial_paper", token: { token: "750000000", concept: "CommercialPaper", unit: "USD", accn: K25A.accn, form: "10-K/A", filed: K25A.filed, start: null, end: "2025-12-31" } }];
+  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", paper), DEC), expected);
+  // Arrival order never changes the filing chosen.
+  for (const order of [[...paper].reverse(), [paper[1]!, paper[0]!, paper[2]!], [paper[2]!, paper[0]!, paper[1]!]]) {
+    assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", order), DEC), expected);
+  }
+  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", [{ ...Q1, end: "2026-03-31", val_token: "500000000" }]), DEC), [], "a 10-Q's own quarter is not the year's balance");
+  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", [
+    { ...Q1, end: "2025-12-31", val_token: "750000000" },
+    { ...Q1, end: "2025-12-31", val_token: "760000000" },
+    { ...Q2, end: "2025-12-31", val_token: "750000000" },
+  ]), DEC).map((line) => line.token.accn), [Q2.accn], "a filing that states two figures is skipped, as the restatement walk skips it");
+  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", [{ ...Q1, end: "2025-12-31", val_token: "750000000" }]), { ...DEC, lines: new Set([...DEC.lines, "debt_current"]) }), [],
+    "a part of a total the 10-K reports is inside it");
+  assert.deepEqual(secLaterBalanceLines(factsOf("DebtCurrent", [{ ...Q1, end: "2025-12-31", val_token: "900000000" }]), { ...DEC, lines: new Set([...DEC.lines, "commercial_paper"]) }), [],
+    "a total around a line the 10-K reports may hold lines the 10-K presented apart");
+  assert.deepEqual(secLaterBalanceLines(factsOf("Assets", [{ ...Q1, end: "2025-12-31", val_token: "9000000000" }]), { ...DEC, lines: new Set() }), [], "only optional components are recovered");
 });

@@ -48,7 +48,7 @@ import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
 import { secDerivedLine } from "./sec-derivation-proof.ts";
 import { recordSecFilingAcceptances, type SecFilingRef } from "./sec-acceptance.ts";
-import { recordSecBalanceAbsences } from "./sec-balance-absence.ts";
+import { recordSecBalanceAbsences, secLaterBalanceLines } from "./sec-balance-absence.ts";
 import { factActiveSql, factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { FundamentalsDataUnavailableError } from "./availability.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -459,6 +459,7 @@ type ExtractedFiling = Readonly<{
   income: Extracted | null;
   companions: ReadonlyArray<Extracted>;
   coverCount: CoverCount | null;
+  laterBalance: ReadonlyArray<PointLine>;
 }>;
 
 /**
@@ -470,7 +471,10 @@ type ExtractedFiling = Readonly<{
  * its scope, never on an older filing's count. A count without its lossless
  * token is not stored.
  */
-type CoverCount = Readonly<{ period: Omit<FactBatch, "lines">; line: StatementLine; token: SecSourceToken; certified: boolean }>;
+type CoverCount = PointLine & Readonly<{ certified: boolean }>;
+
+/** One fact at a date, from one filing's token: a cover count, or a later filing's balance line. */
+type PointLine = Readonly<{ period: Omit<FactBatch, "lines">; line: StatementLine; token: SecSourceToken }>;
 
 const SEC_COVER_COUNT_METRIC_KEY = "shares_outstanding";
 
@@ -515,6 +519,7 @@ function extractFiling(input: IngestInput): ExtractedFiling {
   const income: Extracted | null = input.income === "require"
     ? extracted(extractStatementWithTokens({ ...target, family: "income" }))
     : statementsOf(target, ["income"], input.logger)[0] ?? null;
+  const companions = statementsOf(target, COMPANION_FAMILIES, input.logger);
   return {
     input,
     accessionNumber,
@@ -522,9 +527,40 @@ function extractFiling(input: IngestInput): ExtractedFiling {
     sourceId,
     target,
     income,
-    companions: statementsOf(target, COMPANION_FAMILIES, input.logger),
+    companions,
     coverCount: accessionNumber ? secCoverCount(input, accessionNumber, sourceId) : null,
+    laterBalance: input.fiscal_period === "FY" ? laterBalanceLines(input, companions) : [],
   };
+}
+
+// The balance lines later filings first state for the 10-K's own balance date
+// that its balance statement lacks (#807), each on its filing's source and
+// dated by its filing, never by the 10-K's.
+function laterBalanceLines(input: IngestInput, companions: ReadonlyArray<Extracted>): PointLine[] {
+  const balance = companions.find((entry) => entry.statement.family === "balance");
+  const tenK = balance && [...balance.tokens.values()][0];
+  if (!balance || !tenK) return [];
+  return secLaterBalanceLines(input.fetched.facts, {
+    date: balance.statement.period_end,
+    accessionNumber: tenK.accn,
+    filed: tenK.filed,
+    lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
+  }).map(({ metric_key, token }) => ({
+    period: {
+      subject: { kind: "issuer", id: input.issuerId },
+      period_kind: "point",
+      period_start: null,
+      period_end: token.end,
+      fiscal_year: balance.statement.fiscal_year,
+      fiscal_period: "FY",
+      as_of: input.fetched.evidence.completed_at,
+      // Midnight UTC, so the stored instant's date is the filing date wherever it is read.
+      reported_at: `${token.filed}T00:00:00.000Z`,
+      source_id: sourceIdForAccession(token.accn),
+    },
+    line: { metric_key, value_num: Number(token.token), unit: "currency", currency: "USD", scale: 1, coverage_level: "full" },
+    token,
+  }));
 }
 
 // Stores one filing's statements for a fiscal period from a companyfacts
@@ -538,19 +574,21 @@ function extractFiling(input: IngestInput): ExtractedFiling {
 // by that download's completion, never by when it was processed.
 async function storeFiling(
   db: FundamentalsTransactionalQueryExecutor,
-  { input, accessionNumber, source, sourceId, target, income, companions, coverCount }: ExtractedFiling,
+  { input, accessionNumber, source, sourceId, target, income, companions, coverCount, laterBalance }: ExtractedFiling,
   clock: () => Date,
 ): Promise<{ statement: NormalizedStatement | null; filing: SecFilingRef | null; stored: boolean }> {
   const asOf = input.fetched.evidence.completed_at;
   const registry = await loadMetricRegistry(db, [
     ...[...(income ? [income] : []), ...companions].flatMap((entry) => entry.statement.lines.map((line) => line.metric_key)),
     ...(coverCount ? [coverCount.line.metric_key] : []),
+    ...laterBalance.map((entry) => entry.line.metric_key),
   ]);
   const mapped = [
     ...(income ? [{ ...income, mapped: mapSecStatement(registry, income.statement) }] : []),
     ...mapCompanions(registry, companions, target, input.logger),
   ];
-  const cover = coverCount && mapCoverCount(registry, coverCount, target, input.logger);
+  const cover = coverCount && mapPointLine(registry, coverCount, target, input.logger);
+  const later = laterBalance.flatMap((entry) => mapPointLine(registry, entry, target, input.logger) ?? []);
   if (mapped.length === 0 && !cover) {
     if (source) await upsertSecFilingSource(db, source);
     return { statement: income?.statement ?? null, filing: null, stored: false };
@@ -601,6 +639,18 @@ async function storeFiling(
         certify: cover.certified,
         logger: input.logger,
       });
+    }
+    // Before the restatement walk, so a later filing's line is walked as an original.
+    for (const entry of later) {
+      const laterSourceId = await upsertSecFilingSource(client, secFilingSource(input.cik, entry.token.accn, asOf));
+      await persistStatementFacts(client, entry.facts, clock, {
+        cik: input.cik,
+        tokens: new Map([[entry.line.metric_key, entry.token]]),
+        retrievedAt: asOf,
+        yearEnd: true,
+        logger: input.logger,
+      });
+      await recordSecFetchPublication(client, { sourceId: laterSourceId, accessionNumber: entry.token.accn, evidence: input.fetched.evidence });
     }
     await retireRefutedInferences(client, input.issuerId, input.fetched.facts);
     await retireGoldenFacts(client, input.issuerId);
@@ -766,20 +816,21 @@ function mapCompanions(
   });
 }
 
-// Like a companion, a cover count whose metric the registry lacks is logged
-// and left out, so it cannot cost the statements.
-function mapCoverCount(
+// Like a companion, a cover count or later balance line whose metric the
+// registry lacks is logged and left out, so it cannot cost the statements.
+function mapPointLine<T extends PointLine>(
   registry: MetricRegistry,
-  coverCount: CoverCount,
+  entry: T,
   target: Omit<ExtractStatementInput, "family">,
   logger: Pick<Console, "warn">,
-): (CoverCount & { facts: FactBatch }) | null {
+): (T & { facts: FactBatch }) | null {
   try {
-    return { ...coverCount, facts: { ...coverCount.period, lines: [mapStatementLine(registry, coverCount.line)] } };
+    return { ...entry, facts: { ...entry.period, lines: [mapStatementLine(registry, entry.line)] } };
   } catch (error) {
-    logger.warn("sec_edgar cover count mapping failed", {
+    logger.warn("sec_edgar point line mapping failed", {
       issuer_id: target.subject.id,
-      accession_number: coverCount.token.accn,
+      metric_key: entry.line.metric_key,
+      accession_number: entry.token.accn,
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
@@ -1173,6 +1224,8 @@ async function persistStatementFacts(
     inferences?: ReadonlyMap<string, NoncontrollingInterestInferenceV1>;
     retrievedAt?: string;
     certify?: boolean;
+    /** Every line is a balance at its fiscal year's closing date, whatever filing states it (#807). */
+    yearEnd?: boolean;
     logger: Pick<Console, "warn">;
   },
 ): Promise<Map<string, string>> {
@@ -1259,7 +1312,7 @@ async function persistStatementFacts(
         : { ...attestation, fact_id: storedId });
     }
     if (provenance.certify !== false && !(derivation && derivedAcrossPerimeters(line.metric_key, derivation))) {
-      await recordSecOriginalContext(db, storedId, line, exact.at, attestation.source_locator);
+      await recordSecOriginalContext(db, storedId, line, exact.at, attestation.source_locator, provenance.yearEnd === true);
     }
   }
   return insertedIds;
@@ -1484,11 +1537,13 @@ async function recordSecOriginalContext(
   line: MappedStatement["lines"][number],
   token: SecValueLocation,
   locator: string,
+  yearEnd: boolean,
 ): Promise<void> {
   // The statement contract labels every balance FY of its fiscal year, so a
   // certified 10-Q balance would be read as the year's closing one. A cover
-  // count keeps its filing's own fiscal period.
-  if (token.start === null && token.form !== "10-K" && token.concept !== SEC_COVER_COUNT_CONCEPT) return;
+  // count keeps its filing's own fiscal period, and a later filing's line for
+  // the 10-K's own balance date is that year's closing balance (#807).
+  if (token.start === null && token.form !== "10-K" && token.concept !== SEC_COVER_COUNT_CONCEPT && !yearEnd) return;
   const certifiedConcept = SEC_CERTIFIED_CONCEPTS[line.metric_key];
   const scope = secConceptScope(line.metric_key, token.concept);
   if (certifiedConcept !== undefined && token.concept !== certifiedConcept && scope === null) return;
@@ -1631,8 +1686,9 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
     if (!located) continue;
     const [, concept, unit, originalAccession] = located;
     const values = usGaap[concept!]?.units?.[unit!] ?? [];
-    const originalFiled = values.find((value) => value.accn === originalAccession)?.filed;
-    if (originalFiled === undefined) continue;
+    const originalValue = values.find((value) => value.accn === originalAccession);
+    if (originalValue === undefined) continue;
+    const originalFiled = originalValue.filed;
     const roundingsFor = (list: ReadonlyArray<SecConceptValue>) => {
       const known = roundingsByValues.get(list) ?? filingRoundings(list, resolveMetricDefinition(original.metric_key)?.value_kind ?? "per_share");
       roundingsByValues.set(list, known);
@@ -1647,7 +1703,8 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
       }
       if (relation !== null) await storeLaterStatement(db, input, memo, original, later, relation);
     };
-    const statements = periodStatements(values, original.period_start, original.period_end, original.fiscal_period === "FY");
+    // A year's balance first stated in a 10-Q's comparative (#807) is restated by a later 10-Q too.
+    const statements = periodStatements(values, original.period_start, original.period_end, original.fiscal_period === "FY" && !originalValue.form.startsWith("10-Q"));
     const isLater = ({ accession, filed }: PeriodStatement) => filed >= originalFiled && (derivation !== null || accession !== originalAccession);
     const rescoped = reviewedLines(usGaap, original, concept!, unit!, roundingsFor).filter((line) => line.input !== undefined || isLater(line));
     // A figure in a scoped concept changes scope at an equal figure: a filing
