@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceLineAbsence, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
@@ -281,7 +281,7 @@ test("a previously reported or ineligible balance component cannot be treated as
     companies: [companyRead([...QUARTERS, ...YEARS], {
       price: PRICE,
       splits: SPLITS_NONE,
-      balance_presence: ok({ long_term_debt_current: { earliest_end: null, ineligible_ends: ["2026-01-25"], absent_ends: [] } }),
+      balance_presence: ok({ long_term_debt_current: { earliest_end: null, ineligible_ends: ["2026-01-25"], absences: [] } }),
     })],
   });
   assert.equal(ineligible.companies[0]!.annual_financials.status === "ok" && ineligible.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
@@ -352,6 +352,15 @@ const SHAPES: Readonly<Record<"MSFT" | "COST", Shape>> = {
   },
 };
 
+// The FY2026 10-K whose balance sheet index proves the dropped line absent: a source of its own, apart from the facts'.
+const INDEX_SOURCE = stableUuid("dossier-test:balance-sheet-index");
+const INDEX = "https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/MetaLinks.json";
+const ROLE = "http://www.microsoft.com/20260630/taxonomy/role/Role_StatementBALANCESHEETS";
+const proofAt = (end: string): BalanceLineAbsence => ({
+  period_end: end, source_id: INDEX_SOURCE, statement_role: ROLE, evidence_ref: INDEX, evidence_hash: "c".repeat(64),
+  reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z",
+});
+
 function shapeRead(shape: Shape, absent: Readonly<Record<string, ReadonlyArray<string>>>, ineligible: Readonly<Record<string, ReadonlyArray<string>>> = {}) {
   const rows = [
     ...QUARTERS,
@@ -360,7 +369,7 @@ function shapeRead(shape: Shape, absent: Readonly<Record<string, ReadonlyArray<s
     ...Object.entries(shape.dropped).flatMap(([metric, reports]) => reports.map(([end, value]) => fact(metric, "point", end, value, { fiscal_year: Number(end.slice(0, 4)), fiscal_period: "FY" }))),
   ];
   const presence = Object.fromEntries([...new Set([...Object.keys(absent), ...Object.keys(ineligible)])].map((metric) =>
-    [metric, { earliest_end: null, ineligible_ends: ineligible[metric] ?? [], absent_ends: absent[metric] ?? [] }]));
+    [metric, { earliest_end: null, ineligible_ends: ineligible[metric] ?? [], absences: (absent[metric] ?? []).map(proofAt) }]));
   return buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok(presence) })] });
 }
 
@@ -378,14 +387,43 @@ test("a debt line an earlier 10-K reported and the latest 10-K's balance sheet p
     const debt = derived(proven, annual.data[0]!.values.total_debt);
     assert.equal(debt.numeric_value, shape.debt, `${name}: current and noncurrent long-term debt, each once`);
     assert.equal(debt.operand_fact_ids.length, 2, name);
-    assert.equal(entry(proven, annual.data[0]!.values.net_cash).numeric_value, shape.net_cash, name);
+    // The derivation names each line read as absent, the 10-K and statement that prove it, and the index read; the 10-K is its source.
+    assert.equal(debt.formula, ["sum of debt balances", ...Object.keys(shape.dropped).map((metric) =>
+      `${metric.replaceAll("_", " ")} proven absent at ${FY}: no line for it on the balance sheet (${ROLE}) of the 10-K filed 2026-03-01, per ${INDEX} (sha256 ${"c".repeat(64)})`)].join("; "), name);
+    assert.ok(debt.source_ids.includes(INDEX_SOURCE), name);
+    const netCash = derived(proven, annual.data[0]!.values.net_cash);
+    assert.equal(netCash.numeric_value, shape.net_cash, name);
+    assert.match(netCash.formula, /^cash and investments − total debt; .* proven absent at 2026-01-25: /u, name);
+    assert.ok(netCash.source_ids.includes(INDEX_SOURCE), name);
+    const cash = entry(proven, annual.data[0]!.values.cash);
+    assert.ok(cash.kind === "derived" && !cash.source_ids.includes(INDEX_SOURCE), `${name}: no cash line was read as absent`);
     const valuation = proven.companies[0]!.valuation;
     assert.equal(valuation.status, "ok");
     // 178.40 × 24.3B shares, less net cash.
-    assert.equal(entry(proven, valuation.data.values.enterprise_value).numeric_value, String(4335120000000n - BigInt(shape.net_cash)), name);
+    const ev = derived(proven, valuation.data.values.enterprise_value);
+    assert.equal(ev.numeric_value, String(4335120000000n - BigInt(shape.net_cash)), name);
+    assert.match(ev.formula, /^market cap − net cash; .* proven absent at 2026-01-25: /u, name);
     assert.equal(valuation.data.inputs?.net_cash, shape.net_cash, name);
     assert.equal(valuation.data.reverse_dcf.kind, "value", name);
+    for (const id of [valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.reverse_dcf.kind === "value" ? valuation.data.reverse_dcf.required_growth : undefined]) {
+      assert.ok(derived(proven, id).source_ids.includes(INDEX_SOURCE), `${name}: what rests on net cash rests on the proof`);
+    }
+    assert.ok(!derived(proven, valuation.data.values.market_cap).source_ids.includes(INDEX_SOURCE), name);
   }
+});
+
+test("one debt line left beside a line its 10-K proves absent is total debt only with the proof named, never the lone fact (#859)", () => {
+  const { long_term_debt_current: _dropped, ...lines } = SHAPES.COST.lines;
+  const shape = { ...SHAPES.COST, lines };
+  const yearOf = (dossier: TurnDossier) => (dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {});
+  assert.equal(yearOf(shapeRead(shape, {})).total_debt, undefined, "unproven, the dropped line is unknown");
+  const proven = shapeRead(shape, { other_short_term_borrowings: [FY] });
+  const debt = entry(proven, yearOf(proven).total_debt);
+  assert.equal(debt.kind, "derived");
+  assert.equal(debt.numeric_value, "3914000000");
+  assert.equal(debt.kind === "derived" && debt.operand_fact_ids.length, 1);
+  assert.equal(debt.kind === "derived" && debt.formula, `sum of debt balances; other short term borrowings proven absent at ${FY}: no line for it on the balance sheet (${ROLE}) of the 10-K filed 2026-03-01, per ${INDEX} (sha256 ${"c".repeat(64)})`);
+  assert.ok(debt.kind === "derived" && debt.source_ids.includes(INDEX_SOURCE));
 });
 
 test("an absence proof explains only its own line on its own date, and never a line stored but ineligible there (#853)", () => {

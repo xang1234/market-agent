@@ -3,15 +3,17 @@
 // line the filer dropped is, so net cash and total debt read a component an
 // earlier filing reported as unknown, never zero (ADR 0006). The EDGAR
 // renderer's index of the filing (MetaLinks.json) lists every element each
-// statement presents. A balance sheet whose monetary lines are all us-gaap
-// concepts, none of them the component's, has no line for it.
+// statement presents, with its debit or credit balance. A balance sheet whose
+// monetary lines on a component's side (debit for cash, credit for debt) are
+// each that side's components the statement stored, or a line known to hold
+// none, has no line for any other component on that side.
 
 import { BALANCE_COMPONENTS, explainsAbsence } from "../../financial-core/src/definitions.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecEdgarFetcher } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
 
-export type SecBalanceSheetFace = Readonly<{ role: string; concepts: ReadonlySet<string> }>;
+export type SecBalanceSheetFace = Readonly<{ role: string; concepts: ReadonlyMap<string, "debit" | "credit"> }>;
 
 const US_GAAP_NAMESPACE = /^http:\/\/fasb\.org\/us-gaap\/\d{4}$/u;
 
@@ -20,10 +22,11 @@ export function secMetaLinksUrl(cik: number, accessionNumber: string): string {
 }
 
 /**
- * The us-gaap concepts a filing's balance sheet presents: its one statement
- * role that presents both Assets and LiabilitiesAndStockholdersEquity. Null
- * when there is not exactly one, or when it presents a monetary line from
- * another taxonomy, since a company concept may be any line.
+ * The us-gaap monetary lines a filing's balance sheet presents, each with its
+ * balance: its one statement role that presents both Assets and
+ * LiabilitiesAndStockholdersEquity. Null when there is not exactly one, or
+ * when it presents a monetary line from another taxonomy, since a company
+ * concept may be any line, or one with no debit or credit balance to side it.
  */
 export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | null {
   const instances = isRecord(metaLinks) && isRecord(metaLinks.instance) ? Object.values(metaLinks.instance) : [];
@@ -41,19 +44,42 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
   });
   const [role] = roles;
   if (roles.length !== 1 || role === undefined) return null;
-  const lines = presented(role);
-  if (lines.some((tag) => tag.xbrltype === "monetaryItemType" && !usGaap(tag))) return null;
-  return { role, concepts: new Set(lines.flatMap((tag) => (usGaap(tag) ? [tag.localname as string] : []))) };
+  const lines = presented(role).filter((tag) => tag.xbrltype === "monetaryItemType");
+  if (lines.some((tag) => !usGaap(tag) || (tag.crdr !== "debit" && tag.crdr !== "credit"))) return null;
+  return { role, concepts: new Map(lines.map((tag) => [tag.localname as string, tag.crdr as "debit" | "credit"] as const)) };
 }
+
+// Unmapped us-gaap lines that hold no cash or debt component, as MSFT's and
+// COST's FY2026 10-Ks present them. Any other unmapped line may hold a
+// component of its side, as ShortTermBankLoansAndNotesPayable may hold the
+// commercial paper and LongTermInvestments (MSFT) noncurrent marketable securities.
+// ponytail: grows by reviewed 10-K; an issuer with a line not here proves nothing.
+const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
+  // Debit: assets that are not cash or investments.
+  "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "InventoryNet", "OtherAssetsCurrent", "AssetsCurrent",
+  "PropertyPlantAndEquipmentNet", "OperatingLeaseRightOfUseAsset", "Goodwill", "FiniteLivedIntangibleAssetsNet", "OtherAssetsNoncurrent",
+  // Credit: liabilities that are not borrowings, and equity.
+  "AccountsPayableCurrent", "AccruedLiabilitiesCurrent", "EmployeeRelatedLiabilitiesCurrent", "AccruedIncomeTaxesCurrent",
+  "ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent", "OtherLiabilitiesCurrent", "LiabilitiesCurrent",
+  "AccruedIncomeTaxesNoncurrent", "ContractWithCustomerLiabilityNoncurrent", "DeferredIncomeTaxLiabilitiesNet", "OperatingLeaseLiabilityNoncurrent",
+  "OtherLiabilitiesNoncurrent", "CommitmentsAndContingencies", "PreferredStockValue", "CommonStockValue", "AdditionalPaidInCapitalCommonStock",
+  "CommonStocksIncludingAdditionalPaidInCapital", "RetainedEarningsAccumulatedDeficit", "AccumulatedOtherComprehensiveIncomeLossNetOfTax",
+  "LiabilitiesAndStockholdersEquity",
+]);
+const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
+const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
 
 const OPTIONAL_COMPONENTS = BALANCE_COMPONENTS.filter((component) => !component.required);
 
 /**
  * Records the optional balance components a 10-K's balance sheet proves absent
  * on its balance date: each one the download reports before that date, that the
- * 10-K's balance statement lacks, and that no line on it explains. One request,
- * made only when there is such a component; a failed or unreadable one proves
- * nothing and records nothing.
+ * 10-K's balance statement lacks, and that no line on it explains, when every
+ * monetary line on the component's side of the balance sheet is read. A line
+ * is unread when it is an unmapped concept not known to hold no component, or
+ * a mapped component the stored statement lacks (a dimensional line
+ * companyfacts cannot read). One request, made only when there is such a
+ * component; a failed or unreadable one proves nothing and records nothing.
  */
 export async function recordSecBalanceAbsences(
   db: FundamentalsQueryExecutor,
@@ -86,8 +112,14 @@ export async function recordSecBalanceAbsences(
   }
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) return;
-  const absent = candidates.filter((component) =>
-    !Object.entries(US_GAAP_TO_METRIC_KEY).some(([concept, key]) => key === component.metric_key && face.concepts.has(concept)));
+  const unread = new Set<"cash" | "debt">();
+  for (const [concept, balance] of face.concepts) {
+    const metric = METRIC_OF_CONCEPT.get(concept);
+    const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
+    if (side !== undefined && !input.lines.has(metric!)) unread.add(side);
+    if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) unread.add(balance === "debit" ? "cash" : "debt");
+  }
+  const absent = candidates.filter((component) => !unread.has(component.side));
   if (absent.length === 0) return;
   try {
     await db.query(
