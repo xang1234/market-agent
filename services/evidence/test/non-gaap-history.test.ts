@@ -107,7 +107,7 @@ test("the reader lays out NVIDIA's real 10-K income statement: its scale above t
   assert.deepEqual(row("Interest expense"), [["Year Ended Jan 25, 2026", -259], ["Year Ended Jan 26, 2025", -247], ["Year Ended Jan 28, 2024", -257]]);
 });
 
-test("extract:non-gaap asks for no SEC user agent, as it makes no SEC request", () => {
+test("extract:non-gaap runs with no SEC user agent, reading stored bytes alone", () => {
   const cli = fileURLToPath(new URL("../src/sec-non-gaap-cli.ts", import.meta.url));
   const run = spawnSync(process.execPath, ["--experimental-strip-types", "--no-warnings", cli], {
     env: { PATH: process.env.PATH, DATABASE_URL: "postgres://127.0.0.1:9/none", S3_BUCKET: "none", S3_REGION: "us-east-1" },
@@ -328,7 +328,7 @@ test("a stored release is read once from its bytes, and the history reads it at 
   assert.deepEqual(stored.rows, [{ quarter_end: "2025-10-26", lines: 5 }]);
   // A second read of the same release stores nothing more.
   assert.equal(await readReleaseReconciliations({ db: client, objectStore: store }, {
-    documentId, rawBlobId: rawBlobIdFromBytes(new TextEncoder().encode(RELEASE_SUBMISSION)), accession: EXAMPLE_ACCESSION, filedAt: `${EXAMPLE_FILED_ON}T00:00:00.000Z`,
+    documentId, rawBlobId: rawBlobIdFromBytes(new TextEncoder().encode(RELEASE_SUBMISSION)), accession: EXAMPLE_ACCESSION, filedAt: `${EXAMPLE_FILED_ON}T00:00:00.000Z`, cik: 9999999,
   }), "noop");
 
   const history = await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" });
@@ -361,6 +361,39 @@ test("a stored release is read once from its bytes, and the history reads it at 
   await client.query(`update documents set parse_status = 'parsed' where document_id = $1::uuid`, [documentId]);
   await client.query(`update claims set superseded_at = '2025-12-01T00:00:00Z' where document_id = $1::uuid`, [documentId]);
   assert.equal((await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters.length, 0);
+});
+
+test("a release stored without its bytes, as a chat turn stores one, is read from EDGAR's copy when an SEC client is given (#860)", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "non-gaap-edgar");
+  const client = await connectedClient(t, databaseUrl);
+  const store = new MemoryObjectStore();
+  const { issuerId } = await seedRelease(client, store, { cik: 1045810, accession: EXAMPLE_ACCESSION, filedOn: EXAMPLE_FILED_ON, bytes: null });
+  const fetched: unknown[] = [];
+  let down = true;
+  const secClient = {
+    fetchFiling: async (input: { cik: number; accession_number: string; document: string }) => {
+      fetched.push(input);
+      if (down) throw new Error("SEC EDGAR fetch failed (503)");
+      return { bytes: new TextEncoder().encode(RELEASE_SUBMISSION), contentType: "text/plain", retrievedAt: "2025-12-01T00:00:00.000Z", url: "https://www.sec.gov/x.txt" };
+    },
+  };
+
+  // Without a client it stays unread, and a failed fetch leaves it for the next run.
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store }), { read: 0, undated: 0, no_bytes: 1, noop: 0, failed: 0 });
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store, secClient }), { read: 0, undated: 0, no_bytes: 0, noop: 0, failed: 1 });
+  down = false;
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store, secClient }), { read: 1, undated: 0, no_bytes: 0, noop: 0, failed: 0 });
+  assert.deepEqual(fetched.at(-1), { cik: 1045810, accession_number: EXAMPLE_ACCESSION, document: `${EXAMPLE_ACCESSION}.txt` });
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store, secClient }), { read: 0, undated: 0, no_bytes: 0, noop: 0, failed: 0 });
+  const [quarter] = (await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters;
+  assert.deepEqual(quarter!.eps, { gaap: 1.3, non_gaap: 1.36, spread: 0.06 });
+
+  // An issuer with no CIK names no EDGAR copy: unread, with no request.
+  const before = fetched.length;
+  const nameless = (await client.query(`insert into issuers (legal_name) values ('No CIK Corp') returning issuer_id::text as id`)).rows[0]!.id!;
+  await seedRelease(client, store, { cik: 0, accession: "0000000000-25-000001", filedOn: EXAMPLE_FILED_ON, bytes: null, issuerId: nameless });
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store, secClient }), { read: 0, undated: 0, no_bytes: 1, noop: 0, failed: 0 });
+  assert.equal(fetched.length, before);
 });
 
 test("an 8-K/A stored after its original was read is read by the next drain and supersedes it, with no reread", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {

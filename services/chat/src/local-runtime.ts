@@ -75,7 +75,8 @@ const hydrateTurn = createTurnHydrator({
       : NO_SEC;
   },
   // 8-Ks keep no raw bytes here (`objectStore: null`): the chat profile runs no
-  // blob store, and release extraction fetches a filing's exhibits from EDGAR again.
+  // blob store, and release extraction and the non-GAAP reconciliation read
+  // fetch a filing from EDGAR again (#860).
   fetchEvents: async (issuerId) => (liveSecArchive ? hydrateIssuerRecent8k({ db: pool(), objectStore: null, secClient: liveSecArchive }, issuerId) : NO_SEC),
   fetchSegments: async (issuerId) => (liveSecArchive ? hydrateSecIssuerSegments(pool(), { issuerId, secClient: liveSecArchive }) : NO_SEC),
   // ponytail: an inherited window is fetched to its own cutoff and reread from

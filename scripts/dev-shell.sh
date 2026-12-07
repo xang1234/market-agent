@@ -795,7 +795,8 @@ status() {
 # docs/development.md). Each step is idempotent and resumes where the last run
 # stopped, so a missed day is caught up by the next: new 8-Ks of the issuers
 # that already have one (a week back), their non-GAAP reconciliations from the
-# stored bytes, then at most DAILY_RELEASE_LIMIT releases through the model. A
+# stored bytes (EDGAR's copy for one a chat turn stored without them), then at
+# most DAILY_RELEASE_LIMIT releases through the model. A
 # failed step does not stop the later ones, but the run exits non-zero.
 daily_releases() {
   compose up -d postgres minio && wait_for_postgres && ensure_s3_bucket || return 1

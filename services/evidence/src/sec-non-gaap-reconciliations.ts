@@ -1,7 +1,8 @@
 // The GAAP to non-GAAP reconciliations of stored earnings releases (#734).
 // An Item 2.02 8-K files the release as an EX-99 exhibit, and the 8-K crawl and
-// backfill store the whole submission, so this reads the stored bytes and calls
-// neither SEC nor a model: each line is a cell of the release's own tables
+// backfill store the whole submission, so this reads the stored bytes, or
+// EDGAR's copy of a release stored without them as a chat turn stores one
+// (#860), and calls no model: each line is a cell of the release's own tables
 // (reader/non-gaap-reconciliation-extractor.ts). Only the quarter the release
 // reports is kept, as its earlier columns were reported by earlier releases.
 // non-gaap-history.ts reads what this stores.
@@ -10,6 +11,7 @@ import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import type { ReleaseRevenue, StoredReconciliation } from "./non-gaap-history.ts";
 import { isEphemeralRawBlobId, type ObjectStore } from "./object-store.ts";
 import { extractNonGaapReconciliations, readTables, type Period } from "./reader/non-gaap-reconciliation-extractor.ts";
+import type { SecFilingFetcher } from "./sec-edgar.ts";
 import type { QueryExecutor } from "./types.ts";
 
 export type ReleaseReconciliations = {
@@ -18,10 +20,14 @@ export type ReleaseReconciliations = {
   reconciliations: StoredReconciliation[];
 };
 
-export type ReconciliationCandidate = { documentId: string; rawBlobId: string; accession: string | null; filedAt: string | null };
+export type ReconciliationCandidate = { documentId: string; rawBlobId: string; accession: string | null; filedAt: string | null; cik: number | null };
+
+// Without secClient a release stored without its bytes is "no_bytes".
+export type ReconciliationDeps = { db: QueryExecutor; objectStore: ObjectStore; secClient?: SecFilingFetcher };
 
 // "read": stored, "undated": stored with no quarter, "no_bytes": the release's
-// bytes were never kept, "noop": a concurrent read stored it first.
+// bytes were never kept and no EDGAR copy can be fetched (no SEC client, or no
+// CIK), "noop": a concurrent read stored it first.
 export type ReconciliationOutcome = "read" | "undated" | "no_bytes" | "noop";
 export type ReconciliationDrainResult = Record<ReconciliationOutcome | "failed", number>;
 
@@ -110,11 +116,13 @@ export async function findReconciliationCandidates(
   db: QueryExecutor,
   opts: { afterDocumentId?: string; limit?: number } = {},
 ): Promise<ReconciliationCandidate[]> {
-  const { rows } = await db.query<{ document_id: string; raw_blob_id: string; accession: string | null; filed_at: Date | string | null }>(
+  const { rows } = await db.query<{ document_id: string; raw_blob_id: string; accession: string | null; filed_at: Date | string | null; cik: string | null }>(
     `select distinct on (d.document_id)
-            d.document_id::text as document_id, d.raw_blob_id, d.provider_doc_id as accession, c.effective_time as filed_at
+            d.document_id::text as document_id, d.raw_blob_id, d.provider_doc_id as accession, c.effective_time as filed_at, i.cik
        from claims c
        join documents d on d.document_id = c.document_id
+       left join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
+       left join issuers i on i.issuer_id = ca.subject_id
       where c.predicate = 'material_event.guidance_update'
         and d.deleted_at is null
         and d.document_id > $1::uuid
@@ -123,25 +131,41 @@ export async function findReconciliationCandidates(
       limit $2`,
     [opts.afterDocumentId ?? ZERO_UUID, opts.limit ?? 100],
   );
-  return rows.map((row) => ({
-    documentId: row.document_id,
-    rawBlobId: row.raw_blob_id,
-    accession: row.accession,
-    filedAt: row.filed_at == null ? null : new Date(row.filed_at).toISOString(),
-  }));
+  return rows.map((row) => {
+    const cik = Number(row.cik);
+    return {
+      documentId: row.document_id,
+      rawBlobId: row.raw_blob_id,
+      accession: row.accession,
+      filedAt: row.filed_at == null ? null : new Date(row.filed_at).toISOString(),
+      cik: Number.isInteger(cik) && cik > 0 ? cik : null,
+    };
+  });
 }
 
-// A store failure, or bytes the store lost, throws, so a drain retries the
-// release next time. Idempotent: a release already read is a "noop".
+// The release's submission: the stored bytes, else EDGAR's .txt, the same
+// bytes the 8-K crawl and backfill fetch; null when neither can be had.
+async function submissionBytes(deps: ReconciliationDeps, candidate: ReconciliationCandidate): Promise<Uint8Array | null> {
+  if (!isEphemeralRawBlobId(candidate.rawBlobId)) {
+    const blob = await deps.objectStore.get(candidate.rawBlobId);
+    if (!blob) throw new Error(`raw_blob_id "${candidate.rawBlobId}" not found in object store`);
+    return blob.bytes;
+  }
+  // ponytail: such a release stays a candidate and is skipped again each run, by one query.
+  if (!deps.secClient || candidate.cik === null || candidate.accession === null) return null;
+  const fetched = await deps.secClient.fetchFiling({ cik: candidate.cik, accession_number: candidate.accession, document: `${candidate.accession}.txt` });
+  return fetched.bytes;
+}
+
+// A store or EDGAR failure, or bytes the store lost, throws, so a drain
+// retries the release next time. Idempotent: a release already read is a "noop".
 export async function readReleaseReconciliations(
-  deps: { db: QueryExecutor; objectStore: ObjectStore },
+  deps: ReconciliationDeps,
   candidate: ReconciliationCandidate,
 ): Promise<ReconciliationOutcome> {
-  // ponytail: such a release stays a candidate and is skipped again each run, by one query.
-  if (isEphemeralRawBlobId(candidate.rawBlobId)) return "no_bytes";
-  const blob = await deps.objectStore.get(candidate.rawBlobId);
-  if (!blob) throw new Error(`raw_blob_id "${candidate.rawBlobId}" not found in object store`);
-  const read = releaseReconciliations(new TextDecoder("utf-8").decode(blob.bytes), (candidate.filedAt?.slice(0, 10) ?? null) as IsoDate | null);
+  const bytes = await submissionBytes(deps, candidate);
+  if (bytes === null) return "no_bytes";
+  const read = releaseReconciliations(new TextDecoder("utf-8").decode(bytes), (candidate.filedAt?.slice(0, 10) ?? null) as IsoDate | null);
   const stored = await deps.db.query(
     `insert into non_gaap_reconciliations (document_id, quarter_end, revenue, reconciliations)
      values ($1::uuid, $2::date, $3::jsonb, $4::jsonb)
@@ -154,7 +178,7 @@ export async function readReleaseReconciliations(
 
 // The backlog by a document id keyset, past failures, so one bad release never blocks the rest.
 export async function runReconciliationDrain(
-  deps: { db: QueryExecutor; objectStore: ObjectStore },
+  deps: ReconciliationDeps,
   opts: { pageSize?: number; onRelease?: (candidate: ReconciliationCandidate, outcome: ReconciliationOutcome | { error: unknown }) => void } = {},
 ): Promise<ReconciliationDrainResult> {
   const result: ReconciliationDrainResult = { read: 0, undated: 0, no_bytes: 0, noop: 0, failed: 0 };
