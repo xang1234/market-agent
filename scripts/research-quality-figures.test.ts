@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { unlinkSync, writeFileSync } from "node:fs";
+import { mkdtemp } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import { enumerateNumerals, type Operand } from "../services/financial-core/src/figure-check.ts";
@@ -9,6 +13,7 @@ import {
   LABELS_SCHEMA,
   anthropicLabeller,
   checkRun,
+  companyFactsDataset,
   labellerPrompt,
   labellerSystemPrompt,
   markNumerals,
@@ -77,6 +82,42 @@ test("a figure the golden data can't settle is not checkable, with its reason", 
   assert.deepEqual(check("$2.1B", derived("n1", null, [])), { verdict: "not_checkable", reason: "derived, but no derivation given" });
   assert.equal(check("$6.8B", reported("n1", ref("AMD", "revenue", 2024, "Q1"))).reason, "its source isn't in the data", "a quarter that isn't seeded");
   assert.equal(check("$2.1B", derived("n1", "growth", [of(ref("AMD", "revenue", 2024, "Q1")), of(ref("AMD", "revenue", 2025, "Q1"))])).reason, "an operand isn't in the data");
+});
+
+// AMD's gross margin: 53.6% in Q3 FY2025, then 54.0% (53.98, 54.02, 54.02) for three quarters.
+test("a figure claimed for several periods passes only when every period matches", () => {
+  const margin = (fiscal_year: number, fiscal_period: GoldenRef["fiscal_period"]) => ({
+    period: `${fiscal_period} FY${fiscal_year}`,
+    source: null,
+    operands: [of(ref("AMD", "gross_profit", fiscal_year, fiscal_period)), of(ref("AMD", "revenue", fiscal_year, fiscal_period))],
+  });
+  const claimed = (...periods: ReturnType<typeof margin>[]) => {
+    const [first, ...also] = periods;
+    return derived("n1", "margin", first!.operands, { period: first!.period, also });
+  };
+  const [q3, q4, q1, q2, q3Next] = [margin(2025, "Q3"), margin(2025, "Q4"), margin(2026, "Q1"), margin(2026, "Q2"), margin(2026, "Q3")];
+  assert.deepEqual(check("54.0%", claimed(q4)), { verdict: "derived_ok" }, "one period, as before");
+  assert.deepEqual(check("54.0%", { ...claimed(q4), also: [] }), { verdict: "derived_ok" }, "an empty also is one period");
+  assert.deepEqual(check("54.0%", claimed(q4, q1, q2)), { verdict: "derived_ok" }, "three straight quarters, each 54.0%");
+  assert.deepEqual(check("54.0%", claimed(q4, q3, q1, q2)), {
+    verdict: "wrong",
+    expected: 4_953 / 9_246 * 100,
+    reason: "wrong for 1 of 4 periods: Q3 FY2025 (53.6%)",
+  }, "four straight quarters, one of them 53.6%, though the first period alone matches");
+  assert.deepEqual(check("54.0%", claimed(q4, q1, q2, q3Next)), {
+    verdict: "not_checkable",
+    reason: "Q3 FY2026: an operand isn't in the data",
+  }, "a period not on file leaves the claim unsettled, never passed on the rest");
+  const several = { period: "several quarters", source: null, operands: [] };
+  assert.deepEqual(check("54.0%", claimed(q4, several)), { verdict: "not_checkable", reason: "several quarters: m (several quarters) isn't in the data" }, "an unnamed period is unresolved");
+  assert.equal(check("54.0%", claimed(q3, q4, several)).verdict, "wrong", "a period on file that disagrees is wrong whatever else is unresolved");
+  assert.deepEqual(check("about 54.0%", claimed(q4, q1, q2)), { verdict: "near", expected: 5_560 / 10_300 * 100 }, "a hedge on every period is near");
+  const revenue = (fiscal_year: number, fiscal_period: GoldenRef["fiscal_period"]) => ({ period: `${fiscal_period} FY${fiscal_year}`, source: ref("AMD", "revenue", fiscal_year, fiscal_period), operands: [] });
+  assert.deepEqual(check("$7.4B", reported("n1", revenue(2025, "Q1").source, { also: [revenue(2025, "Q2")] })), {
+    verdict: "wrong",
+    expected: 7_685e6,
+    reason: "wrong for 1 of 2 periods: Q2 FY2025 ($7.7B)",
+  }, "a reported figure names each period's own source");
 });
 
 test("the labeller sees each numeral marked by its id", () => {
@@ -195,4 +236,82 @@ test("a figures file saved before operands could sum still rejudges, its operand
   assert.deepEqual(rejudged.totals, { figures: 1, matched: 0, derived_ok: 1, near: 0, wrong: 0, not_checkable: 0 });
   const label = rejudged.turns[0]!.numerals[0]!.label as { operands: unknown };
   assert.deepEqual(label.operands, [{ add: [nvda("gross_profit")], subtract: [], over: [nvda("revenue")] }], "saved in the current shape");
+});
+
+// Companyfacts as EDGAR serves them: each filing tags its values with its own fy and fp,
+// prior periods included, and a 10-K tags no fourth quarter of its own.
+const usd = (fy: number, fp: string, form: string, start: string, end: string, millions: number, filed: string) =>
+  ({ start, end, val: millions * 1e6, accn: `0001045810-${filed}`, fy, fp, form, filed });
+const NVDA_FACTS = {
+  cik: 1045810,
+  entityName: "NVIDIA CORP",
+  facts: {
+    "us-gaap": {
+      Revenues: {
+        label: "Revenues",
+        description: "",
+        units: {
+          USD: [
+            usd(2026, "Q1", "10-Q", "2025-01-27", "2025-04-27", 44_062, "2025-05-28"),
+            usd(2026, "Q2", "10-Q", "2025-04-28", "2025-07-27", 46_743, "2025-08-27"),
+            usd(2026, "Q3", "10-Q", "2025-07-28", "2025-10-26", 57_006, "2025-11-19"),
+            usd(2026, "FY", "10-K", "2025-01-27", "2026-01-25", 215_938, "2026-02-25"),
+            // FY2027's Q1 10-Q repeats FY2026's Q1 beside its own.
+            usd(2027, "Q1", "10-Q", "2025-01-27", "2025-04-27", 44_062, "2026-05-27"),
+            usd(2027, "Q1", "10-Q", "2026-01-26", "2026-04-26", 70_000, "2026-05-27"),
+          ],
+        },
+      },
+      GrossProfit: {
+        label: "Gross Profit",
+        description: "",
+        units: { USD: [usd(2027, "Q1", "10-Q", "2026-01-26", "2026-04-26", 52_500, "2026-05-27")] },
+      },
+    },
+  },
+};
+async function companyFactsDir(nvda: object = NVDA_FACTS) {
+  const dir = await mkdtemp(join(tmpdir(), "companyfacts-"));
+  writeFileSync(join(dir, "CIK0001045810.json"), JSON.stringify(nvda));
+  writeFileSync(join(dir, "CIK0000002488.json"), JSON.stringify({ cik: 2488, entityName: "ADVANCED MICRO DEVICES INC", facts: {} }));
+  writeFileSync(join(dir, "CIK0000320193.json"), JSON.stringify({ cik: 320193, entityName: "Apple Inc.", facts: { "us-gaap": {} } }));
+  return dir;
+}
+
+test("a web run's figures are checked against the companies' SEC companyfacts", async () => {
+  const facts = companyFactsDataset(await companyFactsDir());
+  const nvda = (metric: GoldenRef["metric"], fiscal_year: number, fiscal_period: GoldenRef["fiscal_period"]) => ref("NVDA", metric, fiscal_year, fiscal_period);
+  assert.deepEqual(facts.valueOf(nvda("revenue", 2027, "Q1")), { kind: "amount", value: 70_000e6 }, "the filing's own quarter, not the prior year's it repeats");
+  assert.deepEqual(facts.valueOf(nvda("revenue", 2026, "Q4")), { kind: "amount", value: 68_127e6 }, "a fourth quarter is the year less its first three");
+  assert.equal(facts.valueOf(nvda("revenue", 2025, "Q4")), undefined, "a year not filed");
+  assert.equal(facts.valueOf(ref("NVDA", "quote_price", null, null)), undefined, "no prices in companyfacts");
+  assert.equal(facts.valueOf(ref("AMD", "revenue", 2026, "Q1")), undefined, "a company with no facts");
+  assert.deepEqual(verdictFor(numeral("$70.0B"), reported("n1", nvda("revenue", 2027, "Q1")), facts.valueOf), { verdict: "matched" });
+  assert.deepEqual(verdictFor(numeral("75.0%"), derived("n1", "margin", [of(nvda("gross_profit", 2027, "Q1")), of(nvda("revenue", 2027, "Q1"))]), facts.valueOf), { verdict: "derived_ok" });
+  assert.equal(verdictFor(numeral("$70.0B"), reported("n1", nvda("revenue", 2027, "Q1"))).verdict, "not_checkable", "the golden data has no FY2027");
+
+  const prompt = labellerSystemPrompt(facts);
+  assert.match(prompt, /NVDA \(NVIDIA Corporation\): revenue, gross_profit, operating_income and net_income for the fiscal quarters Q1 FY2026 \(2025-01-27 to 2025-04-27\), Q2 FY2026 \(2025-04-28 to 2025-07-27\), Q3 FY2026 \(2025-07-28 to 2025-10-26\), Q4 FY2026 \(2025-10-27 to 2026-01-25\), Q1 FY2027 \(2026-01-26 to 2026-04-26\), and the fiscal years FY2026 \(2025-01-27 to 2026-01-25\)\./u);
+  assert.match(prompt, /filed with the SEC, through 2026-05-27 .*No quote, daily bar, segment revenue or filed_claim is on file\./u);
+  assert.doesNotMatch(prompt, /70,000|70000|44,062|215,938|quote_price and quote_prev_close as of/u, "no values, and no golden data");
+
+  const systems: string[] = [];
+  const label: Labeller = async () => ({ ok: true, labels: { labels: ["n2", "n3"], figures: [reported("n1", nvda("revenue", 2027, "Q1"))] } });
+  const file = await checkRun(runWith([{ message: "a", outcome: "completed", blocks: text("Revenue was $70.0B in Q1 FY2027."), answeredBy: "m" }]), label, facts);
+  assert.deepEqual(file.totals, { figures: 1, matched: 1, derived_ok: 0, near: 0, wrong: 0, not_checkable: 0 });
+  assert.deepEqual([file.checkedAgainst.source, file.checkedAgainst.asOf, file.checkedAgainst.datasetRevision.length], ["sec-companyfacts", "2026-05-27", 64]);
+  await anthropicLabeller(async (body) => (systems.push(body.system as string), { ok: true, model: "m", content: [], text: "{\"labels\":[],\"figures\":[]}", stopReason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }), facts)({ questionId: "q", turn: 1, messages: ["a"], text: "$1B", numerals: enumerateNumerals("$1B") });
+  assert.equal(systems[0], prompt, "the labeller is told what companyfacts holds");
+
+  assert.deepEqual(rejudge(JSON.parse(JSON.stringify(file)), facts), file, "rejudged against the same companyfacts");
+  assert.throws(() => rejudge(file), (error: unknown) => error instanceof Refusal && /checked against sec-companyfacts, not golden; pass --companyfacts <dir>/u.test(error.message));
+});
+
+test("a companyfacts folder missing a company, or holding another company's file, is refused", async () => {
+  const dir = await companyFactsDir();
+  unlinkSync(join(dir, "CIK0000320193.json"));
+  assert.throws(() => companyFactsDataset(dir), (error: unknown) => error instanceof Refusal && /has no CIK0000320193\.json for AAPL/u.test(error.message));
+  const [otherCik, noCik] = [await companyFactsDir({ ...NVDA_FACTS, cik: 2488 }), await companyFactsDir({ facts: {} })];
+  assert.throws(() => companyFactsDataset(otherCik), (error: unknown) => error instanceof Refusal && /holds CIK 2488, not NVDA's 1045810/u.test(error.message));
+  assert.throws(() => companyFactsDataset(noCik), (error: unknown) => error instanceof Refusal && /isn't SEC companyfacts/u.test(error.message));
 });

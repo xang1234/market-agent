@@ -162,11 +162,13 @@ on the same frozen data, then pair the two run records:
    That includes a complete reveal after an `--incomplete` one, so reveal incomplete only when the review stops there.
    A reveal refused for an unscored cell locks nothing.
 
-## Bare arm and figure check (#781)
+## Bare arm, web arm and figure check (#781)
 
 The bare arm asks the same questions of the same model with no chat pipeline. The model gets the frozen golden
 dataset as a document in its system prompt and answers in markdown. A blinded pair of an app run and a bare run
-shows what the pipeline adds. The figure check marks every number an answer states as right, wrong or not checkable.
+shows what the pipeline adds. The web arm asks them of the same model with Anthropic's web search tool and no
+dataset, so a pair shows whether a user gets the same answer from Claude directly. The figure check marks every
+number an answer states as right, wrong or not checkable.
 
 To run the bare arm:
 
@@ -194,9 +196,28 @@ temperature or tools, so the API defaults apply. On Claude Sonnet 5.5 the defaul
 turn records its `thinkingBlocks`. A turn is retried once on a 429, a 5xx, an overloaded stream or a dropped
 connection, then recorded as `provider_error`. A refused key, model or request stops the run.
 
+To run the web arm, add `--web [--max-uses N]` to `run`. Each request carries the `web_search_20250305` tool with
+`max_uses` N (default 5) and no data brief, so its `request` records `"tools"` and `"data_brief_sha256": null`, and
+the record says `"arm": "web"`. The system prompt is the same suite instructions with "find" in place of "on file",
+a rule to search for figures and name each one's source in place of the rule to use only the data, and the day the
+run starts (`Today is <UTC date>`), since a question such as "at today's price" needs it. When the API pauses a
+turn mid-search (`pause_turn`), the turn is sent back as it stands, up to 3 times; a turn still paused then is kept
+with stop reason `pause_turn`. A turn's answer is its text blocks in order, a paragraph break where a search came
+between them. Each web turn records `webSearches` (the searches the API billed) and `citedUrls` (the pages its text
+cites, once each), and its usage sums every call, with `llm_calls` the number of calls. The pairing packet shows
+none of these. The run's cost covers tokens only, not the per-search fee. Its provenance still names this checkout's
+golden dataset, so the pair tool takes it against an app run of the same commit.
+
 To check figures, run
-`node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>...` with the same key. It reads
-app runs and bare runs alike. Each completed turn is rendered with `renderBlock`, as the report shows it.
+`node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>... [--companyfacts <dir>]` with
+the same key. It reads app, bare and web runs alike. Each completed turn is rendered with `renderBlock`, as the
+report shows it. Without `--companyfacts` the figures are checked against the golden dataset. A web run had no golden
+data, so check it with `--companyfacts <dir>`: a folder of SEC companyfacts files named as EDGAR's bulk
+`companyfacts.zip` names them (`CIK0001045810.json`, one per golden company). Only the income statement is read from
+them: revenue, gross profit, operating income and net income, each fiscal period selected as fundamentals' SEC
+ingestion selects it (`selectSecConceptValue` in `services/fundamentals/src/sec-edgar.ts`), a fourth quarter as its
+year less the first three. A quote, bar, segment or the filed claim isn't in companyfacts, so a figure pointing at one
+is not checkable.
 
 1. Code finds every numeral: amounts with B, M or K, percentages, points, basis points, multiples, negatives and
    ISO dates.
@@ -204,23 +225,32 @@ app runs and bare runs alike. Each completed turn is rendered with `renderBlock`
    a count or part of a name. A figure names the values on file it states (`reported`) or is computed from
    (`derived`, with a margin, growth, difference, ratio, share of total or sum and its operands). An operand adds
    values, subtracts values and may divide by a sum of values, so a trailing-four-quarter total, operating expenses
-   and a margin over several quarters can all be checked. The labeller's prompt lists what is on file but no values.
+   and a margin over several quarters can all be checked. A figure claimed for several periods ("54.0% for four
+   straight quarters") lists each other period in `also`, with its own source or operands; a period the sentence
+   claims but doesn't name is an entry pointing at nothing. A bound over several periods stays one floor or
+   ceiling. The labeller's prompt lists what is on file, with each period's dates, but no values.
 3. Code gives the verdict, with the figure check in `services/financial-core/src/figure-check.ts`, which chat's
    checked-prose lane is to share (#800). A reported figure is `matched` when it equals the data at the precision
    it shows. A derived figure is `derived_ok` when its recomputed value does. A figure is `near` when it is within one
    and a half units of its last digit, either off in that digit or hedged ("about", "roughly", "nearly", "~" right
    before it), since a hedged figure claims no exact value. Otherwise it is `wrong`. A figure that points at nothing on file, or that the
-   labeller skipped, is `not_checkable`, with its reason.
+   labeller skipped, is `not_checkable`, with its reason. A figure claimed for several periods passes only when
+   each period does. One period that disagrees makes it `wrong`, its reason naming each such period with the data's
+   value as the figure would write it. Otherwise one period that can't be checked makes it `not_checkable`.
 
 A whole number's trailing zeros count as rounding, so `$60B` matches 62.1 billion. Only a minus sign makes a number
 negative. Parentheses don't, because in prose they hold an aside such as "previous close ($176.10)". A difference is
 compared by size, since its sign follows the operand order the labeller picks.
 
-The check writes `<run>.figures.json` beside the run, with each numeral's span, label and verdict per turn. It prints
-one line per run with the counts, then each wrong figure with its sentence. After a change to the verdict code, run
-`node --experimental-strip-types scripts/research-quality-figures.ts rejudge <figures.json>...`. It judges the saved
-labels again without a model call, and it refuses a turn whose numerals the enumerator no longer finds in the same
-places. A file saved before operands could sum reads each operand as one value, over one value or none.
+The check writes `<run>.figures.json` beside the run, with each numeral's span, label and verdict per turn, and what it
+was checked against (`checkedAgainst.source`: `golden` or `sec-companyfacts`, with the data's digest and date). It
+prints one line per run with the counts, then each wrong figure with its sentence. After a change to the verdict
+code, run `node --experimental-strip-types scripts/research-quality-figures.ts rejudge <figures.json>...
+[--companyfacts <dir>]`. It judges the saved labels again without a model call, against the same kind of data the
+file was checked against, and it refuses a turn whose numerals the enumerator no longer finds in the same places. A
+file saved before operands could sum reads each operand as one value, over one value or none, and a file saved
+before `also` reads each figure as one period. Labels made before `also` point at one period each, so relabel a run
+with `check` to measure figures claimed for several periods.
 
 ## Held-out traps (#221)
 

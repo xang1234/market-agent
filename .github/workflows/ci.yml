@@ -685,16 +685,19 @@ jobs:
             services/market/package-lock.json
             services/resolver/package-lock.json
             services/financial-core/package-lock.json
+            services/fundamentals/package-lock.json
 
       # The contract tests import web's js-yaml/ajv and service sources that
       # resolve their own dependencies from each service's node_modules; the
-      # eval's figure check reaches financial-core.
+      # eval's figure check reaches financial-core, and its companyfacts reader
+      # fundamentals' SEC selection.
       - name: Install imported package dependencies
         run: |
           npm --prefix web ci
           npm --prefix services/market ci
           npm --prefix services/resolver ci
           npm --prefix services/financial-core ci
+          npm --prefix services/fundamentals ci
 
       - name: Run repository contract tests
         run: node --experimental-strip-types --test "scripts/*.test.ts"
