@@ -554,12 +554,14 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
             a.statement_role, a.evidence_ref, a.evidence_hash, a.reported_at, a.observed_at
        from balance_line_absences a
        join metrics m on m.metric_id = a.metric_id
+       join sources s on s.source_id = a.source_id
       where current_issuer_id(a.issuer_id) = current_issuer_id($1::uuid)
         and m.metric_key = any($2::text[])
         and a.reported_at <= $3::timestamptz
         and a.observed_at <= $3::timestamptz
-      order by a.period_end, a.reported_at, a.source_id`,
-    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of],
+        and (s.user_id is null or s.user_id = $4::uuid)
+      order by a.period_end, a.reported_at desc, a.observed_at desc, a.source_id, a.issuer_id`,
+    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of, read.user_id],
   );
   const out: Record<string, BalanceComponentPresence[string]> = {};
   for (const metric of new Set([...byMetric.keys(), ...absences.map((row) => row.metric_key)])) {

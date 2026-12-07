@@ -409,7 +409,34 @@ test("a debt line an earlier 10-K reported and the latest 10-K's balance sheet p
       assert.ok(derived(proven, id).source_ids.includes(INDEX_SOURCE), `${name}: what rests on net cash rests on the proof`);
     }
     assert.ok(!derived(proven, valuation.data.values.market_cap).source_ids.includes(INDEX_SOURCE), name);
+    // Absence-proof provenance reaches the rendered dossier markdown via valuation notes.
+    const markdown = renderDossierMarkdown(proven);
+    for (const metric of Object.keys(shape.dropped)) {
+      assert.ok(markdown.includes(`Note: ${metric.replaceAll("_", " ")} proven absent at ${FY}: no line for it on the balance sheet (${ROLE}) of the 10-K filed 2026-03-01, per ${INDEX} (sha256 ${"c".repeat(64)}).`), `${name}: markdown surfaces ${metric} proof`);
+    }
   }
+});
+
+test("multiple absence proofs for one date pick the newest filing regardless of input order (#859)", () => {
+  const older = { period_end: FY, source_id: stableUuid("older-10k"), statement_role: ROLE, evidence_ref: INDEX, evidence_hash: "a".repeat(64), reported_at: "2026-02-01T00:00:00.000Z", observed_at: "2026-02-02T00:00:00.000Z" };
+  const amended = { period_end: FY, source_id: stableUuid("amended-10ka"), statement_role: ROLE, evidence_ref: `${INDEX}#amended`, evidence_hash: "b".repeat(64), reported_at: "2026-04-01T00:00:00.000Z", observed_at: "2026-04-02T00:00:00.000Z" };
+  const buildWith = (absences: ReadonlyArray<typeof older>) => buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead([
+      ...YEARS.filter((row) => !["cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent"].includes(row.metric_key)),
+      ...Object.entries(SHAPES.COST.lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" })),
+    ], {
+      price: PRICE,
+      splits: SPLITS_NONE,
+      balance_presence: ok({ other_short_term_borrowings: { earliest_end: "2022-01-30", ineligible_ends: [], absences } }),
+    })],
+  });
+  const first = buildWith([older, amended]);
+  const reversed = buildWith([amended, older]);
+  assert.equal(renderDossierMarkdown(first), renderDossierMarkdown(reversed));
+  const debtId = first.companies[0]!.annual_financials.status === "ok" ? first.companies[0]!.annual_financials.data[0]!.values.total_debt : undefined;
+  assert.ok(derived(first, debtId).source_ids.includes(amended.source_id));
+  assert.match(derived(first, debtId).formula, /filed 2026-04-01/u);
 });
 
 test("one debt line left beside a line its 10-K proves absent is total debt only with the proof named, never the lone fact (#859)", () => {

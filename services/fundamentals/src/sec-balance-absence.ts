@@ -44,27 +44,36 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
   });
   const [role] = roles;
   if (roles.length !== 1 || role === undefined) return null;
-  const lines = presented(role).filter((tag) => tag.xbrltype === "monetaryItemType");
+  const lines = presented(role).filter((tag) => tag.xbrltype === "monetaryItemType" || tag.crdr !== undefined);
   if (lines.some((tag) => !usGaap(tag) || (tag.crdr !== "debit" && tag.crdr !== "credit"))) return null;
   return { role, concepts: new Map(lines.map((tag) => [tag.localname as string, tag.crdr as "debit" | "credit"] as const)) };
 }
 
-// Unmapped us-gaap lines that hold no cash or debt component, as MSFT's and
-// COST's FY2026 10-Ks present them. Any other unmapped line may hold a
-// component of its side, as ShortTermBankLoansAndNotesPayable may hold the
-// commercial paper and LongTermInvestments (MSFT) noncurrent marketable securities.
-// ponytail: grows by reviewed 10-K; an issuer with a line not here proves nothing.
+// Unmapped us-gaap lines that hold no standalone cash or debt component, as
+// MSFT's and COST's FY2026 10-Ks present them. Includes standard Reg S-X Rule
+// 5-02 catch-all buckets (OtherAssets*, OtherLiabilities*, AccruedLiabilitiesCurrent),
+// so the proof rules out a separate face line (material balances), not an
+// immaterial balance folded into a catch-all bucket.
+// ponytail: grows by reviewed 10-K; an issuer with an unreviewed line proves nothing.
 const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
-  // Debit: assets that are not cash or investments.
+  // Debit: assets that are not standalone cash or investments.
   "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "InventoryNet", "OtherAssetsCurrent", "AssetsCurrent",
   "PropertyPlantAndEquipmentNet", "OperatingLeaseRightOfUseAsset", "Goodwill", "FiniteLivedIntangibleAssetsNet", "OtherAssetsNoncurrent",
-  // Credit: liabilities that are not borrowings, and equity.
+  // Credit: liabilities that are not standalone borrowings, and equity.
   "AccountsPayableCurrent", "AccruedLiabilitiesCurrent", "EmployeeRelatedLiabilitiesCurrent", "AccruedIncomeTaxesCurrent",
   "ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent", "OtherLiabilitiesCurrent", "LiabilitiesCurrent",
   "AccruedIncomeTaxesNoncurrent", "ContractWithCustomerLiabilityNoncurrent", "DeferredIncomeTaxLiabilitiesNet", "OperatingLeaseLiabilityNoncurrent",
   "OtherLiabilitiesNoncurrent", "CommitmentsAndContingencies", "PreferredStockValue", "CommonStockValue", "AdditionalPaidInCapitalCommonStock",
   "CommonStocksIncludingAdditionalPaidInCapital", "RetainedEarningsAccumulatedDeficit", "AccumulatedOtherComprehensiveIncomeLossNetOfTax",
   "LiabilitiesAndStockholdersEquity",
+]);
+// Known asset-side unmapped concepts that may hold cash/investments without
+// holding debt. Any other unmapped concept fails closed on BOTH sides, because
+// XBRL crdr reflects debit/credit balance rather than asset/liability section
+// (e.g. a contra-liability debt discount has crdr="debit").
+const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
+  "LongTermInvestments",
+  "CashCashEquivalentsAndShortTermInvestments",
 ]);
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
@@ -113,11 +122,18 @@ export async function recordSecBalanceAbsences(
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) return;
   const unread = new Set<"cash" | "debt">();
-  for (const [concept, balance] of face.concepts) {
+  for (const [concept] of face.concepts) {
     const metric = METRIC_OF_CONCEPT.get(concept);
     const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
     if (side !== undefined && !input.lines.has(metric!)) unread.add(side);
-    if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) unread.add(balance === "debit" ? "cash" : "debt");
+    if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
+      if (CASH_SIDE_ONLY_UNMAPPED.has(concept)) {
+        unread.add("cash");
+      } else {
+        unread.add("cash");
+        unread.add("debt");
+      }
+    }
   }
   const absent = candidates.filter((component) => !unread.has(component.side));
   if (absent.length === 0) return;

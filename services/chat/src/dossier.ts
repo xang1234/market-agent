@@ -833,7 +833,9 @@ function balanceSum(
     if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
     if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
-    const proof = record?.absences.find((absence) => absence.period_end === end);
+    const proof = [...(record?.absences ?? [])]
+      .filter((absence) => absence.period_end === end)
+      .sort((a, b) => b.reported_at.localeCompare(a.reported_at) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
     if (proof) {
       absent.push({ ...proof, metric_key: component.metric_key });
       continue;
@@ -859,11 +861,15 @@ function balanceSum(
  * 10-K whose balance sheet proves it (#807), the statement role read, and the
  * renderer index with its hash. The 10-K is a source of the derivation.
  */
-function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[] } {
+function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[]; notes: string[] } {
   const absent = sums.flatMap((sum) => sum.absent);
   const named = absent.map((line) =>
     `${line.metric_key.replaceAll("_", " ")} proven absent at ${line.period_end}: no line for it on the balance sheet (${line.statement_role}) of the 10-K filed ${line.reported_at.slice(0, 10)}, per ${line.evidence_ref} (sha256 ${line.evidence_hash})`);
-  return { formula: [formula, ...named].join("; "), sources: [...new Set(absent.map((line) => line.source_id))] };
+  return {
+    formula: [formula, ...named].join("; "),
+    sources: [...new Set(absent.map((line) => line.source_id))],
+    notes: named.map((text) => `Note: ${text}.`),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1008,6 +1014,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       const proven = provenAbsent("market cap − net cash", [cash!, debt!]);
       evSources = [...priceSource, ...proven.sources];
       values.enterprise_value = plain("Enterprise value", ev, "currency", proven.formula, [shareRow, ...balanceRows], period, evSources);
+      if (proven.notes.length > 0) notes.push(...proven.notes);
       if (ocf && capex) {
         if (sameCurrency([ocf, capex], priceCurrency)) {
           const fcf = sub(rational(ocf.value), rational(capex.value))!;

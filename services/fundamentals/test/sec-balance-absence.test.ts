@@ -107,6 +107,17 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
     assert.equal(retagged.requests.length, 1);
     assert.deepEqual(retagged.queries, [], `${concept}: an unmapped credit line proves no debt line absent`);
   }
+  // Contra-accounts carry the opposite crdr (e.g. debit contra-liability or credit contra-asset) and must fail closed on both sides.
+  assert.deepEqual(
+    (await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_DebtInstrumentUnamortizedDiscount", { localname: "DebtInstrumentUnamortizedDiscount", crdr: "debit" }) })).queries,
+    [],
+    "a debit-balance contra-liability must not bypass the debt side",
+  );
+  // A custom monetary subtype (non-standard xbrltype with crdr set) must still be caught as a non-us-gaap line.
+  assert.equal(
+    secBalanceSheetFace(withLine(METALINKS.MSFT, "msft_CustomDebt", { nsuri: "http://www.microsoft.com/20260630", localname: "CustomDebt", xbrltype: "customMonetaryItemType", crdr: "credit" })),
+    null,
+  );
   // A debt line the balance sheet presents that the stored statement lacks (a dimensional line companyfacts cannot read).
   const unstored = await record({ lines: ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_noncurrent"] });
   assert.equal(unstored.requests.length, 1);
