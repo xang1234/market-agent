@@ -786,12 +786,13 @@ test("a cold company's latest 8-Ks and segment revenue reach its dossier on the 
   // Read after the hydration, as the turn's cutoff is.
   const read = { issuer_id: META, as_of: new Date().toISOString(), user_id: USER_ID };
   const material = await loadIssuerEvents(pool, read);
-  assert.deepEqual(material.map((row) => [row.predicate, row.period]).sort(), [
+  assert.deepEqual(material.map((row) => [row.predicate, row.period]), [
     ["material_event.guidance_update", `8-K filed ${daysAgo(30)}`],
     ["material_event.material_event", `8-K filed ${daysAgo(200)}`],
   ]);
   const catalysts = await loadRecentCatalysts(pool, read);
-  assert.deepEqual(catalysts.events.map((event) => [event.event_type, event.form, event.item_code]).sort(), [["guidance_update", "8-K", "2.02"], ["material_event", "8-K", "9.01"]], "the last 180 days: the earnings 8-K's items");
+  const byType = (a: { event_type: string }, b: { event_type: string }) => a.event_type.localeCompare(b.event_type);
+  assert.deepEqual([...catalysts.events].sort(byType).map((event) => [event.event_type, event.form, event.item_code]), [["guidance_update", "8-K", "2.02"], ["material_event", "8-K", "9.01"]], "the last 180 days: the earnings 8-K's items");
   assert.deepEqual(catalysts.documents.map((document) => [document.title, document.accession]), [["8-K", EARNINGS]]);
   assert.deepEqual(catalysts.events.find((event) => event.event_type === "guidance_update")!.claims.map((claim) => claim.predicate), ["material_event.guidance_update"]);
 

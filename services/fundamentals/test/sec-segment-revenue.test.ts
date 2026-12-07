@@ -61,7 +61,7 @@ const segmentOf = (member: string): readonly [string, string] => [SEGMENT, `x:${
 
 test("a segment's revenue reads its member alone or as an operating segment, in revenue's preferred concept, and leaves out a year it states two ways", () => {
   const year = ["2025-01-01", "2025-12-31"] as const;
-  const read = annualSegmentRevenue(instance([
+  const parts = [
     // Tagged as an operating segment of the consolidation.
     context("a", ...year, [segmentOf("Alpha"), ["srt:ConsolidationItemsAxis", "us-gaap:OperatingSegmentsMember"]]),
     fact("RevenueFromContractWithCustomerExcludingAssessedTax", "a", "100"),
@@ -89,7 +89,9 @@ test("a segment's revenue reads its member alone or as an operating segment, in 
     // A geography is not a business segment.
     context("g", ...year, [["srt:StatementGeographicalAxis", "country:US"]]),
     fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g", "90"),
-  ]));
+  ];
+  const read = annualSegmentRevenue(instance(parts));
+  assert.deepEqual(annualSegmentRevenue(instance([...parts].reverse())), read, "the instance's order moves no reading");
   assert.deepEqual(brief(read!.rows), [
     ["Alpha", 2025, "2025-01-01", "2025-12-31", "100"],
     ["Beta", 2025, "2025-01-01", "2025-12-31", "70"],

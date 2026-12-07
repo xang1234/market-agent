@@ -66,7 +66,9 @@ export function annualSegmentRevenue(xbrl: string): Readonly<{ period_end: strin
   }
   const rows = [...groups.values()].flatMap((group) => {
     const concept = REVENUE_CONCEPTS.find((name) => group.some((fact) => fact.concept.local_name === name));
-    const stated = group.filter((fact) => fact.concept.local_name === concept);
+    // A value stated twice is cited where the member stands alone, whatever the instance's order.
+    const stated = group.filter((fact) => fact.concept.local_name === concept)
+      .sort((a, b) => a.context_dimensions.length - b.context_dimensions.length || a.context_ref.localeCompare(b.context_ref));
     const [fact] = stated;
     if (fact === undefined || stated.some((other) => other.value_token !== fact.value_token || other.currency !== fact.currency)) return [];
     return [{
