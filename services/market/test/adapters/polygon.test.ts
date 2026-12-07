@@ -41,12 +41,74 @@ test("polygon HTTP fetcher appends apiKey and maps non-OK responses to PolygonFe
   const failingFetcher = createPolygonHttpFetcher({
     apiKey: "market-test-key",
     baseUrl: "https://polygon.test",
+    maxRetries429: 0,
     fetchImpl: async () => new Response("nope", { status: 429 }),
   });
   await assert.rejects(
     () => failingFetcher("/v2/snapshot/locale/us/markets/stocks/tickers/AMD"),
     (error: unknown) => error instanceof PolygonFetchError && error.status === 429,
   );
+});
+
+test("polygon HTTP fetcher retries HTTP 429 with backoff, honors Retry-After, and paces concurrent requests", async () => {
+  const sleeps: number[] = [];
+  let attempts = 0;
+  const retrying = createPolygonHttpFetcher({
+    apiKey: "market-test-key",
+    baseUrl: "https://polygon.test",
+    maxRetries429: 2,
+    retryDelayMs: 300,
+    sleep: async (ms) => { sleeps.push(ms); },
+    fetchImpl: async () => {
+      attempts += 1;
+      if (attempts === 1) return new Response("slow down", { status: 429 });
+      if (attempts === 2) return new Response("still busy", { status: 429, headers: { "retry-after": "2" } });
+      return new Response(JSON.stringify({ status: "OK", results: [] }), { status: 200 });
+    },
+  });
+  assert.deepEqual(await retrying("/v3/reference/splits?ticker=S"), { status: "OK", results: [] });
+  assert.equal(attempts, 3);
+  assert.deepEqual(sleeps, [300, 2000], "first retry uses base backoff; second honors Retry-After");
+
+  let exhaustedAttempts = 0;
+  const exhausted = createPolygonHttpFetcher({
+    apiKey: "market-test-key",
+    baseUrl: "https://polygon.test",
+    maxRetries429: 2,
+    retryDelayMs: 100,
+    sleep: async () => {},
+    fetchImpl: async () => {
+      exhaustedAttempts += 1;
+      return new Response("busy", { status: 429 });
+    },
+  });
+  await assert.rejects(
+    () => exhausted("/v3/reference/splits?ticker=S"),
+    (error: unknown) => error instanceof PolygonFetchError && error.status === 429,
+  );
+  assert.equal(exhaustedAttempts, 3, "initial call plus 2 retries");
+
+  let clock = 1000;
+  const paceSleeps: number[] = [];
+  const startTimes: number[] = [];
+  const paced = createPolygonHttpFetcher({
+    apiKey: "market-test-key",
+    baseUrl: "https://polygon.test",
+    minIntervalMs: 200,
+    now: () => clock,
+    sleep: async (ms) => {
+      await new Promise((resolve) => setImmediate(resolve));
+      paceSleeps.push(ms);
+      clock += ms;
+    },
+    fetchImpl: async () => {
+      startTimes.push(clock);
+      return new Response(JSON.stringify({ status: "OK" }), { status: 200 });
+    },
+  });
+  await Promise.all([paced("/a"), paced("/b"), paced("/c")]);
+  assert.deepEqual(paceSleeps, [200, 200]);
+  assert.deepEqual(startTimes, [1000, 1200, 1400]);
 });
 
 test("polygon adapter normalizes a snapshot payload into a NormalizedQuote with move math", async () => {
