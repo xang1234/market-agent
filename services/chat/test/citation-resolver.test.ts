@@ -530,4 +530,42 @@ test("scaled non-dollar counts match expanded plain counts in inline claim check
   const dollarToScaledCount = resolveDossierCitations("It serves 10 million customers [C22].", custom);
   assert.deepEqual(dollarToScaledCount.warnings.map((w) => [w.kind, w.id]), [["unsealable", "C22"]]);
   assert.deepEqual(dollarToScaledCount.claim_refs, []);
+
+  // Currency word paraphrases ("dollars", "U.S. dollars", "USD", dollar ranges) still match $ figures.
+  const wordDollarClaim: DossierEntry = {
+    kind: "claim", id: "C23", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "risk.factor", ...base, period: "10-K", published_at: null, text: "Export controls led to approximately 800 million dollars in charges.",
+  };
+  const usdClaim: DossierEntry = {
+    kind: "claim", id: "C24", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "risk.factor", ...base, period: "20-F", published_at: null, text: "Export controls led to approximately USD 800 million in charges.",
+  };
+  const rangeDollarClaim: DossierEntry = {
+    kind: "claim", id: "C25", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "risk.factor", ...base, period: "10-K", published_at: null, text: "Charges ranged from $800 million to 900 million.",
+  };
+  const roundingPlainClaim: DossierEntry = {
+    kind: "claim", id: "C26", claim_id: CLAIM_ID, source_id: CLAIM_SRC, document_id: DOC_ID,
+    category: "business.customers", ...base, period: "10-K", published_at: null, text: "We serve 10,400,000 customers worldwide.",
+  };
+  const extended: TurnDossier = {
+    as_of: DOSSIER.as_of, companies: [], chart_blocks: [],
+    entries: new Map([
+      ...custom.entries,
+      [wordDollarClaim.id, wordDollarClaim],
+      [usdClaim.id, usdClaim],
+      [rangeDollarClaim.id, rangeDollarClaim],
+      [roundingPlainClaim.id, roundingPlainClaim],
+    ]),
+  };
+
+  assert.deepEqual(resolveDossierCitations("Charges were 10 million dollars [C22].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("Charges were 10,000,000 dollars [C22].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("Charges were 10 million USD [C22].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("Export controls cost $800M in charges [C23].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("Export controls cost $800M in charges [C24].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("Charges reached $900M [C25].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("It serves 10 million customers [C26].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("It serves 10.4 million customers [C26].", extended).warnings, []);
+  assert.deepEqual(resolveDossierCitations("It serves 10,400,000 customers [C20].", extended).warnings.map((w) => [w.kind, w.id]), [["unsealable", "C20"]]);
 });
