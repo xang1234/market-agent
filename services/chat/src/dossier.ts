@@ -168,13 +168,25 @@ export type FactRow = Readonly<{
   concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
 }>;
 
+// A 10-K filed and read by the cutoff whose balance sheet has no line for a component on its balance date (#807):
+// the filing, the statement role read, and the renderer index (MetaLinks.json) it was read from, with its hash.
+export type BalanceLineAbsence = Readonly<{
+  period_end: IsoDate;
+  source_id: string;
+  statement_role: string;
+  evidence_ref: string;
+  evidence_hash: string;
+  reported_at: string;
+  observed_at: string;
+}>;
+
 export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
   // Earliest eligible balance period_end known by the cutoff across all history (Rule 12, unverifiedAbsences).
   earliest_end: IsoDate | null;
   // Balance dates where a stored row was known by the cutoff but ineligible (Rule 11, e.g. disputed or null value).
   ineligible_ends: ReadonlyArray<IsoDate>;
-  // Balance dates a 10-K known by the cutoff proves the line absent on: its balance sheet has no line for it (#807).
-  absent_ends: ReadonlyArray<IsoDate>;
+  // The 10-Ks known by the cutoff that prove the line absent, by balance date then filing.
+  absences: ReadonlyArray<BalanceLineAbsence>;
 }>>>;
 
 export type SegmentFactRow = FactRow & Readonly<{ segment_name: string }>;
@@ -748,23 +760,29 @@ function periodRow(
     const cashSum = balanceSum(balances, "cash", allRows, period.end, balancePresence);
     const debtRow = balances.get("total_debt");
     const debtSum: BalanceSumResult = debtRow
-      ? { status: "ok", value: value(debtRow)!, rows: [debtRow] }
+      ? { status: "ok", value: value(debtRow)!, rows: [debtRow], absent: [] }
       : balanceSum(balances, "debt", allRows, period.end, balancePresence);
     const cash = cashSum.status === "ok" ? cashSum : null;
     const debt = debtSum.status === "ok" ? debtSum : null;
+    // One line read alone is its fact; a sum, or a line beside another proven absent, is a derivation naming the proof.
+    const sum = (label: string, total: BalanceSum, formula: string) => {
+      const proven = provenAbsent(formula, [total]);
+      return book.derived({ company, label, period: period.label, period_end: period.end, value: total.value, unit: "currency", ...(total.rows[0]!.currency ? { currency: total.rows[0]!.currency } : {}), formula: proven.formula, primary: total.rows[0]!, operands: total.rows, sources: proven.sources });
+    };
     if (cash && sameCurrencies(cash.rows)) {
-      values.cash = cash.rows.length === 1
+      values.cash = cash.rows.length === 1 && cash.absent.length === 0
         ? book.fact(cash.rows[0]!, company)
-        : book.derived({ company, label: "Cash and investments", period: period.label, period_end: period.end, value: cash.value, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "sum of cash, equivalents and investment balances", primary: cash.rows[0]!, operands: cash.rows });
+        : sum("Cash and investments", cash, "sum of cash, equivalents and investment balances");
     }
     if (debt && sameCurrencies(debt.rows)) {
-      values.total_debt = debt.rows.length === 1
+      values.total_debt = debt.rows.length === 1 && debt.absent.length === 0
         ? book.fact(debt.rows[0]!, company, "Total debt")
-        : book.derived({ company, label: "Total debt", period: period.label, period_end: period.end, value: debt.value, unit: "currency", ...(debt.rows[0]!.currency ? { currency: debt.rows[0]!.currency } : {}), formula: "sum of debt balances", primary: debt.rows[0]!, operands: debt.rows });
+        : sum("Total debt", debt, "sum of debt balances");
     }
     // A debt line not on file is unknown, never zero, so net cash needs one.
     if (cash && debt && sameCurrencies([...cash.rows, ...debt.rows])) {
-      values.net_cash = book.derived({ company, label: "Net cash", period: period.label, period_end: period.end, value: sub(cash.value, debt.value)!, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: "cash and investments − total debt", primary: cash.rows[0]!, operands: [...cash.rows, ...debt.rows] });
+      const proven = provenAbsent("cash and investments − total debt", [cash, debt]);
+      values.net_cash = book.derived({ company, label: "Net cash", period: period.label, period_end: period.end, value: sub(cash.value, debt.value)!, unit: "currency", ...(cash.rows[0]!.currency ? { currency: cash.rows[0]!.currency } : {}), formula: proven.formula, primary: cash.rows[0]!, operands: [...cash.rows, ...debt.rows], sources: proven.sources });
     }
     if (fcfScopes.length === 0) {
       derived("sbc_share_of_fcf", "SBC as % of FCF", fcf && sbc && rationalSign(fcf) > 0 ? percentOf(value(sbc)!, fcf) : null, "percent", "stock-based compensation / free cash flow", [sbc, ocf, capex]);
@@ -773,8 +791,12 @@ function periodRow(
   return { period: period.label, period_end: period.end, values };
 }
 
+// A component a sum treats as absent because a 10-K's balance sheet proves it is (#807).
+type ProvenAbsent = BalanceLineAbsence & Readonly<{ metric_key: string }>;
+type BalanceSum = Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[]; absent: ReadonlyArray<ProvenAbsent> }>;
+
 type BalanceSumResult =
-  | Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[] }>
+  | BalanceSum
   | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" | "missing" }>
   | Readonly<{ status: "missing" }>;
 
@@ -805,12 +827,19 @@ function balanceSum(
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
   if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
   const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
+  const absent: ProvenAbsent[] = [];
   for (const component of sideComponents) {
     if (component.required || balances.has(component.metric_key)) continue;
     if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
     if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
-    if (record?.absent_ends.includes(end)) continue;
+    const proof = [...(record?.absences ?? [])]
+      .filter((absence) => absence.period_end === end)
+      .sort((a, b) => b.reported_at.localeCompare(a.reported_at) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
+    if (proof) {
+      absent.push({ ...proof, metric_key: component.metric_key });
+      continue;
+    }
     if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
       return { status: "unverified", reason: "missing" };
     }
@@ -824,7 +853,23 @@ function balanceSum(
   }
   const rows = [...present.values()];
   const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
-  return total === null ? { status: "missing" } : { status: "ok", value: total, rows };
+  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent };
+}
+
+/**
+ * A derivation over balance sums, naming each line a sum read as absent: the
+ * 10-K whose balance sheet proves it (#807), the statement role read, and the
+ * renderer index with its hash. The 10-K is a source of the derivation.
+ */
+function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[]; notes: string[] } {
+  const absent = sums.flatMap((sum) => sum.absent);
+  const named = absent.map((line) =>
+    `${line.metric_key.replaceAll("_", " ")} proven absent at ${line.period_end}: no line for it on the balance sheet (${line.statement_role}) of the 10-K filed ${line.reported_at.slice(0, 10)}, per ${line.evidence_ref} (sha256 ${line.evidence_hash})`);
+  return {
+    formula: [formula, ...named].join("; "),
+    sources: [...new Set(absent.map((line) => line.source_id))],
+    notes: named.map((text) => `Note: ${text}.`),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -888,8 +933,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const priceCurrency = price.currency.trim().toUpperCase();
   const sameCurrency = (operands: ReadonlyArray<FactRow>, currency: string): boolean =>
     currency !== "" && operands.every((row) => row.currency !== null && row.currency.trim().toUpperCase() === currency);
-  const plain = (label: string, value: ExactRational, unit: DossierUnit, formula: string, operands: ReadonlyArray<FactRow>, period: string) =>
-    book.derived({ company, label, period, value, unit, currency: priceCurrency, formula, primary: null, operands, sources: priceSource });
+  const plain = (label: string, value: ExactRational, unit: DossierUnit, formula: string, operands: ReadonlyArray<FactRow>, period: string, sources: ReadonlyArray<string> = priceSource) =>
+    book.derived({ company, label, period, value, unit, currency: priceCurrency, formula, primary: null, operands, sources });
   if (priceValue === null) {
     const text = "The price is not shown: the split history is not verified through the cutoff, so the stored close cannot be put on its share basis.";
     return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), notes: [text] } };
@@ -935,9 +980,11 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   }
 
-  let cash: Extract<BalanceSumResult, { status: "ok" }> | null = null;
-  let debt: Extract<BalanceSumResult, { status: "ok" }> | null = null;
+  let cash: BalanceSum | null = null;
+  let debt: BalanceSum | null = null;
   let balanceRows: FactRow[] = [];
+  // The price, and any 10-K whose balance sheet proves a dropped line absent: what EV and the reverse DCF rest on beside their facts.
+  let evSources: ReadonlyArray<string> = priceSource;
   let netCash: ExactRational | null = null;
   const ocf = facts?.get("operating_cash_flow");
   const capex = facts?.get("capex");
@@ -953,7 +1000,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     const cashSum: BalanceSumResult = latest ? balanceSum(balances, "cash", rows, latest.end, read.balance_presence) : { status: "missing" };
     const debtRow = balances.get("total_debt");
     const debtSum: BalanceSumResult = debtRow
-      ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow] }
+      ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [] }
       : latest
         ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence)
         : { status: "missing" };
@@ -964,7 +1011,10 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
     if (balanceCurrencyOk && netCash !== null) {
       const ev = sub(marketCap, netCash)!;
-      values.enterprise_value = plain("Enterprise value", ev, "currency", "market cap − net cash", [shareRow, ...balanceRows], period);
+      const proven = provenAbsent("market cap − net cash", [cash!, debt!]);
+      evSources = [...priceSource, ...proven.sources];
+      values.enterprise_value = plain("Enterprise value", ev, "currency", proven.formula, [shareRow, ...balanceRows], period, evSources);
+      if (proven.notes.length > 0) notes.push(...proven.notes);
       if (ocf && capex) {
         if (sameCurrency([ocf, capex], priceCurrency)) {
           const fcf = sub(rational(ocf.value), rational(capex.value))!;
@@ -972,7 +1022,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
             const evFcfLabel = fcfScopes.length > 0
               ? `EV / ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}`
               : `EV / ${latest!.label} FCF`;
-            values.ev_to_fcf = plain(evFcfLabel, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow, ...balanceRows, ocf, capex], period);
+            values.ev_to_fcf = plain(evFcfLabel, div(ev, fcf)!, "multiple", "enterprise value / free cash flow", [shareRow, ...balanceRows, ocf, capex], period, evSources);
           }
           if (fcfScopes.length > 0) notes.push(`Note: ${latest!.label} ${figureLabel("free_cash_flow", fcfScopes)}.`);
         } else {
@@ -981,7 +1031,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       }
       if (operating && rationalSign(rational(operating.value)!) > 0) {
         if (sameCurrency([operating], priceCurrency)) {
-          values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow, ...balanceRows, operating], period);
+          values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow, ...balanceRows, operating], period, evSources);
         } else {
           notes.push(`EV / ${latest!.label} operating income is not shown: operating income is not in ${priceCurrency}.`);
         }
@@ -1048,7 +1098,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
-  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, priceSource), notes } };
+  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, evSources), notes } };
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {

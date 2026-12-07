@@ -12,17 +12,32 @@ const METALINKS = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalin
 const MSFT_FACTS = JSON.parse(await readFile(new URL("./msft-fy2026.companyfacts.json", import.meta.url), "utf8")) as SecCompanyFacts;
 const K26 = "0001193125-26-323660";
 
-test("a balance sheet of us-gaap lines lists the concepts it presents; one with a company monetary line, or no single balance sheet, proves nothing", () => {
+type MetaLinksTags = { instance: Record<string, { tag: Record<string, Record<string, unknown>> }> };
+// A copy of a fixture's balance sheet that also presents a line, or with one of its lines changed.
+function withLine(metaLinks: unknown, name: string, tag: Record<string, unknown> | null): unknown {
+  const copy = structuredClone(metaLinks) as MetaLinksTags;
+  const [instance] = Object.values(copy.instance);
+  const role = secBalanceSheetFace(metaLinks)!.role;
+  if (tag === null) delete instance!.tag[name];
+  else instance!.tag[name] = { xbrltype: "monetaryItemType", nsuri: "http://fasb.org/us-gaap/2025", presentation: [role], ...tag };
+  return copy;
+}
+
+test("a balance sheet of us-gaap lines lists the monetary concepts it presents with their balance; one with a company monetary line, a line with no balance, or no single balance sheet, proves nothing", () => {
   const msft = secBalanceSheetFace(METALINKS.MSFT);
   assert.ok(msft);
   assert.equal(msft.role, "http://www.microsoft.com/20260630/taxonomy/role/Role_StatementBALANCESHEETS");
-  assert.ok(msft.concepts.has("LongTermDebtCurrent") && msft.concepts.has("ShortTermInvestments"));
+  assert.equal(msft.concepts.get("LongTermDebtCurrent"), "credit");
+  assert.equal(msft.concepts.get("ShortTermInvestments"), "debit");
   assert.ok(!msft.concepts.has("CommercialPaper") && !msft.concepts.has("ShortTermBorrowings"));
+  assert.ok(!msft.concepts.has("AssetsAbstract"), "a heading is no line");
   const cost = secBalanceSheetFace(METALINKS.COST);
   assert.ok(cost);
   assert.equal(cost.role, "http://www.costco.com/role/ConsolidatedBalanceSheets");
   assert.ok(cost.concepts.has("LongTermDebtNoncurrent") && !cost.concepts.has("OtherShortTermBorrowings"));
   assert.equal(secBalanceSheetFace(METALINKS.NVDA), null);
+  assert.equal(secBalanceSheetFace(withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent" })), null, "a monetary line with no debit or credit balance has no side");
+  assert.equal(secBalanceSheetFace(withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "both" })), null);
 
   const twoBalanceSheets = structuredClone(METALINKS.MSFT) as { instance: Record<string, { report: Record<string, { role: string }>; tag: Record<string, { presentation: string[] }> }> };
   const [instance] = Object.values(twoBalanceSheets.instance);
@@ -39,7 +54,7 @@ test("a balance sheet of us-gaap lines lists the concepts it presents; one with 
 });
 
 test("the newest 10-K's balance sheet proves a line an earlier filing reported absent, with one request made only when one is missing", async () => {
-  const record = async (options: { metaLinks?: unknown; lines?: ReadonlyArray<string>; fail?: boolean }) => {
+  const record = async (options: { metaLinks?: unknown; lines?: ReadonlyArray<string>; facts?: SecCompanyFacts; fail?: boolean }) => {
     const requests: string[] = [];
     const queries: unknown[][] = [];
     const warnings: unknown[] = [];
@@ -58,7 +73,7 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
         balanceDate: "2026-06-30",
         filed: "2026-07-29",
         lines: new Set(options.lines ?? ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent"]),
-        facts: MSFT_FACTS,
+        facts: options.facts ?? MSFT_FACTS,
         logger: { warn: (...entry: unknown[]) => warnings.push(entry) },
       },
     );
@@ -85,6 +100,44 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
   const extension = await record({ metaLinks: METALINKS.NVDA });
   assert.equal(extension.requests.length, 1);
   assert.deepEqual(extension.queries, [], "a company monetary line on the balance sheet proves nothing");
+
+  // A borrowing re-tagged under a us-gaap concept the store does not map could be the commercial paper.
+  for (const concept of ["ShortTermBankLoansAndNotesPayable", "NotesPayableCurrent", "LinesOfCreditCurrent"]) {
+    const retagged = await record({ metaLinks: withLine(METALINKS.MSFT, `us-gaap_${concept}`, { localname: concept, crdr: "credit" }) });
+    assert.equal(retagged.requests.length, 1);
+    assert.deepEqual(retagged.queries, [], `${concept}: an unmapped credit line proves no debt line absent`);
+  }
+  // Contra-accounts carry the opposite crdr (e.g. debit contra-liability or credit contra-asset) and must fail closed on both sides.
+  assert.deepEqual(
+    (await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_DebtInstrumentUnamortizedDiscount", { localname: "DebtInstrumentUnamortizedDiscount", crdr: "debit" }) })).queries,
+    [],
+    "a debit-balance contra-liability must not bypass the debt side",
+  );
+  // A custom monetary subtype (non-standard xbrltype with crdr set) must still be caught as a non-us-gaap line.
+  assert.equal(
+    secBalanceSheetFace(withLine(METALINKS.MSFT, "msft_CustomDebt", { nsuri: "http://www.microsoft.com/20260630", localname: "CustomDebt", xbrltype: "customMonetaryItemType", crdr: "credit" })),
+    null,
+  );
+  // A debt line the balance sheet presents that the stored statement lacks (a dimensional line companyfacts cannot read).
+  const unstored = await record({ lines: ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_noncurrent"] });
+  assert.equal(unstored.requests.length, 1);
+  assert.deepEqual(unstored.queries, [], "LongTermDebtCurrent is on the balance sheet but not stored");
+
+  // Sides are read apart. MSFT's LongTermInvestments and its cash and short-term investments subtotal (debit)
+  // may hold the noncurrent marketable securities an earlier 10-K reported, so its cash side proves nothing;
+  // its debt side still proves the commercial paper. COST's balance sheet has no such line, so both certify.
+  const marketable = structuredClone(MSFT_FACTS);
+  marketable.facts["us-gaap"]!.MarketableSecuritiesNoncurrent = {
+    label: "Marketable Securities, Noncurrent", description: "",
+    units: { USD: [{ end: "2024-06-30", val: 1_000_000_000, accn: "0000950170-24-087843", fy: 2024, fp: "FY", form: "10-K", filed: "2024-07-30" }] },
+  } as never;
+  const metricsOf = (result: { queries: unknown[][] }) => result.queries.map((values) => values[1]);
+  assert.deepEqual(metricsOf(await record({ facts: marketable })), [["commercial_paper"]]);
+  assert.deepEqual(metricsOf(await record({ facts: marketable, metaLinks: METALINKS.COST })), [["marketable_securities_noncurrent", "commercial_paper"]]);
+  const noLongTermInvestments = withLine(METALINKS.MSFT, "us-gaap_LongTermInvestments", null);
+  assert.deepEqual(metricsOf(await record({ facts: marketable, metaLinks: noLongTermInvestments })), [["commercial_paper"]], "a cash subtotal may hold a line it does not break out");
+  const noCashSubtotal = withLine(noLongTermInvestments, "us-gaap_CashCashEquivalentsAndShortTermInvestments", null);
+  assert.deepEqual(metricsOf(await record({ facts: marketable, metaLinks: noCashSubtotal })), [["marketable_securities_noncurrent", "commercial_paper"]]);
 
   const onFile = ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent"];
   const reported = await record({ lines: [...onFile, "commercial_paper"] });

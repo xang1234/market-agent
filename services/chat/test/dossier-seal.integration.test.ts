@@ -1120,7 +1120,10 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
         [NVDA, end, indexSource, "b".repeat(64), `${filed}T00:00:00Z`, `${observed}T00:00:00Z`],
       );
     }
-    assert.deepEqual((await loadBalanceComponentPresence(client, { issuer_id: NVDA, ...read })).commercial_paper?.absent_ends, ["2020-01-26"]);
+    assert.deepEqual((await loadBalanceComponentPresence(client, { issuer_id: NVDA, ...read })).commercial_paper?.absences, [{
+      period_end: "2020-01-26", source_id: indexSource, statement_role: "balance-sheet-role", evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index",
+      evidence_hash: "b".repeat(64), reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
+    }]);
 
     const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
     const segQ1 = segments.find((row) => row.segment_name === "Ancestry Gaming" && row.period_end === "2022-05-01");

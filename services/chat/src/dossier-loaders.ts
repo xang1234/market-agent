@@ -549,24 +549,28 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
     byMetric.set(row.metric_key, entry);
   }
   // A 10-K filed and read by the cutoff whose balance sheet has no line for the component (#807).
-  const { rows: absences } = await db.query<{ metric_key: string; period_end: string }>(
-    `select distinct m.metric_key, a.period_end::text as period_end
+  const { rows: absences } = await db.query<{ metric_key: string; period_end: string; source_id: string; statement_role: string; evidence_ref: string; evidence_hash: string; reported_at: Date; observed_at: Date }>(
+    `select m.metric_key, a.period_end::text as period_end, a.source_id::text as source_id,
+            a.statement_role, a.evidence_ref, a.evidence_hash, a.reported_at, a.observed_at
        from balance_line_absences a
        join metrics m on m.metric_id = a.metric_id
+       join sources s on s.source_id = a.source_id
       where current_issuer_id(a.issuer_id) = current_issuer_id($1::uuid)
         and m.metric_key = any($2::text[])
         and a.reported_at <= $3::timestamptz
         and a.observed_at <= $3::timestamptz
-      order by a.period_end::text`,
-    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of],
+        and (s.user_id is null or s.user_id = $4::uuid)
+      order by a.period_end, a.reported_at desc, a.observed_at desc, a.source_id, a.issuer_id`,
+    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of, read.user_id],
   );
-  const out: Record<string, { earliest_end: string | null; ineligible_ends: ReadonlyArray<string>; absent_ends: ReadonlyArray<string> }> = {};
+  const out: Record<string, BalanceComponentPresence[string]> = {};
   for (const metric of new Set([...byMetric.keys(), ...absences.map((row) => row.metric_key)])) {
     const entry = byMetric.get(metric);
     out[metric] = {
       earliest_end: entry?.earliest_end ?? null,
       ineligible_ends: [...(entry?.ineligible ?? [])].sort((a, b) => a.localeCompare(b)),
-      absent_ends: absences.flatMap((row) => (row.metric_key === metric ? [row.period_end] : [])),
+      absences: absences.flatMap(({ metric_key, reported_at, observed_at, ...proof }) =>
+        (metric_key === metric ? [{ ...proof, reported_at: iso(reported_at), observed_at: iso(observed_at) }] : [])),
     };
   }
   return out;
