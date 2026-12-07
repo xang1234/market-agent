@@ -13,6 +13,8 @@ export type XbrlSegmentMember = XbrlQName & {
   is_extension: boolean;
 };
 
+export type XbrlDimension = Readonly<{ axis: XbrlSegmentAxis; member: XbrlSegmentMember }>;
+
 export type XbrlSegmentDefinitionItem = {
   item_type: "xbrl_segment_definition";
   axis: XbrlSegmentAxis;
@@ -39,6 +41,11 @@ export type XbrlSegmentFactItem = {
   scale: number;
   decimals?: string;
   value_num: number;
+  // The fact's text as written: an instance's lexical value, or an inline
+  // fact's displayed text before its scale and sign.
+  value_token: string;
+  // Every dimension of the fact's context, this item's own among them.
+  context_dimensions: ReadonlyArray<XbrlDimension>;
   source_id: string;
   as_of: string;
   is_extension_concept: boolean;
@@ -83,10 +90,7 @@ type XbrlContext = {
   id: string;
   period_start: string | null;
   period_end: string | null;
-  dimensions: ReadonlyArray<{
-    axis: XbrlSegmentAxis;
-    member: XbrlSegmentMember;
-  }>;
+  dimensions: ReadonlyArray<XbrlDimension>;
 };
 
 type XbrlFact = {
@@ -96,6 +100,7 @@ type XbrlFact = {
   scale: number;
   decimals?: string;
   value_num: number | null;
+  value_token: string;
 };
 
 const STANDARD_TAXONOMY_PREFIXES = new Set([
@@ -171,6 +176,8 @@ export function extractXbrlExtensionSegments(
         definition_as_of: fallbackDefinitionAsOf,
         scale: fact.scale,
         value_num: fact.value_num,
+        value_token: fact.value_token,
+        context_dimensions: context.dimensions,
         source_id: input.source_id,
         as_of: input.as_of,
         is_extension_concept: isExtensionConcept,
@@ -298,6 +305,7 @@ function parseInlineFacts(xbrl: string): XbrlFact[] {
       scale: scaleMultiplier(attrs.scale),
       decimals: attrs.decimals,
       value_num,
+      value_token: textContent(match[2] ?? ""),
     }));
   }
   return facts;
@@ -327,6 +335,7 @@ function parseRegularFacts(xbrl: string): XbrlFact[] {
       scale: scaleMultiplier(attrs.scale),
       decimals: attrs.decimals,
       value_num,
+      value_token: textContent(match[3] ?? ""),
     }));
   }
   return facts;
@@ -338,6 +347,7 @@ function freezeFact(input: XbrlFact): XbrlFact {
     context_ref: input.context_ref,
     scale: input.scale,
     value_num: input.value_num,
+    value_token: input.value_token,
   };
   if (input.unit_ref !== undefined) fact.unit_ref = input.unit_ref;
   if (input.decimals !== undefined) fact.decimals = input.decimals;

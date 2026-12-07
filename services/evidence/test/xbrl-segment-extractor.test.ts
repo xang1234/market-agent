@@ -77,6 +77,8 @@ test("extractXbrlExtensionSegments extracts AAPL segment facts with axis and def
   assert.equal(iphone.period_end, "2024-09-28");
   assert.equal(iphone.metric_key, "revenue");
   assert.equal(iphone.value_num, 201_183_000_000);
+  assert.equal(iphone.value_token, "201,183", "the displayed text, before its scale");
+  assert.deepEqual(iphone.context_dimensions.map((dimension) => [dimension.axis.name, dimension.member.name]), [["srt:ProductOrServiceAxis", "aapl:IPhoneMember"]]);
   assert.equal(iphone.currency, "USD");
 
   const definitions = result.items.filter((item) => item.item_type === "xbrl_segment_definition");

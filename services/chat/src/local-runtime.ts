@@ -2,6 +2,8 @@ import { Pool, type PoolClient } from "pg";
 import { destroyAfterFailedRollback, logPoolErrors, withPoolClient } from "../../shared/src/pool-client.ts";
 
 import { loadVerifierFactsForRefs, loadVerifierRowsForRefs, lockCitableClaims } from "../../evidence/src/local-runtime-evidence.ts";
+import { hydrateIssuerRecent8k } from "../../evidence/src/sec-8k-backfill.ts";
+import { SecEdgarClient } from "../../evidence/src/sec-edgar.ts";
 import { hashJsonValue, toolCallArgsDigest } from "../../observability/src/tool-call.ts";
 import { serializeJsonValue, type JsonValue } from "../../observability/src/types.ts";
 import type { SnapshotManifestDraft, SnapshotSubjectRef } from "../../snapshot/src/manifest-staging.ts";
@@ -30,7 +32,8 @@ import { createCompanyNameDirectory } from "../../resolver/src/company-names.ts"
 import { COMPANY_TICKERS_URL } from "../../fundamentals/src/cik-fill.ts";
 import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
 import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
-import { processSecFetcher } from "../../fundamentals/src/sec-edgar-http.ts";
+import { processSecFetcher, processSecSlots } from "../../fundamentals/src/sec-edgar-http.ts";
+import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
 import { createPolygonHttpFetcher } from "../../market/src/adapters/polygon.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -49,6 +52,12 @@ export const preResolveSubject = createChatSubjectPreResolver(
   liveSecFetcher ? createCompanyNameDirectory(async () => (await liveSecFetcher(COMPANY_TICKERS_URL)).json) : undefined,
 );
 
+// Live mode only: SEC's archive (8-Ks, 10-K XBRL instances) on the same
+// fair-access schedule as liveSecFetcher, so together they stay under SEC's rate.
+const secUserAgent = process.env.SEC_EDGAR_USER_AGENT?.trim();
+const liveSecArchive = liveSecFetcher && secUserAgent ? new SecEdgarClient({ userAgent: secUserAgent, rateLimiter: processSecSlots }) : null;
+const NO_SEC = { status: "empty", reason: "no_sec_user_agent" } as const;
+
 // The latest fiscal years and quarters a company's filings are fetched for
 // when a turn names it with none on file; one companyfacts download stores
 // them all. Twelve quarters: the dossier's eight, each with its year-ago one.
@@ -63,8 +72,12 @@ const hydrateTurn = createTurnHydrator({
     const fetcher = processSecFetcher(process.env);
     return fetcher
       ? hydrateSecIssuerLatestYears(pool(), { issuerId, reads: TURN_SEC_READS, quarters: TURN_SEC_QUARTERS, fetcher, sourceId: SEC_EDGAR_FILING_SOURCE_ID })
-      : { status: "empty", reason: "no_sec_user_agent" };
+      : NO_SEC;
   },
+  // 8-Ks keep no raw bytes here (`objectStore: null`): the chat profile runs no
+  // blob store, and release extraction fetches a filing's exhibits from EDGAR again.
+  fetchEvents: async (issuerId) => (liveSecArchive ? hydrateIssuerRecent8k({ db: pool(), objectStore: null, secClient: liveSecArchive }, issuerId) : NO_SEC),
+  fetchSegments: async (issuerId) => (liveSecArchive ? hydrateSecIssuerSegments(pool(), { issuerId, secClient: liveSecArchive }) : NO_SEC),
   // ponytail: an inherited window is fetched to its own cutoff and reread from
   // stored bars, so a provider correction since shows corrected returns;
   // reusing the earlier snapshot's sealed observations is the upgrade if that matters.
