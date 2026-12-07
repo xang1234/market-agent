@@ -1,17 +1,21 @@
 // Fetches what a turn's companies lack before the turn reads them: SEC
 // filings for a company with none on file, its latest 8-Ks and its latest
 // 10-K's segment revenue when none recent are (#853), daily bars for one whose
-// listing has none stored, and the split history of a listing not checked
-// through the cutoff (#851), so a ticker named in chat is answered and valued
-// from its own data without first opening its page. A turn that charts a YTD
-// window has every company's bars fetched to the window's cutoff (#232). The
-// fetches run together inside one budget per turn; one still running past it
-// keeps running and stores what it gets, and the turn answers from what is
-// stored by then. A frozen data mode fetches nothing (ytd-hydration.ts), SEC is
-// fetched only with a user agent, and splits only with a Polygon key.
+// listing lacks a bar from the last completed regular session, and the split
+// history of a listing not checked through the cutoff (#851), so a ticker named
+// in chat is answered and valued from its own data without first opening its
+// page. A turn that charts a YTD window has every company's bars fetched to the
+// window's cutoff (#232). The fetches run together inside one budget per turn;
+// one still running past it keeps running and stores what it gets, and the turn
+// answers from what is stored by then. A frozen data mode fetches nothing
+// (ytd-hydration.ts), SEC is fetched only with a user agent, and splits only
+// with a Polygon key.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
+import { localDateOf } from "../../financial-core/src/public-time.ts";
 import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
+import { completedSessionsEnd, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
@@ -234,29 +238,50 @@ const SEC_READS: ReadonlyArray<Readonly<{ dep: "fetchFilings" | "fetchEvents" | 
   { dep: "fetchSegments", key: "segments", tool_name: "fetch_segments", noun: "segment revenue", label: "Fetching segment revenue for", lacking: issuersWithoutSegments },
 ];
 
-// Each company's listing the chart reads (perf-block.ts priceListingsForTurn):
-// the one the turn named, else its first active by ticker at the cutoff; with
-// `bareOnly`, only a listing with no daily bars stored.
+// Each company's listing the chart and dossier price read (perf-block.ts
+// priceListingsForTurn): the one the turn named, else its first active by
+// ticker at the cutoff; with `staleOnly`, only a listing without a usable daily
+// bar on or after the last completed regular session (matching loadLatestPrice).
 async function listingsToPrice(
   db: QueryExecutor,
   companies: ReadonlyArray<TurnCompany>,
   cutoff: string,
-  bareOnly: boolean,
+  staleOnly: boolean,
 ): Promise<Array<HydrationListing & { issuer_id: string; label: string }>> {
   const ids = companies.map((company) => company.issuer_id);
   const named = new Map(companies.flatMap((company) => (company.listing_id ? [[company.issuer_id, { listing_id: company.listing_id.toLowerCase(), label: company.label ?? company.listing_id }] as const] : [])));
   const listed = [...listingsForComparison(ids, named, await companyListings(db, ids, cutoff))]
     .flatMap(([issuer_id, listing]) => (listing.listing_id ? [{ issuer_id, id: listing.listing_id, label: listing.label }] : []));
   if (listed.length === 0) return [];
-  const bare = bareOnly ? new Set((await db.query<{ listing_id: string }>(
-    `select listing.id::text as listing_id
-       from unnest($1::uuid[]) as listing(id)
-      where not exists (select 1 from market_bar_ranges r where r.listing_id = listing.id and r.interval = '1d')`,
-    [listed.map((listing) => listing.id)],
-  )).rows.map((row) => row.listing_id)) : null;
-  const due = bare === null ? listed : listed.filter((listing) => bare.has(listing.id));
-  const zones = await listingTimeZones(db, due);
-  return due.map((listing) => ({ ...listing, timeZone: zones.get(listing.id) ?? "UTC" }));
+  const zones = await listingTimeZones(db, listed);
+  const withZones = listed.map((listing) => ({ ...listing, timeZone: zones.get(listing.id) ?? "UTC" }));
+  if (!staleOnly) return withZones;
+  const { rows } = await db.query<{ listing_id: string; latest_ts: Date | string }>(
+    `select listing.id::text as listing_id, max(b.ts) as latest_ts
+       from unnest($1::uuid[], $2::timestamptz[]) as listing(id, completed_end)
+       join market_bar_ranges r on r.listing_id = listing.id
+       join market_bars b on b.bar_range_id = r.bar_range_id
+       join sources s on s.source_id = r.source_id
+      where r.interval = '1d'
+        and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
+        and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+        and r.as_of <= $3::timestamptz
+        and b.ts <= $3::timestamptz
+        and b.ts < listing.completed_end
+        and s.user_id is null
+      group by listing.id`,
+    [
+      withZones.map((listing) => listing.id),
+      withZones.map((listing) => completedSessionsEnd(cutoff, listing.timeZone)),
+      cutoff,
+    ],
+  );
+  const latestByListing = new Map(rows.map((row) => [row.listing_id, row.latest_ts instanceof Date ? row.latest_ts.toISOString() : String(row.latest_ts)]));
+  return withZones.filter((listing) => {
+    const latest = latestByListing.get(listing.id);
+    if (latest === undefined) return true;
+    return localDateOf(Date.parse(latest), listing.timeZone) < lastRegularSessionDate(cutoff, listing.timeZone);
+  });
 }
 
 // Each company's one common-stock listing active at the cutoff (the named one,

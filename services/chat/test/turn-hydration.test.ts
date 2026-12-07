@@ -12,7 +12,9 @@ import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-
 import { createSource } from "../../evidence/src/source-repo.ts";
 import type { QueryExecutor } from "../../evidence/src/types.ts";
 import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
+import { zonedDateStartUtcIso } from "../../market/src/range-canonicalization.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
+import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { loadIssuerEvents, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
@@ -284,11 +286,18 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     assert.deepEqual([...loaded], []);
   });
 
-  await t.test("a turn charting a YTD window fetches a listing with bars stored, to the window's cutoff", async () => {
-    await db.query(
+  await t.test("a turn charting a YTD window fetches a listing with current bars stored, to the window's cutoff", async () => {
+    const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(new Date().toISOString(), "America/New_York"), "America/New_York");
+    const { rows: [range] } = await db.query<{ bar_range_id: string }>(
       `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
-       values ($1, $2, 'polygon', '1d', 'split_adjusted', '2026-01-01', '2026-02-01', '2026-02-01', 'eod', 'USD', '2026-02-01', '2126-02-01')`,
-      [LISTING, IDS.sourceV1],
+       values ($1, $2, 'polygon', '1d', 'split_adjusted', '2025-12-20', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
+       returning bar_range_id::text as bar_range_id`,
+      [LISTING, IDS.sourceV1, lastSession],
+    );
+    await db.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1, $2::timestamptz, 100, 105, 99, 104, 1000)`,
+      [range!.bar_range_id, lastSession],
     );
     try {
       const calls: Array<{ listings: ReadonlyArray<HydrationListing>; cutoff: string }> = [];
@@ -298,6 +307,39 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
       await hydrate([{ issuer_id: ZETA }], { ...turn, ytdCutoff: "2026-06-30T20:00:00.000Z" });
       assert.deepEqual(calls, [{ listings: [{ id: LISTING, timeZone: "America/New_York" }], cutoff: "2026-06-30T20:00:00.000Z" }]);
       assert.deepEqual(events.map((event) => event.label), ["Loading prices for ZETA", "Loading prices for ZETA"], "a company with no label is named by its listing");
+    } finally {
+      await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
+    }
+  });
+
+  await t.test("a listing whose stored daily bars are older than the last completed session is refreshed on a non-YTD turn", async () => {
+    const staleDate = "2026-02-02T05:00:00.000Z";
+    const { rows: [range] } = await db.query<{ bar_range_id: string }>(
+      `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1, $2, 'polygon', '1d', 'split_adjusted', '2026-01-01', '2026-02-03', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
+       returning bar_range_id::text as bar_range_id`,
+      [LISTING, IDS.sourceV1, staleDate],
+    );
+    await db.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1, $2::timestamptz, 100, 105, 99, 104, 1000)`,
+      [range!.bar_range_id, staleDate],
+    );
+    try {
+      const calls: Array<ReadonlyArray<HydrationListing>> = [];
+      const hydrate = createTurnHydrator({
+        db: pool,
+        env: { MARKET_ORIGIN: "http://market.test" },
+        fetchFilings: async () => EMPTY,
+        fetchBars: async (_origin, listings) => { calls.push(listings); return barsOutcomes(listings); },
+      });
+      const { events, turn } = recorder();
+      await hydrate([{ issuer_id: ZETA, label: "ZETA" }], turn);
+      assert.deepEqual(calls, [[{ id: LISTING, timeZone: "America/New_York" }]], "stale bars trigger a live refresh");
+      assert.deepEqual(events.map((event) => [event.type, event.label]), [
+        ["tool.started", "Loading prices for ZETA"],
+        ["tool.completed", "Loading prices for ZETA"],
+      ]);
     } finally {
       await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
     }
