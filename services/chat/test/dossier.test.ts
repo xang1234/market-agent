@@ -827,3 +827,16 @@ test("the fiscal calendar warning names each company's latest year and quarter b
   const markdown = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE }), lagging] }));
   assert.match(markdown, /\n- Fiscal calendars differ: ACME latest fiscal year FY2026 ended 2026-01-25, latest quarter Q2 FY2027 ended 2026-07-26; LAG latest fiscal year FY2026 ended 2026-01-25, latest quarter Q4 FY2026 ended 2026-01-25\. The latest quarters end about 6 months apart/u);
 });
+
+test("retail 12-week and 16-week fiscal quarters (e.g. Costco) appear in quarterly financials", () => {
+  const costcoQuarters = [
+    fact("revenue", "fiscal_q", "2026-08-30", "84400000000", { period_start: "2026-05-11", fiscal_year: 2026, fiscal_period: "Q4" }),
+    fact("revenue", "fiscal_q", "2026-05-10", "63200000000", { period_start: "2026-02-16", fiscal_year: 2026, fiscal_period: "Q3" }),
+    fact("revenue", "fiscal_q", "2025-08-31", "79700000000", { period_start: "2025-05-12", fiscal_year: 2025, fiscal_period: "Q4" }),
+  ];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(costcoQuarters)] });
+  const quarters = dossier.companies[0]!.quarterly_financials;
+  assert.equal(quarters.status, "ok");
+  assert.deepEqual(quarters.data.map((row) => row.period), ["Q4 FY2026", "Q3 FY2026", "Q4 FY2025"]);
+  assert.ok(quarters.data[0]!.values.revenue_growth_yoy, "16-week Q4 matches its year-ago 16-week Q4");
+});

@@ -256,7 +256,11 @@ async function storedProvenReads(
   const latest = rows.reduce<(typeof rows)[number] | null>((best, row) => (best === null || Number(row.fiscal_year) > Number(best.fiscal_year) ? row : best), null);
   if (latest === null || !(monthsAfter(latest.period_end, 15) > now)) return [];
   if (quarters) {
-    const quarter = found.reduce<(typeof found)[number] | null>((best, row) => (row.fiscal_period !== "FY" && (best === null || row.period_end > best.period_end) ? row : best), null);
+    // Tie-break same period_end deterministically (Q4 > Q3 > Q2 > Q1).
+    const quarter = found.reduce<(typeof found)[number] | null>((best, row) =>
+      row.fiscal_period !== "FY" && (best === null || row.period_end > best.period_end || (row.period_end === best.period_end && row.fiscal_period > best.fiscal_period))
+        ? row
+        : best, null);
     if (quarter === null) return [];
     const due = monthsAfter(quarter.period_end, 3);
     due.setUTCDate(due.getUTCDate() + (quarter.fiscal_period === "Q3" ? 90 : 45));
@@ -270,9 +274,9 @@ async function storedProvenReads(
 }
 
 function monthsAfter(date: string, months: number): Date {
-  const after = new Date(`${date}T00:00:00.000Z`);
-  after.setUTCMonth(after.getUTCMonth() + months);
-  return after;
+  const [year, month, day] = date.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(year!, month! + months, 0)).getUTCDate();
+  return new Date(Date.UTC(year!, month! - 1 + months, Math.min(day!, lastDay)));
 }
 
 async function hydrateSecPeriods(

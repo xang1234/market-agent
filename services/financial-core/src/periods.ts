@@ -14,10 +14,11 @@ export type PeriodIdentity = {
   calendar_version: VersionTag | null;
 };
 
-// 13-week (91 day) and 14-week (98 day) fiscal quarters and 89–92 day calendar
-// quarters; 52-week (364) and 53-week (371) fiscal years and 365/366 calendar
-// years. Anything else (e.g. year-to-date) is not a quarter or a year.
-const QUARTER_DAYS = { min: 89, max: 98 };
+// 12-week (84 day) through 17-week (119 day, plus slack up to 125 day, matching
+// sec-edgar.ts) fiscal quarters and 89–92 day calendar quarters; 52-week (364)
+// and 53-week (371) fiscal years and 365/366 calendar years. Anything else
+// (e.g. 6-month year-to-date, at least 168 days) is not a quarter or a year.
+const QUARTER_DAYS = { min: 84, max: 125 };
 const ANNUAL_DAYS = { min: 364, max: 371 };
 const DAY_MS = 86_400_000;
 

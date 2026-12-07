@@ -27,8 +27,14 @@ test("a balance sheet of us-gaap lines lists the concepts it presents; one with 
   const twoBalanceSheets = structuredClone(METALINKS.MSFT) as { instance: Record<string, { report: Record<string, { role: string }>; tag: Record<string, { presentation: string[] }> }> };
   const [instance] = Object.values(twoBalanceSheets.instance);
   const income = Object.values(instance!.report).find((report) => report.role.includes("INCOMESTATEMENTS"))!;
+  instance!.tag["us-gaap_Assets"]!.presentation.push(income.role);
   instance!.tag["us-gaap_LiabilitiesAndStockholdersEquity"]!.presentation.push(income.role);
   assert.equal(secBalanceSheetFace(twoBalanceSheets), null);
+
+  // A split balance sheet whose role lacks Assets proves nothing (assets could sit in another role with company lines).
+  const splitBalanceSheet = structuredClone(METALINKS.MSFT) as { instance: Record<string, { tag: Record<string, { presentation: string[] }> }> };
+  delete Object.values(splitBalanceSheet.instance)[0]!.tag["us-gaap_Assets"];
+  assert.equal(secBalanceSheetFace(splitBalanceSheet), null);
   assert.equal(secBalanceSheetFace({ filings: [] }), null);
 });
 
@@ -89,4 +95,23 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
   const failed = await record({ fail: true });
   assert.deepEqual(failed.queries, [], "a failed fetch proves nothing");
   assert.equal(failed.warnings.length, 1);
+
+  // Concurrent issuer merge (FK violation 23503) logs a warning instead of failing after committed facts.
+  const fkWarnings: unknown[] = [];
+  await recordSecBalanceAbsences(
+    { query: async () => { throw Object.assign(new Error("insert or update violates fk"), { code: "23503" }); } },
+    async (path) => secFetched(METALINKS.MSFT, { url: path, completed_at: "2026-12-07T10:00:00.000Z" }),
+    {
+      issuerId: "11111111-1111-4111-8111-111111111111",
+      cik: 789019,
+      accessionNumber: K26,
+      sourceId: sourceIdForAccession(K26),
+      balanceDate: "2026-06-30",
+      filed: "2026-07-29",
+      lines: new Set(onFile),
+      facts: MSFT_FACTS,
+      logger: { warn: (...entry: unknown[]) => fkWarnings.push(entry) },
+    },
+  );
+  assert.equal(fkWarnings.length, 1);
 });
