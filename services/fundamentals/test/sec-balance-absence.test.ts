@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { recordSecBalanceAbsences, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl } from "../src/sec-balance-absence.ts";
+import { recordSecBalanceAbsences, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, unreadBalanceSides } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -145,6 +145,32 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
   const explained = await record({ lines: [...onFile, "debt_current"] });
   assert.deepEqual(explained.requests, [], "a debt total on the balance sheet already explains its commercial paper");
 
+  // A component recovered by a same-year 10-K/A is neither proven absent nor fetched.
+  const recovered = await record({ lines: onFile });
+  assert.equal(recovered.queries.length, 1);
+  const recoveredSkip = await (async () => {
+    const requests: string[] = [];
+    const queries: unknown[][] = [];
+    await recordSecBalanceAbsences(
+      { query: async (_text: string, values: unknown[] = []) => { queries.push(values); return { rows: [] }; } },
+      async (path) => { requests.push(path); return secFetched(METALINKS.MSFT, { url: path, completed_at: "2026-12-07T10:00:00.000Z" }); },
+      {
+        issuerId: "11111111-1111-4111-8111-111111111111",
+        cik: 789019,
+        accessionNumber: K26,
+        sourceId: sourceIdForAccession(K26),
+        balanceDate: "2026-06-30",
+        filed: "2026-07-29",
+        lines: new Set(onFile),
+        recoveredLines: new Set(["commercial_paper"]),
+        facts: MSFT_FACTS,
+        logger: { warn: () => {} },
+      },
+    );
+    return { requests, queries };
+  })();
+  assert.deepEqual([recoveredSkip.requests, recoveredSkip.queries], [[], []], "a recovered line is never simultaneously proven absent");
+
   const failed = await record({ fail: true });
   assert.deepEqual(failed.queries, [], "a failed fetch proves nothing");
   assert.equal(failed.warnings.length, 1);
@@ -173,53 +199,169 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
 // marketable securities with a company concept, and its FY2027 10-Qs state the
 // debt securities alone for the same date (#807).
 const NVDA_FACTS = JSON.parse(await readFile(new URL("./nvda-fy2026.companyfacts.json", import.meta.url), "utf8")) as SecCompanyFacts;
-const NVDA_K26 = { date: "2026-01-25", accessionNumber: "0001045810-26-000021", filed: "2026-02-25" };
+const NVDA_K26 = {
+  date: "2026-01-25",
+  fiscalYear: 2026,
+  accessionNumber: "0001045810-26-000021",
+  filed: "2026-02-25",
+  tokens: new Map([
+    ["cash_and_equivalents", "10605000000"],
+    ["long_term_debt_current", "999000000"],
+    ["long_term_debt_noncurrent", "7469000000"],
+    ["debt_current", "999000000"],
+  ]),
+  unreadSides: unreadBalanceSides(secBalanceSheetFace(METALINKS.NVDA), new Set()),
+};
 const NVDA_K26_LINES = new Set(["total_assets", "total_liabilities", "total_equity", "cash_and_equivalents", "long_term_debt_current", "long_term_debt_noncurrent", "debt_current"]);
 
-test("a line the 10-K lacks comes from the first later filing that states the 10-K's own balance date, dated and located by that filing (#807)", () => {
+test("a line the 10-K lacks comes from the first later filing that states the 10-K's own balance date, dated and located by that filing (#807)", async () => {
   assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: NVDA_K26_LINES }), [{
     metric_key: "debt_securities_current",
     token: { token: "39065000000", concept: "DebtSecuritiesCurrent", unit: "USD", accn: "0001045810-26-000052", form: "10-Q", filed: "2026-05-20", start: null, end: "2026-01-25" },
   }], "the FY2027 Q1 10-Q, not the Q2 one that repeats it; equity securities are no component");
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: NVDA_K26_LINES, unreadSides: undefined }), [],
+    "without a MetaLinks proof of an unread side, comparative 10-Q recovery fails closed");
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: NVDA_K26_LINES, unreadSides: new Set(["debt"]) }), [],
+    "a cash-side comparative is blocked when only the debt side is unread");
   assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: new Set([...NVDA_K26_LINES, "debt_securities_current"]) }), [], "a line the 10-K reports stays the 10-K's");
   assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { ...NVDA_K26, lines: new Set([...NVDA_K26_LINES, "marketable_securities_current"]) }), [],
     "a line the 10-K's own line excludes would read the same balance twice");
   const k25Lines = new Set([...NVDA_K26_LINES, "marketable_securities_current", "commercial_paper"]);
-  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, { date: "2025-01-26", accessionNumber: "0001045810-25-000023", filed: "2025-02-26", lines: k25Lines }), [],
-    "FY2025's 10-K tagged its marketable securities, so no later filing adds a line");
+  assert.deepEqual(secLaterBalanceLines(NVDA_FACTS, {
+    date: "2025-01-26", fiscalYear: 2025, accessionNumber: "0001045810-25-000023", filed: "2025-02-26",
+    lines: k25Lines, tokens: new Map(), unreadSides: new Set(["cash", "debt"]),
+  }), [], "FY2025's 10-K tagged its marketable securities, so no later filing adds a line");
+
+  // resolveSecLaterBalanceLines fetches MetaLinks once when a comparative exists, and fails closed on fetch error.
+  const requests: string[] = [];
+  const resolved = await resolveSecLaterBalanceLines(
+    NVDA_FACTS,
+    async (path) => { requests.push(path); return secFetched(METALINKS.NVDA, { url: path, completed_at: "2026-06-15T15:00:00.000Z" }); },
+    { cik: 1045810, date: NVDA_K26.date, fiscalYear: 2026, accessionNumber: NVDA_K26.accessionNumber, filed: NVDA_K26.filed, lines: NVDA_K26_LINES, tokens: NVDA_K26.tokens, logger: { warn: () => {} } },
+  );
+  assert.equal(requests.length, 1);
+  assert.equal(resolved.length, 1);
+  assert.equal(resolved[0]!.token.token, "39065000000");
+
+  const warnings: unknown[] = [];
+  const failed = await resolveSecLaterBalanceLines(
+    NVDA_FACTS,
+    async () => { throw new Error("sec_edgar: HTTP 503"); },
+    { cik: 1045810, date: NVDA_K26.date, fiscalYear: 2026, accessionNumber: NVDA_K26.accessionNumber, filed: NVDA_K26.filed, lines: NVDA_K26_LINES, tokens: NVDA_K26.tokens, logger: { warn: (...e: unknown[]) => warnings.push(e) } },
+  );
+  assert.deepEqual(failed, [], "a failed MetaLinks fetch fails closed for comparative recovery");
+  assert.equal(warnings.length, 1);
 });
 
-// One concept's values for a December year: the FY2025 10-K and whatever later filings state.
-function factsOf(concept: string, values: ReadonlyArray<Omit<SecConceptValue, "val">>): SecCompanyFacts {
-  return { cik: 1, entityName: "Recovery Corp", facts: { "us-gaap": { [concept]: { label: "", description: "", units: { USD: values.map((value) => ({ ...value, val: Number(value.val_token) })) } } } } };
+// Multi-concept facts helper for a December year: the FY2025 10-K and whatever later filings state.
+function multiFactsOf(concepts: Record<string, ReadonlyArray<Omit<SecConceptValue, "val">>>): SecCompanyFacts {
+  return {
+    cik: 1,
+    entityName: "Recovery Corp",
+    facts: {
+      "us-gaap": Object.fromEntries(Object.entries(concepts).map(([concept, values]) => [
+        concept,
+        { label: "", description: "", units: { USD: values.map((value) => ({ ...value, val: Number(value.val_token) })) } },
+      ])),
+    },
+  };
 }
 const K25 = { accn: "0000000001-26-000010", fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-20" };
 const K25A = { accn: "0000000001-26-000030", fy: 2025, fp: "FY", form: "10-K/A", filed: "2026-04-15" };
 const Q1 = { accn: "0000000001-26-000040", fy: 2026, fp: "Q1", form: "10-Q", filed: "2026-05-05" };
 const Q2 = { accn: "0000000001-26-000050", fy: 2026, fp: "Q2", form: "10-Q", filed: "2026-08-05" };
-const DEC = { date: "2025-12-31", accessionNumber: K25.accn, filed: K25.filed, lines: new Set(["cash_and_equivalents", "long_term_debt_noncurrent"]) };
+const K26_NEXT = { accn: "0000000001-27-000010", fy: 2026, fp: "FY", form: "10-K", filed: "2027-02-20" };
+const K26A_NEXT = { accn: "0000000001-27-000030", fy: 2026, fp: "FY", form: "10-K/A", filed: "2027-04-15" };
+const DEC = {
+  date: "2025-12-31",
+  fiscalYear: 2025,
+  accessionNumber: K25.accn,
+  filed: K25.filed,
+  lines: new Set(["cash_and_equivalents", "long_term_debt_noncurrent"]),
+  tokens: new Map([["cash_and_equivalents", "120000000"], ["long_term_debt_noncurrent", "180000000"]]),
+  unreadSides: new Set<"cash" | "debt">(["cash", "debt"]),
+};
+const LTD_UNCHANGED = [
+  { ...K25, end: "2025-12-31", val_token: "180000000" },
+  { ...Q1, end: "2025-12-31", val_token: "180000000" },
+  { ...Q2, end: "2025-12-31", val_token: "180000000" },
+];
 
-test("a balance first reported in a 10-K/A is that amendment's, before any 10-Q repeats it; a 10-Q's own quarter, or a filing stating two figures, is never one (#807)", () => {
+test("a balance first reported in a 10-K/A is that amendment's, before any 10-Q repeats it; recasts, dropped lines, and fully-read sides are blocked (#807)", async () => {
   const paper = [
     { ...K25A, end: "2025-12-31", val_token: "750000000" },
     { ...Q1, end: "2025-12-31", val_token: "750000000" },
     { ...Q1, end: "2026-03-31", val_token: "500000000" },
   ];
   const expected = [{ metric_key: "commercial_paper", token: { token: "750000000", concept: "CommercialPaper", unit: "USD", accn: K25A.accn, form: "10-K/A", filed: K25A.filed, start: null, end: "2025-12-31" } }];
-  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", paper), DEC), expected);
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({ CommercialPaper: paper, LongTermDebtNoncurrent: LTD_UNCHANGED }), DEC), expected);
+  // Same-year 10-K/A works even with no unreadSides and makes zero MetaLinks requests.
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({ CommercialPaper: [{ ...K25A, end: "2025-12-31", val_token: "750000000" }] }), { ...DEC, unreadSides: new Set() }), expected);
+  const amendmentRequests: string[] = [];
+  const amendmentResolved = await resolveSecLaterBalanceLines(
+    multiFactsOf({ CommercialPaper: [{ ...K25A, end: "2025-12-31", val_token: "750000000" }] }),
+    async (path) => { amendmentRequests.push(path); return secFetched(METALINKS.MSFT, { url: path, completed_at: "2026-05-01T00:00:00.000Z" }); },
+    { cik: 1, date: DEC.date, fiscalYear: 2025, accessionNumber: DEC.accessionNumber, filed: DEC.filed, lines: DEC.lines, tokens: DEC.tokens, logger: { warn: () => {} } },
+  );
+  assert.deepEqual([amendmentRequests, amendmentResolved], [[], expected], "a same-year 10-K/A needs no MetaLinks fetch");
   // Arrival order never changes the filing chosen.
   for (const order of [[...paper].reverse(), [paper[1]!, paper[0]!, paper[2]!], [paper[2]!, paper[0]!, paper[1]!]]) {
-    assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", order), DEC), expected);
+    assert.deepEqual(secLaterBalanceLines(multiFactsOf({ CommercialPaper: order, LongTermDebtNoncurrent: LTD_UNCHANGED }), DEC), expected);
   }
-  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", [{ ...Q1, end: "2026-03-31", val_token: "500000000" }]), DEC), [], "a 10-Q's own quarter is not the year's balance");
-  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", [
-    { ...Q1, end: "2025-12-31", val_token: "750000000" },
-    { ...Q1, end: "2025-12-31", val_token: "760000000" },
-    { ...Q2, end: "2025-12-31", val_token: "750000000" },
-  ]), DEC).map((line) => line.token.accn), [Q2.accn], "a filing that states two figures is skipped, as the restatement walk skips it");
-  assert.deepEqual(secLaterBalanceLines(factsOf("CommercialPaper", [{ ...Q1, end: "2025-12-31", val_token: "750000000" }]), { ...DEC, lines: new Set([...DEC.lines, "debt_current"]) }), [],
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({ CommercialPaper: [{ ...Q1, end: "2026-03-31", val_token: "500000000" }], LongTermDebtNoncurrent: LTD_UNCHANGED }), DEC), [],
+    "a 10-Q's own quarter is not the year's balance");
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({
+    CommercialPaper: [
+      { ...Q1, end: "2025-12-31", val_token: "750000000" },
+      { ...Q1, end: "2025-12-31", val_token: "760000000" },
+      { ...Q2, end: "2025-12-31", val_token: "750000000" },
+    ],
+    LongTermDebtNoncurrent: LTD_UNCHANGED,
+  }), DEC).map((line) => line.token.accn), [Q2.accn], "a filing that states two figures is skipped, as the restatement walk skips it");
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({ CommercialPaper: [{ ...Q1, end: "2025-12-31", val_token: "750000000" }], LongTermDebtNoncurrent: LTD_UNCHANGED }), { ...DEC, lines: new Set([...DEC.lines, "debt_current"]) }), [],
     "a part of a total the 10-K reports is inside it");
-  assert.deepEqual(secLaterBalanceLines(factsOf("DebtCurrent", [{ ...Q1, end: "2025-12-31", val_token: "900000000" }]), { ...DEC, lines: new Set([...DEC.lines, "commercial_paper"]) }), [],
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({ DebtCurrent: [{ ...Q1, end: "2025-12-31", val_token: "900000000" }], LongTermDebtNoncurrent: LTD_UNCHANGED }), { ...DEC, lines: new Set([...DEC.lines, "commercial_paper"]) }), [],
     "a total around a line the 10-K reports may hold lines the 10-K presented apart");
-  assert.deepEqual(secLaterBalanceLines(factsOf("Assets", [{ ...Q1, end: "2025-12-31", val_token: "9000000000" }]), { ...DEC, lines: new Set() }), [], "only optional components are recovered");
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({ Assets: [{ ...Q1, end: "2025-12-31", val_token: "9000000000" }] }), { ...DEC, lines: new Set(), tokens: new Map() }), [], "only optional components are recovered");
+
+  // Genuine Parts pattern (blocking #1): Q1 10-Q moves 41.705M from LongTermDebtCurrent (541.705M -> 500M) into ShortTermBorrowings.
+  const gpcTarget = {
+    ...DEC,
+    lines: new Set(["cash_and_equivalents", "long_term_debt_current", "long_term_debt_noncurrent"]),
+    tokens: new Map([["cash_and_equivalents", "120000000"], ["long_term_debt_current", "541705000"], ["long_term_debt_noncurrent", "3742640000"]]),
+  };
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({
+    LongTermDebtCurrent: [{ ...K25, end: "2025-12-31", val_token: "541705000" }, { ...Q1, end: "2025-12-31", val_token: "500000000" }],
+    LongTermDebtNoncurrent: [{ ...K25, end: "2025-12-31", val_token: "3742640000" }, { ...Q1, end: "2025-12-31", val_token: "3742640000" }],
+    ShortTermBorrowings: [{ ...Q1, end: "2025-12-31", val_token: "41705000" }],
+  }), gpcTarget), [], "a 10-Q that recasts a same-side 10-K line is skipped to avoid double-counting");
+
+  // Retagging/drop pattern: Q1 10-Q omits a same-side 10-K line while introducing a new one.
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({
+    LongTermDebtCurrent: [{ ...K25, end: "2025-12-31", val_token: "541705000" }],
+    LongTermDebtNoncurrent: [{ ...K25, end: "2025-12-31", val_token: "3742640000" }, { ...Q1, end: "2025-12-31", val_token: "3742640000" }],
+    ShortTermBorrowings: [{ ...Q1, end: "2025-12-31", val_token: "541705000" }],
+  }), gpcTarget), [], "a comparative filing that drops a same-side 10-K line is skipped");
+
+  // Analog Devices pattern (blocking #2): next 10-K adds ShortTermBorrowings totaling existing parts on a fully-read debt side.
+  const adiLines = new Set(["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper"]);
+  const adiUnread = unreadBalanceSides(secBalanceSheetFace(METALINKS.MSFT), adiLines);
+  assert.ok(!adiUnread.has("debt"), "MSFT-style all-us-gaap balance sheet reads the debt side in full");
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({
+    LongTermDebtCurrent: [{ ...K25, end: "2025-12-31", val_token: "399636000" }, { ...K26_NEXT, end: "2025-12-31", val_token: "399636000" }],
+    CommercialPaper: [{ ...K25, end: "2025-12-31", val_token: "547738000" }, { ...K26_NEXT, end: "2025-12-31", val_token: "547738000" }],
+    LongTermDebtNoncurrent: [{ ...K25, end: "2025-12-31", val_token: "6634626000" }, { ...K26_NEXT, end: "2025-12-31", val_token: "6634626000" }],
+    ShortTermBorrowings: [{ ...K26_NEXT, end: "2025-12-31", val_token: "947374000" }],
+  }), {
+    ...DEC,
+    lines: adiLines,
+    tokens: new Map([["cash_and_equivalents", "2363000000"], ["long_term_debt_current", "399636000"], ["commercial_paper", "547738000"], ["long_term_debt_noncurrent", "6634626000"]]),
+    unreadSides: adiUnread,
+  }), [], "a next 10-K cannot recover into a fully-read debt side");
+
+  // A later year's 10-K/A (fy: 2026 !== 2025) is treated as a comparative, not a same-year amendment.
+  assert.deepEqual(secLaterBalanceLines(multiFactsOf({
+    LongTermDebtNoncurrent: [{ ...K25, end: "2025-12-31", val_token: "180000000" }, { ...K26A_NEXT, end: "2025-12-31", val_token: "180000000" }],
+    CommercialPaper: [{ ...K26A_NEXT, end: "2025-12-31", val_token: "25000000" }],
+  }), { ...DEC, unreadSides: new Set() }), [], "a later fiscal year's 10-K/A obeys the comparative unread-side gate");
 });

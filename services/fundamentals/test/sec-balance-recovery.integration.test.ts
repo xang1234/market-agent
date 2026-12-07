@@ -13,7 +13,7 @@ import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
 import { hydrateSecIssuerLatestYears } from "../src/sec-facts-repository.ts";
 import { sourceIdForAccession, type SecCompanyFacts } from "../src/sec-edgar.ts";
-import { AMENDED_K25A, amendedFacts, balanceRecoveryFetcher, filedBy, NVDA_FACTS, NVDA_K26, NVDA_Q1_FY27, NVDA_Q2_FY27, restatedIn } from "./sec-balance-recovery-fixture.ts";
+import { AMENDED_K25A, amendedFacts, balanceRecoveryFetcher, filedBy, MSFT_METALINKS, NVDA_FACTS, NVDA_K26, NVDA_Q1_FY27, NVDA_Q2_FY27, restatedIn } from "./sec-balance-recovery-fixture.ts";
 
 const NVDA = "80700000-0000-4000-8000-000000000001";
 const NVDA_RESTATED = "80700000-0000-4000-8000-000000000002";
@@ -34,11 +34,11 @@ test("a balance line a later filing first states for a 10-K's balance date is st
     [NVDA, NVDA_RESTATED, AMENDED, QUARTER_ONLY],
   );
   // As a turn fetches: years and the latest quarters, so a 10-Q now due brings a new download.
-  const hydrate = (issuerId: string, facts: SecCompanyFacts, completedAt: string) => hydrateSecIssuerLatestYears(db, {
+  const hydrate = (issuerId: string, facts: SecCompanyFacts, completedAt: string, metaLinks?: unknown) => hydrateSecIssuerLatestYears(db, {
     issuerId,
     reads: new Map([["revenue", 2]]),
     quarters: 4,
-    fetcher: balanceRecoveryFetcher(facts, completedAt),
+    fetcher: balanceRecoveryFetcher(facts, completedAt, metaLinks),
     sourceId: FALLBACK_SOURCE_ID,
     clock: () => new Date(completedAt),
     logger: { warn: () => {} },
@@ -97,12 +97,14 @@ test("a balance line a later filing first states for a 10-K's balance date is st
     ]);
   });
 
-  await t.test("a balance first reported in a 10-K/A is stored on the amendment's source, dated by the amendment", async () => {
-    assert.equal((await hydrate(AMENDED, amendedFacts(807001, { amendment: true }), "2026-05-01T15:00:00.000Z")).status, "stored");
+  await t.test("a balance first reported in a 10-K/A is stored on the amendment's source, dated by the amendment, with no contradictory absence proof", async () => {
+    assert.equal((await hydrate(AMENDED, amendedFacts(807001, { amendment: true }), "2026-05-01T15:00:00.000Z", MSFT_METALINKS)).status, "stored");
     assert.deepEqual((await rowsOf(AMENDED, "commercial_paper")).map((row) => [row.end, row.fiscal_year, row.value, row.source_id, row.reported_at, row.disclosure_relation, row.published]), [
       ["2024-12-31", 2024, "30", sourceIdForAccession("0000807001-25-000010"), null, "original", true],
       ["2025-12-31", 2025, "25", sourceIdForAccession(AMENDED_K25A), "2026-04-15T00:00:00Z", "original", true],
     ]);
+    const absences = await db.query(`select count(*)::int as n from balance_line_absences where issuer_id = $1`, [AMENDED]);
+    assert.equal(absences.rows[0]?.n, 0, "a recovered line must not also be recorded as absent");
   });
 
   await t.test("a line a 10-Q reports at its own quarter only is stored for that quarter, uncertified, and never as the year's", async () => {

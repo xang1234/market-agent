@@ -48,7 +48,7 @@ import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
 import { secDerivedLine } from "./sec-derivation-proof.ts";
 import { recordSecFilingAcceptances, type SecFilingRef } from "./sec-acceptance.ts";
-import { recordSecBalanceAbsences, secLaterBalanceLines } from "./sec-balance-absence.ts";
+import { recordSecBalanceAbsences, resolveSecLaterBalanceLines } from "./sec-balance-absence.ts";
 import { factActiveSql, factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { FundamentalsDataUnavailableError } from "./availability.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -291,6 +291,7 @@ async function hydrateSecPeriods(
   const cik = Number(issuer?.cik);
   if (!Number.isInteger(cik) || cik <= 0) return { status: "empty", reason: "no_cik" };
 
+  const metaLinksFetcher = memoizeMetaLinksFetcher(input.fetcher);
   // SEC's failures are held until what did extract is stored, so a bad
   // year never costs the years beside it.
   const filings: ExtractedFiling[] = [];
@@ -299,7 +300,7 @@ async function hydrateSecPeriods(
     const fetched = await fetchCompanyFacts(input.fetcher, cik);
     for (const period of periodsOf(fetched.facts)) {
       try {
-        filings.push(extractFiling({ fetched, cik, issuerId: input.issuerId, ...period, fallbackSourceId: input.sourceId, income: "require", logger }));
+        filings.push(await extractFiling({ fetched, cik, issuerId: input.issuerId, ...period, fallbackSourceId: input.sourceId, income: "require", fetcher: metaLinksFetcher, logger }));
       } catch (error) {
         if (!isMissingCoverage(error instanceof Error ? error.message : String(error))) secFailure ??= { error, ...period };
       }
@@ -325,7 +326,7 @@ async function hydrateSecPeriods(
   const balance = annual?.companions.find((entry) => entry.statement.family === "balance");
   const filed = balance && [...balance.tokens.values()][0]?.filed;
   if (annual?.accessionNumber && balance && filed) {
-    await recordSecBalanceAbsences(db, input.fetcher, {
+    await recordSecBalanceAbsences(db, metaLinksFetcher, {
       issuerId: input.issuerId,
       cik,
       accessionNumber: annual.accessionNumber,
@@ -333,6 +334,7 @@ async function hydrateSecPeriods(
       balanceDate: balance.statement.period_end,
       filed,
       lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
+      recoveredLines: new Set(annual.laterBalance.map((entry) => entry.line.metric_key)),
       facts: annual.input.fetched.facts,
       logger,
     });
@@ -398,12 +400,13 @@ export async function backfillSecCompanionStatements(
   const history = input.annualHistoryYears ?? 0;
   if (rows.length === 0 && history === 0) return { status: "empty", reason: "no_income_periods" };
   const fetched = await fetchCompanyFacts(input.fetcher, cik);
+  const metaLinksFetcher = memoizeMetaLinksFetcher(input.fetcher);
   const periods = new Map(rows.map((row) => [`${row.fiscal_year}|${row.fiscal_period}`, row]));
   for (const fiscal_year of tenKFiscalYears(fetched.facts, history)) periods.set(`${fiscal_year}|FY`, { fiscal_year, fiscal_period: "FY" });
   const filings: SecFilingRef[] = [];
   const onFile: Array<{ fiscal_year: number; fiscal_period: FiscalPeriod }> = [];
   for (const period of periods.values()) {
-    const extracted = extractFiling({
+    const extracted = await extractFiling({
       fetched,
       cik,
       issuerId: input.issuerId,
@@ -411,6 +414,7 @@ export async function backfillSecCompanionStatements(
       fiscal_period: period.fiscal_period,
       fallbackSourceId: input.sourceId,
       income: "repair",
+      fetcher: metaLinksFetcher,
       logger: input.logger ?? console,
     });
     const { filing, stored } = await storeFiling(db, extracted, input.clock ?? (() => new Date()));
@@ -447,8 +451,21 @@ type IngestInput = {
   fiscal_period: FiscalPeriod;
   fallbackSourceId: UUID;
   income: "require" | "repair";
+  fetcher: SecEdgarFetcher;
   logger: Pick<Console, "warn">;
 };
+
+function memoizeMetaLinksFetcher(fetcher: SecEdgarFetcher): SecEdgarFetcher {
+  const cache = new Map<string, ReturnType<SecEdgarFetcher>>();
+  return (path) => {
+    if (!path.endsWith("/MetaLinks.json")) return fetcher(path);
+    const cached = cache.get(path);
+    if (cached) return cached;
+    const pending = fetcher(path);
+    cache.set(path, pending);
+    return pending;
+  };
+}
 
 type ExtractedFiling = Readonly<{
   input: IngestInput;
@@ -503,7 +520,7 @@ function secCoverCount(input: IngestInput, accessionNumber: string, sourceId: UU
 
 // Reads the filing's statements out of the download, without the database.
 // Throws when a required income statement cannot be extracted.
-function extractFiling(input: IngestInput): ExtractedFiling {
+async function extractFiling(input: IngestInput): Promise<ExtractedFiling> {
   const accessionNumber = statementAccession(input.fetched.facts, input.fiscal_year, input.fiscal_period);
   const source = accessionNumber ? secFilingSource(input.cik, accessionNumber, input.fetched.evidence.completed_at) : null;
   const sourceId = source?.source_id ?? input.fallbackSourceId;
@@ -529,23 +546,29 @@ function extractFiling(input: IngestInput): ExtractedFiling {
     income,
     companions,
     coverCount: accessionNumber ? secCoverCount(input, accessionNumber, sourceId) : null,
-    laterBalance: input.fiscal_period === "FY" ? laterBalanceLines(input, companions) : [],
+    laterBalance: input.fiscal_period === "FY" ? await laterBalanceLines(input, companions) : [],
   };
 }
 
 // The balance lines later filings first state for the 10-K's own balance date
 // that its balance statement lacks (#807), each on its filing's source and
 // dated by its filing, never by the 10-K's.
-function laterBalanceLines(input: IngestInput, companions: ReadonlyArray<Extracted>): PointLine[] {
+async function laterBalanceLines(input: IngestInput, companions: ReadonlyArray<Extracted>): Promise<PointLine[]> {
   const balance = companions.find((entry) => entry.statement.family === "balance");
   const tenK = balance && [...balance.tokens.values()][0];
   if (!balance || !tenK) return [];
-  return secLaterBalanceLines(input.fetched.facts, {
+  if (balance.statement.lines.some((line) => line.currency !== undefined && line.currency !== "USD")) return [];
+  const recovered = await resolveSecLaterBalanceLines(input.fetched.facts, input.fetcher, {
+    cik: input.cik,
     date: balance.statement.period_end,
+    fiscalYear: balance.statement.fiscal_year,
     accessionNumber: tenK.accn,
     filed: tenK.filed,
     lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
-  }).map(({ metric_key, token }) => ({
+    tokens: new Map([...balance.tokens].map(([metricKey, sourceToken]) => [metricKey, sourceToken.token] as const)),
+    logger: input.logger,
+  });
+  return recovered.map(({ metric_key, token }) => ({
     period: {
       subject: { kind: "issuer", id: input.issuerId },
       period_kind: "point",
