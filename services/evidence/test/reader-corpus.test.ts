@@ -151,7 +151,7 @@ test("the non-GAAP reconciliation reader reads every corpus table as the expecte
 const reading = (numeral: Numeral) => {
   const number = (value: number) => String(Number(value.toPrecision(12)));
   const read = numeral.unit === "date" ? ["date"] : [numeral.unit, number(numeral.value), "step", number(numeral.step)];
-  return `${numeral.text} [${[...read, ...(numeral.signed ? ["signed"] : []), ...(numeral.hedged ? ["hedged"] : [])].join(" ")}]`;
+  return `${numeral.text} [${[...read, ...(numeral.signed ? ["signed"] : []), ...(numeral.hedged ? ["hedged"] : []), ...(numeral.currency ? [numeral.currency] : [])].join(" ")}]`;
 };
 const lines = (file: string) => readFileSync(join(CORPUS, file), "utf8").split("\n").filter(Boolean);
 

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { loadPerfComparisonBlocks, loadPricePerformance, perfDisclosureBlocks, type SealedPriceRange } from "../src/perf-block.ts";
+import { loadPerfComparisonBlocks, loadPricePerformance, perfDisclosureBlocks, priceFigures, type SealedPriceRange } from "../src/perf-block.ts";
 import { fakeQuery } from "./fake-query.ts";
 
 const SNAPSHOT_ID = "11111111-1111-4111-a111-111111111111";
@@ -104,6 +104,13 @@ test("every series is sealed: a spec pins the stored bar range, its source, basi
   for (const ref of seriesRefs) assert.match(ref, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.deepEqual(block!.source_refs, [MARKET_SOURCE]);
   assert.equal((block!.data_ref as { kind: string }).kind, "perf_comparison");
+});
+
+// #826: a close in one currency never verifies a figure in another.
+test("a line's last close names its range's currency; its return names none", async () => {
+  const [block] = await chartOf();
+  const quantities = priceFigures(block!, "ytd").map((figure) => figure.quantity);
+  assert.deepEqual(quantities.map((quantity) => [quantity?.kind, quantity?.currency]), [["fraction", undefined], ["amount", "USD"], ["fraction", undefined], ["amount", "USD"]]);
 });
 
 test("fewer than two companies means no chart", async () => {
