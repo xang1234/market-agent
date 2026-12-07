@@ -128,14 +128,16 @@ export async function hydrateSecIssuerSegments(
   });
   return withTransaction(db, async ({ db: tx }) => {
     if (!(await issuerHoldsCik(tx, input.issuerId, cik))) return { status: "empty", reason: "cik_moved" };
-    // The accession's source, as the companyfacts statements store it.
+    // The accession's source, as the companyfacts statements store it. An
+    // `on conflict do update` returning the row sees a concurrent transaction's
+    // commit after waiting on the unique index, unlike a CTE `union all select`
+    // which reads the statement's starting snapshot.
     const { rows: [stored] } = await tx.query<{ content_hash: string | null }>(
-      `with inserted as (
-         insert into sources (source_id, provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
-         values ($1::uuid, $2, $3, $4, $5, $6, $7::timestamptz, $8)
-         on conflict (source_id) do nothing
-         returning content_hash)
-       select content_hash from inserted union all select content_hash from sources where source_id = $1::uuid`,
+      `insert into sources (source_id, provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
+       values ($1::uuid, $2, $3, $4, $5, $6, $7::timestamptz, $8)
+       on conflict (source_id) do update set retrieved_at = sources.retrieved_at
+         where sources.content_hash is not distinct from excluded.content_hash
+       returning content_hash`,
       [source.source_id, source.provider, source.kind, source.canonical_url, source.trust_tier, source.license_class, source.retrieved_at, source.content_hash],
     );
     if (stored?.content_hash !== source.content_hash) throw new Error(`sec_edgar source ${source.source_id} has another content_hash; a source version never changes`);
@@ -145,18 +147,15 @@ export async function hydrateSecIssuerSegments(
       evidence: { url: fetched.url, body_sha256: createHash("sha256").update(fetched.bytes).digest("hex"), completed_at: fetched.retrievedAt },
     });
     const definedAt = `${read.period_end}T00:00:00.000Z`;
-    const segmentIds = new Map((await tx.query<{ name: string; segment_id: string }>(
-      `with inserted as (
-         insert into segments (issuer_id, axis, name, definition_as_of)
-         select $1::uuid, 'business', name, $3::timestamptz from unnest($2::text[]) as name
-         on conflict (issuer_id, axis, name, definition_as_of) do nothing
-         returning name, segment_id)
-       select name, segment_id::text as segment_id from inserted
-       union all
-       select name, segment_id::text from segments
-        where issuer_id = $1::uuid and axis = 'business' and definition_as_of = $3::timestamptz and name = any($2::text[])`,
+    const segmentRows = (await tx.query<{ name: string; segment_id: string; inserted: boolean }>(
+      `insert into segments (issuer_id, axis, name, definition_as_of)
+       select $1::uuid, 'business', name, $3::timestamptz from unnest($2::text[]) as name
+       on conflict (issuer_id, axis, name, definition_as_of) do update set name = excluded.name
+       returning name, segment_id::text as segment_id, (xmax = 0) as inserted`,
       [input.issuerId, [...new Set(rows.map((row) => row.segment))], definedAt],
-    )).rows.map((row) => [row.name, row.segment_id] as const));
+    )).rows;
+    const segmentIds = new Map(segmentRows.map((row) => [row.name, row.segment_id] as const));
+    let insertedCount = segmentRows.filter((row) => row.inserted).length;
     const { rows: [metric] } = await tx.query<{ metric_id: string }>(`select metric_id::text as metric_id from metrics where metric_key = 'revenue'`);
     if (metric === undefined) throw new Error("metric 'revenue' missing from db/seed/metrics.sql");
     for (const row of rows) {
@@ -173,6 +172,7 @@ export async function hydrateSecIssuerSegments(
       );
       // A fact stored before carries the proof it was stored with.
       if (inserted === undefined) continue;
+      insertedCount += 1;
       await recordFactPrecisionAttestation(tx, {
         fact_id: inserted.fact_id,
         precision_class: "source_token_preserved",
@@ -182,6 +182,7 @@ export async function hydrateSecIssuerSegments(
         validation_method: "sec_xbrl_instance_token.v1",
       });
     }
+    if (insertedCount === 0) return { status: "empty", reason: "latest_10k_on_file" };
     const stated = (row: SegmentRevenue) => ({ segment: row.segment, fiscal_year: row.fiscal_year });
     return { status: "stored", rows: [stated(rows[0]), ...rows.slice(1).map(stated)] };
   });

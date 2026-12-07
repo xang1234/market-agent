@@ -13,6 +13,7 @@ import { createSource } from "../../evidence/src/source-repo.ts";
 import type { QueryExecutor } from "../../evidence/src/types.ts";
 import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
+import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { loadIssuerEvents, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { renderDossierMarkdown } from "../src/dossier.ts";
@@ -498,7 +499,7 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     ["fetchEvents", "fetch_events", "Fetching recent 8-K filings for AAA", "No recent 8-K filings found for AAA"],
     ["fetchSegments", "fetch_segments", "Fetching segment revenue for AAA", "No segment revenue found for AAA"],
   ] as const) {
-    await t.test(`${tool}: past the budget it reads still loading and is waited on; after a failure it waits a minute; one that stored nothing is held six hours (#853)`, async () => {
+    await t.test(`${tool}: past the budget it emits still_loading without marking filings loading; after a failure it waits a minute; one that stored nothing is held six hours (#853)`, async () => {
       let clock = 10_000_000;
       const outcomes: Array<() => Promise<Outcome<unknown>>> = [];
       let calls = 0;
@@ -510,11 +511,11 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
       outcomes.push(() => new Promise((resolve) => { finish = resolve; }));
       const first = recorder();
       const [loading] = await Promise.all([hydrate(AAA, first.turn), hydrate(AAA, recorder().turn)]);
-      assert.deepEqual([calls, [...loading], first.events.at(-1)], [1, [IDS.issuerA], { type: "tool.completed", tool_call_id: `${tool}-t1`, tool_name: tool, label, status: "still_loading" }], "two turns at once fetch once");
+      assert.deepEqual([calls, [...loading], first.events.at(-1)], [1, [], { type: "tool.completed", tool_call_id: `${tool}-t1`, tool_name: tool, label, status: "still_loading" }], "two turns at once fetch once without claiming filings are still loading");
       finish(failed(new Error("sec_edgar: HTTP 503")));
       await new Promise((resolve) => setImmediate(resolve));
       clock += 59_999;
-      assert.deepEqual([...await hydrate(AAA, recorder().turn)], [IDS.issuerA], "a failed fetch reads still loading");
+      assert.deepEqual([...await hydrate(AAA, recorder().turn)], [], "a failed secondary SEC fetch does not claim filings are still loading");
       assert.equal(calls, 1, "within a minute of the failure");
       clock += 1;
       outcomes.push(async () => ({ status: "empty", reason: "no_new_8k" }));
@@ -530,6 +531,21 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
       assert.equal(calls, 3, "six hours on, it is");
     });
   }
+
+  await t.test("frozen golden issuers are skipped for live 8-K and segment hydration (#853)", async () => {
+    let calls = 0;
+    const hydrate = createTurnHydrator({
+      db: pool,
+      env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+      ...fakes(),
+      fetchEvents: async () => { calls += 1; return STORED; },
+      fetchSegments: async () => { calls += 1; return STORED; },
+    });
+    const rec = recorder();
+    await hydrate([{ issuer_id: GOLDEN_ISSUER_IDS.AAPL, label: "AAPL" }], rec.turn);
+    assert.equal(calls, 0);
+    assert.ok(!rec.events.some((event) => event.tool_name === "fetch_events" || event.tool_name === "fetch_segments"));
+  });
 
   await t.test("no 8-K or segment revenue is fetched in a frozen data mode, without an SEC user agent, or for a price read (#853)", async () => {
     const turns = [

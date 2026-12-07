@@ -6,7 +6,7 @@ import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
 import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-edgar.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
-import { sourceIdForAccession } from "../src/sec-edgar.ts";
+import { buildSecSource, sourceIdForAccession } from "../src/sec-edgar.ts";
 import { annualSegmentRevenue, hydrateSecIssuerSegments, type SecArchiveClient } from "../src/sec-segment-revenue.ts";
 
 const fixture = (name: string) => readFile(join(import.meta.dirname, "fixtures", "sec-xbrl", name), "utf8");
@@ -176,8 +176,8 @@ test("hydrating a company's segments stores its latest 10-K's segment revenue on
   const sha256 = (text: string) => createHash("sha256").update(text).digest("hex");
   assert.deepEqual(proof, { kind: "filing", provider: "sec_edgar", content_hash: sha256(ACCESSION), version: sha256(ACCESSION), available: RETRIEVED_AT, proof_hash: sha256(xbrl) });
 
-  // Run again, it converges on the same rows and proofs.
-  assert.equal((await hydrateSecIssuerSegments(db, { issuerId: META, secClient: archive(xbrl) })).status, "stored");
+  // Run again: nothing new was inserted, so it reports empty (letting the 6h hold apply) and keeps identical rows/proofs.
+  assert.deepEqual(await hydrateSecIssuerSegments(db, { issuerId: META, secClient: archive(xbrl) }), { status: "empty", reason: "latest_10k_on_file" });
   assert.deepEqual(await stored(), rows);
   const { rows: [counts] } = await db.query<{ segments: number; attestations: number }>(
     `select (select count(*)::int from segments where issuer_id = $1) as segments,
@@ -185,6 +185,42 @@ test("hydrating a company's segments stores its latest 10-K's segment revenue on
     [META, sourceId],
   );
   assert.deepEqual(counts, { segments: 2, attestations: 6 });
+
+  await t.test("succeeds when a parallel filings transaction inserts the same 10-K source concurrently", async () => {
+    const CONCURRENT = "35000000-0000-4000-8000-000000000009";
+    const CONCURRENT_ACC = "0001628280-26-009999";
+    const concurrentSource = buildSecSource({
+      source_id: sourceIdForAccession(CONCURRENT_ACC),
+      cik: 1000009,
+      accession_number: CONCURRENT_ACC,
+      retrieved_at: RETRIEVED_AT,
+      content_hash: sha256(CONCURRENT_ACC),
+    });
+    await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Concurrent Corp.', '1000009')`, [CONCURRENT]);
+    const other = await db.connect();
+    try {
+      await other.query("begin");
+      await other.query(
+        `insert into sources (source_id, provider, kind, canonical_url, trust_tier, license_class, retrieved_at, content_hash)
+         values ($1::uuid, $2, $3, $4, $5, $6, $7::timestamptz, $8)`,
+        [concurrentSource.source_id, concurrentSource.provider, concurrentSource.kind, concurrentSource.canonical_url, concurrentSource.trust_tier, concurrentSource.license_class, concurrentSource.retrieved_at, concurrentSource.content_hash],
+      );
+      const concurrentClient = {
+        fetchSubmissions: async () => ({ filings: { recent: { accessionNumber: [CONCURRENT_ACC], form: ["10-K"], primaryDocument: ["meta-20251231.htm"], filingDate: ["2026-01-29"] } } }),
+        fetchFiling: async (input: FetchFilingInput) => ({ bytes: new TextEncoder().encode(xbrl), contentType: "application/xml", retrievedAt: RETRIEVED_AT, url: filingArchiveUrl(input) }),
+      };
+      const pending = hydrateSecIssuerSegments(db, { issuerId: CONCURRENT, secClient: concurrentClient });
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      await other.query("commit");
+      const concurrentOutcome = await pending;
+      assert.equal(concurrentOutcome.status, "stored");
+    } catch (error) {
+      await other.query("rollback").catch(() => {});
+      throw error;
+    } finally {
+      other.release();
+    }
+  });
 
   await t.test("stores nothing, and says why, for a golden issuer, no CIK, no 10-K, an instance too large to read, or a CIK that moved", async () => {
     const golden = archive(xbrl);

@@ -12,6 +12,7 @@
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
@@ -217,7 +218,9 @@ export function createTurnHydrator(deps: {
     if (turn.pricesOnly) {
       return new Set(units.filter(({ key }) => fetches.has(key) && state(fetches.get(key)!) !== "done").flatMap(({ listings }) => listings.map((listing) => listing.issuer_id)));
     }
-    return new Set(filed.flatMap(({ started }) => started.filter(({ entry }) => state(entry) !== "done").map(({ company }) => company.issuer_id)));
+    // Only filings count toward the "Filings for X are still loading" note;
+    // 8-K and segment fetches show their own status on the stream steps.
+    return new Set(filed.filter(({ dep }) => dep === "fetchFilings").flatMap(({ started }) => started.filter(({ entry }) => state(entry) !== "done").map(({ company }) => company.issuer_id)));
   };
 }
 
@@ -296,8 +299,11 @@ export async function issuersWithoutFilings(db: Pick<QueryExecutor, "query">, is
 }
 
 // The companies with no 8-K filed in the 100 days to the cutoff on file: a
-// listed company files one at least with each quarter's results.
+// listed company files one at least with each quarter's results. Frozen golden
+// issuers are never hydrated from live SEC, so skip them here.
 async function issuersWithoutRecent8k(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
+  const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
+  if (live.length === 0) return new Set();
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
@@ -305,21 +311,24 @@ async function issuersWithoutRecent8k(db: Pick<QueryExecutor, "query">, issuerId
                          where m.subject_kind = 'issuer' and current_issuer_id(m.subject_id) = current_issuer_id(issuer.id)
                            and d.kind = 'filing' and d.title in ('8-K', '8-K/A') and d.deleted_at is null
                            and d.published_at > $2::timestamptz - interval '100 days')`,
-    [issuerIds, cutoff],
+    [live, cutoff],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }
 
 // The companies with no business segment on file that a 10-K defined in the 15
-// months to the cutoff: after that, a newer 10-K is due.
+// months to the cutoff: after that, a newer 10-K is due. Frozen golden issuers
+// are skipped, as above.
 async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
+  const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
+  if (live.length === 0) return new Set();
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
       where not exists (select 1 from segments sg
                          where current_issuer_id(sg.issuer_id) = current_issuer_id(issuer.id) and sg.axis = 'business'
                            and sg.definition_as_of > $2::timestamptz - interval '15 months')`,
-    [issuerIds, cutoff],
+    [live, cutoff],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }
