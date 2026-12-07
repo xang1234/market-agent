@@ -9,7 +9,7 @@
 // none, has no line for any other component on that side.
 
 import { BALANCE_COMPONENTS, explainsAbsence } from "../../financial-core/src/definitions.ts";
-import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecEdgarFetcher } from "./sec-edgar.ts";
+import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
 
@@ -77,18 +77,208 @@ const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
 ]);
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
+const CONCEPT_OF_METRIC: ReadonlyMap<string, string> = new Map(
+  Object.entries(US_GAAP_TO_METRIC_KEY)
+    .filter(([, metricKey]) => SIDE_OF_METRIC.has(metricKey))
+    .map(([concept, metricKey]) => [metricKey, concept] as const),
+);
 
 const OPTIONAL_COMPONENTS = BALANCE_COMPONENTS.filter((component) => !component.required);
+const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
+
+/**
+ * The balance-sheet sides (cash, debt) that have at least one unread monetary
+ * line on a 10-K's balance sheet: an unmapped concept not known to hold no
+ * component, or a mapped component the stored statement lacks (such as a
+ * dimensional line companyfacts cannot read). When the balance sheet index
+ * cannot be read into a single us-gaap face (e.g. a company monetary line such
+ * as NVDA's), both sides are unread.
+ */
+export function unreadBalanceSides(
+  face: SecBalanceSheetFace | null,
+  lines: ReadonlySet<string>,
+): ReadonlySet<"cash" | "debt"> {
+  if (face === null) return new Set(ALL_SIDES);
+  const unread = new Set<"cash" | "debt">();
+  for (const [concept] of face.concepts) {
+    const metric = METRIC_OF_CONCEPT.get(concept);
+    const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
+    if (side !== undefined && !lines.has(metric!)) unread.add(side);
+    if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
+      if (CASH_SIDE_ONLY_UNMAPPED.has(concept)) {
+        unread.add("cash");
+      } else {
+        unread.add("cash");
+        unread.add("debt");
+      }
+    }
+  }
+  return unread;
+}
+
+/** A balance line a later filing first states for a 10-K's balance date, with that filing's token. */
+export type SecLaterBalanceLine = Readonly<{ metric_key: string; token: SecSourceToken }>;
+
+export type SecLaterBalanceTarget = Readonly<{
+  date: string;
+  fiscalYear: number;
+  accessionNumber: string;
+  filed: string;
+  lines: ReadonlySet<string>;
+  /** Exact source tokens for the 10-K's reported balance components (metric_key -> val_token). */
+  tokens: ReadonlyMap<string, string>;
+  /**
+   * Balance-sheet sides proven to have an unread line on the 10-K's own face
+   * (from MetaLinks.json). Required for comparative filings (10-Q, 10-Q/A,
+   * next 10-K, or a later year's 10-K/A); undefined fails closed for those
+   * filings while still allowing a same-year 10-K/A amendment.
+   */
+  unreadSides?: ReadonlySet<"cash" | "debt">;
+}>;
+
+const LATER_BALANCE_FORMS: ReadonlySet<string> = new Set(["10-K", "10-K/A", "10-Q", "10-Q/A"]);
+
+/**
+ * The optional balance components a 10-K's balance statement lacks that a
+ * later filing states for that statement's own date (#807): a same-year 10-K/A,
+ * or — only when the 10-K's own balance sheet has an unread line on that side —
+ * a 10-Q's comparative balance sheet or the next 10-K's. NVDA's FY2026 10-K
+ * tags its marketable securities with a company concept that holds equity
+ * securities too; its FY2027 10-Qs state the debt securities alone for the same
+ * date. Each line comes from the first eligible filing to state it, by filing
+ * date then accession, with one lossless token, so it is that filing's original
+ * disclosure, dated by it. A component the 10-K's own lines include, exclude,
+ * or sit inside (explainsAbsence, either way) stays the 10-K's, and a filing
+ * that recasts or drops any same-side line the 10-K reported is skipped so two
+ * presentations of the same date are never summed.
+ */
+export function secLaterBalanceLines(
+  facts: SecCompanyFacts,
+  balance: SecLaterBalanceTarget,
+): SecLaterBalanceLine[] {
+  return selectLaterBalanceLines(facts, balance).map(({ metric_key, token }) => ({ metric_key, token }));
+}
+
+/**
+ * Resolves later balance lines for a 10-K, fetching MetaLinks.json only when a
+ * comparative filing (anything other than a same-year 10-K/A) is an eligible
+ * candidate. A failed MetaLinks.json fetch fails closed for comparative filings
+ * while still allowing a same-year 10-K/A.
+ */
+export async function resolveSecLaterBalanceLines(
+  facts: SecCompanyFacts,
+  fetcher: SecEdgarFetcher,
+  balance: Omit<SecLaterBalanceTarget, "unreadSides"> & Readonly<{ cik: number; logger: Pick<Console, "warn"> }>,
+): Promise<SecLaterBalanceLine[]> {
+  const probed = selectLaterBalanceLines(facts, { ...balance, unreadSides: ALL_SIDES });
+  if (probed.every((entry) => entry.sameYearAmendment)) {
+    return probed.map(({ metric_key, token }) => ({ metric_key, token }));
+  }
+  let unreadSides: ReadonlySet<"cash" | "debt"> | undefined;
+  try {
+    const fetched = await fetcher(secMetaLinksUrl(balance.cik, balance.accessionNumber));
+    unreadSides = unreadBalanceSides(secBalanceSheetFace(fetched.json), balance.lines);
+  } catch (error) {
+    balance.logger.warn("sec_edgar balance sheet index fetch failed", {
+      cik: balance.cik,
+      accession: balance.accessionNumber,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+  return secLaterBalanceLines(facts, { ...balance, unreadSides });
+}
+
+type SelectedLaterBalanceLine = SecLaterBalanceLine & Readonly<{ sameYearAmendment: boolean }>;
+
+function selectLaterBalanceLines(
+  facts: SecCompanyFacts,
+  balance: SecLaterBalanceTarget,
+): SelectedLaterBalanceLine[] {
+  const reported = BALANCE_COMPONENTS.filter((component) => balance.lines.has(component.metric_key));
+  return OPTIONAL_COMPONENTS.flatMap((component) => {
+    if (balance.lines.has(component.metric_key) || reported.some((other) => explainsAbsence(other, component) || explainsAbsence(component, other))) return [];
+    const sameSideReported = reported.filter((other) => other.side === component.side);
+    const concept = CONCEPT_OF_METRIC.get(component.metric_key);
+    if (concept === undefined) return [];
+    const first = firstLaterStatement(
+      facts,
+      facts.facts["us-gaap"]?.[concept]?.units.USD ?? [],
+      balance,
+      component.side,
+      sameSideReported,
+    );
+    if (!first) return [];
+    return [{
+      metric_key: component.metric_key,
+      token: { token: first.val_token!, concept, unit: "USD", accn: first.accn, form: first.form, filed: first.filed, start: null, end: balance.date },
+      sameYearAmendment: isSameYearAmendment(first, balance.fiscalYear),
+    }];
+  });
+}
+
+function isSameYearAmendment(value: Pick<SecConceptValue, "form" | "fy">, fiscalYear: number): boolean {
+  return value.form === "10-K/A" && value.fy === fiscalYear;
+}
+
+// A filing stating two figures for the date, one without its token, a
+// comparative filing on a side the 10-K's balance sheet already read in full,
+// or a filing that recasts (or, for a comparative, omits) any same-side line
+// the 10-K reported is skipped.
+function firstLaterStatement(
+  facts: SecCompanyFacts,
+  values: ReadonlyArray<SecConceptValue>,
+  balance: SecLaterBalanceTarget,
+  side: "cash" | "debt",
+  sameSideReported: ReadonlyArray<(typeof BALANCE_COMPONENTS)[number]>,
+): SecConceptValue | undefined {
+  const byFiling = new Map<string, SecConceptValue[]>();
+  for (const value of values) {
+    if (value.start !== undefined || value.end !== balance.date || !LATER_BALANCE_FORMS.has(value.form)) continue;
+    if (value.accn === balance.accessionNumber || value.filed < balance.filed) continue;
+    byFiling.set(value.accn, [...(byFiling.get(value.accn) ?? []), value]);
+  }
+  return [...byFiling.values()]
+    .filter((stated) => stated[0]!.val_token !== undefined && stated.every((value) => value.val_token === stated[0]!.val_token))
+    .map((stated) => stated[0]!)
+    .filter((candidate) => {
+      const amendment = isSameYearAmendment(candidate, balance.fiscalYear);
+      if (!amendment && !balance.unreadSides?.has(side)) return false;
+      return preservesReportedSide(facts, candidate.accn, balance, sameSideReported, amendment);
+    })
+    .sort((left, right) => left.filed.localeCompare(right.filed) || left.accn.localeCompare(right.accn))[0];
+}
+
+function preservesReportedSide(
+  facts: SecCompanyFacts,
+  accn: string,
+  balance: SecLaterBalanceTarget,
+  sameSideReported: ReadonlyArray<(typeof BALANCE_COMPONENTS)[number]>,
+  sameYearAmendment: boolean,
+): boolean {
+  const usGaap = facts.facts["us-gaap"] ?? {};
+  for (const other of sameSideReported) {
+    const reportedToken = balance.tokens.get(other.metric_key);
+    const concept = CONCEPT_OF_METRIC.get(other.metric_key);
+    if (reportedToken === undefined || concept === undefined) return false;
+    const stated = (usGaap[concept]?.units.USD ?? []).filter(
+      (value) => value.accn === accn && value.start === undefined && value.end === balance.date,
+    );
+    if (!sameYearAmendment && stated.length === 0) return false;
+    if (stated.some((value) => value.val_token !== reportedToken)) return false;
+  }
+  return true;
+}
 
 /**
  * Records the optional balance components a 10-K's balance sheet proves absent
  * on its balance date: each one the download reports before that date, that the
- * 10-K's balance statement lacks, and that no line on it explains, when every
- * monetary line on the component's side of the balance sheet is read. A line
- * is unread when it is an unmapped concept not known to hold no component, or
- * a mapped component the stored statement lacks (a dimensional line
- * companyfacts cannot read). One request, made only when there is such a
- * component; a failed or unreadable one proves nothing and records nothing.
+ * 10-K's balance statement lacks, and that no line on it (or recovered for it)
+ * explains, when every monetary line on the component's side of the balance
+ * sheet is read. A line is unread when it is an unmapped concept not known to
+ * hold no component, or a mapped component the stored statement lacks (a
+ * dimensional line companyfacts cannot read). One request, made only when there
+ * is such a component; a failed or unreadable one proves nothing and records
+ * nothing.
  */
 export async function recordSecBalanceAbsences(
   db: FundamentalsQueryExecutor,
@@ -101,15 +291,19 @@ export async function recordSecBalanceAbsences(
     balanceDate: string;
     filed: string;
     lines: ReadonlySet<string>;
+    recoveredLines?: ReadonlySet<string>;
     facts: SecCompanyFacts;
     logger: Pick<Console, "warn">;
   }>,
 ): Promise<void> {
+  const present = input.recoveredLines && input.recoveredLines.size > 0
+    ? new Set([...input.lines, ...input.recoveredLines])
+    : input.lines;
   const reportedBefore = (metricKey: string) => Object.entries(US_GAAP_TO_METRIC_KEY).some(([concept, key]) =>
     key === metricKey && (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? []).some((value) => value.start === undefined && value.end < input.balanceDate));
   const candidates = OPTIONAL_COMPONENTS.filter((component) =>
-    !input.lines.has(component.metric_key)
-    && !BALANCE_COMPONENTS.some((other) => input.lines.has(other.metric_key) && explainsAbsence(other, component))
+    !present.has(component.metric_key)
+    && !BALANCE_COMPONENTS.some((other) => present.has(other.metric_key) && explainsAbsence(other, component))
     && reportedBefore(component.metric_key));
   if (candidates.length === 0) return;
   let fetched;
@@ -121,20 +315,7 @@ export async function recordSecBalanceAbsences(
   }
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) return;
-  const unread = new Set<"cash" | "debt">();
-  for (const [concept] of face.concepts) {
-    const metric = METRIC_OF_CONCEPT.get(concept);
-    const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
-    if (side !== undefined && !input.lines.has(metric!)) unread.add(side);
-    if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
-      if (CASH_SIDE_ONLY_UNMAPPED.has(concept)) {
-        unread.add("cash");
-      } else {
-        unread.add("cash");
-        unread.add("debt");
-      }
-    }
-  }
+  const unread = unreadBalanceSides(face, input.lines);
   const absent = candidates.filter((component) => !unread.has(component.side));
   if (absent.length === 0) return;
   try {
