@@ -8,6 +8,7 @@ import test from "node:test";
 import { FROZEN_AS_OF } from "../services/chat/src/ytd-hydration.ts";
 import { AMD_Q2_2025_RELEASE, GOLDEN_COMPANIES, GOLDEN_ISSUER_FACTS, goldenDailyBars } from "../services/chat/test/golden/dataset.ts";
 import {
+  CONTINUATIONS,
   callMessages,
   dataBrief,
   runBare,
@@ -258,4 +259,141 @@ test("a legacy-v0 bare run asks the legacy questions with #781's instructions, s
   assert.equal(record.provenance.questionSetDigest, "2a1d31d1c7879885029478e0bf8ac208ed14066fced0c39c3be1ba34ec2b5840");
   assert.ok(systems.every((system) => system.startsWith("You are an equity research analyst at a long-only fund, answering a portfolio manager in chat.")));
   assert.equal(JSON.parse(readFileSync(join(dir, "2026-11-25T010003.scores.json"), "utf8")).suite, "legacy-v0");
+});
+
+test("the web arm's system prompt is the suite's instructions with search in place of the data, and the day it asks", () => {
+  const investor = systemPrompt(QUESTIONS.find((q) => q.id === "thesis-kill-switches")!, { today: "2026-12-07" });
+  assert.match(investor, /^You are a buy-side equity analyst answering an individual investor deciding what to do with a stock, in chat\. Lead with a clear verdict/u);
+  assert.match(investor, /naming any input you would need that you cannot find\. Weigh earnings and capital quality from what you find, and name each signal that you cannot find\./u);
+  assert.match(investor, /Keep the figures from your sources apart from your own judgment/u);
+  assert.ok(investor.endsWith("Search the web for the figures you need, and name the source of each. When you cannot find something the question asks, say so plainly. Do not state a figure you did not find.\n\nThe investor opened this conversation from the AAPL page.\n\nToday is 2026-12-07."));
+  const legacy = systemPrompt(LEGACY_QUESTIONS.find((q) => q.id === "single-latest-quarter")!, { today: "2026-12-07" }, "legacy-v0");
+  assert.equal(legacy, "You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. Search the web for the figures you need, and name the source of each. When you cannot find something the question asks, say so plainly. Do not state a figure you did not find.\n\nToday is 2026-12-07.");
+  for (const prompt of [investor, legacy]) {
+    assert.doesNotMatch(prompt, /on file|data below|Company data|\| ---/u, "no data brief, and nothing says there is one");
+    assert.doesNotMatch(prompt, /\beval|\btest|\bscor|\bcompar|\bbenchmark|\bgrad|\brubric/iu);
+  }
+});
+
+// A web search turn as the Messages API streams it: a line before the search, the search
+// (its query streamed as JSON), its results, then the answer, one passage of it cited.
+const CITATION = { type: "web_search_result_location", url: "https://investor.nvidia.com/q3", title: "NVIDIA Q3", encrypted_index: "ei", cited_text: "Revenue of $57.0 billion" };
+const searchEvents = (stopReason: string) => [
+  { type: "message_start", message: { model: "claude-sonnet-5-5", usage: { input_tokens: 2000, output_tokens: 1, server_tool_use: { web_search_requests: 0 } } } },
+  { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "I'll look up NVIDIA's latest quarter." } },
+  { type: "content_block_stop", index: 0 },
+  { type: "content_block_start", index: 1, content_block: { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: {} } },
+  { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "" } },
+  { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: "{\"query\": \"NVIDIA Q3 FY2026" } },
+  { type: "content_block_delta", index: 1, delta: { type: "input_json_delta", partial_json: " revenue\"}" } },
+  { type: "content_block_stop", index: 1 },
+  { type: "content_block_start", index: 2, content_block: { type: "web_search_tool_result", tool_use_id: "srvtoolu_1", content: [{ type: "web_search_result", url: CITATION.url, title: "NVIDIA Q3", encrypted_content: "enc", page_age: "November 19, 2025" }] } },
+  { type: "content_block_stop", index: 2 },
+  { type: "content_block_start", index: 3, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 3, delta: { type: "text_delta", text: "NVIDIA's revenue was " } },
+  { type: "content_block_stop", index: 3 },
+  { type: "content_block_start", index: 4, content_block: { type: "text", text: "", citations: [] } },
+  { type: "content_block_delta", index: 4, delta: { type: "citations_delta", citation: CITATION } },
+  { type: "content_block_delta", index: 4, delta: { type: "text_delta", text: "$57.0B" } },
+  { type: "content_block_stop", index: 4 },
+  { type: "content_block_start", index: 5, content_block: { type: "text", text: "" } },
+  { type: "content_block_delta", index: 5, delta: { type: "text_delta", text: " in Q3 FY2026." } },
+  { type: "content_block_stop", index: 5 },
+  { type: "message_delta", delta: { stop_reason: stopReason }, usage: { input_tokens: 2000, output_tokens: 120, server_tool_use: { web_search_requests: 1 } } },
+  { type: "message_stop" },
+];
+const searched = () => sse(...searchEvents("end_turn"));
+// The API pauses a long turn after a search's results: the line before it, the search and its results.
+const pausedSearch = () => { const events = searchEvents("pause_turn"); return sse(...events.slice(0, 11), ...events.slice(-2)); };
+
+test("a streamed web search turn keeps its search, results and citations whole, and counts its searches", async () => {
+  const result = await callMessages({}, { apiKey: "k", fetch: fakeFetch([() => new Response(searched())]).send });
+  assert.ok(result.ok);
+  assert.equal(result.text, "I'll look up NVIDIA's latest quarter.\n\nNVIDIA's revenue was $57.0B in Q3 FY2026.", "a search ends a paragraph; a cited passage doesn't");
+  assert.deepEqual(result.content[1], { type: "server_tool_use", id: "srvtoolu_1", name: "web_search", input: { query: "NVIDIA Q3 FY2026 revenue" } }, "its input parsed, so it can be sent back");
+  assert.equal((result.content[2]!.content as Array<{ url: string }>)[0]!.url, CITATION.url);
+  assert.deepEqual(result.content[4], { type: "text", text: "$57.0B", citations: [CITATION] });
+  assert.deepEqual(result.usage, { input_tokens: 2000, output_tokens: 120, web_search_requests: 1 });
+});
+
+test("a web run searches with no data, continues a paused turn, records its searches and cites, and pairs blind", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "web-"));
+  const bodies: Array<Record<string, any>> = [];
+  // The drill's first turn is paused once mid-search; every other turn answers at once.
+  const drill = sentBefore("multi-turn-thesis-drill");
+  const call: CallMessages = async (body) => {
+    bodies.push(body);
+    return callMessages({}, { apiKey: "k", fetch: fakeFetch([() => new Response(bodies.length === drill + 1 ? pausedSearch() : searched())]).send });
+  };
+  const { record, file } = await runBare({ web: { maxUses: 3 }, call, dir, now: new Date("2026-12-07T15:00:00Z"), log: () => {} });
+  const saved = readRunRecord(file) as typeof record;
+  assert.deepEqual(saved, JSON.parse(JSON.stringify(record)));
+  assert.equal(saved.arm, "web");
+  assert.equal(saved.complete, true);
+  assert.equal(saved.request.data_brief_sha256, null);
+  assert.deepEqual(saved.request.tools, [{ type: "web_search_20250305", name: "web_search", max_uses: 3 }]);
+  assert.ok(!saved.request.not_sent.includes("tools") && saved.request.not_sent.includes("tool_choice"));
+  assert.ok(bodies.every((body) => Object.keys(body).sort().join() === "max_tokens,messages,model,system,tools" && body.tools[0].max_uses === 3));
+  assert.ok(bodies.every((body) => !body.system.includes(brief) && !body.system.includes("on file") && body.system.endsWith("Today is 2026-12-07.")), "no data brief");
+
+  // The paused turn is sent back as it stands, then answered; the next turn follows it.
+  assert.equal(bodies.length, QUESTIONS.flatMap((q) => q.turns).length + 1);
+  const [paused, resumed, next] = [bodies[drill]!, bodies[drill + 1]!, bodies[drill + 2]!];
+  assert.deepEqual(paused.messages.map((m: { role: string }) => m.role), ["user"]);
+  assert.deepEqual(resumed.messages.map((m: { role: string }) => m.role), ["user", "assistant"]);
+  assert.deepEqual(resumed.messages[1].content.map((block: { type: string }) => block.type), ["text", "server_tool_use", "web_search_tool_result"], "the paused turn's blocks");
+  assert.deepEqual(next.messages.map((m: { role: string }) => m.role), ["user", "assistant", "user"]);
+  assert.equal(next.messages[1].content.length, 9, "the answer is both calls' blocks");
+  const drillTurn = saved.questions.find((q) => q.question.id === "multi-turn-thesis-drill")!.turns[0]!;
+  assert.deepEqual(drillTurn.usage, { input_tokens: 4000, output_tokens: 240, llm_calls: 2 });
+  assert.deepEqual([drillTurn.webSearches, drillTurn.citedUrls, drillTurn.stopReason], [2, [CITATION.url], "end_turn"]);
+  const line = "I'll look up NVIDIA's latest quarter.";
+  assert.deepEqual(drillTurn.blocks, [{ kind: "rich_text", segments: [{ type: "text", text: `${line}\n\n${line}\n\nNVIDIA's revenue was $57.0B in Q3 FY2026.` }] }]);
+  const turns = saved.questions.flatMap((q) => q.turns);
+  assert.ok(turns.every((turn) => turn.outcome === "completed" && turn.answeredBy === "anthropic/claude-sonnet-5-5" && turn.citedUrls?.length === 1));
+
+  const app: RunRecord = {
+    ...saved,
+    questions: saved.questions.map((q) => ({ question: q.question, threadId: `t-${q.question.id}`, turns: q.turns.map((t) => ({ message: t.message, outcome: t.outcome, blocks: [{ kind: "rich_text", segments: [{ type: "text", text: "App answer." }] }], elapsedMs: 1, answeredBy: t.answeredBy })) })),
+  };
+  delete (app as Partial<typeof saved>).arm;
+  delete (app as Partial<typeof saved>).request;
+  const { packet, key } = buildPair(app, saved, 7, "2026-12-07T160000", { baseline: "app.run.json", candidate: file });
+  assert.ok(Object.values(key.pairs).every((pair) => !pair.confounded), "one model answered both arms");
+  assert.doesNotMatch(packet, /web_search|max_uses|citedUrls|webSearches|investor\.nvidia\.com|srvtoolu|pause_turn/u);
+  assert.match(packet, /NVIDIA's revenue was \$57\.0B in Q3 FY2026\./u);
+});
+
+test("a web turn still paused after the last continuation is recorded as missing_answer and skips later turns", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "web-"));
+  let calls = 0;
+  const call: CallMessages = async () => (calls += 1, callMessages({}, { apiKey: "k", fetch: fakeFetch([() => new Response(pausedSearch())]).send }));
+  const { record } = await runBare({ web: { maxUses: 5 }, suite: getEvalSuite("legacy-v0"), call, dir, now: new Date("2026-12-08T02:00:01Z"), log: () => {} });
+  const first = record.questions[0]!.turns[0]!;
+  // Only turn 1 of each question runs; follow-up turns after missing_answer are skipped.
+  assert.equal(calls, LEGACY_QUESTIONS.length * (CONTINUATIONS + 1), "turn 1 of each question: one call and CONTINUATIONS more");
+  assert.deepEqual([first.outcome, first.stopReason, first.answeredBy, first.usage?.llm_calls, first.webSearches], ["missing_answer", "pause_turn", null, CONTINUATIONS + 1, CONTINUATIONS + 1]);
+  const multiTurn = record.questions.find((q) => q.turns.length > 1)!;
+  assert.equal(multiTurn.turns[1]!.outcome, "skipped", "follow-up turns aren't sent after an unfinished paused turn");
+});
+
+test("the web arm dates 'Today is' by America/New_York trading session, not UTC, and keeps prior usage if a continuation fails", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "web-ny-"));
+  const systems: string[] = [];
+  let attempt = 0;
+  const call: CallMessages = async (body) => {
+    systems.push(body.system as string);
+    attempt += 1;
+    if (attempt === 1) return callMessages({}, { apiKey: "k", fetch: fakeFetch([() => new Response(pausedSearch())]).send });
+    return { ok: false, outcome: "provider_error", status: 503, error: "overloaded" };
+  };
+  const singleQuestionSuite = { ...getEvalSuite("legacy-v0"), questions: [LEGACY_QUESTIONS[0]!] };
+  // 2026-12-08T02:00:00Z is 2026-12-07 21:00 EST in America/New_York.
+  const { record } = await runBare({ web: { maxUses: 5 }, suite: singleQuestionSuite, call, dir, now: new Date("2026-12-08T02:00:00Z"), log: () => {} });
+  assert.ok(systems[0]!.endsWith("Today is 2026-12-07."), "late-evening UTC stays on the Eastern trading date");
+  const turn = record.questions[0]!.turns[0]!;
+  assert.equal(turn.outcome, "provider_error");
+  assert.deepEqual(turn.usage, { input_tokens: 2000, output_tokens: 120, llm_calls: 1 }, "billed tokens from the paused call are kept");
+  assert.equal(turn.webSearches, 1);
 });

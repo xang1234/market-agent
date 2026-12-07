@@ -1,10 +1,12 @@
-// The research-quality eval's bare arm (#781): the same questions to the same model, with
-// the frozen golden dataset written into the request and no chat pipeline, so a blinded
-// pair against an app run measures what the pipeline adds.
+// The research-quality eval's bare and web arms (#781): the same questions to the same
+// model with no chat pipeline. The bare arm gets the frozen golden dataset written into the
+// request, so a blinded pair against an app run measures what the pipeline adds. The web
+// arm gets Anthropic's web search tool and no data, so a pair measures whether a user gets
+// the same answer from Claude directly.
 //
-//   node --experimental-strip-types scripts/research-quality-bare.ts run [--model anthropic/<model>] [--suite investor-v1|legacy-v0]
+//   node --experimental-strip-types scripts/research-quality-bare.ts run [--web [--max-uses N]] [--model anthropic/<model>] [--suite investor-v1|legacy-v0]
 //   node --experimental-strip-types scripts/research-quality-pairs.ts pair <app.run.json> <bare.run.json>
-//   node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>...
+//   node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>... [--companyfacts <dir>]
 import { createHash } from "node:crypto";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -129,35 +131,40 @@ export function dataBrief(): string {
 }
 
 const ON_FILE = `Use only the company data below. It is everything on file as of ${day(FROZEN_AS_OF)}. When the data does not cover something the question asks, say so plainly. Do not add facts or figures from outside the data.`;
+// The web arm's in its place: it has no data, so it searches.
+const ON_WEB = "Search the web for the figures you need, and name the source of each. When you cannot find something the question asks, say so plainly. Do not state a figure you did not find.";
 
-// The bare arm's instructions per suite: legacy-v0's as decided for #781, investor-v1's the
+// Each arm's instructions per suite: legacy-v0's as decided for #781, investor-v1's the
 // app analyst's framing (services/chat/src/cached-analyst.ts INSTRUCTIONS) less its dossier
-// tags and tools. Neither names an eval, test, score or comparison, so the model answers as
-// it would for anyone.
-const INSTRUCTIONS: Readonly<Record<EvalSuiteId, { intro: string; reader: string }>> = {
+// tags and tools. The web arm's say "find" where the bare arm's say "on file". None names
+// an eval, test, score or comparison, so the model answers as it would for anyone.
+const INSTRUCTIONS: Readonly<Record<EvalSuiteId, { intro: (web: boolean) => string; reader: string }>> = {
   "investor-v1": {
-    intro: [
+    intro: (web) => [
       "You are a buy-side equity analyst answering an individual investor deciding what to do with a stock, in chat.",
       "Lead with a clear verdict and the trade-off behind it. When the question weighs two companies, say what has to be true to choose one over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
-      "Ground valuation in what the price implies against the company's own base rates, naming any input you would need that is not on file. Weigh earnings and capital quality from what is on file, and name each signal that is not. Give the bull case, the bear case, and the concrete metric, margin or filing event that would break each.",
-      "When companies' fiscal years or quarters end months apart, say so wherever you set their periods side by side. Keep the figures from the data apart from your own judgment, and label assumptions as yours.",
-      ON_FILE,
+      `Ground valuation in what the price implies against the company's own base rates, naming any input you would need that ${web ? "you cannot find" : "is not on file"}. Weigh earnings and capital quality from what ${web ? "you find" : "is on file"}, and name each signal that ${web ? "you cannot find" : "is not"}. Give the bull case, the bear case, and the concrete metric, margin or filing event that would break each.`,
+      `When companies' fiscal years or quarters end months apart, say so wherever you set their periods side by side. Keep the figures from ${web ? "your sources" : "the data"} apart from your own judgment, and label assumptions as yours.`,
+      web ? ON_WEB : ON_FILE,
     ].join(" "),
     reader: "investor",
   },
   "legacy-v0": {
-    intro: `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. ${ON_FILE}`,
+    intro: (web) => `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. ${web ? ON_WEB : ON_FILE}`,
     reader: "portfolio manager",
   },
 };
 
-export function systemPrompt(question: EvalQuestion, brief = dataBrief(), suite: EvalSuiteId = DEFAULT_EVAL_SUITE): string {
+// brief is the data brief, or for the web arm, which has none, the day it asks on, as a
+// user's Claude knows it.
+export function systemPrompt(question: EvalQuestion, brief: string | { today: string } = dataBrief(), suite: EvalSuiteId = DEFAULT_EVAL_SUITE): string {
   const subject = question.turns.find((turn) => turn.subjectText)?.subjectText;
   const { intro, reader } = INSTRUCTIONS[suite];
+  const web = typeof brief !== "string";
   return [
-    intro,
+    intro(web),
     ...(subject ? [`The ${reader} opened this conversation from the ${subject} page.`] : []),
-    brief,
+    web ? `Today is ${brief.today}.` : brief,
   ].join("\n\n");
 }
 
@@ -169,7 +176,8 @@ export const ANTHROPIC_VERSION = "2026-10-21";
 
 export type ContentBlock = Record<string, unknown> & { type: string };
 // input_tokens includes the cache reads and writes, as chat counts them (services/llm pi-adapter).
-export type Usage = { input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number };
+// web_search_requests is the searches the API billed, when the request had the tool.
+export type Usage = { input_tokens: number; output_tokens: number; cache_read_tokens?: number; cache_write_tokens?: number; web_search_requests?: number };
 export type MessagesResult =
   | { ok: true; model: string; content: ContentBlock[]; text: string; stopReason: string | null; usage: Usage }
   | { ok: false; outcome: "provider_error" | "timeout"; error: string; status?: number };
@@ -227,13 +235,27 @@ async function attempt(body: Record<string, unknown>, { apiKey, fetch: send = fe
   }
 }
 
-// The server-sent events of one message: its blocks (thinking kept with its signature,
-// so a follow-up can send the turn back unchanged), stop reason and token counts.
+// The answer as a reader sees it: the text blocks in order. A cited passage splits one
+// paragraph into several text blocks, which join as they are; a search between two text
+// blocks ends a paragraph.
+export function answerText(content: ReadonlyArray<ContentBlock>): string {
+  let text = "";
+  content.forEach((block, i) => {
+    if (block.type === "text") text += `${text !== "" && content[i - 1]!.type !== "text" ? "\n\n" : ""}${block.text as string}`;
+  });
+  return text.trim();
+}
+
+// The server-sent events of one message: its blocks (thinking kept with its signature, a
+// server tool's input and a text block's citations whole, so a follow-up can send the turn
+// back unchanged), stop reason and token counts.
 async function readStream(response: Response): Promise<Attempt> {
   const content: ContentBlock[] = [];
+  // A server tool's input streams as JSON text, read when its block stops.
+  const inputs = new Map<number, string>();
   let model = "";
   let stopReason: string | null = null;
-  let usage: Record<string, number> = {};
+  let usage: Record<string, any> = {};
   let buffer = "";
   let stopped = false;
   const handle = (event: Record<string, any>): Attempt | undefined => {
@@ -246,9 +268,14 @@ async function readStream(response: Response): Promise<Attempt> {
       content[event.index] = { ...event.content_block };
     } else if (event.type === "content_block_delta") {
       const block = content[event.index]!;
+      const { type, ...delta } = event.delta as Record<string, unknown>;
+      if (type === "input_json_delta") inputs.set(event.index, `${inputs.get(event.index) ?? ""}${delta.partial_json as string}`);
+      else if (type === "citations_delta") block.citations = [...((block.citations as unknown[] | null | undefined) ?? []), delta.citation];
       // text_delta, thinking_delta and signature_delta each extend the block's field of that name.
-      const { type: _type, ...delta } = event.delta as Record<string, unknown>;
-      for (const [key, value] of Object.entries(delta)) if (typeof value === "string") block[key] = `${(block[key] as string | undefined) ?? ""}${value}`;
+      else for (const [key, value] of Object.entries(delta)) if (typeof value === "string") block[key] = `${(block[key] as string | undefined) ?? ""}${value}`;
+    } else if (event.type === "content_block_stop") {
+      const input = inputs.get(event.index);
+      if (input !== undefined) content[event.index]!.input = JSON.parse(input === "" ? "{}" : input);
     } else if (event.type === "message_delta") {
       stopReason = event.delta.stop_reason ?? stopReason;
       usage = { ...usage, ...event.usage };
@@ -285,18 +312,19 @@ async function readStream(response: Response): Promise<Attempt> {
     void reader.cancel().catch(() => undefined);
   }
   if (!stopped) return { ok: false, outcome: "provider_error", error: "the answer stream ended before message_stop", transient: true };
-  const text = content.filter((block) => block.type === "text").map((block) => block.text as string).join("").trim();
+  const searches: unknown = usage.server_tool_use?.web_search_requests;
   return {
     ok: true,
     model,
     content,
-    text,
+    text: answerText(content),
     stopReason,
     usage: {
       input_tokens: (usage.input_tokens ?? 0) + (usage.cache_creation_input_tokens ?? 0) + (usage.cache_read_input_tokens ?? 0),
       output_tokens: usage.output_tokens ?? 0,
       ...(typeof usage.cache_read_input_tokens === "number" ? { cache_read_tokens: usage.cache_read_input_tokens } : {}),
       ...(typeof usage.cache_creation_input_tokens === "number" ? { cache_write_tokens: usage.cache_creation_input_tokens } : {}),
+      ...(typeof searches === "number" ? { web_search_requests: searches } : {}),
     },
   };
 }
@@ -310,7 +338,17 @@ export const BARE_MAX_TOKENS = 8192;
 export const EFFORTS = ["low", "medium", "high", "max"] as const;
 export type Effort = (typeof EFFORTS)[number];
 
-export type BareTurn = AnsweredTurn & { stopReason: string | null; thinkingBlocks: number };
+// Anthropic's server-side web search, which the web arm's requests carry.
+export const WEB_SEARCH_TOOL = { type: "web_search_20250305", name: "web_search" } as const;
+export const DEFAULT_MAX_USES = 5;
+// A turn the API pauses mid-search (stop reason pause_turn) is sent back as it stands to go
+// on, at most this many times; a turn still paused then is recorded as missing_answer
+// with stop reason pause_turn so a truncated stub isn't scored or resent. max_uses bounds
+// each request, so a turn searches at most (CONTINUATIONS + 1) × max_uses times.
+export const CONTINUATIONS = 3;
+
+// A web turn also records the searches the API billed and the pages its answer cites.
+export type BareTurn = AnsweredTurn & { stopReason: string | null; thinkingBlocks: number; webSearches?: number; citedUrls?: string[] };
 // What was sent, so a later reader knows the arm. The pairing packet shows only
 // questions and answer blocks, never these fields.
 export type BareRequest = {
@@ -322,10 +360,13 @@ export type BareRequest = {
   stream: true;
   // Left to the API's defaults.
   not_sent: string[];
-  data_brief_sha256: string;
+  // null for the web arm, which gets no data.
+  data_brief_sha256: string | null;
+  tools?: Array<typeof WEB_SEARCH_TOOL & { max_uses: number }>;
+  pause_turn?: string;
   retry: string;
 };
-export type BareRunRecord = Omit<RunRecord, "questions"> & { arm: "bare"; request: BareRequest; questions: Array<Omit<AnsweredQuestion, "turns"> & { turns: BareTurn[] }> };
+export type BareRunRecord = Omit<RunRecord, "questions"> & { arm: "bare" | "web"; request: BareRequest; questions: Array<Omit<AnsweredQuestion, "turns"> & { turns: BareTurn[] }> };
 
 // channel/model as chat records answered_by, so the pair tool compares one model in both arms.
 export function bareModel(flag = DEFAULT_BARE_MODEL): { channel: "anthropic"; model: string } {
@@ -335,22 +376,36 @@ export function bareModel(flag = DEFAULT_BARE_MODEL): { channel: "anthropic"; mo
   return { channel: "anthropic", model };
 }
 
-export type BareRunOptions = { model?: string; effort?: Effort; suite?: EvalSuite; call: CallMessages; dir?: string; now?: Date; log?: (line: string) => void };
+// web: the web arm, with the search tool's max_uses per request.
+export type BareRunOptions = { model?: string; effort?: Effort; web?: { maxUses: number }; suite?: EvalSuite; call: CallMessages; dir?: string; now?: Date; log?: (line: string) => void };
+
+const totalUsage = (usages: ReadonlyArray<Usage>): Usage => {
+  const total: Record<string, number> = {};
+  for (const usage of usages) for (const [key, value] of Object.entries(usage)) total[key] = (total[key] ?? 0) + value;
+  return total as Usage;
+};
+// The pages a web answer's text cites, each once, in order.
+const citedUrls = (content: ReadonlyArray<ContentBlock>) => [...new Set(content.flatMap((block) =>
+  block.type === "text" ? ((block.citations as Array<{ url?: unknown }> | null | undefined) ?? []).flatMap(({ url }) => (typeof url === "string" ? [url] : [])) : []))];
+
+// US market calendar date (YYYY-MM-DD in America/New_York) so runs after 8 pm ET don't advance a day early.
+const tradingDay = (date: Date) => new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(date);
 
 // One conversation per question, its turns sent in order. Files are created exclusively
 // and rewritten after each question, as the app runner's are, so an error late in the run
 // keeps every answer before it. A turn after one that failed isn't sent.
-export async function runBare({ model: flag, effort, suite = getEvalSuite(), call, dir = BLIND_RUNS_DIR, now = new Date(), log = console.log }: BareRunOptions): Promise<{ record: BareRunRecord; file: string }> {
+export async function runBare({ model: flag, effort, web, suite = getEvalSuite(), call, dir = BLIND_RUNS_DIR, now = new Date(), log = console.log }: BareRunOptions): Promise<{ record: BareRunRecord; file: string }> {
   const { channel, model } = bareModel(flag);
   const provenance = runProvenance(ROOT, ROOT, suite);
-  const brief = dataBrief();
+  const brief = web ? { today: tradingDay(now) } : dataBrief();
+  const tools = web && [{ ...WEB_SEARCH_TOOL, max_uses: web.maxUses }];
   const stamp = runStamp(now);
   const record: BareRunRecord = {
     run: stamp,
     model: `${channel}/${model}`,
     suite: suite.id,
     blind: true,
-    arm: "bare",
+    arm: web ? "web" : "bare",
     request: {
       endpoint: MESSAGES_URL,
       anthropic_version: ANTHROPIC_VERSION,
@@ -358,8 +413,9 @@ export async function runBare({ model: flag, effort, suite = getEvalSuite(), cal
       max_tokens: BARE_MAX_TOKENS,
       effort: effort ?? null,
       stream: true,
-      not_sent: ["thinking", ...(effort ? [] : ["output_config"]), "temperature", "top_p", "top_k", "tools", "tool_choice", "metadata"],
-      data_brief_sha256: createHash("sha256").update(brief).digest("hex"),
+      not_sent: ["thinking", ...(effort ? [] : ["output_config"]), "temperature", "top_p", "top_k", ...(tools ? [] : ["tools"]), "tool_choice", "metadata"],
+      data_brief_sha256: typeof brief === "string" ? createHash("sha256").update(brief).digest("hex") : null,
+      ...(tools ? { tools, pause_turn: `sent back to continue, up to ${CONTINUATIONS} times` } : {}),
       retry: "once on 429, 5xx, overloaded or a dropped connection",
     },
     provenance,
@@ -386,8 +442,17 @@ export async function runBare({ model: flag, effort, suite = getEvalSuite(), cal
         continue;
       }
       messages.push({ role: "user", content: turn.message });
+      const send = (sent: typeof messages) => call({ model, max_tokens: BARE_MAX_TOKENS, ...(effort ? { output_config: { effort } } : {}), system, messages: sent, ...(tools ? { tools } : {}) });
       const startedAt = Date.now();
-      const result = await call({ model, max_tokens: BARE_MAX_TOKENS, ...(effort ? { output_config: { effort } } : {}), system, messages: [...messages] });
+      let result = await send([...messages]);
+      // A paused turn's blocks so far, sent back as the assistant's to go on from.
+      const paused: ContentBlock[] = [];
+      const usages: Usage[] = [];
+      while (result.ok && result.stopReason === "pause_turn" && usages.length < CONTINUATIONS) {
+        paused.push(...result.content);
+        usages.push(result.usage);
+        result = await send([...messages, { role: "assistant", content: [...paused] }]);
+      }
       const elapsedMs = Date.now() - startedAt;
       if (!result.ok) {
         // A refused key, model or request fails every turn after it too; stop billing.
@@ -395,23 +460,40 @@ export async function runBare({ model: flag, effort, suite = getEvalSuite(), cal
           save();
           throw new Refusal(`the Messages API refused the request (${result.error}); ${record.questions.length} questions kept in ${file}`);
         }
+        const prior = usages.length > 0 ? totalUsage(usages) : null;
+        const priorUsage = prior ? (({ web_search_requests: _searches, ...rest }) => ({ ...rest, llm_calls: usages.length }))(prior) : null;
         log(`${result.outcome}  ${question.id}: ${turn.message}  (${(elapsedMs / 1000).toFixed(1)}s): ${result.error}`);
-        turns.push({ message: turn.message, outcome: result.outcome, blocks: [], elapsedMs, answeredBy: null, usage: null, stopReason: null, thinkingBlocks: 0 });
+        turns.push({
+          message: turn.message,
+          outcome: result.outcome,
+          blocks: [],
+          elapsedMs,
+          answeredBy: null,
+          usage: priorUsage,
+          stopReason: null,
+          thinkingBlocks: 0,
+          ...(web && prior ? { webSearches: prior.web_search_requests ?? 0 } : {}),
+        });
         continue;
       }
+      const content = [...paused, ...result.content];
+      const text = answerText(content);
+      const { web_search_requests: searches = 0, ...usage } = totalUsage([...usages, result.usage]);
       // A refusal is the model declining, as chat counts it (services/llm pi-adapter).
-      const outcome = result.stopReason === "refusal" ? "provider_error" : result.text === "" ? "missing_answer" : "completed";
-      messages.push({ role: "assistant", content: result.content });
-      log(`${outcome}  ${question.id}: ${turn.message}  (${(elapsedMs / 1000).toFixed(1)}s, ${result.usage.input_tokens} in / ${result.usage.output_tokens} out, ${result.stopReason})`);
+      // A turn still paused after the last continuation is incomplete, not a finished answer.
+      const outcome = result.stopReason === "refusal" ? "provider_error" : result.stopReason === "pause_turn" || text === "" ? "missing_answer" : "completed";
+      messages.push({ role: "assistant", content });
+      log(`${outcome}  ${question.id}: ${turn.message}  (${(elapsedMs / 1000).toFixed(1)}s, ${usage.input_tokens} in / ${usage.output_tokens} out${web ? `, ${searches} searches` : ""}, ${result.stopReason})`);
       turns.push({
         message: turn.message,
         outcome,
-        blocks: result.text === "" ? [] : [{ kind: "rich_text", segments: [{ type: "text", text: result.text }] }],
+        blocks: text === "" ? [] : [{ kind: "rich_text", segments: [{ type: "text", text }] }],
         elapsedMs,
         answeredBy: outcome === "completed" ? `${channel}/${result.model}` : null,
-        usage: { ...result.usage, llm_calls: 1 },
+        usage: { ...usage, llm_calls: usages.length + 1 },
         stopReason: result.stopReason,
-        thinkingBlocks: result.content.filter((block) => block.type === "thinking" || block.type === "redacted_thinking").length,
+        thinkingBlocks: content.filter((block) => block.type === "thinking" || block.type === "redacted_thinking").length,
+        ...(web ? { webSearches: searches, citedUrls: citedUrls(content) } : {}),
       });
     }
     record.questions.push({ question, threadId: "", turns });
@@ -423,19 +505,22 @@ export async function runBare({ model: flag, effort, suite = getEvalSuite(), cal
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
   await runCli(async () => {
-    const { positionals: [command], values } = parseArgs({ allowPositionals: true, options: { model: { type: "string" }, effort: { type: "string" }, suite: { type: "string" } } });
+    const { positionals: [command], values } = parseArgs({ allowPositionals: true, options: { model: { type: "string" }, effort: { type: "string" }, suite: { type: "string" }, web: { type: "boolean" }, "max-uses": { type: "string" } } });
     if (command !== "run") {
-      console.error(`usage: research-quality-bare.ts run [--model anthropic/<model>] [--effort ${EFFORTS.join("|")}] [--suite ${Object.keys(EVAL_SUITES).join("|")}]`);
+      console.error(`usage: research-quality-bare.ts run [--web [--max-uses N]] [--model anthropic/<model>] [--effort ${EFFORTS.join("|")}] [--suite ${Object.keys(EVAL_SUITES).join("|")}]`);
       process.exitCode = 2;
       return;
     }
     const effort = values.effort as Effort | undefined;
     if (effort !== undefined && !EFFORTS.includes(effort)) throw new Refusal(`--effort ${effort} isn't one of ${EFFORTS.join(", ")}`);
+    const maxUses = Number(values["max-uses"] ?? DEFAULT_MAX_USES);
+    if (!Number.isInteger(maxUses) || maxUses < 1) throw new Refusal(`--max-uses ${values["max-uses"]} isn't a whole number of searches above 0`);
+    if (values["max-uses"] !== undefined && !values.web) throw new Refusal("--max-uses is the web arm's; add --web");
     const suite = parseSuite(values.suite);
     const apiKey = process.env.LLM_ANTHROPIC_API_KEY?.trim();
-    if (!apiKey) throw new Refusal("set LLM_ANTHROPIC_API_KEY (the app's anthropic channel key) to run the bare arm");
+    if (!apiKey) throw new Refusal(`set LLM_ANTHROPIC_API_KEY (the app's anthropic channel key) to run the ${values.web ? "web" : "bare"} arm`);
     const startedAt = Date.now();
-    const { record, file } = await runBare({ model: values.model, effort, suite, call: (body) => callMessages(body, { apiKey }) });
+    const { record, file } = await runBare({ model: values.model, effort, ...(values.web ? { web: { maxUses } } : {}), suite, call: (body) => callMessages(body, { apiKey }) });
     const metrics = computeRunMetrics(record.questions, record.model);
     console.log(`\ndone: ${record.questions.length} questions, ${metrics.completedTurns} of ${metrics.totalTurns} turns completed in ${((Date.now() - startedAt) / 1000).toFixed(1)}s; ${metrics.usage.totalInput} input / ${metrics.usage.totalOutput} output tokens\nlatency: ${latencySummary(metrics)}\ncache and cost: ${cacheCostSummary(metrics)}\n${file}`);
   });
