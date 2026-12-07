@@ -156,7 +156,12 @@ function lastFiledYear(facts: Companyfacts): number {
 
 /** Every window a filer's companyfacts give, from its first fiscal year to LAST_START. */
 export function filerWindows(facts: Companyfacts, lastStart = LAST_START): Window[] {
-  const revenue = ["RevenueFromContractWithCustomerExcludingAssessedTax", "SalesRevenueNet", "Revenues"].map((concept) => annual(facts, concept, "USD"));
+  const revenue = [
+    "RevenueFromContractWithCustomerExcludingAssessedTax",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
+    "SalesRevenueNet",
+    "Revenues",
+  ].map((concept) => annual(facts, concept, "USD"));
   const ocf = ["NetCashProvidedByUsedInOperatingActivities", "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"].map((concept) => annual(facts, concept, "USD"));
   const capex = ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"].map((concept) => annual(facts, concept, "USD"));
   const shares = annual(facts, "WeightedAverageNumberOfDilutedSharesOutstanding", "shares");

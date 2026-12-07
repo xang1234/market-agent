@@ -83,7 +83,8 @@ produces a `MappedStatement` whose every line carries both an SEC
 
 The US-GAAP concept map collapses naming-convention drift across GAAP
 revisions — e.g. `Revenues`, `SalesRevenueNet`, and the post-ASC 606
-`RevenueFromContractWithCustomerExcludingAssessedTax` all map to
+`RevenueFromContractWithCustomerExcludingAssessedTax` and
+`RevenueFromContractWithCustomerIncludingAssessedTax` all map to
 `metric_key: "revenue"` so a 20-year history reads as one series.
 
 ## Commands

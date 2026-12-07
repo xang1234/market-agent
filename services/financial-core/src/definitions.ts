@@ -82,11 +82,15 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("marketable_securities_current", "Marketable securities (current)", "balance", "currency"),
     metric("marketable_securities_noncurrent", "Marketable securities (noncurrent)", "balance", "currency"),
     metric("debt_securities_current", "Debt securities (current)", "balance", "currency"),
+    metric("available_for_sale_debt_securities_current", "Available-for-sale debt securities (current)", "balance", "currency"),
+    metric("available_for_sale_debt_securities_noncurrent", "Available-for-sale debt securities (noncurrent)", "balance", "currency"),
     metric("short_term_investments", "Short-term investments", "balance", "currency"),
     metric("marketable_securities", "Marketable securities", "balance", "currency"),
     metric("other_short_term_investments", "Other short-term investments", "balance", "currency"),
     metric("long_term_debt_current", "Long-term debt (current portion)", "balance", "currency"),
     metric("long_term_debt_noncurrent", "Long-term debt (noncurrent)", "balance", "currency"),
+    metric("convertible_debt_current", "Convertible debt (current)", "balance", "currency"),
+    metric("convertible_debt_noncurrent", "Convertible debt (noncurrent)", "balance", "currency"),
     metric("commercial_paper", "Commercial paper", "balance", "currency"),
     metric("short_term_borrowings", "Short-term borrowings", "balance", "currency"),
     metric("other_short_term_borrowings", "Other short-term borrowings", "balance", "currency"),
@@ -124,13 +128,26 @@ export type BalanceComponent = Readonly<{
 
 export const BALANCE_COMPONENTS = [
   { metric_key: "cash_and_equivalents", side: "cash", required: true },
-  { metric_key: "marketable_securities_current", side: "cash", required: false },
-  { metric_key: "marketable_securities_noncurrent", side: "cash", required: false },
+  {
+    metric_key: "marketable_securities_current", side: "cash", required: false,
+    contains: ["available_for_sale_debt_securities_current"],
+  },
+  {
+    metric_key: "marketable_securities_noncurrent", side: "cash", required: false,
+    contains: ["available_for_sale_debt_securities_noncurrent"],
+  },
   {
     metric_key: "short_term_investments", side: "cash", required: false,
-    excludes: ["marketable_securities_current"], contains: ["other_short_term_investments"],
+    excludes: ["marketable_securities_current"],
+    contains: ["other_short_term_investments", "available_for_sale_debt_securities_current"],
   },
-  { metric_key: "debt_securities_current", side: "cash", required: false, excludes: ["marketable_securities_current"] },
+  {
+    metric_key: "debt_securities_current", side: "cash", required: false,
+    excludes: ["marketable_securities_current"],
+    contains: ["available_for_sale_debt_securities_current"],
+  },
+  { metric_key: "available_for_sale_debt_securities_current", side: "cash", required: false },
+  { metric_key: "available_for_sale_debt_securities_noncurrent", side: "cash", required: false },
   {
     metric_key: "marketable_securities", side: "cash", required: false,
     contains: ["marketable_securities_current", "marketable_securities_noncurrent"],
@@ -139,6 +156,14 @@ export const BALANCE_COMPONENTS = [
   { metric_key: "other_short_term_investments", side: "cash", required: false },
   { metric_key: "long_term_debt_current", side: "debt", required: false },
   { metric_key: "long_term_debt_noncurrent", side: "debt", required: false },
+  {
+    metric_key: "convertible_debt_current", side: "debt", required: false,
+    excludes: ["long_term_debt_current", "long_term_debt_and_lease_current"],
+  },
+  {
+    metric_key: "convertible_debt_noncurrent", side: "debt", required: false,
+    excludes: ["long_term_debt_noncurrent", "long_term_debt_and_lease_noncurrent"],
+  },
   { metric_key: "commercial_paper", side: "debt", required: false },
   { metric_key: "short_term_borrowings", side: "debt", required: false, contains: ["other_short_term_borrowings"] },
   { metric_key: "other_short_term_borrowings", side: "debt", required: false },
@@ -146,7 +171,7 @@ export const BALANCE_COMPONENTS = [
   { metric_key: "long_term_debt_and_lease_noncurrent", side: "debt", required: false, contains: ["long_term_debt_noncurrent"] },
   {
     metric_key: "debt_current", side: "debt", required: false,
-    contains: ["commercial_paper", "short_term_borrowings", "long_term_debt_and_lease_current"],
+    contains: ["commercial_paper", "short_term_borrowings", "long_term_debt_and_lease_current", "convertible_debt_current"],
   },
 ] as const satisfies ReadonlyArray<BalanceComponent>;
 
