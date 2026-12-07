@@ -1328,6 +1328,29 @@ create trigger sec_filing_acceptances_append_only
 before update on sec_filing_acceptances
 for each row execute function prevent_financial_record_update();
 
+-- A balance-sheet line a 10-K's own XBRL proves absent on its balance date
+-- (#807): the filing's balance-sheet statement presents only us-gaap monetary
+-- lines, and none is the component's concept. Net cash and total debt read a
+-- component an earlier filing reported as unknown, never zero, unless one of
+-- these proves it absent (services/fundamentals/src/sec-balance-absence.ts).
+create table balance_line_absences (
+  issuer_id uuid not null references issuers(issuer_id) on delete cascade,
+  metric_id uuid not null references metrics(metric_id),
+  period_end date not null,
+  -- The 10-K, and the statement read: its role, from the renderer's index.
+  source_id uuid not null references sources(source_id) on delete cascade,
+  statement_role text not null check (length(btrim(statement_role)) > 0),
+  evidence_ref text not null check (length(btrim(evidence_ref)) > 0),
+  evidence_hash text not null check (evidence_hash ~ '^[0-9a-f]{64}$'),
+  -- When the 10-K was filed, and when its index was read.
+  reported_at timestamptz not null,
+  observed_at timestamptz not null,
+  primary key (issuer_id, metric_id, period_end, source_id)
+);
+create trigger balance_line_absences_append_only
+before update on balance_line_absences
+for each row execute function prevent_financial_record_update();
+
 -- The newest filing date in any SEC companyfacts download stored for an
 -- issuer: an older download stores no figure inferred from a missing
 -- noncontrolling interest (migration 0077).

@@ -23,6 +23,11 @@ test("52/53-week fiscal years and 13/14-week quarters keep exact period semantic
   assert.equal(classifyDuration(fy2022), "annual");
   assert.equal(classifyDuration(duration("2022-09-25", "2022-12-31", "Q1", 2023)), "quarter"); // 14 weeks
   assert.equal(classifyDuration(duration("2023-01-01", "2023-04-01", "Q2", 2023)), "quarter"); // 13 weeks
+  // Costco/Kroger 12-12-12-16 (and 17-week) retail quarters: 84, 112, 119 days.
+  assert.equal(classifyDuration(duration("2025-09-01", "2025-11-23", "Q1", 2026)), "quarter"); // 12 weeks (84d)
+  assert.equal(classifyDuration(duration("2026-05-11", "2026-08-30", "Q4", 2026)), "quarter"); // 16 weeks (112d)
+  assert.equal(classifyDuration(duration("2023-05-08", "2023-09-03", "Q4", 2023)), "quarter"); // 17 weeks (119d)
+  assert.equal(classifyDuration(duration("2025-09-01", "2026-02-15", "Q2", 2026)), "other"); // 24-week YTD (168d)
   assert.equal(classifyDuration(duration("2023-01-01", "2023-06-30", "Q2")), "other"); // year-to-date
   assert.equal(classifyDuration({ ...fy2023, kind: "instant", start: null }), "instant");
 });

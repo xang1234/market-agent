@@ -1110,6 +1110,18 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.notEqual(presence.short_term_borrowings?.earliest_end, "2020-01-26", "a correction of an unverified restatement is no eligible balance");
     assert.ok(presence.short_term_borrowings?.ineligible_ends.includes("2020-01-26"));
 
+    // A 10-K's balance sheet proves a line absent only once that 10-K is filed and its index read by the cutoff (#853).
+    const indexSource = await newSource("https://www.sec.gov/nvda-balance-sheet-index", "2021-03-01T00:00:00Z");
+    for (const [end, filed, observed] of [["2020-01-26", "2020-02-20", "2021-03-01"], ["2021-01-31", "2021-02-26", "2099-01-01"], ["2022-01-30", "2099-01-01", "2021-03-01"]]) {
+      await client.query(
+        `insert into balance_line_absences (issuer_id, metric_id, period_end, source_id, statement_role, evidence_ref, evidence_hash, reported_at, observed_at)
+         select $1::uuid, metric_id, $2::date, $3::uuid, 'balance-sheet-role', 'https://www.sec.gov/nvda-balance-sheet-index', $4, $5::timestamptz, $6::timestamptz
+           from metrics where metric_key = 'commercial_paper'`,
+        [NVDA, end, indexSource, "b".repeat(64), `${filed}T00:00:00Z`, `${observed}T00:00:00Z`],
+      );
+    }
+    assert.deepEqual((await loadBalanceComponentPresence(client, { issuer_id: NVDA, ...read })).commercial_paper?.absent_ends, ["2020-01-26"]);
+
     const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
     const segQ1 = segments.find((row) => row.segment_name === "Ancestry Gaming" && row.period_end === "2022-05-01");
     assert.equal(segQ1?.fact_id, segCorrId, "segment extraction_correction of superseded economic_restatement beats original");

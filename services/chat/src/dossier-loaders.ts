@@ -548,9 +548,26 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
     }
     byMetric.set(row.metric_key, entry);
   }
-  const out: Record<string, { earliest_end: string | null; ineligible_ends: ReadonlyArray<string> }> = {};
-  for (const [metric, entry] of byMetric) {
-    out[metric] = { earliest_end: entry.earliest_end, ineligible_ends: [...entry.ineligible].sort((a, b) => a.localeCompare(b)) };
+  // A 10-K filed and read by the cutoff whose balance sheet has no line for the component (#807).
+  const { rows: absences } = await db.query<{ metric_key: string; period_end: string }>(
+    `select distinct m.metric_key, a.period_end::text as period_end
+       from balance_line_absences a
+       join metrics m on m.metric_id = a.metric_id
+      where current_issuer_id(a.issuer_id) = current_issuer_id($1::uuid)
+        and m.metric_key = any($2::text[])
+        and a.reported_at <= $3::timestamptz
+        and a.observed_at <= $3::timestamptz
+      order by a.period_end::text`,
+    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of],
+  );
+  const out: Record<string, { earliest_end: string | null; ineligible_ends: ReadonlyArray<string>; absent_ends: ReadonlyArray<string> }> = {};
+  for (const metric of new Set([...byMetric.keys(), ...absences.map((row) => row.metric_key)])) {
+    const entry = byMetric.get(metric);
+    out[metric] = {
+      earliest_end: entry?.earliest_end ?? null,
+      ineligible_ends: [...(entry?.ineligible ?? [])].sort((a, b) => a.localeCompare(b)),
+      absent_ends: absences.flatMap((row) => (row.metric_key === metric ? [row.period_end] : [])),
+    };
   }
   return out;
 }
