@@ -12,6 +12,8 @@ import { withTransaction } from "./transaction.ts";
 import { recentSubmissionRows, type SecFilingFetcher, type SecSubmissions } from "./sec-edgar.ts";
 import type { ObjectStore } from "./object-store.ts";
 import type { QueryExecutor } from "./types.ts";
+import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
+import type { Outcome } from "../../shared/src/outcome.ts";
 
 const FORM8K_FORMS: ReadonlySet<string> = new Set(["8-K", "8-K/A"]);
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -22,7 +24,8 @@ export type Form8kBackfillClient = SecFilingFetcher & {
 
 export type Form8kBackfillDeps = {
   db: QueryExecutor;
-  objectStore: ObjectStore;
+  // Null keeps each filing without its raw bytes (ingest.ts).
+  objectStore: ObjectStore | null;
   secClient: Form8kBackfillClient;
 };
 
@@ -104,4 +107,20 @@ export async function backfillIssuer8k(
     ingested += 1;
   }
   return { ingested, skipped };
+}
+
+// A chat turn's company with no recent 8-K on file (#853): its latest eight
+// from the last year. Stored when one is ingested; empty for a frozen golden
+// issuer, one with no usable CIK, or one with no new 8-K in the window.
+export async function hydrateIssuerRecent8k(
+  deps: Form8kBackfillDeps,
+  issuerId: string,
+  now?: () => Date,
+): Promise<Outcome<BackfillIssuer8kResult>> {
+  if (FROZEN_ISSUER_IDS.has(issuerId)) return { status: "empty", reason: "frozen_issuer" };
+  const { rows: [issuer] } = await deps.db.query<{ cik: string | null }>(`select cik from issuers where issuer_id = $1`, [issuerId]);
+  const cik = Number(issuer?.cik);
+  if (!Number.isInteger(cik) || cik <= 0) return { status: "empty", reason: "no_cik" };
+  const result = await backfillIssuer8k(deps, { cik, sinceDays: 365, maxFilings: 8, now });
+  return result.ingested > 0 ? { status: "stored", rows: [result] } : { status: "empty", reason: "no_new_8k" };
 }

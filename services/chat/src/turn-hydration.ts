@@ -1,16 +1,18 @@
 // Fetches what a turn's companies lack before the turn reads them: SEC
-// filings for a company with none on file, daily bars for one whose listing
-// has none stored, and the split history of a listing not checked through the
-// cutoff (#851), so a ticker named in chat is answered and valued from its own
-// data without first opening its page. A turn that charts a YTD window has
-// every company's bars fetched to the window's cutoff (#232). The fetches run
-// together inside one budget per turn; one still running past it keeps
-// running and stores what it gets, and the turn answers from what is stored by
-// then. A frozen data mode fetches nothing (ytd-hydration.ts), SEC is fetched
-// only with a user agent, and splits only with a Polygon key.
+// filings for a company with none on file, its latest 8-Ks and its latest
+// 10-K's segment revenue when none recent are (#853), daily bars for one whose
+// listing has none stored, and the split history of a listing not checked
+// through the cutoff (#851), so a ticker named in chat is answered and valued
+// from its own data without first opening its page. A turn that charts a YTD
+// window has every company's bars fetched to the window's cutoff (#232). The
+// fetches run together inside one budget per turn; one still running past it
+// keeps running and stores what it gets, and the turn answers from what is
+// stored by then. A frozen data mode fetches nothing (ytd-hydration.ts), SEC is
+// fetched only with a user agent, and splits only with a Polygon key.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
@@ -60,6 +62,9 @@ export function createTurnHydrator(deps: {
   db: QueryExecutor;
   env: NodeJS.ProcessEnv;
   fetchFilings(issuerId: string): Promise<Outcome<unknown>>;
+  // A company's latest 8-Ks, and its latest 10-K's segment revenue; neither is fetched without its fetch.
+  fetchEvents?(issuerId: string): Promise<Outcome<unknown>>;
+  fetchSegments?(issuerId: string): Promise<Outcome<unknown>>;
   // Each listing's outcome.
   fetchBars(origin: string, listings: ReadonlyArray<HydrationListing>, cutoff: string): Promise<ReadonlyMap<string, Outcome<unknown>>>;
   // Records the listing's split history as checked now; none is fetched without it.
@@ -119,8 +124,12 @@ export function createTurnHydrator(deps: {
     if (capped.length === 0 || (!sec && origin === null && !fetchSplits)) return NONE;
     const ids = capped.map((company) => company.issuer_id);
     const cutoff = turn.ytdCutoff ?? new Date().toISOString();
-    const [unfiled, listed, unsplit] = await Promise.all([
-      sec ? issuersWithoutFilings(deps.db, ids) : NONE,
+    const reads = sec ? SEC_READS.flatMap((read) => {
+      const fetch = deps[read.dep];
+      return fetch ? [{ ...read, fetch }] : [];
+    }) : [];
+    const [lacking, listed, unsplit] = await Promise.all([
+      Promise.all(reads.map((read) => read.lacking(deps.db, ids, cutoff))),
       origin === null ? [] : listingsToPrice(deps.db, capped, cutoff, turn.ytdCutoff === undefined),
       fetchSplits ? listingsWithoutSplits(deps.db, capped, cutoff) : [],
     ]);
@@ -132,12 +141,15 @@ export function createTurnHydrator(deps: {
     const ytdKey = (listings: ReadonlyArray<HydrationListing>) => `ytd:${listings.map(rangeKey).sort().join(",")}`;
     const unpriced = listed.filter((listing) => !(now() - (noBarsAt.get(rangeKey(listing)) ?? -Infinity) < EMPTY_COOLDOWN_MS));
 
-    // A company is fetched when it has no filings on file; one with a fetch
-    // running is waited on even once some of its years are stored.
-    const filings = !sec ? [] : capped.flatMap((company) => {
-      const entry = single(`sec:${company.issuer_id}`, company.issuer_id, unfiled.has(company.issuer_id), () => deps.fetchFilings(company.issuer_id));
-      return entry ? [{ company, entry }] : [];
-    });
+    // A company is fetched what it lacks on file; one with a fetch running is
+    // waited on even once some of what it fetches is stored.
+    const filed = reads.map((read, index) => ({
+      ...read,
+      started: capped.flatMap((company) => {
+        const entry = single(`${read.key}:${company.issuer_id}`, company.issuer_id, lacking[index]!.has(company.issuer_id), () => read.fetch(company.issuer_id));
+        return entry ? [{ company, entry }] : [];
+      }),
+    }));
     const splits = unsplit.flatMap((listing) => {
       const entry = single(`splits:${listing.listing_id}`, listing.listing_id, true, () => fetchSplits!(listing));
       return entry ? [{ listing, entry }] : [];
@@ -173,12 +185,14 @@ export function createTurnHydrator(deps: {
     })];
     const listingLabel = new Map([...unsplit.map((listing) => [listing.issuer_id, listing.ticker] as const), ...unpriced.map((listing) => [listing.issuer_id, listing.label] as const)]);
     const labelOf = new Map(capped.map((company) => [company.issuer_id, company.label ?? listingLabel.get(company.issuer_id) ?? company.issuer_id]));
-    const running = filings.filter(({ entry }) => state(entry) === "running");
     const splitting = splits.filter(({ entry }) => state(entry) === "running");
 
     const pricedListings = priced.flatMap(({ listings }) => listings);
     const steps = [
-      { tool_name: "fetch_filings", noun: "filings", label: `Fetching filings for ${labelList(running.map(({ company }) => labelOf.get(company.issuer_id)!))}`, fetches: running.map(({ entry }) => entry), subjects: running.map(({ company }) => ({ id: company.issuer_id, issuer_id: company.issuer_id })) },
+      ...filed.map(({ tool_name, noun, label, started }) => {
+        const running = started.filter(({ entry }) => state(entry) === "running");
+        return { tool_name, noun, label: `${label} ${labelList(running.map(({ company }) => labelOf.get(company.issuer_id)!))}`, fetches: running.map(({ entry }) => entry), subjects: running.map(({ company }) => ({ id: company.issuer_id, issuer_id: company.issuer_id })) };
+      }),
       { tool_name: "load_prices", noun: "prices", label: `Loading prices for ${labelList(pricedListings.map((listing) => labelOf.get(listing.issuer_id)!))}`, fetches: [...priced.flatMap(({ entry }) => entry ?? []), ...batch], subjects: pricedListings },
       { tool_name: "load_splits", noun: "split history", label: `Checking split history for ${labelList(splitting.map(({ listing }) => labelOf.get(listing.issuer_id)!))}`, fetches: splitting.map(({ entry }) => entry), subjects: splitting.map(({ listing }) => ({ id: listing.listing_id, issuer_id: listing.issuer_id })) },
     ].filter((step) => step.fetches.length > 0).map((step) => ({ ...step, tool_call_id: `${step.tool_name}-${turn.turnId}` }));
@@ -204,9 +218,21 @@ export function createTurnHydrator(deps: {
     if (turn.pricesOnly) {
       return new Set(units.filter(({ key }) => fetches.has(key) && state(fetches.get(key)!) !== "done").flatMap(({ listings }) => listings.map((listing) => listing.issuer_id)));
     }
-    return new Set(filings.filter(({ entry }) => state(entry) !== "done").map(({ company }) => company.issuer_id));
+    // Only filings count toward the "Filings for X are still loading" note;
+    // 8-K and segment fetches show their own status on the stream steps.
+    return new Set(filed.filter(({ dep }) => dep === "fetchFilings").flatMap(({ started }) => started.filter(({ entry }) => state(entry) !== "done").map(({ company }) => company.issuer_id)));
   };
 }
+
+type Lacking = (db: QueryExecutor, issuerIds: ReadonlyArray<string>, cutoff: string) => Promise<ReadonlySet<string>>;
+
+// What a turn fetches from SEC for a company, each when the company lacks it
+// on file, in the order the stream shows them; `dep` names its fetch.
+const SEC_READS: ReadonlyArray<Readonly<{ dep: "fetchFilings" | "fetchEvents" | "fetchSegments"; key: string; tool_name: string; noun: string; label: string; lacking: Lacking }>> = [
+  { dep: "fetchFilings", key: "sec", tool_name: "fetch_filings", noun: "filings", label: "Fetching filings for", lacking: issuersWithoutFilings },
+  { dep: "fetchEvents", key: "8k", tool_name: "fetch_events", noun: "recent 8-K filings", label: "Fetching recent 8-K filings for", lacking: issuersWithoutRecent8k },
+  { dep: "fetchSegments", key: "segments", tool_name: "fetch_segments", noun: "segment revenue", label: "Fetching segment revenue for", lacking: issuersWithoutSegments },
+];
 
 // Each company's listing the chart reads (perf-block.ts priceListingsForTurn):
 // the one the turn named, else its first active by ticker at the cutoff; with
@@ -268,6 +294,41 @@ export async function issuersWithoutFilings(db: Pick<QueryExecutor, "query">, is
       where not exists (select 1 from facts f join sources s on s.source_id = f.source_id
                          where f.subject_kind = 'issuer' and f.subject_id = issuer.id and f.fiscal_year is not null and ${PUBLIC_SOURCE_SQL})`,
     [issuerIds],
+  );
+  return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
+}
+
+// The companies with no 8-K filed in the 100 days to the cutoff on file: a
+// listed company files one at least with each quarter's results. Frozen golden
+// issuers are never hydrated from live SEC, so skip them here.
+async function issuersWithoutRecent8k(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
+  const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
+  if (live.length === 0) return new Set();
+  const { rows } = await db.query<{ issuer_id: string }>(
+    `select issuer.id::text as issuer_id
+       from unnest($1::uuid[]) as issuer(id)
+      where not exists (select 1 from mentions m join documents d on d.document_id = m.document_id
+                         where m.subject_kind = 'issuer' and current_issuer_id(m.subject_id) = current_issuer_id(issuer.id)
+                           and d.kind = 'filing' and d.title in ('8-K', '8-K/A') and d.deleted_at is null
+                           and d.published_at > $2::timestamptz - interval '100 days')`,
+    [live, cutoff],
+  );
+  return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
+}
+
+// The companies with no business segment on file that a 10-K defined in the 15
+// months to the cutoff: after that, a newer 10-K is due. Frozen golden issuers
+// are skipped, as above.
+async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
+  const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
+  if (live.length === 0) return new Set();
+  const { rows } = await db.query<{ issuer_id: string }>(
+    `select issuer.id::text as issuer_id
+       from unnest($1::uuid[]) as issuer(id)
+      where not exists (select 1 from segments sg
+                         where current_issuer_id(sg.issuer_id) = current_issuer_id(issuer.id) and sg.axis = 'business'
+                           and sg.definition_as_of > $2::timestamptz - interval '15 months')`,
+    [live, cutoff],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }

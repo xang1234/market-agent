@@ -22,7 +22,8 @@ export type IngestDocumentDeps = {
 
 export type IngestDocumentTransactionDeps = {
   tx: TransactionContext;
-  objectStore: ObjectStore;
+  // Null where no blob store runs (chat's turns): the document keeps no raw bytes, as an ephemeral license's does.
+  objectStore: ObjectStore | null;
 };
 
 export type IngestDocumentPoolClient = QueryExecutor & {
@@ -91,7 +92,7 @@ export async function ingestDocumentInTransaction(
   const db = deps.tx.db;
   const policy = decideStoragePolicy(input.source.license_class);
   const content_hash = contentHashFromBytes(input.bytes);
-  if (!policy.store_blob) {
+  if (!policy.store_blob || deps.objectStore === null) {
     const raw_blob_id = ephemeralRawBlobIdForSource(input.source.source_id);
     const result = await createDocument(db, {
       ...input.document,
@@ -137,10 +138,11 @@ export async function ingestDocumentInTransaction(
       return Object.freeze({ status: "blob_stored" as const, document: result.document, raw_blob_id: content_hash, policy });
     }
   }
-  const putResult = await deps.objectStore.put(storedBytes);
+  const objectStore = deps.objectStore;
+  const putResult = await objectStore.put(storedBytes);
   const storedRawBlobId = putResult.blob.raw_blob_id;
   if (putResult.status === "created") {
-    deps.tx.onRollback((error) => deleteBlobIfUnnamed(db, deps.objectStore, storedRawBlobId, error));
+    deps.tx.onRollback((error) => deleteBlobIfUnnamed(db, objectStore, storedRawBlobId, error));
   }
   if (storedRawBlobId !== raw_blob_id) {
     throw new Error("ingestDocument: object store returned a blob id that does not match the input bytes");

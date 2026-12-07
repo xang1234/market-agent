@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { backfillIssuer8k, type Form8kBackfillClient } from "../src/sec-8k-backfill.ts";
+import { backfillIssuer8k, hydrateIssuerRecent8k, type Form8kBackfillClient } from "../src/sec-8k-backfill.ts";
 import { MemoryObjectStore } from "../src/object-store.ts";
 import type { QueryExecutor } from "../src/types.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { cikMovesAfterRead } from "./cik-moves-after-read.ts";
 
 const IN_WINDOW = "0000320193-26-000011"; // 8-K, items 5.02,9.01 — ingest
@@ -111,4 +112,30 @@ test("backfillIssuer8k stores nothing when the issuer's CIK moves to another iss
   assert.equal(result.ingested, 0);
   const docs = await client.query(`select count(*)::int as n from documents`);
   assert.equal(docs.rows[0]!.n, 0, "nothing written for the issuer that lost the CIK");
+});
+
+test("a chat turn's company gets its latest 8-Ks of the last year, kept without raw bytes where no blob store runs (#853)", async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("docker unavailable");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "form8k-turn-hydration");
+  const client = await connectedClient(t, databaseUrl);
+  const [apple, bare] = ["36000000-0000-4000-8000-000000000001", "36000000-0000-4000-8000-000000000002"];
+  await client.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Apple Inc.', '0000320193'), ($2, 'No CIK Corp.', null)`, [apple, bare]);
+  const fetchCount = { n: 0 };
+  const deps = { db: client as unknown as QueryExecutor, objectStore: null, secClient: fakeClient(fetchCount) };
+  // A year back from here reaches the 8-K filed 2026-04-30, not the one filed 2025-01-01.
+  const now = () => new Date("2026-06-20T00:00:00.000Z");
+
+  assert.deepEqual(await hydrateIssuerRecent8k(deps, apple, now), { status: "stored", rows: [{ ingested: 1, skipped: 0 }] });
+  const docs = await client.query<{ raw_blob_id: string; provider_doc_id: string }>(`select raw_blob_id, provider_doc_id from documents`);
+  assert.deepEqual(docs.rows.map((row) => [row.provider_doc_id, row.raw_blob_id.startsWith("ephemeral:")]), [[IN_WINDOW, true]]);
+  const events = await client.query<{ event_type: string }>(`select event_type from events order by event_type`);
+  assert.deepEqual(events.rows.map((row) => row.event_type), ["material_event", "officer_change"]);
+
+  assert.deepEqual(await hydrateIssuerRecent8k(deps, apple, now), { status: "empty", reason: "no_new_8k" }, "nothing new: stores nothing");
+  assert.deepEqual(await hydrateIssuerRecent8k(deps, bare, now), { status: "empty", reason: "no_cik" });
+  assert.deepEqual(await hydrateIssuerRecent8k(deps, GOLDEN_ISSUER_IDS.AAPL, now), { status: "empty", reason: "frozen_issuer" });
+  assert.equal(fetchCount.n, 1, "only the new 8-K is fetched");
 });

@@ -1,10 +1,22 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
+import { createDocument } from "../../evidence/src/document-repo.ts";
+import { createMention } from "../../evidence/src/mention-repo.ts";
+import { ephemeralRawBlobIdForSource } from "../../evidence/src/object-store.ts";
+import { hydrateIssuerRecent8k } from "../../evidence/src/sec-8k-backfill.ts";
+import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-edgar.ts";
+import { createSource } from "../../evidence/src/source-repo.ts";
+import type { QueryExecutor } from "../../evidence/src/types.ts";
+import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
-import type { Outcome } from "../../shared/src/outcome.ts";
-import { loadTurnDossier } from "../src/dossier-loaders.ts";
+import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
+import { failed, type Outcome } from "../../shared/src/outcome.ts";
+import { loadIssuerEvents, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
+import { renderDossierMarkdown } from "../src/dossier.ts";
 import { createTurnHydrator, type SplitListing } from "../src/turn-hydration.ts";
 import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
@@ -418,6 +430,137 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     assert.deepEqual([fetch.sec, fetch.bars.map((call) => call.listings.map((listing) => listing.id))], [[], [[LISTING]]]);
   });
 
+  // A company's latest 8-Ks and segment revenue (#853), as fakes that store nothing.
+  const coldFetches = () => {
+    const calls = { events: [] as string[], segments: [] as string[] };
+    return {
+      calls,
+      fetchEvents: async (issuerId: string) => { calls.events.push(issuerId); return STORED; },
+      fetchSegments: async (issuerId: string) => { calls.segments.push(issuerId); return STORED; },
+    };
+  };
+  const AAA = [{ issuer_id: IDS.issuerA, label: "AAA" }];
+  // Files an 8-K for issuer A published at `publishedAt`, as the 8-K backfill does; resolves to its removal.
+  const file8k = async (publishedAt: string) => {
+    const evidence = db as unknown as QueryExecutor;
+    const source = await createSource(evidence, { provider: "sec_edgar", kind: "filing", canonical_url: `https://www.sec.gov/${randomUUID()}.txt`, trust_tier: "primary", license_class: "public", retrieved_at: publishedAt });
+    const { document } = await createDocument(evidence, {
+      source_id: source.source_id, kind: "filing", title: "8-K", published_at: publishedAt,
+      content_hash: `sha256:${randomUUID().replaceAll("-", "").padEnd(64, "0")}`, raw_blob_id: ephemeralRawBlobIdForSource(source.source_id),
+    });
+    await createMention(evidence, { document_id: document.document_id, subject_kind: "issuer", subject_id: IDS.issuerA, prominence: "headline", mention_count: 1, confidence: 1 });
+    return async () => {
+      await db.query(`delete from mentions where document_id = $1`, [document.document_id]);
+      await db.query(`delete from documents where document_id = $1`, [document.document_id]);
+      await db.query(`delete from sources where source_id = $1`, [source.source_id]);
+    };
+  };
+
+  await t.test("fetches a company's latest 8-Ks and segment revenue beside its filings when none recent are on file (#853)", async () => {
+    const cold = coldFetches();
+    const { events, turn } = recorder();
+    const loading = await createTurnHydrator({ db: pool, env: { SEC_EDGAR_USER_AGENT: "test-agent" }, ...fakes(), ...cold })(AAA, turn);
+    assert.deepEqual([cold.calls.events, cold.calls.segments, [...loading]], [[IDS.issuerA], [IDS.issuerA], []]);
+    assert.deepEqual(events, [
+      { type: "tool.started", tool_call_id: "fetch_events-t1", tool_name: "fetch_events", label: "Fetching recent 8-K filings for AAA" },
+      { type: "tool.started", tool_call_id: "fetch_segments-t1", tool_name: "fetch_segments", label: "Fetching segment revenue for AAA" },
+      { type: "tool.completed", tool_call_id: "fetch_events-t1", tool_name: "fetch_events", label: "Fetching recent 8-K filings for AAA", status: "ok" },
+      { type: "tool.completed", tool_call_id: "fetch_segments-t1", tool_name: "fetch_segments", label: "Fetching segment revenue for AAA", status: "ok" },
+    ]);
+  });
+
+  await t.test("a company with an 8-K filed in the 100 days to the cutoff, or segments a 10-K defined in the 15 months to it, is not fetched them again (#853)", async () => {
+    // 100 days before is 2026-08-09T05:51Z; 15 months before, 2025-08-17T05:51Z.
+    const cutoff = "2026-11-17T05:51:00.000Z";
+    const hydrate = async () => {
+      const cold = coldFetches();
+      const { events, turn } = recorder();
+      await createTurnHydrator({ db: pool, env: { SEC_EDGAR_USER_AGENT: "test-agent" }, ...fakes(), ...cold })(AAA, { ...turn, ytdCutoff: cutoff });
+      return { ...cold.calls, said: events.length };
+    };
+    const unfile = await file8k("2026-08-10T00:00:00.000Z");
+    const { rows: [segment] } = await db.query<{ segment_id: string }>(
+      `insert into segments (issuer_id, axis, name, definition_as_of) values ($1, 'business', 'Core', '2025-08-18T00:00:00Z') returning segment_id::text as segment_id`,
+      [IDS.issuerA],
+    );
+    try {
+      assert.deepEqual(await hydrate(), { events: [], segments: [], said: 0 }, "both on file: the stream says nothing");
+      await db.query(`update documents d set published_at = '2026-08-09T00:00:00Z' from mentions m where m.document_id = d.document_id and m.subject_id = $1`, [IDS.issuerA]);
+      await db.query(`update segments set definition_as_of = '2025-08-17T00:00:00Z' where segment_id = $1`, [segment!.segment_id]);
+      const due = await hydrate();
+      assert.deepEqual([due.events, due.segments], [[IDS.issuerA], [IDS.issuerA]], "an older 8-K and segments defined before are due again");
+    } finally {
+      await unfile();
+      await db.query(`delete from segments where segment_id = $1`, [segment!.segment_id]);
+    }
+  });
+
+  for (const [dep, tool, label, none] of [
+    ["fetchEvents", "fetch_events", "Fetching recent 8-K filings for AAA", "No recent 8-K filings found for AAA"],
+    ["fetchSegments", "fetch_segments", "Fetching segment revenue for AAA", "No segment revenue found for AAA"],
+  ] as const) {
+    await t.test(`${tool}: past the budget it emits still_loading without marking filings loading; after a failure it waits a minute; one that stored nothing is held six hours (#853)`, async () => {
+      let clock = 10_000_000;
+      const outcomes: Array<() => Promise<Outcome<unknown>>> = [];
+      let calls = 0;
+      const hydrate = createTurnHydrator({
+        db: pool, env: { SEC_EDGAR_USER_AGENT: "test-agent" }, ...fakes(), now: () => clock, budgetMs: 30, logger: { warn: () => {} },
+        [dep]: async () => { calls += 1; return outcomes.shift()!(); },
+      });
+      let finish!: (outcome: Outcome<unknown>) => void;
+      outcomes.push(() => new Promise((resolve) => { finish = resolve; }));
+      const first = recorder();
+      const [loading] = await Promise.all([hydrate(AAA, first.turn), hydrate(AAA, recorder().turn)]);
+      assert.deepEqual([calls, [...loading], first.events.at(-1)], [1, [], { type: "tool.completed", tool_call_id: `${tool}-t1`, tool_name: tool, label, status: "still_loading" }], "two turns at once fetch once without claiming filings are still loading");
+      finish(failed(new Error("sec_edgar: HTTP 503")));
+      await new Promise((resolve) => setImmediate(resolve));
+      clock += 59_999;
+      assert.deepEqual([...await hydrate(AAA, recorder().turn)], [], "a failed secondary SEC fetch does not claim filings are still loading");
+      assert.equal(calls, 1, "within a minute of the failure");
+      clock += 1;
+      outcomes.push(async () => ({ status: "empty", reason: "no_new_8k" }));
+      const empty = recorder();
+      assert.deepEqual([...await hydrate(AAA, empty.turn)], []);
+      assert.deepEqual([calls, empty.events.at(-1)], [2, { type: "tool.completed", tool_call_id: `${tool}-t1`, tool_name: tool, label: none, status: "failed" }]);
+      clock += 61_000;
+      await hydrate(AAA, recorder().turn);
+      assert.equal(calls, 2, "a minute on, what stored nothing is not fetched again");
+      clock += 6 * 60 * 60_000;
+      outcomes.push(async () => STORED);
+      await hydrate(AAA, recorder().turn);
+      assert.equal(calls, 3, "six hours on, it is");
+    });
+  }
+
+  await t.test("frozen golden issuers are skipped for live 8-K and segment hydration (#853)", async () => {
+    let calls = 0;
+    const hydrate = createTurnHydrator({
+      db: pool,
+      env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+      ...fakes(),
+      fetchEvents: async () => { calls += 1; return STORED; },
+      fetchSegments: async () => { calls += 1; return STORED; },
+    });
+    const rec = recorder();
+    await hydrate([{ issuer_id: GOLDEN_ISSUER_IDS.AAPL, label: "AAPL" }], rec.turn);
+    assert.equal(calls, 0);
+    assert.ok(!rec.events.some((event) => event.tool_name === "fetch_events" || event.tool_name === "fetch_segments"));
+  });
+
+  await t.test("no 8-K or segment revenue is fetched in a frozen data mode, without an SEC user agent, or for a price read (#853)", async () => {
+    const turns = [
+      [{ ...LIVE, DEV_NO_KEYS: "true" }, {}],
+      [{ ...LIVE, DEV_MODE: "analyst" }, {}],
+      [{ MARKET_ORIGIN: "http://market.test", SEC_EDGAR_USER_AGENT: " " }, {}],
+      [LIVE, { ytdCutoff: "2026-11-17T05:51:00.000Z", pricesOnly: true }],
+    ] as const;
+    for (const [env, options] of turns) {
+      const cold = coldFetches();
+      await createTurnHydrator({ db: pool, env, ...fakes(), ...cold })(AAA, { ...recorder().turn, ...options });
+      assert.deepEqual([cold.calls.events, cold.calls.segments], [[], []], JSON.stringify(env));
+    }
+  });
+
   const SPLITS = { POLYGON_API_KEY: "pk" };
   // Stamps a listing's split history as checked at `checkedAt`, as syncListingSplits does.
   const cover = (listing: string, checkedAt: string) => db.query(
@@ -606,4 +749,93 @@ test("a cold listing's split sync lets its dossier value it on the same turn (#8
   const after = await valuation();
   for (const metric of ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "pe"] as const) assert.ok(after.values[metric], metric);
   assert.equal(after.reverse_dcf.kind, "value");
+});
+
+test("a cold company's latest 8-Ks and segment revenue reach its dossier on the same turn, with no blob store (#853)", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for cold filing hydration");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "turn-hydration-cold-filings");
+  const db = await connectedClient(t, databaseUrl);
+  const pool = await connectedPool(t, databaseUrl);
+  await db.query(await readFile(join(workspaceRoot, "db", "seed", "metrics.sql"), "utf8"));
+  await db.query(`insert into users (user_id, email) values ($1::uuid, 'cold@chat.example.test')`, [USER_ID]);
+  const META = "37000000-0000-4000-8000-000000000001";
+  await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Meta Platforms, Inc.', '0001326801')`, [META]);
+  const xbrl = await readFile(join(workspaceRoot, "services", "fundamentals", "test", "fixtures", "sec-xbrl", "meta-20251231-segments_htm.xml"));
+  // Filing dates a few weeks and months back, as SEC's feed would list them on the turn's day.
+  const daysAgo = (days: number) => new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 10);
+  const [EARNINGS, VOTE, TEN_K] = ["0001326801-26-000101", "0001326801-26-000102", "0001628280-26-003942"];
+  const requests: string[] = [];
+  const secClient = {
+    fetchSubmissions: async (cik: number) => {
+      requests.push(`submissions ${cik}`);
+      return { filings: { recent: {
+        accessionNumber: [EARNINGS, VOTE, TEN_K],
+        form: ["8-K", "8-K", "10-K"],
+        primaryDocument: ["meta-8k.htm", "meta-8k-vote.htm", "meta-20251231.htm"],
+        filingDate: [daysAgo(30), daysAgo(200), daysAgo(300)],
+        items: ["2.02,9.01", "5.07", ""],
+      } } };
+    },
+    fetchFiling: async (input: FetchFilingInput) => {
+      requests.push(input.document);
+      const bytes = input.document.endsWith("_htm.xml") ? new Uint8Array(xbrl) : new TextEncoder().encode(`<SEC-DOCUMENT>${input.accession_number}</SEC-DOCUMENT>`);
+      return { bytes, contentType: null, retrievedAt: new Date().toISOString(), url: filingArchiveUrl(input) };
+    },
+  };
+  const hydrator = () => createTurnHydrator({
+    db: pool,
+    env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+    fetchFilings: async () => STORED,
+    fetchEvents: (issuerId) => hydrateIssuerRecent8k({ db: pool, objectStore: null, secClient }, issuerId),
+    fetchSegments: (issuerId) => hydrateSecIssuerSegments(pool, { issuerId, secClient }),
+    fetchBars: async () => new Map(),
+  });
+  const { events, turn } = recorder();
+  assert.deepEqual([...await hydrator()([{ issuer_id: META, label: "META" }], turn)], []);
+  assert.deepEqual(events.flatMap((event) => (event.type === "tool.completed" ? [[event.tool_name, event.status]] : [])), [["fetch_filings", "ok"], ["fetch_events", "ok"], ["fetch_segments", "ok"]]);
+  const { rows: blobs } = await db.query<{ raw_blob_id: string }>(`select raw_blob_id from documents`);
+  assert.ok(blobs.length === 2 && blobs.every((row) => row.raw_blob_id.startsWith("ephemeral:")), "both 8-Ks are on file, with no raw bytes kept");
+
+  // Read after the hydration, as the turn's cutoff is.
+  const read = { issuer_id: META, as_of: new Date().toISOString(), user_id: USER_ID };
+  const material = await loadIssuerEvents(pool, read);
+  assert.deepEqual(material.map((row) => [row.predicate, row.period]), [
+    ["material_event.guidance_update", `8-K filed ${daysAgo(30)}`],
+    ["material_event.material_event", `8-K filed ${daysAgo(200)}`],
+  ]);
+  const catalysts = await loadRecentCatalysts(pool, read);
+  const byType = (a: { event_type: string }, b: { event_type: string }) => a.event_type.localeCompare(b.event_type);
+  assert.deepEqual([...catalysts.events].sort(byType).map((event) => [event.event_type, event.form, event.item_code]), [["guidance_update", "8-K", "2.02"], ["material_event", "8-K", "9.01"]], "the last 180 days: the earnings 8-K's items");
+  assert.deepEqual(catalysts.documents.map((document) => [document.title, document.accession]), [["8-K", EARNINGS]]);
+  assert.deepEqual(catalysts.events.find((event) => event.event_type === "guidance_update")!.claims.map((claim) => claim.predicate), ["material_event.guidance_update"]);
+
+  assert.equal((await loadIssuerSegments(pool, read)).length, 6);
+  const dossier = await loadTurnDossier(pool, { issuer_ids: [META], as_of: read.as_of, user_id: USER_ID, snapshot_id: randomUUID() });
+  const segments = dossier.companies[0]!.segments;
+  assert.equal(segments.status, "ok");
+  assert.deepEqual([segments.data.period, segments.data.period_count], ["FY2025", 3]);
+  const { rows: facts } = await db.query<{ fact_id: string }>(`select fact_id::text as fact_id from facts where subject_kind = 'segment'`);
+  const cited = (id: string | null) => {
+    const entry = dossier.entries.get(id!)!;
+    assert.ok(entry.kind === "fact" && facts.some((fact) => fact.fact_id === entry.fact_id), `${id} cites a stored segment fact`);
+    return entry.value_text;
+  };
+  const percent = (id: string | null) => dossier.entries.get(id!)!.kind === "derived" ? (dossier.entries.get(id!) as { value_text: string }).value_text : null;
+  assert.deepEqual(segments.data.rows.map((row) => [row.name, cited(row.revenue), percent(row.share), row.prior.map((prior) => [prior.period, cited(prior.revenue), percent(prior.share)])]), [
+    ["Family Of Apps", "$198.76B", "98.90%", [["FY2024", "$162.36B", "98.70%"], ["FY2023", "$133.01B", "98.59%"]]],
+    ["Reality Labs", "$2.21B", "1.10%", [["FY2024", "$2.15B", "1.30%"], ["FY2023", "$1.90B", "1.41%"]]],
+  ]);
+  const markdown = renderDossierMarkdown(dossier);
+  // Each year's revenue cites its fact [F#]; each share, its derivation [D#].
+  assert.match(markdown, /\n### Segments, FY2025\n- Family Of Apps: \$198\.76B \[F\d+\], 98\.90% \[D\d+\] of revenue; FY2024: \$162\.36B \[F\d+\], 98\.70% \[D\d+\]; FY2023: \$133\.01B \[F\d+\], 98\.59% \[D\d+\]\n/u);
+  assert.match(markdown, /\n- "Material event reported via 8-K: guidance update \(2\.02\)\." \[C\d+\]\n/u);
+
+  // A later turn, in another process: what is on file is not fetched again.
+  const fetched = requests.length;
+  const later = recorder();
+  await hydrator()([{ issuer_id: META, label: "META" }], later.turn);
+  assert.deepEqual([requests.length, later.events.map((event) => event.tool_name)], [fetched, ["fetch_filings", "fetch_filings"]], "only the faked filings fetch, which stored nothing, runs again");
 });

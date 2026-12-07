@@ -296,7 +296,12 @@ export type ReverseDcfSection =
   | Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }>
   | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
-export type SegmentsData = Readonly<{ period: string; period_end: IsoDate; period_count: number; rows: ReadonlyArray<Readonly<{ name: string; revenue: string; share: string | null }>> }>;
+type SegmentShare = Readonly<{ revenue: string; share: string | null }>;
+// Each segment's revenue and share for the latest period, then for the earlier periods of its kind shown, newest first.
+export type SegmentsData = Readonly<{
+  period: string; period_end: IsoDate; period_count: number;
+  rows: ReadonlyArray<SegmentShare & Readonly<{ name: string; prior: ReadonlyArray<SegmentShare & Readonly<{ period: string }>> }>>;
+}>;
 export type PerformanceData = Readonly<{ ytd_return: string | null; last_close: string | null; one_year_return: string | null; notes: ReadonlyArray<string> }>;
 export type GuidanceData = Readonly<{ rows: ReadonlyArray<string>; summary: ReadonlyArray<string> }>;
 export type NonGaapData = Readonly<{ quarters: ReadonlyArray<string>; recurring: ReadonlyArray<string> }>;
@@ -1116,32 +1121,41 @@ function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined, 
 // ---------------------------------------------------------------------------
 // The other sections
 
+// The periods a breakdown shows: the latest and the two before it, as one 10-K states them.
+const SEGMENT_PERIODS = 3;
+
 function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: ReadonlyArray<FactRow>, company: Company, book: Book): SectionStatus<SegmentsData> {
   // The latest period's quarter before its fiscal year, when both end that day.
   const latest = [...rows].filter((row) => row.period_end !== null)
     .sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.period_kind.localeCompare(b.period_kind) || a.fact_id.localeCompare(b.fact_id))[0];
   if (latest === undefined) return { status: "not_on_file" };
-  const shown = rows.filter((row) => row.period_end === latest.period_end && row.period_kind === latest.period_kind)
+  const ends = [...new Set(rows.flatMap((row) => (row.period_end !== null && row.period_kind === latest.period_kind ? [row.period_end] : [])))].sort().reverse();
+  const ofPeriod = (end: string) => rows.filter((row) => row.period_end === end && row.period_kind === latest.period_kind)
     .sort((a, b) => a.segment_name.localeCompare(b.segment_name) || a.fact_id.localeCompare(b.fact_id));
   // Shares of the company's revenue for the same period when it is on file; else of the segments' sum.
-  const total = issuerRows.find((row) => row.metric_key === "revenue" && row.period_kind === latest.period_kind && row.period_end === latest.period_end);
-  const sum = shown.reduce<ExactRational | null>((acc, row) => add(acc, rational(row.value)), rational("0"));
-  const denominator = total ? rational(total.value) : sum;
+  const shared = (row: SegmentFactRow, shown: ReadonlyArray<SegmentFactRow>): SegmentShare => {
+    const total = issuerRows.find((issuerRow) => issuerRow.metric_key === "revenue" && issuerRow.period_kind === row.period_kind && issuerRow.period_end === row.period_end);
+    const denominator = total ? rational(total.value) : shown.reduce<ExactRational | null>((acc, each) => add(acc, rational(each.value)), rational("0"));
+    const share = denominator === null ? null : percentOf(rational(row.value)!, denominator);
+    return {
+      revenue: book.fact(row, company, `${row.segment_name} revenue`),
+      share: share === null ? null : book.derived({ company, label: `${row.segment_name} share of revenue`, period: periodLabel(row), period_end: row.period_end!, value: share, unit: "percent",
+        formula: total ? "segment revenue / company revenue" : "segment revenue / sum of segment revenue", primary: row, operands: total ? [row, total] : shown }),
+    };
+  };
+  const shown = ofPeriod(latest.period_end!);
+  const earlier = ends.slice(1, SEGMENT_PERIODS).map(ofPeriod);
   return {
     status: "ok",
     data: {
       period: periodLabel(latest),
       period_end: latest.period_end!,
-      period_count: new Set(rows.flatMap((row) => (row.period_end !== null && row.period_kind === latest.period_kind ? [row.period_end] : []))).size,
-      rows: shown.map((row) => {
-        const share = denominator === null ? null : percentOf(rational(row.value)!, denominator);
-        return {
-          name: row.segment_name,
-          revenue: book.fact(row, company, `${row.segment_name} revenue`),
-          share: share === null ? null : book.derived({ company, label: `${row.segment_name} share of revenue`, period: periodLabel(row), period_end: row.period_end!, value: share, unit: "percent",
-            formula: total ? "segment revenue / company revenue" : "segment revenue / sum of segment revenue", primary: row, operands: total ? [row, total] : shown }),
-        };
-      }),
+      period_count: ends.length,
+      rows: shown.map((row) => ({
+        name: row.segment_name,
+        ...shared(row, shown),
+        prior: earlier.flatMap((period) => period.filter((prior) => prior.segment_name === row.segment_name).map((prior) => ({ period: periodLabel(prior), ...shared(prior, period) }))),
+      })),
     },
   };
 }
@@ -1483,7 +1497,10 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     if (company.segments.status === "ok") {
       const s = company.segments.data;
       out.push("", `### Segments, ${s.period}${s.period_count === 1 ? " (only period on file; no prior segment history)" : ""}`);
-      for (const row of s.rows) out.push(`- ${row.name}: ${tagged(row.revenue)}${row.share ? `, ${tagged(row.share)} of revenue` : ""}`);
+      for (const row of s.rows) {
+        const prior = row.prior.map((earlier) => `; ${earlier.period}: ${tagged(earlier.revenue)}${earlier.share ? `, ${tagged(earlier.share)}` : ""}`).join("");
+        out.push(`- ${row.name}: ${tagged(row.revenue)}${row.share ? `, ${tagged(row.share)} of revenue` : ""}${prior}`);
+      }
     }
     if (company.price_performance.status === "ok") {
       const p = company.price_performance.data;

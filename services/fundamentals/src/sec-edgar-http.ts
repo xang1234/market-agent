@@ -66,32 +66,46 @@ export type SecFairAccessOptions = {
   backoffMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  // The schedule to start requests on, when another client shares it.
+  slots?: SecRequestSlots;
 };
+
+// Request starts spaced minIntervalMs apart in call order. `acquire` waits for
+// the next free start and resolves to how long it waited.
+export type SecRequestSlots = { acquire(): Promise<number> };
+
+export function secRequestSlots(options: Pick<SecFairAccessOptions, "minIntervalMs" | "now" | "sleep"> = {}): SecRequestSlots {
+  const minIntervalMs = options.minIntervalMs ?? 150;
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  let nextStart = -Infinity;
+  return {
+    acquire: async () => {
+      // Reserve this request's slot before waiting, so concurrent callers queue
+      // behind it instead of starting together.
+      const start = Math.max(now(), nextStart);
+      nextStart = start + minIntervalMs;
+      const wait = start - now();
+      if (wait > 0) await sleep(wait);
+      return Math.max(0, wait);
+    },
+  };
+}
 
 // For bulk callers (backfills): spaces requests to stay under SEC's
 // fair-access rate and backs off on a 429. Any other failure is thrown as is.
 // ponytail: one limiter per wrapper, not shared across processes; run one
 // backfill at a time.
 export function withSecFairAccess(fetcher: SecEdgarFetcher, options: SecFairAccessOptions = {}): SecEdgarFetcher {
-  const minIntervalMs = options.minIntervalMs ?? 150;
   const retries = options.retries ?? 3;
   const backoffMs = options.backoffMs ?? 1_000;
-  const now = options.now ?? Date.now;
   const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  let nextStart = -Infinity;
-  const paced = async (path: string): Promise<SecFetchResult> => {
-    // Reserve this request's slot before waiting, so concurrent callers queue
-    // behind it instead of starting together.
-    const start = Math.max(now(), nextStart);
-    nextStart = start + minIntervalMs;
-    const wait = start - now();
-    if (wait > 0) await sleep(wait);
-    return fetcher(path);
-  };
+  const slots = options.slots ?? secRequestSlots(options);
   return async (path: string): Promise<SecFetchResult> => {
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await paced(path);
+        await slots.acquire();
+        return await fetcher(path);
       } catch (error) {
         if (!(error instanceof SecEdgarFetchError) || error.status !== 429 || attempt >= retries) throw error;
         await sleep(backoffMs * 2 ** attempt);
@@ -100,6 +114,10 @@ export function withSecFairAccess(fetcher: SecEdgarFetcher, options: SecFairAcce
   };
 }
 
+// The process's one fair-access schedule: processSecFetcher's requests and
+// those of the process's other SEC clients (chat's 8-K and XBRL reads) wait
+// for their slots on it, so together they stay under SEC's rate.
+export const processSecSlots = secRequestSlots();
 let processFetcher: SecEdgarFetcher | null | undefined;
 
 // The process's one SEC fetcher, null without a user agent. SEC's fair-access
@@ -107,6 +125,6 @@ let processFetcher: SecEdgarFetcher | null | undefined;
 // chat's turns) queues behind one limiter.
 export function processSecFetcher(env: NodeJS.ProcessEnv): SecEdgarFetcher | null {
   const userAgent = env.SEC_EDGAR_USER_AGENT?.trim();
-  processFetcher ??= userAgent ? withSecFairAccess(createSecCompanyFactsHttpFetcher({ userAgent, baseUrl: env.SEC_EDGAR_BASE_URL })) : null;
+  processFetcher ??= userAgent ? withSecFairAccess(createSecCompanyFactsHttpFetcher({ userAgent, baseUrl: env.SEC_EDGAR_BASE_URL }), { slots: processSecSlots }) : null;
   return processFetcher;
 }
