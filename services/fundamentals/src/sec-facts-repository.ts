@@ -155,19 +155,22 @@ export async function hydrateSecIssuer(
 }
 
 // Stores the issuer's annual statements for the latest fiscal years its
-// planned reads need (from the latest year with a 10-K revenue value) from one
-// companyfacts download, unless every read is already stored with its proofs.
-// `reads` is how many of the latest fiscal years each metric is read for, and
-// a year SEC has no statement for is skipped. Resolves stored with what is on
+// planned reads need (from the latest year with a 10-K revenue value) and its
+// latest `quarters` fiscal quarters from one companyfacts download, unless
+// every read is already stored with its proofs. `reads` is how many of the
+// latest fiscal years each metric is read for; a quarter is a 10-Q's
+// statements and cover count, or a fourth quarter derived from the 10-K. A
+// period SEC has no statement for is skipped. Resolves stored with what is on
 // file for the reads, proven before or stored now; empty for a frozen golden
 // issuer, one with no usable CIK, or one SEC has no statement for; failed with
-// SEC's failure once the years that extract are stored. A failure storing
+// SEC's failure once the periods that extract are stored. A failure storing
 // them throws as it is.
 export async function hydrateSecIssuerLatestYears(
   db: FundamentalsTransactionalQueryExecutor,
   input: {
     issuerId: UUID;
     reads: ReadonlyMap<string, number>;
+    quarters?: number;
     fetcher: SecEdgarFetcher;
     sourceId: UUID;
     clock?: () => Date;
@@ -175,13 +178,41 @@ export async function hydrateSecIssuerLatestYears(
   },
 ): Promise<Outcome<Readonly<{ fiscal_year: number }>>> {
   if (FROZEN_ISSUER_IDS.has(input.issuerId)) return { status: "empty", reason: "frozen_issuer" };
-  const proven = await storedProvenReads(db, input.issuerId, input.reads, (input.clock ?? (() => new Date()))());
+  const quarters = input.quarters ?? 0;
+  const proven = await storedProvenReads(db, input.issuerId, input.reads, quarters > 0, (input.clock ?? (() => new Date()))());
   if (isNonEmpty(proven)) return { status: "stored", rows: proven };
   const years = Math.max(0, ...input.reads.values());
   return hydrateSecPeriods(db, input, (facts) => {
     const latest = latestAnnualRevenueYear(facts);
-    return latest === null ? [] : Array.from({ length: years }, (_, offset) => ({ fiscal_year: latest - offset, fiscal_period: "FY" as const }));
+    const annual = latest === null ? [] : Array.from({ length: years }, (_, offset) => ({ fiscal_year: latest - offset, fiscal_period: "FY" as const }));
+    return [...annual, ...latestFiscalQuarters(facts, latest, quarters)];
   });
+}
+
+const QUARTERS = ["Q1", "Q2", "Q3", "Q4"] as const;
+
+// The newest `count` fiscal quarters, newest first, counted back from the
+// quarter of the 10-Q filed last (by its income values: JPM's 10-Qs tag no
+// revenue concept we read), or from the latest 10-K's fourth quarter when that
+// 10-K is the newer filing.
+function latestFiscalQuarters(facts: SecCompanyFacts, latestAnnualYear: number | null, count: number): Array<{ fiscal_year: number; fiscal_period: FiscalPeriod }> {
+  let tenQ: SecConceptValue | undefined;
+  for (const [conceptName, metricKey] of Object.entries(US_GAAP_TO_METRIC_KEY)) {
+    if (!SEC_INCOME_METRIC_KEYS.includes(metricKey)) continue;
+    for (const values of Object.values(facts.facts["us-gaap"]?.[conceptName]?.units ?? {})) {
+      for (const value of values) {
+        if (value.form === "10-Q" && Number.isInteger(value.fy) && QUARTERS.some((quarter) => quarter === value.fp)
+          && (!tenQ || value.filed > tenQ.filed || (value.filed === tenQ.filed && value.accn > tenQ.accn))) tenQ = value;
+      }
+    }
+  }
+  const ordinals = [
+    ...(latestAnnualYear === null ? [] : [latestAnnualYear * 4 + 3]),
+    ...(tenQ ? [tenQ.fy * 4 + QUARTERS.findIndex((quarter) => quarter === tenQ!.fp)] : []),
+  ];
+  if (ordinals.length === 0) return [];
+  const newest = Math.max(...ordinals);
+  return Array.from({ length: count }, (_, offset) => ({ fiscal_year: Math.floor((newest - offset) / 4), fiscal_period: QUARTERS[(newest - offset) % 4]! }));
 }
 
 // The proven facts on file for the planned reads when every one is stored as
@@ -189,24 +220,27 @@ export async function hydrateSecIssuerLatestYears(
 // its token, a financial context, and a publication proof, for the latest
 // fiscal year on file and the years before it each metric needs. A latest year
 // that ended more than a filing cycle ago (15 months) does not count: a newer
-// 10-K is due, so the issuer is fetched again.
+// 10-K is due, so the issuer is fetched again. With quarters, neither does a
+// latest proven quarter, of any metric, whose next filing is due: 45 days
+// after the next quarter ends for a 10-Q, 90 for the 10-K after a third quarter.
 async function storedProvenReads(
   db: FundamentalsQueryExecutor,
   issuerId: UUID,
   reads: ReadonlyMap<string, number>,
+  quarters: boolean,
   now: Date,
 ): Promise<ReadonlyArray<{ metric_key: string; fiscal_year: number; period_end: string }>> {
-  const { rows } = await db.query<{ metric_key: string; fiscal_year: number; period_end: string }>(
-    `select distinct m.metric_key, f.fiscal_year, f.period_end::text as period_end
+  const { rows: found } = await db.query<{ metric_key: string; fiscal_year: number; fiscal_period: FiscalPeriod; period_end: string }>(
+    `select distinct m.metric_key, f.fiscal_year, f.fiscal_period::text as fiscal_period, f.period_end::text as period_end
        from facts f
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
       where f.subject_kind = 'issuer'
         and f.subject_id = $1
-        and m.metric_key = any($2::text[])
         -- A year's flows are fiscal_y facts; its year-end balances are point facts.
-        and f.period_kind in ('fiscal_y', 'point')
-        and f.fiscal_period = 'FY'
+        -- Any quarter dates the latest 10-Q: JPM's tag no revenue.
+        and (m.metric_key = any($2::text[]) and f.period_kind in ('fiscal_y', 'point') and f.fiscal_period = 'FY'
+             or $3 and f.period_kind = 'fiscal_q')
         and s.provider = 'sec_edgar'
         and ${factActiveSql("f")}
         and exists (select 1 from current_fact_precision_attestations a
@@ -215,18 +249,29 @@ async function storedProvenReads(
         and exists (select 1 from fact_financial_contexts c where c.fact_id = f.fact_id)
         and exists (select 1 from current_source_publication_attestations p
                      where p.source_id = f.source_id and p.source_version_hash = normalized_content_hash(s.content_hash))`,
-    [issuerId, [...reads.keys()]],
+    [issuerId, [...reads.keys()], quarters],
   );
+  const rows = found.filter((row) => row.fiscal_period === "FY");
   const latest = rows.reduce<(typeof rows)[number] | null>((best, row) => (best === null || Number(row.fiscal_year) > Number(best.fiscal_year) ? row : best), null);
-  if (latest === null) return [];
-  const filingCycle = new Date(`${latest.period_end}T00:00:00.000Z`);
-  filingCycle.setUTCMonth(filingCycle.getUTCMonth() + 15);
-  if (!(filingCycle > now)) return [];
+  if (latest === null || !(monthsAfter(latest.period_end, 15) > now)) return [];
+  if (quarters) {
+    const quarter = found.reduce<(typeof found)[number] | null>((best, row) => (row.fiscal_period !== "FY" && (best === null || row.period_end > best.period_end) ? row : best), null);
+    if (quarter === null) return [];
+    const due = monthsAfter(quarter.period_end, 3);
+    due.setUTCDate(due.getUTCDate() + (quarter.fiscal_period === "Q3" ? 90 : 45));
+    if (!(due > now)) return [];
+  }
   const proven = new Set(rows.map((row) => `${row.metric_key}:${Number(row.fiscal_year)}`));
   return [...reads].every(([metric, years]) =>
     Array.from({ length: years }, (_, offset) => proven.has(`${metric}:${Number(latest.fiscal_year) - offset}`)).every(Boolean))
-    ? rows
+    ? found
     : [];
+}
+
+function monthsAfter(date: string, months: number): Date {
+  const after = new Date(`${date}T00:00:00.000Z`);
+  after.setUTCMonth(after.getUTCMonth() + months);
+  return after;
 }
 
 async function hydrateSecPeriods(

@@ -526,20 +526,20 @@ test("hydrating an issuer's latest years stores each of them from one download",
 });
 
 test("an issuer whose planned reads are stored with proofs is not downloaded again", async () => {
-  const proven = (rows: Array<{ metric_key: string; fiscal_year: number; period_end: string }>) => class extends FakeFundamentalsDb {
+  const proven = (rows: Array<{ metric_key: string; fiscal_year: number; fiscal_period: string; period_end: string }>) => class extends FakeFundamentalsDb {
     async query<R extends Record<string, unknown> = Record<string, unknown>>(text: string, values: unknown[] = []): Promise<{ rows: R[] }> {
       if (text.includes("current_fact_precision_attestations a")) return { rows: rows as unknown as R[] };
       return super.query<R>(text, values);
     }
   };
   const revenueOnly = proven([
-    { metric_key: "revenue", fiscal_year: 2025, period_end: "2025-12-31" },
-    { metric_key: "revenue", fiscal_year: 2024, period_end: "2024-12-31" },
+    { metric_key: "revenue", fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-12-31" },
+    { metric_key: "revenue", fiscal_year: 2024, fiscal_period: "FY", period_end: "2024-12-31" },
   ]);
   const withGrossProfit = proven([
-    { metric_key: "revenue", fiscal_year: 2025, period_end: "2025-12-31" },
-    { metric_key: "revenue", fiscal_year: 2024, period_end: "2024-12-31" },
-    { metric_key: "gross_profit", fiscal_year: 2025, period_end: "2025-12-31" },
+    { metric_key: "revenue", fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-12-31" },
+    { metric_key: "revenue", fiscal_year: 2024, fiscal_period: "FY", period_end: "2024-12-31" },
+    { metric_key: "gross_profit", fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-12-31" },
   ]);
   const downloads: string[] = [];
   const hydrate = (db: FakeFundamentalsDb, now: string, reads: ReadonlyMap<string, number>) => hydrateSecIssuerLatestYears(db, {
@@ -558,6 +558,42 @@ test("an issuer whose planned reads are stored with proofs is not downloaded aga
   downloads.length = 0;
   await hydrate(new withGrossProfit(), "2027-06-01T00:00:00.000Z", plan);
   assert.ok(downloads.length > 0, "a stored latest year older than a filing cycle is fetched again");
+});
+
+test("with quarters, stored reads are read until the filing after their latest quarter is due (#853)", async () => {
+  const years = [
+    { metric_key: "revenue", fiscal_year: 2026, fiscal_period: "FY", period_end: "2026-06-30" },
+    { metric_key: "revenue", fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-06-30" },
+  ];
+  const downloaded = async (quarters: ReadonlyArray<{ fiscal_period: string; period_end: string }>, now: string) => {
+    const downloads: string[] = [];
+    const db = new (class extends FakeFundamentalsDb {
+      async query<R extends Record<string, unknown> = Record<string, unknown>>(text: string, values: unknown[] = []): Promise<{ rows: R[] }> {
+        if (text.includes("current_fact_precision_attestations a")) {
+          // JPM's quarters are net income only: any metric dates the latest 10-Q.
+          return { rows: [...years, ...quarters.map((quarter) => ({ metric_key: "net_income", fiscal_year: 2027, ...quarter }))] as unknown as R[] };
+        }
+        return super.query<R>(text, values);
+      }
+    })();
+    await hydrateSecIssuerLatestYears(db, {
+      issuerId: ISSUER_ID,
+      reads: new Map([["revenue", 2]]),
+      quarters: 12,
+      fetcher: (path) => { downloads.push(path); return secCompanyFetcher(() => companyFacts())(path); },
+      sourceId: SOURCE_ID,
+      clock: () => new Date(now),
+      logger: { warn() {} },
+    });
+    return downloads.length > 0;
+  };
+  assert.equal(await downloaded([], "2026-08-01T00:00:00.000Z"), true, "no quarter on file");
+  const q1 = { fiscal_period: "Q1", period_end: "2026-09-30" };
+  assert.equal(await downloaded([q1], "2027-02-12T00:00:00.000Z"), false);
+  assert.equal(await downloaded([q1], "2027-02-14T00:00:00.000Z"), true, "Q2's 10-Q is due 45 days after 2026-12-30");
+  const q3 = { fiscal_period: "Q3", period_end: "2027-03-31" };
+  assert.equal(await downloaded([q1, q3], "2027-09-27T00:00:00.000Z"), false, "the 10-K after a third quarter has 90 days");
+  assert.equal(await downloaded([q1, q3], "2027-09-29T00:00:00.000Z"), true);
 });
 
 test("a prior year SEC cannot extract still lets the latest year be stored, then reports the failure with its cause", async () => {
@@ -600,6 +636,26 @@ test("hydration that stores nothing reports empty with its reason, not success (
   const db = new FakeFundamentalsDb();
   assert.deepEqual(await hydrate(db, ISSUER_ID, secCompanyFetcher(() => noRevenue)), { status: "empty", reason: "missing_coverage" });
   assert.deepEqual(db.facts, []);
+});
+
+test("the latest quarters count back from the 10-Q filed last, though it tags no revenue (#853)", async () => {
+  // JPM's 10-Qs tag net income, but no revenue concept we read, since 2014.
+  const db = new FakeFundamentalsDb();
+  const facts = companyFacts();
+  facts.facts["us-gaap"].NetIncomeLoss.units.USD.push({ accn: "0000320193-25-000050", fy: 2025, fp: "Q1", form: "10-Q", filed: "2025-05-01", start: "2025-01-01", end: "2025-03-31", val: 60 });
+  const hydrate = (quarters: number) => hydrateSecIssuerLatestYears(db, {
+    issuerId: ISSUER_ID,
+    reads: new Map([["revenue", 1]]),
+    quarters,
+    fetcher: secCompanyFetcher(() => facts),
+    sourceId: SOURCE_ID,
+    clock: () => new Date("2025-06-01T00:00:00.000Z"),
+  });
+  await hydrate(0);
+  assert.deepEqual(db.facts.filter((fact) => fact.fiscal_period !== "FY"), [], "no quarter unless asked");
+  await hydrate(1);
+  assert.deepEqual(db.facts.filter((fact) => fact.fiscal_period !== "FY").map((fact) => [metricKeyFor(db.metrics, fact.metric_id), fact.fiscal_year, fact.fiscal_period, fact.period_end, fact.value_num]),
+    [["net_income", 2025, "Q1", "2025-03-31", 60], ["net_income_consolidated", 2025, "Q1", "2025-03-31", 60]]);
 });
 
 test("a year SEC has no statement for is skipped while the others are stored", async () => {

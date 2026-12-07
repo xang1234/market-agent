@@ -49,11 +49,11 @@ export const preResolveSubject = createChatSubjectPreResolver(
   liveSecFetcher ? createCompanyNameDirectory(async () => (await liveSecFetcher(COMPANY_TICKERS_URL)).json) : undefined,
 );
 
-// The latest fiscal years a company's filings are fetched for when a turn
-// names it with none on file; one companyfacts download stores them all.
-// ponytail: annual statements only (as Analyze hydrates); a quarter still
-// comes from a backfill or the symbol page's read-through.
+// The latest fiscal years and quarters a company's filings are fetched for
+// when a turn names it with none on file; one companyfacts download stores
+// them all. Twelve quarters: the dossier's eight, each with its year-ago one.
 const TURN_SEC_READS: ReadonlyMap<string, number> = new Map([["revenue", 10]]);
+const TURN_SEC_QUARTERS = 12;
 
 // Live mode only, as hydrateYtdBars: the turn-hydration.ts gates.
 const hydrateTurn = createTurnHydrator({
@@ -62,7 +62,7 @@ const hydrateTurn = createTurnHydrator({
   fetchFilings: async (issuerId) => {
     const fetcher = processSecFetcher(process.env);
     return fetcher
-      ? hydrateSecIssuerLatestYears(pool(), { issuerId, reads: TURN_SEC_READS, fetcher, sourceId: SEC_EDGAR_FILING_SOURCE_ID })
+      ? hydrateSecIssuerLatestYears(pool(), { issuerId, reads: TURN_SEC_READS, quarters: TURN_SEC_QUARTERS, fetcher, sourceId: SEC_EDGAR_FILING_SOURCE_ID })
       : { status: "empty", reason: "no_sec_user_agent" };
   },
   // ponytail: an inherited window is fetched to its own cutoff and reread from
