@@ -136,10 +136,6 @@ function claimClauseSlice(text: string): string {
   return text;
 }
 
-const TRAILING_DOLLAR_WORD = /^\s*(?:(?:U\.?S\.?\s+)?dollars?\b|USD\b)/iu;
-const LEADING_DOLLAR_WORD = /\bUSD\s*$/iu;
-const DOLLAR_RANGE_PREFIX = /(?:US)?\$\d[\d,.]*(?:\s*(?:trillion|billion|million|thousand|[TBMK]))?\s*(?:to|and|or|-|–|—)\s*$/iu;
-
 function extractFigures(text: string): Written[] {
   const listLead = LINE_LIST_PREFIX.exec(text)?.[0].length ?? 0;
   const dateSpans = [...text.matchAll(DATE_OR_PERIOD_ANY)].map((span) => [span.index, span.index + span[0].length] as const);
@@ -150,16 +146,10 @@ function extractFigures(text: string): Written[] {
     if (start < listLead) continue;
     if (dateSpans.some(([spanStart, spanEnd]) => start >= spanStart && end <= spanEnd)) continue;
     if (ENDS_WITH_DATE_OR_PERIOD.test(text.slice(0, end))) continue;
-    let written = match.groups ? parseWrittenGroups(match.groups) : null;
+    const written = match.groups ? parseWrittenGroups(match.groups) : null;
     if (!written) continue;
-    const before = text.slice(0, start);
-    const after = text.slice(end);
-    if (!written.dollar && (written.kind === "money" || written.kind === "plain")
-      && (TRAILING_DOLLAR_WORD.test(after) || LEADING_DOLLAR_WORD.test(before) || DOLLAR_RANGE_PREFIX.test(before))) {
-      written = { ...written, dollar: true, kind: "money" };
-    }
     if (written.kind === "plain") {
-      if (CALENDAR_YEAR.test(written.token) || LABEL_NUMBER_PREFIX.test(before)) continue;
+      if (CALENDAR_YEAR.test(written.token) || LABEL_NUMBER_PREFIX.test(text.slice(0, start))) continue;
     }
     figures.push(written);
   }
@@ -167,10 +157,9 @@ function extractFigures(text: string): Written[] {
 }
 
 function figuresMatch(written: Written, stored: Written): boolean {
-  if (written.dollar !== stored.dollar || rationalSign(written.value) !== rationalSign(stored.value)) return false;
   const sameUnit = written.kind === stored.kind
-    || (!written.dollar && (written.kind === "money" || written.kind === "plain") && (stored.kind === "money" || stored.kind === "plain"));
-  if (!sameUnit) return false;
+    || (!written.dollar && !stored.dollar && (written.kind === "money" || written.kind === "plain") && (stored.kind === "money" || stored.kind === "plain"));
+  if (!sameUnit || rationalSign(written.value) !== rationalSign(stored.value)) return false;
   return compareRationals(abs(subtractRationals(written.value, stored.value)!), written.halfUnit) <= 0;
 }
 
