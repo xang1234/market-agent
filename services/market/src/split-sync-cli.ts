@@ -69,7 +69,7 @@ async function main(): Promise<void> {
   const apiKey = process.env.POLYGON_API_KEY?.trim();
   if (!databaseUrl || !apiKey) throw new Error("DATABASE_URL and POLYGON_API_KEY are required");
   const pool = logPoolErrors(new Pool({ connectionString: databaseUrl }));
-  const fetcher = createPolygonHttpFetcher({ apiKey, baseUrl: process.env.POLYGON_API_BASE_URL });
+  const fetcher = createPolygonHttpFetcher({ apiKey, baseUrl: process.env.POLYGON_API_BASE_URL, minIntervalMs: 150 });
   try {
     const { failures } = await syncSplits(pool, fetcher, process.argv.slice(2));
     if (failures > 0) process.exitCode = 1;

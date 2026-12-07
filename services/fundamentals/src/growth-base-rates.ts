@@ -31,7 +31,8 @@
 //   the start count is chained through all five. A link the next 10-K does not
 //   state is missing_shares.
 // - Revenue is RevenueFromContractWithCustomerExcludingAssessedTax, else
-//   SalesRevenueNet, else Revenues (sec-edgar.ts's order). Starting revenue
+//   SalesRevenueNet, else Revenues, else
+//   RevenueFromContractWithCustomerIncludingAssessedTax (sec-edgar.ts's order). Starting revenue
 //   picks the size bucket; revenue growth is shown beside free cash flow per
 //   share and never enters the Call's model.
 //
@@ -158,9 +159,9 @@ function lastFiledYear(facts: Companyfacts): number {
 export function filerWindows(facts: Companyfacts, lastStart = LAST_START): Window[] {
   const revenue = [
     "RevenueFromContractWithCustomerExcludingAssessedTax",
-    "RevenueFromContractWithCustomerIncludingAssessedTax",
     "SalesRevenueNet",
     "Revenues",
+    "RevenueFromContractWithCustomerIncludingAssessedTax",
   ].map((concept) => annual(facts, concept, "USD"));
   const ocf = ["NetCashProvidedByUsedInOperatingActivities", "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"].map((concept) => annual(facts, concept, "USD"));
   const capex = ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"].map((concept) => annual(facts, concept, "USD"));

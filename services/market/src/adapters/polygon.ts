@@ -133,11 +133,16 @@ const DEFAULT_MAX_RETRIES_429 = 3;
 const DEFAULT_RETRY_DELAY_MS = 400;
 const MAX_RETRY_DELAY_MS = 10_000;
 
-function parseRetryAfterMs(header: string | null, fallbackMs: number): number {
+function parseRetryAfterMs(header: string | null, fallbackMs: number, nowMs: number): number {
   if (!header) return fallbackMs;
-  const seconds = Number(header.trim());
+  const trimmed = header.trim();
+  const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds > 0) {
     return Math.min(Math.max(Math.round(seconds * 1000), fallbackMs), MAX_RETRY_DELAY_MS);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs) && dateMs > nowMs) {
+    return Math.min(Math.max(dateMs - nowMs, fallbackMs), MAX_RETRY_DELAY_MS);
   }
   return fallbackMs;
 }
@@ -182,7 +187,7 @@ function polygonRequester(options: PolygonHttpFetcherOptions): (path: string) =>
       if (response.status === 429 && attempt < maxRetries429) {
         void response.body?.cancel();
         const backoff = Math.min(retryDelayMs * (2 ** attempt), MAX_RETRY_DELAY_MS);
-        const delayMs = parseRetryAfterMs(response.headers.get("retry-after"), backoff);
+        const delayMs = parseRetryAfterMs(response.headers.get("retry-after"), backoff, now());
         await sleep(delayMs);
         continue;
       }

@@ -876,6 +876,42 @@ test("US_GAAP_TO_METRIC_KEY collapses revenue aliases to a single canonical key"
     as_of: "2026-03-06T00:00:00.000Z",
   });
   assert.equal(stmt.lines.find((line) => line.metric_key === "revenue")?.value_num, 4_812_005_000);
+  // When a filer reports both Revenues and IncludingAssessedTax, Revenues wins so existing filers never shift basis.
+  const bothTags: SecCompanyFacts = {
+    ...crwdLike,
+    facts: {
+      "us-gaap": {
+        ...crwdLike.facts["us-gaap"],
+        Revenues: {
+          label: "Revenues",
+          description: "",
+          units: {
+            USD: [{
+              start: "2025-02-01",
+              end: "2026-01-31",
+              val: 5_000_000_000,
+              val_token: "5000000000",
+              accn: "0001535527-26-000010",
+              fy: 2026,
+              fp: "FY",
+              form: "10-K",
+              filed: "2026-03-05",
+            }],
+          },
+        },
+      },
+    },
+  };
+  const bothStmt = extractStatement({
+    subject: aaplIssuer,
+    facts: bothTags,
+    family: "income",
+    fiscal_year: 2026,
+    fiscal_period: "FY",
+    source_id: "00000000-0000-4000-8000-000000000001",
+    as_of: "2026-03-06T00:00:00.000Z",
+  });
+  assert.equal(bothStmt.lines.find((line) => line.metric_key === "revenue")?.value_num, 5_000_000_000);
 });
 
 // NVDA FY2026 (ends 2026-01-25), real values: each 10-Q states cash flows year

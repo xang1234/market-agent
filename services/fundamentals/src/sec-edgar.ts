@@ -227,11 +227,11 @@ function edgarFilingUrl(cik: number, accession_number: string): string {
 // both `RevenueFromContractWithCustomerExcludingAssessedTax` and
 // `Revenues` are present — pick the modern tag.
 export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
-  // Revenue (modern → legacy)
+  // Revenue (modern → legacy; IncludingAssessedTax last so it only fills gaps like CRWD without overriding Revenues)
   RevenueFromContractWithCustomerExcludingAssessedTax: "revenue",
-  RevenueFromContractWithCustomerIncludingAssessedTax: "revenue",
   SalesRevenueNet: "revenue",
   Revenues: "revenue",
+  RevenueFromContractWithCustomerIncludingAssessedTax: "revenue",
 
   // Costs and gross profit
   CostOfGoodsAndServicesSold: "cost_of_revenue",
@@ -656,9 +656,9 @@ export function secFiscalYearWindow(facts: SecCompanyFacts, fiscalYear: number):
 // extraction moves no fiscal year.
 const ANNUAL_CONTEXT_CONCEPTS = [
   "RevenueFromContractWithCustomerExcludingAssessedTax",
-  "RevenueFromContractWithCustomerIncludingAssessedTax",
   "SalesRevenueNet",
   "Revenues",
+  "RevenueFromContractWithCustomerIncludingAssessedTax",
   "CostOfGoodsAndServicesSold",
   "CostOfRevenue",
   "GrossProfit",
