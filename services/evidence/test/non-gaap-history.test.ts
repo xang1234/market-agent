@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { addBackCategory, loadNonGaapHistory, nonGaapHistory, type StoredRelease } from "../src/non-gaap-history.ts";
 import { MemoryObjectStore, rawBlobIdFromBytes } from "../src/object-store.ts";
 import { readTables } from "../src/reader/non-gaap-reconciliation-extractor.ts";
-import { quarterEndOf, readReleaseReconciliations, releaseReconciliations, runReconciliationDrain } from "../src/sec-non-gaap-reconciliations.ts";
+import { clearReconciliationsForReread, quarterEndOf, readReleaseReconciliations, releaseReconciliations, runReconciliationDrain } from "../src/sec-non-gaap-reconciliations.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { AMD_SHAPED_FILED_ON, AMD_SHAPED_SUBMISSION, EXAMPLE_ACCESSION, EXAMPLE_FILED_ON, RELEASE_SUBMISSION, submissionOf } from "./fixtures/sec-8k-release.ts";
 
@@ -392,8 +392,19 @@ test("a release stored without its bytes, as a chat turn stores one, is read fro
   const before = fetched.length;
   const nameless = (await client.query(`insert into issuers (legal_name) values ('No CIK Corp') returning issuer_id::text as id`)).rows[0]!.id!;
   await seedRelease(client, store, { cik: 0, accession: "0000000000-25-000001", filedOn: EXAMPLE_FILED_ON, bytes: null, issuerId: nameless });
-  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store, secClient }), { read: 0, undated: 0, no_bytes: 1, noop: 0, failed: 0 });
+  // A malformed accession or non-sec_edgar source on an ephemeral doc returns no_bytes without poisoning the drain.
+  await seedRelease(client, store, { cik: 1045811, accession: "ir-press-release-2025-q3", filedOn: EXAMPLE_FILED_ON, bytes: null });
+  const nonSec = await seedRelease(client, store, { cik: 1045812, accession: "0001045812-25-000001", filedOn: EXAMPLE_FILED_ON, bytes: null });
+  await client.query(`update sources set provider = 'issuer_ir' where source_id = (select source_id from documents where document_id = $1::uuid)`, [nonSec.documentId]);
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: null, secClient }), { read: 0, undated: 0, no_bytes: 3, noop: 0, failed: 0 });
   assert.equal(fetched.length, before);
+
+  // --reread without an SEC client keeps EDGAR-fetched ephemeral rows while clearing stored-bytes rows.
+  await seedRelease(client, store, { cik: 1045813, accession: "0001045813-25-000001", filedOn: EXAMPLE_FILED_ON, bytes: new TextEncoder().encode(RELEASE_SUBMISSION) });
+  assert.deepEqual(await runReconciliationDrain({ db: client, objectStore: store, secClient }), { read: 1, undated: 0, no_bytes: 3, noop: 0, failed: 0 });
+  assert.equal(await clearReconciliationsForReread(client, { includeEphemeral: false }), 1, "only the stored-bytes row is cleared without EDGAR");
+  assert.equal((await loadNonGaapHistory(client, { issuer_id: issuerId, as_of: "2025-12-31T00:00:00Z" })).quarters.length, 1, "ephemeral row survives");
+  assert.equal(await clearReconciliationsForReread(client, { includeEphemeral: true }), 1, "ephemeral row is cleared when EDGAR is enabled");
 });
 
 test("an 8-K/A stored after its original was read is read by the next drain and supersedes it, with no reread", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {

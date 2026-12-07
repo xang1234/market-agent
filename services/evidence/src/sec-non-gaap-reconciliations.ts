@@ -11,7 +11,7 @@ import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import type { ReleaseRevenue, StoredReconciliation } from "./non-gaap-history.ts";
 import { isEphemeralRawBlobId, type ObjectStore } from "./object-store.ts";
 import { extractNonGaapReconciliations, readTables, type Period } from "./reader/non-gaap-reconciliation-extractor.ts";
-import type { SecFilingFetcher } from "./sec-edgar.ts";
+import { ACCESSION_PATTERN, type SecFilingFetcher } from "./sec-edgar.ts";
 import type { QueryExecutor } from "./types.ts";
 
 export type ReleaseReconciliations = {
@@ -23,7 +23,9 @@ export type ReleaseReconciliations = {
 export type ReconciliationCandidate = { documentId: string; rawBlobId: string; accession: string | null; filedAt: string | null; cik: number | null };
 
 // Without secClient a release stored without its bytes is "no_bytes".
-export type ReconciliationDeps = { db: QueryExecutor; objectStore: ObjectStore; secClient?: SecFilingFetcher };
+// Without objectStore a release with stored bytes fails when read, while
+// ephemeral releases can still be read from EDGAR (#860).
+export type ReconciliationDeps = { db: QueryExecutor; objectStore?: ObjectStore | null; secClient?: SecFilingFetcher };
 
 // "read": stored, "undated": stored with no quarter, "no_bytes": the release's
 // bytes were never kept and no EDGAR copy can be fetched (no SEC client, or no
@@ -59,13 +61,15 @@ export function quarterEndOf(header: Period | undefined): IsoDate | null {
   return date.toISOString().slice(0, 10) as IsoDate;
 }
 
-// A release's EX-99 exhibits, as markup.
+// A release's EX-99 exhibits, as markup. Check <TYPE> before scanning <TEXT>
+// so multi-MB binary attachments in unstripped EDGAR .txt submissions are skipped.
 function exhibitsOf(submission: string): Array<{ type: string; html: string }> {
   const exhibits: Array<{ type: string; html: string }> = [];
   for (const [, document] of submission.matchAll(/<DOCUMENT>([\s\S]*?)<\/DOCUMENT>/g)) {
     const type = /<TYPE>([^\n<]+)/.exec(document!)?.[1]?.trim().toUpperCase() ?? "";
+    if (!/^EX-99(?:\.\d+)?$/.test(type)) continue;
     const html = /<TEXT>([\s\S]*)<\/TEXT>/.exec(document!)?.[1] ?? "";
-    if (/^EX-99(?:\.\d+)?$/.test(type) && html.trim() !== "") exhibits.push({ type, html });
+    if (html.trim() !== "") exhibits.push({ type, html });
   }
   return exhibits;
 }
@@ -118,16 +122,18 @@ export async function findReconciliationCandidates(
 ): Promise<ReconciliationCandidate[]> {
   const { rows } = await db.query<{ document_id: string; raw_blob_id: string; accession: string | null; filed_at: Date | string | null; cik: string | null }>(
     `select distinct on (d.document_id)
-            d.document_id::text as document_id, d.raw_blob_id, d.provider_doc_id as accession, c.effective_time as filed_at, i.cik
+            d.document_id::text as document_id, d.raw_blob_id, d.provider_doc_id as accession, c.effective_time as filed_at,
+            case when s.provider = 'sec_edgar' and s.license_class <> 'ephemeral' then i.cik else null end as cik
        from claims c
        join documents d on d.document_id = c.document_id
-       left join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
-       left join issuers i on i.issuer_id = ca.subject_id
+       join sources s on s.source_id = d.source_id
+       left join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer' and ca.role = 'subject'
+       left join issuers i on i.issuer_id = current_issuer_id(ca.subject_id)
       where c.predicate = 'material_event.guidance_update'
         and d.deleted_at is null
         and d.document_id > $1::uuid
         and not exists (select 1 from non_gaap_reconciliations r where r.document_id = d.document_id)
-      order by d.document_id, c.effective_time
+      order by d.document_id, (i.cik is null), c.effective_time, c.claim_id
       limit $2`,
     [opts.afterDocumentId ?? ZERO_UUID, opts.limit ?? 100],
   );
@@ -143,16 +149,35 @@ export async function findReconciliationCandidates(
   });
 }
 
+// Deletes stored reconciliations before a --reread drain. When EDGAR is not
+// configured (includeEphemeral: false), keeps rows whose documents have no
+// stored bytes so --reread never silently wipes EDGAR-fetched reconciliations.
+export async function clearReconciliationsForReread(
+  db: QueryExecutor,
+  opts: { includeEphemeral: boolean },
+): Promise<number> {
+  const res = opts.includeEphemeral
+    ? await db.query("delete from non_gaap_reconciliations")
+    : await db.query(
+        `delete from non_gaap_reconciliations r
+          using documents d
+          where d.document_id = r.document_id
+            and d.raw_blob_id not like 'ephemeral:%'`,
+      );
+  return res.rowCount ?? 0;
+}
+
 // The release's submission: the stored bytes, else EDGAR's .txt, the same
 // bytes the 8-K crawl and backfill fetch; null when neither can be had.
 async function submissionBytes(deps: ReconciliationDeps, candidate: ReconciliationCandidate): Promise<Uint8Array | null> {
   if (!isEphemeralRawBlobId(candidate.rawBlobId)) {
+    if (!deps.objectStore) throw new Error(`object store is required to read stored raw_blob_id "${candidate.rawBlobId}"`);
     const blob = await deps.objectStore.get(candidate.rawBlobId);
     if (!blob) throw new Error(`raw_blob_id "${candidate.rawBlobId}" not found in object store`);
     return blob.bytes;
   }
   // ponytail: such a release stays a candidate and is skipped again each run, by one query.
-  if (!deps.secClient || candidate.cik === null || candidate.accession === null) return null;
+  if (!deps.secClient || candidate.cik === null || candidate.accession === null || !ACCESSION_PATTERN.test(candidate.accession)) return null;
   const fetched = await deps.secClient.fetchFiling({ cik: candidate.cik, accession_number: candidate.accession, document: `${candidate.accession}.txt` });
   return fetched.bytes;
 }
