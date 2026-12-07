@@ -19,6 +19,13 @@ export const READER_CORPUS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "services/evidence/test/reader-corpus/releases/",
     "services/evidence/test/fixtures/sec-10k/",
   ],
+  // The figure check's numeral reader and the hedge words it reads (#808).
+  ...Object.fromEntries(["services/financial-core/src/figure-numerals.ts", "services/financial-core/src/hedge.ts"].map((reader) => [reader, [
+    "services/evidence/test/reader-corpus/figure-numeral-readings.txt",
+    "services/evidence/test/reader-corpus/release-figure-sentences.tsv",
+    "services/evidence/test/reader-corpus/ten-k-sentences.txt",
+    "services/evidence/test/reader-corpus/answer-lines.txt",
+  ]])),
 };
 
 // Why the changed files fail the check, one line per reader changed without any of its corpus files.
