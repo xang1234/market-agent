@@ -173,6 +173,8 @@ export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
   earliest_end: IsoDate | null;
   // Balance dates where a stored row was known by the cutoff but ineligible (Rule 11, e.g. disputed or null value).
   ineligible_ends: ReadonlyArray<IsoDate>;
+  // Balance dates a 10-K known by the cutoff proves the line absent on: its balance sheet has no line for it (#807).
+  absent_ends: ReadonlyArray<IsoDate>;
 }>>>;
 
 export type SegmentFactRow = FactRow & Readonly<{ segment_name: string }>;
@@ -803,6 +805,7 @@ function balanceSum(
     if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
     if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
+    if (record?.absent_ends.includes(end)) continue;
     if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
       return { status: "unverified", reason: "missing" };
     }

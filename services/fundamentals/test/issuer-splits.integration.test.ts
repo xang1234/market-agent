@@ -328,6 +328,19 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
     [release],
   );
 
+  // A 10-K's absence proofs are append-only (#807): both ids read one 10-K's, and only GOOG another's.
+  await db.query(
+    `insert into metrics (metric_key, display_name, unit_class, aggregation, interpretation, canonical_source_class)
+     values ('commercial_paper', 'Commercial paper', 'currency', 'point', 'lower_is_better', 'gaap') on conflict (metric_key) do nothing`,
+  );
+  await db.query(
+    `insert into balance_line_absences (issuer_id, metric_id, period_end, source_id, statement_role, evidence_ref, evidence_hash, reported_at, observed_at)
+     select proof.issuer, metric_id, proof.period_end, $3::uuid, 'role', 'https://www.sec.gov/metalinks', repeat('a', 64), '2026-02-01', now()
+       from metrics, (values ($1::uuid, '2025-12-31'::date), ($2::uuid, '2025-12-31'::date), ($2::uuid, '2024-12-31'::date)) as proof(issuer, period_end)
+      where metric_key = 'commercial_paper'`,
+    [id(1), id(2), vendor],
+  );
+
   await repairIssuerSplits(db, new Map([["GOOGL", "1652044"], ["GOOG", "1652044"]]), quiet);
 
   assert.deepEqual(
@@ -357,6 +370,8 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
   ]);
   const { rows: members } = await db.query(`select w.name, m.subject_id::text as subject_id from watchlist_members m join watchlists w using (watchlist_id) order by w.name`);
   assert.deepEqual(members, [{ name: "Both", subject_id: id(1) }, { name: "GOOG only", subject_id: id(1) }]);
+  const { rows: absences } = await db.query(`select issuer_id::text as issuer_id, period_end::text as period_end from balance_line_absences order by period_end`);
+  assert.deepEqual(absences, [{ issuer_id: id(1), period_end: "2024-12-31" }, { issuer_id: id(1), period_end: "2025-12-31" }]);
   const { rows: captures } = await db.query(`select issuer_id::text as issuer_id, captured_on::text as captured_on, raw_value from consensus_captures order by captured_on`);
   assert.deepEqual(captures, [
     { issuer_id: id(1), captured_on: "2026-11-09", raw_value: "GOOGL" },

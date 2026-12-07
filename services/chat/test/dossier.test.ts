@@ -281,7 +281,7 @@ test("a previously reported or ineligible balance component cannot be treated as
     companies: [companyRead([...QUARTERS, ...YEARS], {
       price: PRICE,
       splits: SPLITS_NONE,
-      balance_presence: ok({ long_term_debt_current: { earliest_end: null, ineligible_ends: ["2026-01-25"] } }),
+      balance_presence: ok({ long_term_debt_current: { earliest_end: null, ineligible_ends: ["2026-01-25"], absent_ends: [] } }),
     })],
   });
   assert.equal(ineligible.companies[0]!.annual_financials.status === "ok" && ineligible.companies[0]!.annual_financials.data[0]!.values.total_debt, undefined);
@@ -330,6 +330,69 @@ test("a bound DebtCurrent explains a missing LongTermDebtCurrent, but a bound Lo
   };
   assert.equal(totalDebt([prior("long_term_debt_current", "1750000000"), fy("debt_current", "10161000000")]), "18161000000");
   assert.equal(totalDebt([prior("debt_current", "5232000000"), fy("long_term_debt_current", "3500000000")]), undefined);
+});
+
+// The balance sheets MSFT and COST filed for FY2026 (at the fixture's dates): each dropped a debt line an earlier
+// 10-K reported, MSFT's commercial paper (6.693B at FY2024, 0 at FY2025) and short-term borrowings, COST's other
+// short-term borrowings (88M at FY2022), and each 10-K's balance sheet presents only us-gaap lines (#853, #807).
+const FY = "2026-01-25";
+type Shape = Readonly<{ lines: Readonly<Record<string, string>>; dropped: Readonly<Record<string, ReadonlyArray<readonly [end: string, value: string]>>>; debt: string; net_cash: string }>;
+const SHAPES: Readonly<Record<"MSFT" | "COST", Shape>> = {
+  MSFT: {
+    lines: { cash_and_equivalents: "20935000000", short_term_investments: "55908000000", long_term_debt_current: "9227000000", long_term_debt_noncurrent: "31067000000" },
+    dropped: { commercial_paper: [["2024-01-28", "6693000000"], ["2025-01-26", "0"]], short_term_borrowings: [["2024-01-28", "0"]] },
+    debt: "40294000000",
+    net_cash: "36549000000",
+  },
+  COST: {
+    lines: { cash_and_equivalents: "20207000000", short_term_investments: "1094000000", long_term_debt_current: "2248000000", long_term_debt_noncurrent: "3914000000" },
+    dropped: { other_short_term_borrowings: [["2024-01-28", "88000000"]] },
+    debt: "6162000000",
+    net_cash: "15139000000",
+  },
+};
+
+function shapeRead(shape: Shape, absent: Readonly<Record<string, ReadonlyArray<string>>>, ineligible: Readonly<Record<string, ReadonlyArray<string>>> = {}) {
+  const rows = [
+    ...QUARTERS,
+    ...YEARS.filter((row) => !(row.period_kind === "point" && row.period_end === FY && row.metric_key !== "shares_outstanding")),
+    ...Object.entries(shape.lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" })),
+    ...Object.entries(shape.dropped).flatMap(([metric, reports]) => reports.map(([end, value]) => fact(metric, "point", end, value, { fiscal_year: Number(end.slice(0, 4)), fiscal_period: "FY" }))),
+  ];
+  const presence = Object.fromEntries([...new Set([...Object.keys(absent), ...Object.keys(ineligible)])].map((metric) =>
+    [metric, { earliest_end: null, ineligible_ends: ineligible[metric] ?? [], absent_ends: absent[metric] ?? [] }]));
+  return buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok(presence) })] });
+}
+
+test("a debt line an earlier 10-K reported and the latest 10-K's balance sheet proves absent is not a gap: total debt, net cash, EV and the reverse DCF compute (#853)", () => {
+  for (const [name, shape] of Object.entries(SHAPES)) {
+    const unproven = shapeRead(shape, {});
+    const unprovenYear = unproven.companies[0]!.annual_financials.status === "ok" ? unproven.companies[0]!.annual_financials.data[0]!.values : {};
+    assert.equal(unprovenYear.total_debt, undefined, `${name}: a dropped line nothing proves absent is never zero`);
+    assert.equal(unprovenYear.net_cash, undefined, name);
+    assert.equal(unproven.companies[0]!.valuation.status === "ok" && unproven.companies[0]!.valuation.data.reverse_dcf.kind, "declined", name);
+
+    const proven = shapeRead(shape, Object.fromEntries(Object.keys(shape.dropped).map((metric) => [metric, [FY]])));
+    const annual = proven.companies[0]!.annual_financials;
+    assert.equal(annual.status, "ok");
+    const debt = derived(proven, annual.data[0]!.values.total_debt);
+    assert.equal(debt.numeric_value, shape.debt, `${name}: current and noncurrent long-term debt, each once`);
+    assert.equal(debt.operand_fact_ids.length, 2, name);
+    assert.equal(entry(proven, annual.data[0]!.values.net_cash).numeric_value, shape.net_cash, name);
+    const valuation = proven.companies[0]!.valuation;
+    assert.equal(valuation.status, "ok");
+    // 178.40 × 24.3B shares, less net cash.
+    assert.equal(entry(proven, valuation.data.values.enterprise_value).numeric_value, String(4335120000000n - BigInt(shape.net_cash)), name);
+    assert.equal(valuation.data.inputs?.net_cash, shape.net_cash, name);
+    assert.equal(valuation.data.reverse_dcf.kind, "value", name);
+  }
+});
+
+test("an absence proof explains only its own line on its own date, and never a line stored but ineligible there (#853)", () => {
+  const yearOf = (dossier: TurnDossier) => (dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {});
+  assert.equal(yearOf(shapeRead(SHAPES.MSFT, { commercial_paper: [FY] })).total_debt, undefined, "short-term borrowings is unproven");
+  assert.equal(yearOf(shapeRead(SHAPES.MSFT, { commercial_paper: ["2025-01-26"], short_term_borrowings: ["2025-01-26"] })).total_debt, undefined, "a proof for another year's balance sheet");
+  assert.equal(yearOf(shapeRead(SHAPES.COST, { other_short_term_borrowings: [FY] }, { other_short_term_borrowings: [FY] })).total_debt, undefined, "a row stored on the date contradicts the proof");
 });
 
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {

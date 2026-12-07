@@ -48,6 +48,7 @@ import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
 import { secDerivedLine } from "./sec-derivation-proof.ts";
 import { recordSecFilingAcceptances, type SecFilingRef } from "./sec-acceptance.ts";
+import { recordSecBalanceAbsences } from "./sec-balance-absence.ts";
 import { factActiveSql, factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { FundamentalsDataUnavailableError } from "./availability.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -302,16 +303,36 @@ async function hydrateSecPeriods(
   } catch (error) {
     secFailure = { error };
   }
-  const stored: Array<Awaited<ReturnType<typeof storeFiling>>> = [];
+  const stored: Array<Awaited<ReturnType<typeof storeFiling>> & { extracted: ExtractedFiling }> = [];
   for (const filing of filings) {
     try {
-      stored.push(await storeFiling(db, filing, clock));
+      stored.push({ ...(await storeFiling(db, filing, clock)), extracted: filing });
     } catch (error) {
       if (!(error instanceof FundamentalsDataUnavailableError)) throw error;
       secFailure ??= { error, fiscal_year: filing.target.fiscal_year, fiscal_period: filing.target.fiscal_period };
     }
   }
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings: stored.flatMap((entry) => (entry.filing ? [entry.filing] : [])), logger });
+  // ponytail: the newest stored 10-K only, the balance net cash and EV read;
+  // an older year's dropped line stays unproven until its own 10-K is read.
+  const annual = stored
+    .filter((entry) => entry.stored && entry.extracted.target.fiscal_period === "FY")
+    .sort((left, right) => right.extracted.target.fiscal_year - left.extracted.target.fiscal_year)[0]?.extracted;
+  const balance = annual?.companions.find((entry) => entry.statement.family === "balance");
+  const filed = balance && [...balance.tokens.values()][0]?.filed;
+  if (annual?.accessionNumber && balance && filed) {
+    await recordSecBalanceAbsences(db, input.fetcher, {
+      issuerId: input.issuerId,
+      cik,
+      accessionNumber: annual.accessionNumber,
+      sourceId: annual.sourceId,
+      balanceDate: balance.statement.period_end,
+      filed,
+      lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
+      facts: annual.input.fetched.facts,
+      logger,
+    });
+  }
   if (secFailure !== null) {
     const { error, ...period } = secFailure;
     logger.warn("sec_edgar fundamentals ingestion failed", {
