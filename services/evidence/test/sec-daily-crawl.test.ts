@@ -12,21 +12,28 @@ const ENTRIES: FilingIndexEntry[] = [
 
 const STORED = (accession: string) => ({ status: "stored", rows: [accession] }) as const;
 
-function deps(opts: { existingAccessions?: Set<string>; entries?: FilingIndexEntry[] } = {}) {
+// Every CIK is a tracked issuer's unless `untrackedCiks` names it.
+function deps(opts: { existingAccessions?: Set<string>; entries?: FilingIndexEntry[]; untrackedCiks?: Set<number> } = {}) {
   const existing = opts.existingAccessions ?? new Set<string>();
   const ledger: unknown[][] = [];
+  const queries: string[] = [];
   const db = {
     query: async (sql: string, params: unknown[] = []) => {
+      queries.push(sql);
       if (/insert into edgar_crawl_ledger/i.test(sql)) ledger.push(params);
       if (/from documents/i.test(sql)) {
-        const accession = params[0] as string;
-        return { rows: existing.has(accession) ? [{ document_id: "doc-1" }] : [] } as never;
+        const accessions = params[0] as string[];
+        return { rows: accessions.filter((accession) => existing.has(accession)).map((provider_doc_id) => ({ provider_doc_id })) } as never;
+      }
+      if (/from issuers/i.test(sql)) {
+        const ciks = params[0] as string[];
+        return { rows: ciks.filter((cik) => !opts.untrackedCiks?.has(Number(cik))).map((cik) => ({ cik })) } as never;
       }
       return { rows: [] } as never;
     },
   } as unknown as QueryExecutor;
   const client = { fetchDailyIndex: async (_d: Date) => opts.entries ?? ENTRIES } as never;
-  return { db, client, ledger };
+  return { db, client, ledger, queries };
 }
 
 // The ledger row a form's crawl wrote: [form, date, status, total, ingested, skipped, started, failures].
@@ -151,4 +158,27 @@ test("a dedup (DB) failure aborts the crawl instead of silently skipping", async
     ),
     /db down/,
   );
+});
+
+test("a Form 4 listed under several CIKs is fetched once, and one whose CIKs no tracked issuer holds is never fetched", async () => {
+  const filing = (cik: number, accession: string): FilingIndexEntry =>
+    ({ cik, company: String(cik), form: "4", filedDate: "2026-06-12", fileName: `edgar/data/${cik}/${accession}.txt`, accession });
+  const entries = [
+    // An Apple insider's Form 4: under the reporting owner's CIK first, then Apple's.
+    filing(1_900_001, "0001900001-26-000001"),
+    filing(320193, "0001900001-26-000001"),
+    // Two owners of an untracked issuer's filing.
+    filing(1_900_002, "0001900002-26-000002"),
+    filing(1_900_003, "0001900002-26-000002"),
+  ];
+  const dispatched: string[] = [];
+  const handler: FormHandler = async (entry) => { dispatched.push(`${entry.cik}:${entry.accession}`); return STORED(entry.accession); };
+  const d = deps({ entries, untrackedCiks: new Set([1_900_001, 1_900_002, 1_900_003]) });
+  const result = await crawlDailyFilings(
+    { db: d.db, client: d.client, objectStore: {} as never },
+    { date: new Date("2026-06-12T00:00:00Z"), handlers: { "4": handler } },
+  );
+  assert.deepEqual(dispatched, ["1900001:0001900001-26-000001"]);
+  assert.deepEqual(result.byForm["4"], { total: 2, ingested: 1, skipped: 1, status: "succeeded", skipReasons: { issuer_not_tracked: 1 }, failures: [] });
+  assert.equal(d.queries.filter((sql) => /from documents/i.test(sql)).length, 1, "stored accessions are read in one query");
 });

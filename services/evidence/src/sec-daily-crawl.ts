@@ -3,7 +3,6 @@
 // stored (idempotent), and record per-form progress in the crawl ledger.
 import type { FilingIndexEntry } from "./sec-daily-index.ts";
 import { recordCrawlBatch, type CrawlFailure } from "./edgar-crawl-ledger-repo.ts";
-import { findLiveDocumentIdByAccession } from "./document-repo.ts";
 import type { ObjectStore } from "./object-store.ts";
 import type { SecFilingFetcher } from "./sec-edgar.ts";
 import type { QueryExecutor } from "./types.ts";
@@ -65,6 +64,11 @@ export type FormCrawlOutcome = {
 
 export type CrawlDailyFilingsResult = { byForm: Record<string, FormCrawlOutcome> };
 
+// A Form 4 is ingested only for a tracked issuer, and the index lists it under its
+// issuer's CIK beside each reporting owner's, so one whose CIKs no tracked issuer
+// holds is skipped without fetching it.
+const ISSUER_FORMS: ReadonlySet<string> = new Set(["4", "4/A"]);
+
 export async function crawlDailyFilings(
   deps: CrawlDailyFilingsDeps,
   input: CrawlDailyFilingsInput,
@@ -82,14 +86,25 @@ export async function crawlDailyFilings(
     outcome.skipReasons[reason] = (outcome.skipReasons[reason] ?? 0) + 1;
   };
 
-  for (const entry of entries) {
+  // The index lists a filing once per filer CIK (a Form 4's issuer and each
+  // reporting owner); each filing is dispatched once, from its first row.
+  const filings = Map.groupBy(entries, (entry) => entry.accession);
+  // Dedup is infrastructure: a DB fault here must abort the crawl loudly
+  // rather than be downgraded to a silently-skipped filing. Only the handler
+  // call is wrapped below, so a parser/persistence bug isolates to its form.
+  const stored = await storedAccessions(deps.db, [...filings.keys()]);
+  const tracked = await trackedIssuerCiks(deps.db, entries.filter((entry) => ISSUER_FORMS.has(entry.form)).map((entry) => entry.cik));
+
+  for (const rows of filings.values()) {
+    const entry = rows[0]!;
     const outcome = byForm[entry.form];
     outcome.total += 1;
-    // Dedup is infrastructure: a DB fault here must abort the crawl loudly
-    // rather than be downgraded to a silently-skipped filing. Only the handler
-    // call is wrapped below, so a parser/persistence bug isolates to its form.
-    if ((await findLiveDocumentIdByAccession(deps.db, entry.accession)) !== null) {
+    if (stored.has(entry.accession)) {
       skip(outcome, "already_stored");
+      continue;
+    }
+    if (ISSUER_FORMS.has(entry.form) && !rows.some((row) => tracked.has(row.cik))) {
+      skip(outcome, "issuer_not_tracked");
       continue;
     }
     let result: Outcome<string>;
@@ -128,6 +143,27 @@ export async function crawlDailyFilings(
     });
   }
   return { byForm };
+}
+
+// The accessions with a live documents row.
+async function storedAccessions(db: QueryExecutor, accessions: ReadonlyArray<string>): Promise<Set<string>> {
+  if (accessions.length === 0) return new Set();
+  const { rows } = await db.query<{ provider_doc_id: string }>(
+    `select distinct provider_doc_id from documents where provider_doc_id = any($1::text[]) and deleted_at is null`,
+    [accessions],
+  );
+  return new Set(rows.map((row) => row.provider_doc_id));
+}
+
+// The CIKs a tracked issuer holds, stored padded or not (resolveIssuerIdByCik).
+async function trackedIssuerCiks(db: QueryExecutor, ciks: ReadonlyArray<number>): Promise<Set<number>> {
+  if (ciks.length === 0) return new Set();
+  const unique = [...new Set(ciks)];
+  const { rows } = await db.query<{ cik: string }>(
+    `select cik from issuers where cik = any($1::text[])`,
+    [unique.flatMap((cik) => [String(cik).padStart(10, "0"), String(cik)])],
+  );
+  return new Set(rows.map((row) => Number(row.cik)));
 }
 
 function isoDate(date: Date): string {
