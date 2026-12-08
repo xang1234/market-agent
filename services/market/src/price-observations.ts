@@ -69,13 +69,16 @@ const PUBLIC = `price_observations o join sources s on s.source_id = o.source_id
 /** Each public source's latest price observations of the listing known by `asOf`. */
 export async function loadLatestPriceObservations(db: ListingQueryExecutor, listingId: UUID, asOf: string): Promise<LatestPriceObservations> {
   const { rows } = await db.query<PriceObservation & { known_at: string; source_kind: string }>(
-    `select ${ROW} from ${PUBLIC}
-      where o.listing_id = $1::uuid and o.known_at <= $2::timestamptz
-        and (o.observed_at, o.known_at) = (
-          select newest.observed_at, newest.known_at from price_observations newest
-           where newest.listing_id = o.listing_id and newest.source_id = o.source_id and newest.known_at <= $2::timestamptz
-           order by newest.observed_at desc, newest.known_at desc limit 1)
-      order by o.observation_id`,
+    // Each source's newest (observed, then known), ties kept, in one pass of price_observations_latest_idx.
+    `with ranked as (
+       select ${ROW}, rank() over (partition by o.source_id order by o.observed_at desc, o.known_at desc) as newest
+         from ${PUBLIC}
+        where o.listing_id = $1::uuid and o.known_at <= $2::timestamptz
+     )
+     select observation_id, listing_id, source_id, kind, price_text, currency, observed_at, known_at, fetched_at, body_sha256, source_kind
+       from ranked
+      where newest = 1
+      order by observation_id`,
     [listingId, asOf],
   );
   const unknown = await db.query<{ unknown: boolean }>(

@@ -251,7 +251,8 @@ export function createPostgresMarketCacheRepository(
             value.currency,
             metadata.fetched_at,
             metadata.expires_at,
-            JSON.stringify(value),
+            // The bars themselves are market_bars rows; the payload keeps the rest.
+            JSON.stringify({ ...value, bars: undefined }),
           ],
         );
         const barRangeId = rows[0]?.bar_range_id;

@@ -35,7 +35,6 @@ export function createCachedMarketDataAdapter(
       const fresh = await cache.findFreshQuote(request.listing, nowIso);
       if (fresh) return available(fresh.quote);
 
-      const stale = await cache.findLatestQuote(request.listing);
       const outcome = await provider.getQuote(request);
       if (isAvailable(outcome)) {
         await cache.storeQuote(outcome.data, {
@@ -45,6 +44,8 @@ export function createCachedMarketDataAdapter(
         });
         return outcome;
       }
+      // Only a failed fetch reads what is on file, to say how stale it is.
+      const stale = await cache.findLatestQuote(request.listing);
       if (stale) {
         return unavailable({
           reason: "stale_data",
@@ -70,12 +71,6 @@ export function createCachedMarketDataAdapter(
       });
       if (fresh) return available(fresh.bars);
 
-      const stale = await cache.findLatestBars(
-        request.listing,
-        request.interval,
-        request.range,
-        request.adjustment_basis,
-      );
       const outcome = await provider.getBars(request);
       if (isAvailable(outcome)) {
         await cache.storeBars(outcome.data, {
@@ -85,6 +80,12 @@ export function createCachedMarketDataAdapter(
         });
         return outcome;
       }
+      const stale = await cache.findLatestBars(
+        request.listing,
+        request.interval,
+        request.range,
+        request.adjustment_basis,
+      );
       if (stale) {
         return unavailable({
           reason: "stale_data",
