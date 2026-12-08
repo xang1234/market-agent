@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { computeSeriesGeometry, computeSeriesYDomain } from './seriesGeometry.ts'
+import { computeSeriesGeometry, computeSeriesYDomain, formatSeriesValue } from './seriesGeometry.ts'
 import type { Series } from './types.ts'
 
 const seriesA: Series = {
@@ -100,4 +100,98 @@ test('per-point coordinates handle a flat series via the mid-line guard', () => 
   const pts = geometry.paths[0].points
   assert.equal(pts[0].y, pts[1].y)
   assert.ok(pts[0].y > 0 && pts[0].y < 50, 'flat series centered, not on the floor')
+})
+
+const returns = (name: string, ys: ReadonlyArray<number>): Series => ({
+  name,
+  unit: '%',
+  points: ys.map((y, i) => ({ x: `2026-08-${String(20 + i).padStart(2, '0')}`, y })),
+})
+
+test('y ticks are three to five round values inside the domain, labelled in the shared unit', () => {
+  const geometry = computeSeriesGeometry([returns('NVDA', [0, 6, 18.4]), returns('AMD', [0, -4, -12])])
+  assert.ok(geometry !== null)
+  assert.deepEqual(geometry.yTicks.map((tick) => tick.value), [-10, 0, 10])
+  assert.deepEqual(geometry.yTicks.map((tick) => tick.label), ['-10%', '0%', '10%'])
+  for (const tick of geometry.yTicks) assert.ok(tick.y > 0 && tick.y < geometry.height)
+  assert.ok(geometry.yTicks[0].y > geometry.yTicks[2].y, 'a higher value sits higher on the chart')
+
+  for (const [lo, hi] of [[4, 12], [0.1, 14.9], [412.1, 419.8], [85.8e9, 119.6e9], [-0.03, 0.07]]) {
+    const ticks = computeSeriesGeometry([{ name: 'S', points: [{ x: 1, y: lo }, { x: 2, y: hi }] }])!.yTicks
+    assert.ok(ticks.length >= 3 && ticks.length <= 5, `${lo}..${hi} gave ${ticks.length} ticks`)
+    for (const tick of ticks) assert.ok(tick.value >= lo && tick.value <= hi, `${tick.value} inside ${lo}..${hi}`)
+  }
+})
+
+test('large tick values print compactly without collapsing narrow ranges into duplicate labels', () => {
+  const revenue = computeSeriesGeometry([{ name: 'AAPL', unit: 'USD', points: [{ x: 1, y: 85.8e9 }, { x: 2, y: 119.6e9 }] }])!
+  assert.deepEqual(revenue.yTicks.map((tick) => tick.label), ['$90B', '$100B', '$110B'])
+
+  const narrowBillions = computeSeriesGeometry([{ name: 'REV', unit: 'USD', points: [{ x: 1, y: 85.8e9 }, { x: 2, y: 86.2e9 }] }])!
+  assert.deepEqual(narrowBillions.yTicks.map((tick) => tick.label), ['$85.8B', '$86.0B', '$86.2B'])
+
+  for (const [lo, hi] of [[40010, 40180], [712350, 712520], [10_000_000, 10_000_170], [1.0e9, 2.0e9]]) {
+    const labels = computeSeriesGeometry([{ name: 'IDX', unit: 'USD', points: [{ x: 1, y: lo }, { x: 2, y: hi }] }])!.yTicks.map((tick) => tick.label)
+    assert.equal(new Set(labels).size, labels.length, `${lo}..${hi} produced duplicate ticks: ${labels.join(', ')}`)
+  }
+})
+
+test('the zero baseline sits exactly where a 0 value is plotted, and only when the domain reaches 0', () => {
+  const geometry = computeSeriesGeometry([returns('NVDA', [0, 6, 18.4]), returns('AMD', [0, -4, -12])])
+  assert.ok(geometry !== null)
+  assert.equal(geometry.zeroY, geometry.paths[0].points[0].y)
+
+  const price = computeSeriesGeometry([{ name: 'Close', points: [{ x: 1, y: 412 }, { x: 2, y: 419 }] }])
+  assert.equal(price?.zeroY, null)
+})
+
+test('x ticks label the first, middle and last points', () => {
+  const geometry = computeSeriesGeometry([returns('NVDA', [0, 1, 2, 3, 4])])
+  assert.ok(geometry !== null)
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.label), ['2026-08-20', '2026-08-22', '2026-08-24'])
+  assert.deepEqual(geometry.xTicks.map((tick) => tick.x), [0, 2, 4].map((i) => geometry.paths[0].points[i].x))
+})
+
+test('end labels of seven series ending together never overlap and stay on the plot', () => {
+  const ends = [18.4, 18.1, 17.9, 18.3, 18.0, 17.8, 18.2]
+  const geometry = computeSeriesGeometry(ends.map((end, i) => returns(`S${i}`, [0, -20, end])))
+  assert.ok(geometry !== null)
+  const ys = geometry.endLabels.map((label) => label.y)
+  assert.equal(ys.length, 7)
+  for (let i = 1; i < ys.length; i++) assert.ok(ys[i] - ys[i - 1] >= 13 - 1e-9, `labels ${i - 1} and ${i} are ${ys[i] - ys[i - 1]} apart`)
+  assert.ok(ys[0] >= 0 && ys[ys.length - 1] <= geometry.height)
+  // Top to bottom follows the ending values, highest first.
+  assert.deepEqual(geometry.endLabels.map((label) => label.name), ['S0', 'S3', 'S6', 'S1', 'S4', 'S2', 'S5'])
+  assert.equal(geometry.endLabels[0].valueLabel, '+18.4%')
+})
+
+test('end labels near the floor are pushed up rather than off the plot', () => {
+  const geometry = computeSeriesGeometry([returns('A', [10, -20]), returns('B', [10, -19.9]), returns('C', [10, -19.8])])
+  assert.ok(geometry !== null)
+  const ys = geometry.endLabels.map((label) => label.y)
+  assert.ok(ys[ys.length - 1] <= geometry.height - 6.5)
+  for (let i = 1; i < ys.length; i++) assert.ok(ys[i] - ys[i - 1] >= 13 - 1e-9)
+})
+
+test('a hidden series leaves the plot and the y-domain, and the rest keep their colour index', () => {
+  const geometry = computeSeriesGeometry([returns('NVDA', [0, 80]), returns('AMD', [0, 5])], { hidden: new Set([0]) })
+  assert.ok(geometry !== null)
+  assert.deepEqual(geometry.paths.map((path) => [path.index, path.name]), [[1, 'AMD']])
+  assert.deepEqual(geometry.yDomain, [0, 5])
+})
+
+test('formatSeriesValue signs returns, keeps full precision below 1M, and suppresses signed zero', () => {
+  assert.equal(formatSeriesValue(18.44, '%', true), '+18.4%')
+  assert.equal(formatSeriesValue(-3, '%', true), '-3.0%')
+  assert.equal(formatSeriesValue(-0.01, '%', true), '0.0%')
+  assert.equal(formatSeriesValue(0.01, '%', true), '0.0%')
+  assert.equal(formatSeriesValue(70.8, '%', false), '70.8%')
+  assert.equal(formatSeriesValue(412.5, 'USD', false), '$412.50')
+  assert.equal(formatSeriesValue(-2.5, 'USD', false), '-$2.50')
+  assert.equal(formatSeriesValue(-0.001, 'USD', false), '$0.00')
+  assert.equal(formatSeriesValue(44123.4, 'USD', false), '$44,123.40')
+  assert.equal(formatSeriesValue(712415.5, 'USD', false), '$712,415.50')
+  assert.equal(formatSeriesValue(85.84e9, 'USD', false), '$85.84B')
+  assert.equal(formatSeriesValue(44123.4, undefined, false), '44,123')
+  assert.equal(formatSeriesValue(1234.6, undefined, false), '1,235')
 })

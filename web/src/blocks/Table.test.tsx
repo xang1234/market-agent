@@ -40,3 +40,26 @@ test('a column that mixes numbers with text stays left', () => {
 
   assert.doesNotMatch(html, /text-right/)
 })
+
+test('a column of formatted financial figures aligns right with its header', () => {
+  const html = renderToStaticMarkup(<Table block={{
+    ...TABLE_BLOCK,
+    columns: ['Company', 'Revenue', 'Growth', 'P/E'],
+    rows: [['NVDA', '$85.8B', '+14.2%', '40.1x'], ['AMD', '$25.8B', '-0.8%', '—']],
+  }} />)
+
+  for (const header of ['Revenue', 'Growth', 'P/E']) {
+    assert.match(html, new RegExp(`<th scope="col" class="[^"]*\\btext-right\\b[^"]*">${header}</th>`))
+  }
+  assert.match(html, /<td class="[^"]*\btext-right\b[^"]*">\$85\.8B<\/td>/)
+  assert.match(html, /<td class="[^"]*\btext-right\b[^"]*">—<\/td>/)
+  assert.doesNotMatch(html, /<td class="[^"]*\btext-right\b[^"]*">NVDA<\/td>/)
+})
+
+test('the first column stays pinned while the rest scroll', () => {
+  const html = renderToStaticMarkup(<Table block={TABLE_BLOCK} />)
+
+  assert.match(html, /<th scope="col" class="[^"]*\bsticky\b[^"]*">Metric<\/th>/)
+  assert.match(html, /<td class="[^"]*\bsticky\b[^"]*">Revenue<\/td>/)
+  assert.doesNotMatch(html, /<td class="[^"]*\bsticky\b[^"]*">123\.45<\/td>/)
+})

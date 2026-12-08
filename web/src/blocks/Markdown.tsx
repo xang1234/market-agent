@@ -2,6 +2,8 @@ import { createContext, isValidElement, memo, useContext, useMemo, useState, typ
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { splitFinishedBlocks, type MarkdownPart } from './markdownBlocks.ts'
+import { MarkdownTable } from './MarkdownTable.tsx'
+import { BODY_CELL_CLASS, HEAD_CELL_CLASS } from './table.ts'
 import type { Element, ElementContent, Root, RootContent } from 'hast'
 
 // Markdown source: text runs are Markdown, elements are embedded inline exactly
@@ -21,6 +23,9 @@ function Embed({ node }: ExtraProps): ReactElement | null {
   const embeds = useContext(EmbedsContext)
   return embeds[Number(node?.properties.index)] ?? null
 }
+
+// Figures align right; the first column holds the row's name and stays pinned while the rest scroll.
+const FIRST_COLUMN_CLASS = 'text-right first:sticky first:left-0 first:z-10 first:bg-surface first:text-left'
 
 const COMPONENTS: Components = {
   h1: ({ children }) => <h1 className="mb-2 mt-4 text-base font-semibold text-fg">{children}</h1>,
@@ -43,10 +48,9 @@ const COMPONENTS: Components = {
       ? <code className={className}>{children}</code>
       : <code className="rounded bg-surface-2 px-1 py-0.5 text-[0.85em]">{children}</code>,
   pre: ({ children }) => <pre className="my-2 overflow-x-auto rounded-md bg-surface-2 p-3 text-xs">{children}</pre>,
-  table: ({ children }) => <div className="my-2 overflow-x-auto"><table className="w-full border-collapse text-xs">{children}</table></div>,
-  thead: ({ children }) => <thead className="bg-surface-2">{children}</thead>,
-  th: ({ children }) => <th className="border border-line px-2 py-1 text-right first:text-left">{children}</th>,
-  td: ({ children }) => <td className="num border border-line px-2 py-1 text-right first:text-left">{children}</td>,
+  table: MarkdownTable,
+  th: ({ children }) => <th className={`${HEAD_CELL_CLASS} ${FIRST_COLUMN_CLASS}`}>{children}</th>,
+  td: ({ children }) => <td className={`num ${BODY_CELL_CLASS} ${FIRST_COLUMN_CLASS}`}>{children}</td>,
   ...({ [EMBED_TAG]: Embed } as Components),
 }
 

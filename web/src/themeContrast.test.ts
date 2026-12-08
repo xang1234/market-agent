@@ -43,6 +43,20 @@ test('neutral text tokens clear WCAG AA 4.5:1 on every surface in both themes', 
   assert.deepEqual(failures, [])
 })
 
+// A chart series colours its end label and hover readout text, not only its line.
+test('chart series tokens clear 4.5:1 on every surface in both themes', () => {
+  const failures: string[] = []
+  for (const [theme, palette] of Object.entries(themes)) {
+    for (let n = 1; n <= 6; n++) {
+      for (const surface of ['bg', 'surface', 'surface-2', 'surface-hover']) {
+        const ratio = contrast(palette[`chart-${n}`], palette[surface])
+        if (!(ratio >= 4.5)) failures.push(`${theme} chart-${n} on ${surface} ${ratio.toFixed(2)}:1`)
+      }
+    }
+  }
+  assert.deepEqual(failures, [])
+})
+
 // The active nav link fills with accent-soft (rgba) over the sidebar surface.
 function over(rgba: string, base: string): string {
   const [r, g, b, a] = rgba.match(/[\d.]+/g)!.map(Number)
