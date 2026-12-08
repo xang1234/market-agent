@@ -317,27 +317,7 @@ async function hydrateSecPeriods(
     secFailure ??= { error, fiscal_year: filing.target.fiscal_year, fiscal_period: filing.target.fiscal_period };
   });
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings: stored.flatMap((entry) => (entry.filing ? [entry.filing] : [])), logger });
-  // ponytail: the newest stored 10-K only, the balance net cash and EV read;
-  // an older year's dropped line stays unproven until its own 10-K is read.
-  const annual = stored
-    .filter((entry) => entry.stored && entry.extracted.target.fiscal_period === "FY")
-    .sort((left, right) => right.extracted.target.fiscal_year - left.extracted.target.fiscal_year)[0]?.extracted;
-  const balance = annual?.companions.find((entry) => entry.statement.family === "balance");
-  const filed = balance && [...balance.tokens.values()][0]?.filed;
-  if (annual?.accessionNumber && balance && filed) {
-    await recordSecBalanceAbsences(db, metaLinksFetcher, {
-      issuerId: input.issuerId,
-      cik,
-      accessionNumber: annual.accessionNumber,
-      sourceId: annual.sourceId,
-      balanceDate: balance.statement.period_end,
-      filed,
-      lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
-      recoveredLines: new Set(annual.laterBalance.map((entry) => entry.line.metric_key)),
-      facts: annual.input.fetched.facts,
-      logger,
-    });
-  }
+  await recordNewestBalanceAbsences(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, logger });
   if (secFailure !== null) {
     const { error, ...period } = secFailure;
     logger.warn("sec_edgar fundamentals ingestion failed", {
@@ -420,6 +400,8 @@ export async function backfillSecCompanionStatements(
   const filings = stored.flatMap((entry) => (entry.filing ? [entry.filing] : []));
   const onFile = stored.flatMap((entry) => (entry.stored ? [{ fiscal_year: entry.extracted.target.fiscal_year, fiscal_period: entry.extracted.target.fiscal_period }] : []));
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings, logger: input.logger ?? console });
+  // A turn reads proven periods from facts without downloading again, so this is how an issuer on file gains its proof (#876).
+  await recordNewestBalanceAbsences(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, logger: input.logger ?? console });
   return isNonEmpty(onFile) ? { status: "stored", rows: onFile } : { status: "empty", reason: "missing_coverage" };
 }
 
@@ -601,6 +583,33 @@ type DownloadState = {
 // walk reads every filing on file. When the last stores nothing, a transaction
 // of its own does it. `unavailable` takes SEC's failure of one filing's data,
 // which costs only that filing; without it, that failure throws.
+// ponytail: the newest stored 10-K only, the balance net cash and EV read;
+// an older year's dropped line stays unproven until its own 10-K is read.
+async function recordNewestBalanceAbsences(
+  db: FundamentalsQueryExecutor,
+  fetcher: SecEdgarFetcher,
+  input: { issuerId: UUID; cik: number; stored: ReadonlyArray<StoredFiling>; logger: Pick<Console, "warn"> },
+): Promise<void> {
+  const annual = input.stored
+    .filter((entry) => entry.stored && entry.extracted.target.fiscal_period === "FY")
+    .sort((left, right) => right.extracted.target.fiscal_year - left.extracted.target.fiscal_year)[0]?.extracted;
+  const balance = annual?.companions.find((entry) => entry.statement.family === "balance");
+  const filed = balance && [...balance.tokens.values()][0]?.filed;
+  if (!annual?.accessionNumber || !balance || !filed) return;
+  await recordSecBalanceAbsences(db, fetcher, {
+    issuerId: input.issuerId,
+    cik: input.cik,
+    accessionNumber: annual.accessionNumber,
+    sourceId: annual.sourceId,
+    balanceDate: balance.statement.period_end,
+    filed,
+    lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
+    recoveredLines: new Set(annual.laterBalance.map((entry) => entry.line.metric_key)),
+    facts: annual.input.fetched.facts,
+    logger: input.logger,
+  });
+}
+
 async function storeFilings(
   db: FundamentalsTransactionalQueryExecutor,
   filings: ReadonlyArray<ExtractedFiling>,

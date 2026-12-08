@@ -49,23 +49,39 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
   return { role, concepts: new Map(lines.map((tag) => [tag.localname as string, tag.crdr as "debit" | "credit"] as const)) };
 }
 
-// Unmapped us-gaap lines that hold no standalone cash or debt component, as
-// MSFT's and COST's FY2026 10-Ks present them. Includes standard Reg S-X Rule
-// 5-02 catch-all buckets (OtherAssets*, OtherLiabilities*, AccruedLiabilitiesCurrent),
-// so the proof rules out a separate face line (material balances), not an
-// immaterial balance folded into a catch-all bucket.
+// Unmapped us-gaap lines that hold no standalone cash or debt component, as the
+// reviewed 10-Ks' balance sheets present them. Includes standard Reg S-X Rule
+// 5-02 catch-all buckets (OtherAssets*, OtherLiabilities*, AccruedLiabilitiesCurrent,
+// PrepaidExpenseAndOtherAssetsCurrent), so the proof rules out a separate face
+// line (material balances), not an immaterial balance folded into a catch-all bucket.
+// Reviewed (#876, MetaLinks.json of each filing):
+// - MSFT and COST FY2026 10-Ks (#859): both prove their debt side.
+// - ZVIA FY2025 10-K (0001437749-26-005601): every line is listed here or mapped,
+//   so both sides read: its short-term investments (last reported 2022) and every
+//   debt component (it presents none) are proven absent.
+// - PEP FY2025 10-K (0000077476-26-000007): the debt side reads; the cash side
+//   does not (EquityMethodInvestments, OtherInvestments).
+// - KO FY2025 10-K (0001628280-26-010047): proves neither side. NotesAndLoansPayable
+//   (its commercial paper and other borrowings) and the disposal group's liabilities
+//   are unmapped lines that may be borrowings.
+// - KDP FY2025 10-K (0001418135-26-000016) and MNST FY2025 10-K
+//   (0001104659-26-020831): prove nothing, each presents a company monetary line
+//   (kdp:StructuredPayablesCurrent, mnst:AccruedPromotionalAllowancesLiabilitiesCurrent).
 // ponytail: grows by reviewed 10-K; an issuer with an unreviewed line proves nothing.
 const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
-  // Debit: assets that are not standalone cash or investments.
-  "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "InventoryNet", "OtherAssetsCurrent", "AssetsCurrent",
-  "PropertyPlantAndEquipmentNet", "OperatingLeaseRightOfUseAsset", "Goodwill", "FiniteLivedIntangibleAssetsNet", "OtherAssetsNoncurrent",
-  // Credit: liabilities that are not standalone borrowings, and equity.
-  "AccountsPayableCurrent", "AccruedLiabilitiesCurrent", "EmployeeRelatedLiabilitiesCurrent", "AccruedIncomeTaxesCurrent",
-  "ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent", "OtherLiabilitiesCurrent", "LiabilitiesCurrent",
-  "AccruedIncomeTaxesNoncurrent", "ContractWithCustomerLiabilityNoncurrent", "DeferredIncomeTaxLiabilitiesNet", "OperatingLeaseLiabilityNoncurrent",
-  "OtherLiabilitiesNoncurrent", "CommitmentsAndContingencies", "PreferredStockValue", "CommonStockValue", "AdditionalPaidInCapitalCommonStock",
-  "CommonStocksIncludingAdditionalPaidInCapital", "RetainedEarningsAccumulatedDeficit", "AccumulatedOtherComprehensiveIncomeLossNetOfTax",
-  "LiabilitiesAndStockholdersEquity",
+  // Debit: assets that are not standalone cash or investments, and treasury stock.
+  "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "AccountsNotesAndLoansReceivableNetCurrent", "InventoryNet", "OtherAssetsCurrent",
+  "PrepaidExpenseAndOtherAssetsCurrent", "PrepaidTaxes", "AssetsCurrent", "PropertyPlantAndEquipmentNet", "OperatingLeaseRightOfUseAsset", "Goodwill",
+  "FiniteLivedIntangibleAssetsNet", "IntangibleAssetsNetExcludingGoodwill", "IndefiniteLivedIntangibleAssetsExcludingGoodwill", "IndefiniteLivedTrademarks",
+  "DeferredIncomeTaxAssetsNet", "OtherAssetsNoncurrent", "TreasuryStockValue", "TreasuryStockCommonValue",
+  // Credit: liabilities that are not standalone borrowings, contra-assets, and equity.
+  "AccountsPayableCurrent", "AccountsPayableAndAccruedLiabilitiesCurrent", "AccruedLiabilitiesCurrent", "EmployeeRelatedLiabilitiesCurrent",
+  "AccruedIncomeTaxesCurrent", "ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent", "OperatingLeaseLiabilityCurrent", "OtherLiabilitiesCurrent",
+  "LiabilitiesCurrent", "AllowanceForDoubtfulAccountsReceivableCurrent", "AccruedIncomeTaxesNoncurrent", "ContractWithCustomerLiabilityNoncurrent",
+  "DeferredIncomeTaxLiabilitiesNet", "OperatingLeaseLiabilityNoncurrent", "OtherLiabilitiesNoncurrent", "CommitmentsAndContingencies", "PreferredStockValue",
+  "CommonStockValue", "CommonStockValueOutstanding", "AdditionalPaidInCapital", "AdditionalPaidInCapitalCommonStock", "CommonStocksIncludingAdditionalPaidInCapital",
+  "RetainedEarningsAccumulatedDeficit", "AccumulatedOtherComprehensiveIncomeLossNetOfTax", "MinorityInterest",
+  "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "LiabilitiesAndStockholdersEquity",
 ]);
 // Known asset-side unmapped concepts that may hold cash/investments without
 // holding debt. Any other unmapped concept fails closed on BOTH sides, because
@@ -74,6 +90,10 @@ const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
 const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
   "LongTermInvestments",
   "CashCashEquivalentsAndShortTermInvestments",
+  "EquityMethodInvestments",
+  "OtherInvestments",
+  "RestrictedCashAndCashEquivalentsAtCarryingValue",
+  "AssetsOfDisposalGroupIncludingDiscontinuedOperation",
 ]);
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
@@ -271,8 +291,9 @@ function preservesReportedSide(
 
 /**
  * Records the optional balance components a 10-K's balance sheet proves absent
- * on its balance date: each one the download reports before that date, that the
- * 10-K's balance statement lacks, and that no line on it (or recovered for it)
+ * on its balance date: each one the download reports before that date (or, when
+ * the statement has no debt line, every debt component), that the 10-K's balance
+ * statement lacks, and that no line on it (or recovered for it)
  * explains, when every monetary line on the component's side of the balance
  * sheet is read. A line is unread when it is an unmapped concept not known to
  * hold no component, or a mapped component the stored statement lacks (a
@@ -301,10 +322,13 @@ export async function recordSecBalanceAbsences(
     : input.lines;
   const reportedBefore = (metricKey: string) => Object.entries(US_GAAP_TO_METRIC_KEY).some(([concept, key]) =>
     key === metricKey && (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? []).some((value) => value.start === undefined && value.end < input.balanceDate));
+  // A balance sheet with no debt line is debt-free only when every debt
+  // component is proven absent, so each is a candidate, reported before or not (#876).
+  const debtFree = !BALANCE_COMPONENTS.some((component) => component.side === "debt" && present.has(component.metric_key));
   const candidates = OPTIONAL_COMPONENTS.filter((component) =>
     !present.has(component.metric_key)
     && !BALANCE_COMPONENTS.some((other) => present.has(other.metric_key) && explainsAbsence(other, component))
-    && reportedBefore(component.metric_key));
+    && (reportedBefore(component.metric_key) || (debtFree && component.side === "debt")));
   if (candidates.length === 0) return;
   let fetched;
   try {

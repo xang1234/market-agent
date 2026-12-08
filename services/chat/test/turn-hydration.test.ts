@@ -11,6 +11,7 @@ import { hydrateIssuerRecent8k } from "../../evidence/src/sec-8k-backfill.ts";
 import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-edgar.ts";
 import { createSource } from "../../evidence/src/source-repo.ts";
 import type { QueryExecutor } from "../../evidence/src/types.ts";
+import { FINVIZ_DEV_CONSENSUS_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
 import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
 import { zonedDateStartUtcIso } from "../../market/src/range-canonicalization.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
@@ -60,6 +61,8 @@ async function hydrationDatabase(t: TestContext, prefix: string) {
 }
 
 const LIVE = { SEC_EDGAR_USER_AGENT: "test-agent", MARKET_ORIGIN: "http://market.test" };
+// Unofficial dev providers on, as `npm run dev` with the sidecar (#876).
+const DEV = { ENABLE_UNOFFICIAL_DEV_PROVIDERS: "true", DEV_PROVIDERS_ORIGIN: "http://dev-providers.test" };
 // A listed company with no filings or bars on file.
 const ZETA = "4f000000-0000-4000-8000-0000000000e0";
 const LISTING = "4f000000-0000-4000-8000-0000000000e1";
@@ -83,6 +86,11 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
   await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Zeta Corp.', '9999001')`, [ZETA]);
   await db.query(`insert into instruments (instrument_id, issuer_id, asset_type) values ($1, $1, 'common_stock')`, [ZETA]);
   await db.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, 'XNAS', 'ZETA', 'USD', 'America/New_York')`, [LISTING, ZETA]);
+  await db.query(
+    `insert into sources (source_id, provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+     values ($1, 'finviz_dev_consensus', 'reference_data', 'https://finviz.com', 'tertiary', 'free_dev', '2000-01-01T00:00:00Z') on conflict do nothing`,
+    [FINVIZ_DEV_CONSENSUS_SOURCE_ID],
+  );
 
   const fakes = (options: { filings?: (issuerId: string) => Promise<Outcome<unknown>> } = {}) => {
     const sec: string[] = [];
@@ -537,16 +545,17 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     }
   });
 
-  for (const [dep, tool, label, none] of [
-    ["fetchEvents", "fetch_events", "Fetching recent 8-K filings for AAA", "No recent 8-K filings found for AAA"],
-    ["fetchSegments", "fetch_segments", "Fetching segment revenue for AAA", "No segment revenue found for AAA"],
+  for (const [dep, tool, label, none, env] of [
+    ["fetchEvents", "fetch_events", "Fetching recent 8-K filings for AAA", "No recent 8-K filings found for AAA", { SEC_EDGAR_USER_AGENT: "test-agent" }],
+    ["fetchSegments", "fetch_segments", "Fetching segment revenue for AAA", "No segment revenue found for AAA", { SEC_EDGAR_USER_AGENT: "test-agent" }],
+    ["fetchConsensus", "fetch_consensus", "Fetching analyst consensus for AAA", "No analyst consensus found for AAA", DEV],
   ] as const) {
-    await t.test(`${tool}: past the budget it emits still_loading without marking filings loading; after a failure it waits a minute; one that stored nothing is held six hours (#853)`, async () => {
+    await t.test(`${tool}: past the budget it emits still_loading without marking filings loading; after a failure it waits a minute; one that stored nothing is held six hours (#853, #876)`, async () => {
       let clock = 10_000_000;
       const outcomes: Array<() => Promise<Outcome<unknown>>> = [];
       let calls = 0;
       const hydrate = createTurnHydrator({
-        db: pool, env: { SEC_EDGAR_USER_AGENT: "test-agent" }, ...fakes(), now: () => clock, budgetMs: 30, logger: { warn: () => {} },
+        db: pool, env, ...fakes(), now: () => clock, budgetMs: 30, logger: { warn: () => {} },
         [dep]: async () => { calls += 1; return outcomes.shift()!(); },
       });
       let finish!: (outcome: Outcome<unknown>) => void;
@@ -601,6 +610,75 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
       await createTurnHydrator({ db: pool, env, ...fakes(), ...cold })(AAA, { ...recorder().turn, ...options });
       assert.deepEqual([cold.calls.events, cold.calls.segments], [[], []], JSON.stringify(env));
     }
+  });
+
+  // Captures ZETA's analyst consensus on `capturedOn`, as hydrateIssuerConsensus does; resolves to its removal.
+  const captureZeta = async (capturedOn: string, retrievedAt: string) => {
+    const { rows } = await db.query<{ capture_id: string }>(
+      `insert into consensus_captures (issuer_id, listing_id, source_id, captured_on, retrieved_at, field_key, raw_label, raw_value, value, unit)
+       values ($1, $2, $3, $4, $5, 'target_price', 'Target Price', '42.00', 42, 'usd') returning capture_id::text as capture_id`,
+      [ZETA, LISTING, FINVIZ_DEV_CONSENSUS_SOURCE_ID, capturedOn, retrievedAt],
+    );
+    return async () => { await db.query(`delete from consensus_captures where capture_id = $1`, [rows[0]!.capture_id]); };
+  };
+  const consensusFetch = () => {
+    const calls: string[] = [];
+    return { calls, fetchConsensus: async (issuerId: string) => { calls.push(issuerId); return STORED; } };
+  };
+  const ZETA_ONLY = [{ issuer_id: ZETA, label: "ZETA" }];
+
+  await t.test("fetches a company's analyst consensus when none was captured in the seven days to the cutoff the dossier reads, and never claims its filings are loading (#876)", async () => {
+    const cutoff = "2026-11-17T05:51:00.000Z";
+    const hydrate = async () => {
+      const consensus = consensusFetch();
+      const { events, turn } = recorder();
+      const loading = await createTurnHydrator({ db: pool, env: DEV, ...fakes(), ...consensus })(ZETA_ONLY, { ...turn, ytdCutoff: cutoff });
+      return { calls: consensus.calls, events, loading: [...loading] };
+    };
+    const cold = await hydrate();
+    assert.deepEqual([cold.calls, cold.loading], [[ZETA], []]);
+    assert.deepEqual(cold.events, [
+      { type: "tool.started", tool_call_id: "fetch_consensus-t1", tool_name: "fetch_consensus", label: "Fetching analyst consensus for ZETA" },
+      { type: "tool.completed", tool_call_id: "fetch_consensus-t1", tool_name: "fetch_consensus", label: "Fetching analyst consensus for ZETA", status: "ok" },
+    ]);
+    for (const [capturedOn, retrievedAt, due, why] of [
+      ["2026-11-10", "2026-11-10T12:00:00Z", false, "captured seven days before the cutoff's UTC day: on file"],
+      ["2026-11-09", "2026-11-09T12:00:00Z", true, "eight days before: older than the dossier reads"],
+      ["2026-11-17", "2026-11-17T05:50:00Z", false, "the cutoff's own day, retrieved by it"],
+      ["2026-11-17", "2026-11-17T05:52:00Z", true, "retrieved after the cutoff: not yet known to it"],
+    ] as const) {
+      const uncapture = await captureZeta(capturedOn, retrievedAt);
+      try {
+        const turn = await hydrate();
+        assert.deepEqual([turn.calls, turn.events.length > 0], due ? [[ZETA], true] : [[], false], why);
+      } finally {
+        await uncapture();
+      }
+    }
+  });
+
+  await t.test("no consensus is fetched in a frozen data mode, without the dev-providers sidecar, for a price read, or for a frozen golden issuer (#876)", async () => {
+    const turns = [
+      [{ ...DEV, DEV_NO_KEYS: "true" }, {}],
+      [{ ...DEV, DEV_MODE: "analyst" }, {}],
+      [{ ...DEV, ENABLE_UNOFFICIAL_DEV_PROVIDERS: "false" }, {}],
+      [{ ENABLE_UNOFFICIAL_DEV_PROVIDERS: "true" }, {}],
+      [DEV, { ytdCutoff: "2026-11-17T05:51:00.000Z", pricesOnly: true }],
+    ] as const;
+    for (const [env, options] of turns) {
+      const consensus = consensusFetch();
+      const { events, turn } = recorder();
+      await createTurnHydrator({ db: pool, env, ...fakes(), ...consensus })(ZETA_ONLY, { ...turn, ...options });
+      assert.deepEqual([consensus.calls, events.filter((event) => event.tool_name === "fetch_consensus")], [[], []], JSON.stringify([env, options]));
+    }
+    const consensus = consensusFetch();
+    const { events, turn } = recorder();
+    await createTurnHydrator({ db: pool, env: { ...DEV, DEV_PROVIDERS_ORIGIN: undefined, DEV_PROVIDERS_BASE_URL: "http://dev-providers.test" }, ...fakes(), ...consensus })(ZETA_ONLY, turn);
+    assert.deepEqual(consensus.calls, [ZETA], "DEV_PROVIDERS_BASE_URL serves as well as DEV_PROVIDERS_ORIGIN");
+    assert.equal(events.length, 2);
+    const golden = consensusFetch();
+    await createTurnHydrator({ db: pool, env: DEV, ...fakes(), ...golden })([{ issuer_id: GOLDEN_ISSUER_IDS.AAPL, label: "AAPL" }], recorder().turn);
+    assert.deepEqual(golden.calls, []);
   });
 
   const SPLITS = { POLYGON_API_KEY: "pk" };

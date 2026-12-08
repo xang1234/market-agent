@@ -30,6 +30,9 @@ import { createChatSubjectPreResolver, type ChatResolvedSubjectPreResolution } f
 import { tickerDiscoveryProviderFromEnv } from "../../resolver/src/dev-providers.ts";
 import { createCompanyNameDirectory } from "../../resolver/src/company-names.ts";
 import { COMPANY_TICKERS_URL } from "../../fundamentals/src/cik-fill.ts";
+import { hydrateIssuerConsensus, pacedConsensusSidecar } from "../../fundamentals/src/consensus-capture.ts";
+import { postSidecar } from "../../fundamentals/src/dev-provider-sidecar.ts";
+import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers.ts";
 import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
 import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
 import { processSecFetcher, processSecSlots } from "../../fundamentals/src/sec-edgar-http.ts";
@@ -58,6 +61,15 @@ const secUserAgent = process.env.SEC_EDGAR_USER_AGENT?.trim();
 const liveSecArchive = liveSecFetcher && secUserAgent ? new SecEdgarClient({ userAgent: secUserAgent, rateLimiter: processSecSlots }) : null;
 const NO_SEC = { status: "empty", reason: "no_sec_user_agent" } as const;
 
+// Dev only (ENABLE_UNOFFICIAL_DEV_PROVIDERS): Finviz's consensus through the
+// dev-providers sidecar, one request at a time across turns (#876). The
+// sidecar waits out finvizfinance's own retries (75s) before it answers.
+const devProvidersBaseUrl = devProvidersBaseUrlFromEnv(process.env);
+const finvizConsensus = devProvidersBaseUrl === null ? null : pacedConsensusSidecar(
+  (listing) => postSidecar({ baseUrl: devProvidersBaseUrl, path: "/fundamentals/finviz-consensus", body: listing, fetchImpl: fetch, timeoutMs: 90_000 }),
+  { now: Date.now, sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)) },
+);
+
 // The latest fiscal years and quarters a company's filings are fetched for
 // when a turn names it with none on file; one companyfacts download stores
 // them all. Twelve quarters: the dossier's eight, each with its year-ago one.
@@ -79,6 +91,9 @@ const hydrateTurn = createTurnHydrator({
   // fetch a filing from EDGAR again (#860).
   fetchEvents: async (issuerId) => (liveSecArchive ? hydrateIssuerRecent8k({ db: pool(), objectStore: null, secClient: liveSecArchive }, issuerId) : NO_SEC),
   fetchSegments: async (issuerId) => (liveSecArchive ? hydrateSecIssuerSegments(pool(), { issuerId, secClient: liveSecArchive }) : NO_SEC),
+  fetchConsensus: async (issuerId) => (finvizConsensus
+    ? hydrateIssuerConsensus(pool(), finvizConsensus, { issuerId, now: () => new Date(turnNow(process.env)) })
+    : { status: "empty", reason: "no_dev_providers" }),
   // ponytail: an inherited window is fetched to its own cutoff and reread from
   // stored bars, so a provider correction since shows corrected returns;
   // reusing the earlier snapshot's sealed observations is the upgrade if that matters.
