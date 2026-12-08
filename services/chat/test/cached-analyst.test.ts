@@ -17,7 +17,7 @@ import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtu
 import { AS_OF, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
-type Reply = { text?: string; chunks?: string[]; toolCalls?: LlmToolCall[]; deployment?: { channel: string; model: string } };
+type Reply = { text?: string; chunks?: string[]; toolCalls?: LlmToolCall[]; truncated?: boolean; deployment?: { channel: string; model: string } };
 type Step = (request: LlmChatRequest) => Reply;
 
 const USAGE: LlmUsage = { inputTokens: 12_000, outputTokens: 600, totalTokens: 12_600, cacheReadTokens: 0, cacheWriteTokens: 11_000 };
@@ -33,7 +33,7 @@ function scripted(steps: ReadonlyArray<Step>): ControlledRouter & { sent: LlmCha
       if (!step) throw new Error(`no reply scripted for call ${sent.length}`);
       const reply = step(request);
       for (const chunk of reply.chunks ?? []) controls?.onTextDelta?.(chunk);
-      return { text: reply.text ?? reply.chunks?.join("") ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: reply.deployment ?? { channel: "anthropic", model: "claude-sonnet-5-5" } };
+      return { text: reply.text ?? reply.chunks?.join("") ?? "", ...(reply.toolCalls ? { toolCalls: reply.toolCalls } : {}), ...(reply.truncated ? { truncated: true } : {}), usage: sent.length === 1 ? USAGE : CACHED, deployment: reply.deployment ?? { channel: "anthropic", model: "claude-sonnet-5-5" } };
     },
   };
 }
@@ -127,7 +127,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(router.sent.length, 1);
     const [request] = router.sent;
     assert.equal(request!.cacheRetention, "short");
-    assert.equal(request!.maxTokens, 4096);
+    assert.equal(request!.maxTokens, 8192);
     assert.deepEqual(request!.tools!.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
     assert.match(system(request!), /Verdict \/ Trade-off[\s\S]*# Company dossier, as of/u, "the instructions lead, then the dossier");
     assert.deepEqual(request!.messages.map((message) => message.role), ["system", "user"]);
@@ -437,7 +437,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(Date.now() - started < 2_000, "aborted promptly on turn deadline");
   });
 
-  await t.test("medium reasoning forwards reasoning='medium' and expands maxTokens to 8192", async () => {
+  await t.test("medium reasoning forwards reasoning='medium' and expands maxTokens to 16384", async () => {
     let seen: LlmChatRequest | undefined;
     const router = scripted([(request) => {
       seen = request;
@@ -448,7 +448,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       emit: () => ({ type: "noop" } as never),
     });
     assert.equal(seen?.reasoning, "medium");
-    assert.equal(seen?.maxTokens, 8192);
+    assert.equal(seen?.maxTokens, 16384);
+  });
+
+  await t.test("a truncated reply with empty text reports the length limit instead of the step cap", async () => {
+    const router = scripted([() => ({ text: "", truncated: true })]);
+    const { result } = await ask(router, "How does NVDA look?");
+    assert.match(prose(result.blocks[0]!), /length limit before any text could be written/u);
+    assert.doesNotMatch(prose(result.blocks[0]!), /turn's steps/u);
   });
 
   await t.test("get_company_dossier hydrates an added company on the fly and advances as_of", async () => {
