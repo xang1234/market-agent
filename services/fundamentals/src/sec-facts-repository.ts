@@ -1613,13 +1613,15 @@ async function invalidateWithDependents(db: FundamentalsQueryExecutor, issuerId:
 const SEC_CONTEXT_VERSION = "sec_companyfacts_context.v1";
 
 // A metric mapped from several concepts is certified only from the reviewed
-// one, or a scoped one (secConceptScope). OCF is the total, matching capex's
-// scope. Facts from the other concepts stay readable in statements but get no
-// context. A Call's inputs (#594) are each one reviewed concept, so an alias
-// mapped beside one later is never certified unreviewed.
+// one, or a scoped one (secConceptScope). OCF and EPS are the totals, matching
+// capex's scope. Facts from the other concepts stay readable in statements but
+// get no context. A Call's inputs (#594) are each one reviewed concept, so an
+// alias mapped beside one later is never certified unreviewed.
 const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   capex: "PaymentsToAcquirePropertyPlantAndEquipment",
   operating_cash_flow: "NetCashProvidedByUsedInOperatingActivities",
+  eps_basic: "EarningsPerShareBasic",
+  eps_diluted: "EarningsPerShareDiluted",
   pretax_income: "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
   pretax_income_before_equity_method: "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
   income_tax_expense: "IncomeTaxExpenseBenefit",
@@ -1647,14 +1649,16 @@ const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
 };
 
 // Capex a filer tags as PaymentsToAcquireProductiveAssets instead of PP&E
-// (#731), and OCF a filer tags only for continuing operations (#743), certify
-// too (operator, 2026-11-21), with the concept recorded in quality_flags:
-// productive assets may include purchased intangibles, and the
+// (#731), and OCF (#743) or EPS (#875) a filer tags only for continuing
+// operations, certify too (operator, 2026-11-21), with the concept recorded in
+// quality_flags: productive assets may include purchased intangibles, and a
 // continuing-operations line excludes discontinued operations. Extraction reads
 // a filing that tags both as its reviewed concept (US_GAAP_TO_METRIC_KEY's order).
 function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | null {
   if (metricKey === "capex" && concept === "PaymentsToAcquireProductiveAssets") return { kind: "productive_assets_capex", concept };
   if (metricKey === "operating_cash_flow" && concept === "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations") return { kind: "continuing_operations_ocf", concept };
+  if (metricKey === "eps_basic" && concept === "IncomeLossFromContinuingOperationsPerBasicShare") return { kind: "continuing_operations_eps", concept };
+  if (metricKey === "eps_diluted" && concept === "IncomeLossFromContinuingOperationsPerDilutedShare") return { kind: "continuing_operations_eps", concept };
   return null;
 }
 
@@ -1662,8 +1666,10 @@ function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | n
 // continuing, and a discontinuation changes that set under the same concept. A
 // quarter derived from another filing's year to date may subtract a figure
 // covering other businesses, and no filing states which, so it does not certify.
+// ponytail: EPS is never derived (deriveFourthQuarterConceptValue reads USD only); its kind is here so it stays guarded if it ever is.
 function derivedAcrossPerimeters(metricKey: string, derivation: SecDerivation): boolean {
-  return secConceptScope(metricKey, derivation.concept)?.kind === "continuing_operations_ocf"
+  const kind = secConceptScope(metricKey, derivation.concept)?.kind;
+  return (kind === "continuing_operations_ocf" || kind === "continuing_operations_eps")
     && derivation.subtrahends.some((input) => input.accn !== derivation.minuend.accn);
 }
 
@@ -1862,8 +1868,9 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
     // A figure in a scoped concept changes scope at an equal figure: a filing
     // that states it only in the reviewed concept restates it there, and a
     // later one stating it in the scoped concept alone restates it back, for
-    // continuing-operations OCF (operator 2026-11-22, #752) and productive-assets
-    // capex (operator 2026-11-23, #758). Equal is within rounding, so the
+    // continuing-operations OCF (operator 2026-11-22, #752), productive-assets
+    // capex (operator 2026-11-23, #758) and continuing-operations EPS (#875).
+    // Equal is within rounding, so the
     // restatement keeps the figure that stands, from the filing it stands on.
     const unordered = unorderedDates([statements, ...(derivation?.terms ?? []).map((term) => termStatements(values, term))], roundings);
     // Only a figure whose scope can switch is read in every order (#756).

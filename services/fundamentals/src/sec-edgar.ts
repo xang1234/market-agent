@@ -255,9 +255,13 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   // Net income attributable to the parent
   NetIncomeLoss: "net_income",
 
-  // EPS
+  // EPS. Some filers (MNST) tag only the continuing-operations EPS, which
+  // certifies with that scope recorded (#875); a filing that tags both is read
+  // as the total, since this order picks the first concept with a value.
   EarningsPerShareBasic: "eps_basic",
   EarningsPerShareDiluted: "eps_diluted",
+  IncomeLossFromContinuingOperationsPerBasicShare: "eps_basic",
+  IncomeLossFromContinuingOperationsPerDilutedShare: "eps_diluted",
 
   // Shares
   WeightedAverageNumberOfSharesOutstandingBasic: "weighted_average_basic_shares",
@@ -668,6 +672,8 @@ const ANNUAL_CONTEXT_CONCEPTS = [
   "ProfitLoss",
   "EarningsPerShareBasic",
   "EarningsPerShareDiluted",
+  "IncomeLossFromContinuingOperationsPerBasicShare",
+  "IncomeLossFromContinuingOperationsPerDilutedShare",
   "WeightedAverageNumberOfSharesOutstandingBasic",
   "WeightedAverageNumberOfDilutedSharesOutstanding",
   "NetCashProvidedByUsedInOperatingActivities",

@@ -368,7 +368,7 @@ const FACT_COLUMNS = `f.fact_id::text as fact_id, f.source_id::text as source_id
             f.supersedes::text as supersedes, ctx.disclosure_relation as disclosure_relation,
             f.value_num::text as raw_value_text, prec.precision_class, prec.token_proof_hash, prec.derivation,
             coalesce(pub.publication, '[]'::jsonb) as publication,
-            jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf")')->>'kind' as concept_scope`;
+            jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf" || @.kind == "continuing_operations_eps")')->>'kind' as concept_scope`;
 
 // A fact is precise when it has a current non-legacy_unverified
 // precision attestation whose raw token, proof hash, and attested value/scale match the stored fact.
@@ -518,7 +518,7 @@ function factRow({
   eligible: _eligible,
   ...row
 }: FactDbRow): FactRow {
-  const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" ? [concept_scope] : [];
+  const scopes: ConceptScopeV1["kind"][] = concept_scope === "productive_assets_capex" || concept_scope === "continuing_operations_ocf" || concept_scope === "continuing_operations_eps" ? [concept_scope] : [];
   return {
     ...row,
     period_kind: row.period_kind as FactPeriodKind,
