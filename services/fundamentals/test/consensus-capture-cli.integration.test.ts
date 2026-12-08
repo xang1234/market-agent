@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
-import { captureConsensus, captureExitCode, type ConsensusSidecar } from "../src/consensus-capture-cli.ts";
+import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
+import { FundamentalsDataUnavailableError } from "../src/availability.ts";
+import { captureConsensus, captureExitCode, hydrateIssuerConsensus, type ConsensusSidecar } from "../src/consensus-capture.ts";
+import type { SidecarEnvelope } from "../src/dev-provider-sidecar.ts";
 import { SEC_EDGAR_FILING_SOURCE_ID } from "../src/provider-sources.ts";
 
 const NOW = new Date("2026-11-09T06:00:00Z");
@@ -151,4 +154,67 @@ test("capture:consensus writes one dated row per field, appends nothing on a sam
     ]);
     assert.deepEqual([...new Set((await rows()).map((row) => row.ticker))], ["AAPL", "CAL"], "the unambiguous issuers are captured");
   }
+});
+
+test("a turn's consensus fetch captures its one issuer's listing for the day, and says why it captured none (#876)", { timeout: 180_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for capture coverage");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "fin-consensus-hydrate");
+  const db = await connectedPool(t, databaseUrl);
+  await db.query(await readFile(new URL("../../../db/seed/sources.sql", import.meta.url), "utf8"));
+  const issuer = (n: number) => `37000000-0000-4000-8000-00000000000${n}`;
+  const list = async (n: number, owner: number, ticker: string, mic = "XNAS") => {
+    await db.query(`insert into instruments (instrument_id, issuer_id, asset_type) values ($1, $2, 'common_stock')`, [`37000000-0000-4000-8000-00000000010${n}`, issuer(owner)]);
+    await db.query(
+      `insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, $3, $4, 'USD', 'America/New_York')`,
+      [`37000000-0000-4000-8000-00000000020${n}`, `37000000-0000-4000-8000-00000000010${n}`, mic, ticker],
+    );
+  };
+  for (const n of [1, 2, 3, 4, 5]) await db.query(`insert into issuers (issuer_id, legal_name) values ($1, $2)`, [issuer(n), `Issuer ${n}`]);
+  await list(1, 1, "ZVIA");
+  await list(2, 2, "DUP", "XNAS");
+  await list(3, 3, "DUP", "XNYS");
+  await list(4, 4, "TWOA");
+  await list(5, 4, "TWOB");
+  // Issuer 5 has no listing.
+
+  const fetched: string[] = [];
+  let answer: () => Promise<SidecarEnvelope> = async () => ({ status: "available", data: { cells: cells("0.12") } });
+  const sidecar: ConsensusSidecar = async ({ ticker }) => { fetched.push(ticker); return answer(); };
+  const hydrate = (n: number, now = NOW) => hydrateIssuerConsensus(db, sidecar, { issuerId: issuer(n).toUpperCase(), now: () => now });
+
+  const stored = await hydrate(1);
+  assert.equal(stored.status, "stored");
+  assert.equal(stored.status === "stored" && stored.rows.length, 7);
+  const { rows } = await db.query(`select distinct captured_on::text as captured_on, retrieved_at from consensus_captures where issuer_id = $1`, [issuer(1)]);
+  assert.deepEqual(rows, [{ captured_on: "2026-11-09", retrieved_at: NOW }]);
+  assert.deepEqual(await hydrate(1), { status: "empty", reason: "already_captured" }, "a second fetch the same UTC day inserts nothing");
+  assert.equal((await hydrate(1, new Date("2026-11-10T00:00:01Z"))).status, "stored", "the next day's is its own capture");
+
+  fetched.length = 0;
+  for (const n of [2, 4]) {
+    const outcome = await hydrate(n);
+    assert.equal(outcome.status, "empty");
+    assert.match(outcome.status === "empty" ? outcome.reason : "", /captured for none/u);
+  }
+  assert.deepEqual(await hydrate(5), { status: "empty", reason: "no_us_listing" });
+  assert.deepEqual(await hydrateIssuerConsensus(db, sidecar, { issuerId: GOLDEN_ISSUER_IDS.AAPL, now: () => NOW }), { status: "empty", reason: "frozen_issuer" });
+  assert.deepEqual(fetched, [], "an ambiguous, unlisted or frozen issuer is never fetched");
+
+  await db.query(`delete from consensus_captures`);
+  answer = async () => ({ status: "unavailable", reason: "missing_coverage", retryable: false, detail: "finviz: no page for ZVIA" });
+  assert.deepEqual(await hydrate(1), { status: "empty", reason: "missing_coverage: finviz: no page for ZVIA" });
+  for (const refusal of [
+    async (): Promise<SidecarEnvelope> => ({ status: "unavailable", reason: "rate_limited", retryable: true, detail: "finviz: HTTP 429" }),
+    async (): Promise<SidecarEnvelope> => { throw new FundamentalsDataUnavailableError("rate_limited", "finviz: HTTP 403", true); },
+  ]) {
+    answer = refusal;
+    const outcome = await hydrate(1);
+    assert.ok(outcome.status === "failed" && outcome.cause instanceof FundamentalsDataUnavailableError && outcome.cause.reason === "rate_limited", "Finviz refusing is a failure with its cause, never no consensus");
+  }
+  answer = async () => ({ status: "available", data: { cells: [] } });
+  await assert.rejects(hydrate(1), /cells/u, "a payload with no cells throws");
+  assert.equal((await db.query(`select count(*)::int as n from consensus_captures`)).rows[0].n, 0);
 });

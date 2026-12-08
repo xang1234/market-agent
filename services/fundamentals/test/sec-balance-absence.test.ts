@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { recordSecBalanceAbsences, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, unreadBalanceSides } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
@@ -364,4 +365,87 @@ test("a balance first reported in a 10-K/A is that amendment's, before any 10-Q 
     LongTermDebtNoncurrent: [{ ...K25, end: "2025-12-31", val_token: "180000000" }, { ...K26A_NEXT, end: "2025-12-31", val_token: "180000000" }],
     CommercialPaper: [{ ...K26A_NEXT, end: "2025-12-31", val_token: "25000000" }],
   }), { ...DEC, unreadSides: new Set() }), [], "a later fiscal year's 10-K/A obeys the comparative unread-side gate");
+});
+
+// The FY2025 10-Ks reviewed for #876, cut to their balance sheets (MetaLinks.json).
+const REVIEWED = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-876.json", import.meta.url), "utf8")) as Record<"ZVIA" | "PEP" | "KO" | "KDP" | "MNST", unknown>;
+const TOTALS = ["total_assets", "total_liabilities", "total_equity"];
+const DEBT_COMPONENTS = BALANCE_COMPONENTS.filter((component) => component.side === "debt").map((component) => component.metric_key);
+
+test("the reviewed 10-Ks read the sides their balance sheets present in full, and an unreviewed or company line still proves nothing (#876)", () => {
+  // Each 10-K's stored lines: the mapped components and totals its FY2025 column states.
+  const sides = (name: keyof typeof REVIEWED, lines: ReadonlyArray<string>) => [...unreadBalanceSides(secBalanceSheetFace(REVIEWED[name]), new Set([...TOTALS, ...lines]))].sort();
+  assert.deepEqual(sides("ZVIA", ["cash_and_equivalents"]), [], "every ZVIA line is reviewed or mapped");
+  assert.deepEqual(sides("PEP", ["cash_and_equivalents", "short_term_investments", "debt_current", "long_term_debt_noncurrent"]), ["cash"], "PEP's equity-method and other investments may hold securities");
+  assert.deepEqual(
+    sides("KO", ["cash_and_equivalents", "marketable_securities", "other_short_term_investments", "long_term_debt_and_lease_current", "long_term_debt_and_lease_noncurrent"]),
+    ["cash", "debt"],
+    "KO's NotesAndLoansPayable may be the borrowings its 10-K does not map",
+  );
+  assert.equal(secBalanceSheetFace(REVIEWED.KDP), null, "kdp:StructuredPayablesCurrent");
+  assert.equal(secBalanceSheetFace(REVIEWED.MNST), null, "mnst:AccruedPromotionalAllowancesLiabilitiesCurrent");
+
+  for (const concept of ["NotesPayableCurrent", "LinesOfCreditCurrent", "LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation"]) {
+    const added = withLine(REVIEWED.ZVIA, `us-gaap_${concept}`, { localname: concept, crdr: "credit" });
+    assert.deepEqual([...unreadBalanceSides(secBalanceSheetFace(added), new Set([...TOTALS, "cash_and_equivalents"]))].sort(), ["cash", "debt"], concept);
+  }
+  for (const concept of ["EquityMethodInvestments", "OtherInvestments"]) {
+    const added = withLine(REVIEWED.ZVIA, `us-gaap_${concept}`, { localname: concept, crdr: "debit" });
+    assert.deepEqual([...unreadBalanceSides(secBalanceSheetFace(added), new Set([...TOTALS, "cash_and_equivalents"]))], ["cash"], `${concept} may hold investments, never borrowings`);
+  }
+  const company = withLine(REVIEWED.ZVIA, "zvia_AccruedPromotions", { nsuri: "http://www.zevia.com/20251231", localname: "AccruedPromotions", crdr: "credit" });
+  assert.equal(secBalanceSheetFace(company), null);
+});
+
+test("a 10-K balance sheet with no debt line proves every debt component absent once its debt side reads in full; a dropped investment line beside it too (#876)", async () => {
+  const ZVIA_K = "0001437749-26-005601";
+  const concept = (values: ReadonlyArray<Partial<SecConceptValue> & { end: string }>) => ({
+    label: "", description: "",
+    units: { USD: values.map((value) => ({ val: 1, accn: "0000950170-23-007267", fy: 2022, fp: "FY", form: "10-K", filed: "2023-03-10", ...value })) },
+  });
+  // ZVIA's download: cash each year, short-term investments last at 2022, no debt line ever.
+  const facts = {
+    cik: 1854139, entityName: "Zevia PBC",
+    facts: { "us-gaap": {
+      CashAndCashEquivalentsAtCarryingValue: concept([{ end: "2022-12-31" }, { end: "2025-12-31", accn: ZVIA_K, fy: 2025, filed: "2026-02-25" }]),
+      ShortTermInvestments: concept([{ end: "2022-12-31" }]),
+    } },
+  } as unknown as SecCompanyFacts;
+  const record = async (options: { metaLinks?: unknown; lines?: ReadonlyArray<string>; facts?: SecCompanyFacts } = {}) => {
+    const requests: string[] = [];
+    const queries: unknown[][] = [];
+    await recordSecBalanceAbsences(
+      { query: async (_text: string, values: unknown[] = []) => { queries.push(values); return { rows: [] }; } },
+      async (path) => { requests.push(path); return secFetched(options.metaLinks ?? REVIEWED.ZVIA, { url: path, completed_at: "2026-12-08T10:00:00.000Z" }); },
+      {
+        issuerId: "22222222-2222-4222-8222-222222222222",
+        cik: 1854139,
+        accessionNumber: ZVIA_K,
+        sourceId: sourceIdForAccession(ZVIA_K),
+        balanceDate: "2025-12-31",
+        filed: "2026-02-25",
+        lines: new Set(options.lines ?? [...TOTALS, "cash_and_equivalents"]),
+        facts: options.facts ?? facts,
+        logger: { warn: () => {} },
+      },
+    );
+    return { requests, metrics: queries.map((values) => values[1]) };
+  };
+
+  const proven = await record();
+  assert.deepEqual(proven.requests, [secMetaLinksUrl(1854139, ZVIA_K)]);
+  assert.deepEqual(proven.metrics, [["short_term_investments", ...DEBT_COMPONENTS]]);
+  const neverHeld = await record({ facts: { ...facts, facts: { "us-gaap": { CashAndCashEquivalentsAtCarryingValue: facts.facts["us-gaap"]!.CashAndCashEquivalentsAtCarryingValue! } } } });
+  assert.deepEqual(neverHeld.metrics, [DEBT_COMPONENTS], "no debt line ever reported: still one request, every debt component proven");
+
+  const borrowing = await record({ metaLinks: withLine(REVIEWED.ZVIA, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" }) });
+  assert.deepEqual(borrowing.metrics, [], "an unreviewed line may be borrowings: neither side proves anything");
+  const paidOff = await record({ metaLinks: withLine(REVIEWED.ZVIA, "us-gaap_LongTermDebtNoncurrent", { localname: "LongTermDebtNoncurrent", crdr: "credit" }) });
+  assert.deepEqual(paidOff.metrics, [["short_term_investments"]], "a debt line the balance sheet presents but the stored statement lacks leaves the debt side unread");
+  assert.deepEqual((await record({ metaLinks: REVIEWED.MNST })).metrics, [], "a company monetary line proves nothing");
+
+  const indebted = await record({ lines: [...TOTALS, "cash_and_equivalents", "long_term_debt_noncurrent"], metaLinks: withLine(REVIEWED.ZVIA, "us-gaap_LongTermDebtNoncurrent", { localname: "LongTermDebtNoncurrent", crdr: "credit" }) });
+  assert.deepEqual(indebted.metrics, [["short_term_investments"]], "with a debt line, only components reported before are candidates");
+  const nothingDropped = await record({ lines: [...TOTALS, "cash_and_equivalents", "long_term_debt_noncurrent"], facts: { ...facts, facts: { "us-gaap": {} } } });
+  assert.deepEqual([nothingDropped.requests, nothingDropped.metrics], [[], []], "nothing dropped and a debt line on file: no request");
 });

@@ -5,20 +5,25 @@
 // history of a listing not checked through the cutoff (#851), so a ticker named
 // in chat is answered and valued from its own data without first opening its
 // page. A turn that charts a YTD window has every company's bars fetched to the
-// window's cutoff (#232). The fetches run together inside one budget per turn;
+// window's cutoff (#232). With unofficial dev providers on, a company with no
+// analyst consensus captured in the dossier's window has Finviz's fetched
+// (#876). The fetches run together inside one budget per turn;
 // one still running past it keeps running and stores what it gets, and the turn
 // answers from what is stored by then. A frozen data mode fetches nothing
-// (ytd-hydration.ts), SEC is fetched only with a user agent, and splits only
-// with a Polygon key.
+// (ytd-hydration.ts), SEC is fetched only with a user agent, splits only
+// with a Polygon key, and consensus only with the dev-providers sidecar.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
+import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers.ts";
 import { SHARE_COUNT_MAX_AGE_DAYS, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
+import { US_EQUITY_MICS } from "../../shared/src/identifiers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
+import { CONSENSUS_DAYS } from "./dossier-loaders.ts";
 import { companyListings, listingsForComparison, listingTimeZones } from "./perf-block.ts";
 import { frozenDataMode, marketHydrationOrigin, ytdRequestRange, type HydrationListing } from "./ytd-hydration.ts";
 
@@ -68,6 +73,8 @@ export function createTurnHydrator(deps: {
   // A company's latest 8-Ks, and its latest 10-K's segment revenue; neither is fetched without its fetch.
   fetchEvents?(issuerId: string): Promise<Outcome<unknown>>;
   fetchSegments?(issuerId: string): Promise<Outcome<unknown>>;
+  // A company's analyst consensus for the day (hydrateIssuerConsensus); none is fetched without it.
+  fetchConsensus?(issuerId: string): Promise<Outcome<unknown>>;
   // Each listing's outcome.
   fetchBars(origin: string, listings: ReadonlyArray<HydrationListing>, cutoff: string): Promise<ReadonlyMap<string, Outcome<unknown>>>;
   // Records the listing's split history as checked now; none is fetched without it.
@@ -123,15 +130,16 @@ export function createTurnHydrator(deps: {
   return async (companies, turn) => {
     const capped = companies.slice(0, MAX_TURN_SUBJECTS).map((company) => ({ ...company, issuer_id: company.issuer_id.toLowerCase() }));
     const origin = marketHydrationOrigin(deps.env);
-    const sec = !turn.pricesOnly && !frozenDataMode(deps.env) && Boolean(deps.env.SEC_EDGAR_USER_AGENT?.trim());
-    const fetchSplits = !turn.pricesOnly && !frozenDataMode(deps.env) && deps.env.POLYGON_API_KEY?.trim() ? deps.fetchSplits : undefined;
-    if (capped.length === 0 || (!sec && origin === null && !fetchSplits)) return NONE;
+    const live = !turn.pricesOnly && !frozenDataMode(deps.env);
+    const enabled = { sec: live && Boolean(deps.env.SEC_EDGAR_USER_AGENT?.trim()), dev_providers: live && devProvidersBaseUrlFromEnv(deps.env) !== null };
+    const fetchSplits = live && deps.env.POLYGON_API_KEY?.trim() ? deps.fetchSplits : undefined;
+    const reads = TURN_READS.flatMap((read) => {
+      const fetch = deps[read.dep];
+      return fetch && enabled[read.provider] ? [{ ...read, fetch }] : [];
+    });
+    if (capped.length === 0 || (reads.length === 0 && origin === null && !fetchSplits)) return NONE;
     const ids = capped.map((company) => company.issuer_id);
     const cutoff = turn.ytdCutoff ?? new Date().toISOString();
-    const reads = sec ? SEC_READS.flatMap((read) => {
-      const fetch = deps[read.dep];
-      return fetch ? [{ ...read, fetch }] : [];
-    }) : [];
     const [lacking, listed, unsplit] = await Promise.all([
       Promise.all(reads.map((read) => read.lacking(deps.db, ids, cutoff))),
       origin === null ? [] : listingsToPrice(deps.db, capped, cutoff, turn.ytdCutoff === undefined),
@@ -223,19 +231,28 @@ export function createTurnHydrator(deps: {
       return new Set(units.filter(({ key }) => fetches.has(key) && state(fetches.get(key)!) !== "done").flatMap(({ listings }) => listings.map((listing) => listing.issuer_id)));
     }
     // Only filings count toward the "Filings for X are still loading" note;
-    // 8-K and segment fetches show their own status on the stream steps.
+    // 8-K, segment and consensus fetches show their own status on the stream steps.
     return new Set(filed.filter(({ dep }) => dep === "fetchFilings").flatMap(({ started }) => started.filter(({ entry }) => state(entry) !== "done").map(({ company }) => company.issuer_id)));
   };
 }
 
 type Lacking = (db: QueryExecutor, issuerIds: ReadonlyArray<string>, cutoff: string) => Promise<ReadonlySet<string>>;
 
-// What a turn fetches from SEC for a company, each when the company lacks it
-// on file, in the order the stream shows them; `dep` names its fetch.
-const SEC_READS: ReadonlyArray<Readonly<{ dep: "fetchFilings" | "fetchEvents" | "fetchSegments"; key: string; tool_name: string; noun: string; label: string; lacking: Lacking }>> = [
-  { dep: "fetchFilings", key: "sec", tool_name: "fetch_filings", noun: "filings", label: "Fetching filings for", lacking: issuersWithoutFilings },
-  { dep: "fetchEvents", key: "8k", tool_name: "fetch_events", noun: "recent 8-K filings", label: "Fetching recent 8-K filings for", lacking: issuersWithoutRecent8k },
-  { dep: "fetchSegments", key: "segments", tool_name: "fetch_segments", noun: "segment revenue", label: "Fetching segment revenue for", lacking: issuersWithoutSegments },
+// What a turn fetches for a company, each when the company lacks it on file
+// and its provider is enabled, in the order the stream shows them; `dep` names its fetch.
+const TURN_READS: ReadonlyArray<Readonly<{
+  dep: "fetchFilings" | "fetchEvents" | "fetchSegments" | "fetchConsensus";
+  provider: "sec" | "dev_providers";
+  key: string;
+  tool_name: string;
+  noun: string;
+  label: string;
+  lacking: Lacking;
+}>> = [
+  { dep: "fetchFilings", provider: "sec", key: "sec", tool_name: "fetch_filings", noun: "filings", label: "Fetching filings for", lacking: issuersWithoutFilings },
+  { dep: "fetchEvents", provider: "sec", key: "8k", tool_name: "fetch_events", noun: "recent 8-K filings", label: "Fetching recent 8-K filings for", lacking: issuersWithoutRecent8k },
+  { dep: "fetchSegments", provider: "sec", key: "segments", tool_name: "fetch_segments", noun: "segment revenue", label: "Fetching segment revenue for", lacking: issuersWithoutSegments },
+  { dep: "fetchConsensus", provider: "dev_providers", key: "consensus", tool_name: "fetch_consensus", noun: "analyst consensus", label: "Fetching analyst consensus for", lacking: issuersWithoutConsensus },
 ];
 
 // Each company's listing the chart and dossier price read (perf-block.ts
@@ -401,6 +418,35 @@ async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerId
                          where sg.issuer_id = any(issuer_family_ids(issuer.id)) and sg.axis = 'business'
                            and sg.definition_as_of > $2::timestamptz - interval '15 months')`,
     [live, cutoff],
+  );
+  return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
+}
+
+// The companies with no analyst consensus captured in the window the dossier
+// reads (loadIssuerConsensus): on a UTC day from CONSENSUS_DAYS before the
+// cutoff to the cutoff's, retrieved by it. Frozen golden issuers and dual-class
+// issuers with multiple active US listings (which hydrateIssuerConsensus never
+// captures) are skipped so turns do not emit misleading "No analyst consensus
+// found" steps for them.
+async function issuersWithoutConsensus(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
+  const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
+  if (live.length === 0) return new Set();
+  const { rows } = await db.query<{ issuer_id: string }>(
+    `select issuer.id::text as issuer_id
+       from unnest($1::uuid[]) as issuer(id)
+      where (select count(*)
+               from listings l
+               join instruments ins on ins.instrument_id = l.instrument_id
+              where ins.issuer_id = any(issuer_family_ids(issuer.id))
+                and l.mic = any($4::text[])
+                and l.active_to is null
+                and ins.asset_type in ('common_stock', 'adr')) <= 1
+        and not exists (select 1 from consensus_captures c join sources s on s.source_id = c.source_id
+                         where c.issuer_id = any(issuer_family_ids(issuer.id)) and s.user_id is null
+                           and c.captured_on <= ($2::timestamptz at time zone 'UTC')::date
+                           and c.captured_on >= ($2::timestamptz at time zone 'UTC')::date - $3::int
+                           and c.retrieved_at <= $2::timestamptz)`,
+    [live, cutoff, CONSENSUS_DAYS, US_EQUITY_MICS],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }

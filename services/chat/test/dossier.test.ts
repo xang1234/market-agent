@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceLineAbsence, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
@@ -451,6 +452,54 @@ test("one debt line left beside a line its 10-K proves absent is total debt only
   assert.equal(debt.kind === "derived" && debt.operand_fact_ids.length, 1);
   assert.equal(debt.kind === "derived" && debt.formula, `sum of debt balances; other short term borrowings proven absent at ${FY}: no line for it on the balance sheet (${ROLE}) of the 10-K filed 2026-03-01, per ${INDEX} (sha256 ${"c".repeat(64)})`);
   assert.ok(debt.kind === "derived" && debt.source_ids.includes(INDEX_SOURCE));
+});
+
+test("a debt-free balance sheet whose 10-K proves every debt component absent has zero total debt: net cash, EV, EV multiples and the reverse DCF compute on the proof; one unproven component still declines (#876)", () => {
+  // ZVIA's FY2025 balance sheet presents cash and no debt line; its 10-K proves each debt component absent.
+  const shape: Shape = { lines: { cash_and_equivalents: "25354000", short_term_investments: "5000000" }, dropped: {}, debt: "0", net_cash: "30354000" };
+  const debtComponents = BALANCE_COMPONENTS.filter((component) => component.side === "debt").map((component) => component.metric_key);
+  const yearOf = (dossier: TurnDossier) => (dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {});
+  const proofNote = `total debt proven zero at ${FY}: no debt line on the balance sheet (${ROLE}) of the 10-K filed 2026-03-01, per ${INDEX} (sha256 ${"c".repeat(64)})`;
+
+  for (const [why, absent] of [
+    ["no proof", {}],
+    ["one component unproven", Object.fromEntries(debtComponents.slice(1).map((metric) => [metric, [FY]]))],
+    ["proofs for another date", Object.fromEntries(debtComponents.map((metric) => [metric, ["2025-01-26"]]))],
+  ] as const) {
+    const unproven = shapeRead(shape, absent);
+    assert.equal(yearOf(unproven).total_debt, undefined, `${why}: no debt line is never zero debt`);
+    assert.equal(yearOf(unproven).net_cash, undefined, why);
+    const valuation = unproven.companies[0]!.valuation;
+    assert.ok(valuation.status === "ok" && valuation.data.values.enterprise_value === undefined && valuation.data.reverse_dcf.kind === "declined", why);
+    assert.ok(valuation.status === "ok" && valuation.data.notes.includes("Enterprise value is not shown: the latest fiscal year's cash or debt balances are not on file."), why);
+  }
+
+  const proven = shapeRead(shape, Object.fromEntries(debtComponents.map((metric) => [metric, [FY]])));
+  const debt = derived(proven, yearOf(proven).total_debt);
+  assert.deepEqual([debt.numeric_value, debt.operand_fact_ids, debt.primary_fact_id, debt.value_text], ["0", [], null, "$0"]);
+  assert.equal(debt.formula, `sum of debt balances; ${proofNote}`, "one proof names the debt-free balance sheet once");
+  assert.deepEqual(debt.source_ids, [INDEX_SOURCE]);
+  const netCash = derived(proven, yearOf(proven).net_cash);
+  assert.equal(netCash.numeric_value, shape.net_cash, "net cash is the cash and investments");
+  assert.equal(netCash.formula, `cash and investments − total debt; ${proofNote}`);
+  assert.ok(netCash.source_ids.includes(INDEX_SOURCE));
+
+  const valuation = proven.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  const ev = derived(proven, valuation.data.values.enterprise_value);
+  // 178.40 × 24.3B shares, less the cash.
+  assert.equal(ev.numeric_value, String(4335120000000n - 30354000n));
+  assert.equal(ev.formula, `market cap − net cash; ${proofNote}`);
+  assert.equal(valuation.data.inputs?.net_cash, shape.net_cash);
+  assert.equal(valuation.data.reverse_dcf.kind, "value");
+  for (const id of [valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.values.ev_to_ebit, valuation.data.reverse_dcf.kind === "value" ? valuation.data.reverse_dcf.required_growth : undefined]) {
+    assert.ok(id !== undefined && derived(proven, id).source_ids.includes(INDEX_SOURCE), "what rests on net cash rests on the proof");
+  }
+  assert.deepEqual(valuation.data.notes.filter((note) => note.includes("proven")), [`Note: ${proofNote}.`]);
+  assert.ok(renderDossierMarkdown(proven).includes(`Note: ${proofNote}.`));
+
+  const ineligible = shapeRead(shape, Object.fromEntries(debtComponents.map((metric) => [metric, [FY]])), { commercial_paper: [FY] });
+  assert.equal(yearOf(ineligible).total_debt, undefined, "a row stored on the date contradicts the proof");
 });
 
 test("an absence proof explains only its own line on its own date, and never a line stored but ineligible there (#853)", () => {

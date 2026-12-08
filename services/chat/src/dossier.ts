@@ -765,16 +765,18 @@ function periodRow(
     const cash = cashSum.status === "ok" ? cashSum : null;
     const debt = debtSum.status === "ok" ? debtSum : null;
     // One line read alone is its fact; a sum, or a line beside another proven absent, is a derivation naming the proof.
+    // A debt-free balance sheet's zero total debt has no line: it is in the cash lines' currency.
     const sum = (label: string, total: BalanceSum, formula: string) => {
       const proven = provenAbsent(formula, [total]);
-      return book.derived({ company, label, period: period.label, period_end: period.end, value: total.value, unit: "currency", ...(total.rows[0]!.currency ? { currency: total.rows[0]!.currency } : {}), formula: proven.formula, primary: total.rows[0]!, operands: total.rows, sources: proven.sources });
+      const currency = (total.rows[0] ?? cash?.rows[0])?.currency;
+      return book.derived({ company, label, period: period.label, period_end: period.end, value: total.value, unit: "currency", ...(currency ? { currency } : {}), formula: proven.formula, primary: total.rows[0] ?? null, operands: total.rows, sources: proven.sources });
     };
     if (cash && sameCurrencies(cash.rows)) {
       values.cash = cash.rows.length === 1 && cash.absent.length === 0
         ? book.fact(cash.rows[0]!, company)
         : sum("Cash and investments", cash, "sum of cash, equivalents and investment balances");
     }
-    if (debt && sameCurrencies(debt.rows)) {
+    if (debt && (debt.rows.length === 0 || sameCurrencies(debt.rows))) {
       values.total_debt = debt.rows.length === 1 && debt.absent.length === 0
         ? book.fact(debt.rows[0]!, company, "Total debt")
         : sum("Total debt", debt, "sum of debt balances");
@@ -825,17 +827,20 @@ function balanceSum(
   );
   if (!selection.ok) return { status: "unverified", reason: "conflict" };
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
-  if (present.size === 0 || (side === "cash" && !present.has("cash_and_equivalents"))) return { status: "missing" };
   const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
+  const proofOf = (component: BalanceComponent) => [...(presence?.[component.metric_key]?.absences ?? [])]
+    .filter((absence) => absence.period_end === end)
+    .sort((a, b) => b.reported_at.localeCompare(a.reported_at) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
+  if (side === "cash" && !present.has("cash_and_equivalents")) return { status: "missing" };
+  // A side with no line is zero only when a 10-K proves each of its components absent on the date: a debt-free balance sheet (#876).
+  if (present.size === 0 && !sideComponents.every((component) => proofOf(component) !== undefined)) return { status: "missing" };
   const absent: ProvenAbsent[] = [];
   for (const component of sideComponents) {
     if (component.required || balances.has(component.metric_key)) continue;
     if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
     if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
-    const proof = [...(record?.absences ?? [])]
-      .filter((absence) => absence.period_end === end)
-      .sort((a, b) => b.reported_at.localeCompare(a.reported_at) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
+    const proof = proofOf(component);
     if (proof) {
       absent.push({ ...proof, metric_key: component.metric_key });
       continue;
@@ -863,8 +868,13 @@ function balanceSum(
  */
 function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[]; notes: string[] } {
   const absent = sums.flatMap((sum) => sum.absent);
-  const named = absent.map((line) =>
-    `${line.metric_key.replaceAll("_", " ")} proven absent at ${line.period_end}: no line for it on the balance sheet (${line.statement_role}) of the 10-K filed ${line.reported_at.slice(0, 10)}, per ${line.evidence_ref} (sha256 ${line.evidence_hash})`);
+  const filing = (line: ProvenAbsent) => `the balance sheet (${line.statement_role}) of the 10-K filed ${line.reported_at.slice(0, 10)}, per ${line.evidence_ref} (sha256 ${line.evidence_hash})`;
+  const named = sums.flatMap((sum) => {
+    // Only the debt side can have no line (balanceSum): one proof names the debt-free balance sheet once, not each component.
+    const proofs = new Set(sum.absent.map((line) => `${line.period_end} ${filing(line)}`));
+    if (sum.rows.length === 0 && proofs.size === 1) return [`total debt proven zero at ${sum.absent[0]!.period_end}: no debt line on ${filing(sum.absent[0]!)}`];
+    return sum.absent.map((line) => `${line.metric_key.replaceAll("_", " ")} proven absent at ${line.period_end}: no line for it on ${filing(line)}`);
+  });
   return {
     formula: [formula, ...named].join("; "),
     sources: [...new Set(absent.map((line) => line.source_id))],
