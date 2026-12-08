@@ -997,3 +997,47 @@ test("retail 12-week and 16-week fiscal quarters (e.g. Costco) appear in quarter
   assert.deepEqual(quarters.data.map((row) => row.period), ["Q4 FY2026", "Q3 FY2026", "Q4 FY2025"]);
   assert.ok(quarters.data[0]!.values.revenue_growth_yoy, "16-week Q4 matches its year-ago 16-week Q4");
 });
+
+const continuingEps = (rows: ReadonlyArray<FactRow>) => rows.map((row) => (row.metric_key === "eps_diluted" ? { ...row, concept_scopes: ["continuing_operations_eps" as const] } : row));
+const CONTINUING_EPS = "EPS (diluted, continuing operations, excludes discontinued operations)";
+
+test("diluted EPS filed for continuing operations names that scope in its label, P/E's label and a note (#875)", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(continuingEps([...QUARTERS, ...YEARS]), { price: PRICE, splits: SPLITS_NONE })] });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.equal(annual.status, "ok");
+  assert.equal(entry(dossier, annual.data[0]!.values.eps_diluted).label, CONTINUING_EPS);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  const pe = derived(dossier, valuation.data.values.pe);
+  assert.equal(pe.label, `P/E on FY2026 ${CONTINUING_EPS}`);
+  assert.equal(pe.value_text, "44.60x", "the scope changes the label, not the figure");
+  assert.deepEqual(pe.concept_scopes, ["continuing_operations_eps"]);
+  assert.ok(valuation.data.notes.includes(`Note: FY2026 ${CONTINUING_EPS}.`));
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /- FY2026 \(ended 2026-01-25\): .*EPS \(diluted, continuing operations, excludes discontinued operations\) \$4\.00 \[F\d+\]/u);
+  assert.match(markdown, /P\/E on FY2026 EPS \(diluted, continuing operations, excludes discontinued operations\)/u);
+
+  const total = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE })] });
+  const totalValuation = total.companies[0]!.valuation;
+  assert.equal(totalValuation.status, "ok");
+  assert.equal(derived(total, totalValuation.data.values.pe).label, "P/E on FY2026 diluted EPS");
+  assert.equal(derived(total, totalValuation.data.values.pe).concept_scopes, undefined);
+  assert.ok(!totalValuation.data.notes.some((note) => note.includes("continuing operations")));
+  assert.match(renderDossierMarkdown(total), /- FY2026 \(ended 2026-01-25\): .*diluted EPS \$4\.00 \[F\d+\]/u);
+});
+
+test("a comparison names continuing-operations EPS in its P/E cell, and spreads P/E only on one EPS definition (#875)", () => {
+  const halfPrice = ok({ value: "89.20", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+  const mixed = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingEps([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, undefined, halfPrice)] });
+  const labels = mixed.comparison!.spreads[0]!.ids.map((id) => derived(mixed, id).label);
+  assert.ok(!labels.some((label) => label.startsWith("P/E spread")), "continuing-operations EPS against total EPS gives no P/E spread");
+  assert.ok(labels.some((label) => label.startsWith("EV/EBIT spread")));
+  const row = renderDossierMarkdown(mixed).split("\n").find((line) => line.startsWith("| P/E |"));
+  assert.match(row ?? "", /^\| P\/E \| 44\.60x \[D\d+\] \(EPS \(diluted, continuing operations, excludes discontinued operations\)\) \| 22\.30x \[D\d+\] \|$/u);
+
+  const same = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingEps([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, continuingEps([...QUARTERS, ...YEARS]), halfPrice)] });
+  const samePe = same.comparison!.spreads[0]!.ids.map((id) => derived(same, id)).find((item) => item.label.startsWith("P/E spread"));
+  assert.ok(samePe, "one EPS definition on both sides still spreads");
+  assert.deepEqual(samePe.concept_scopes, ["continuing_operations_eps"]);
+  assert.match(renderDossierMarkdown(same), /- P\/E spread .* \(EPS \(diluted, continuing operations, excludes discontinued operations\)\): /u);
+});

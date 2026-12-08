@@ -147,7 +147,16 @@ npm test         # contract + AAPL FY2024 income statement verification
   order (`opposed` in `src/sec-facts-repository.ts`). A
   discontinuation changes which businesses that line covers under the same
   concept, so a quarter derived from another filing's year to date stays
-  uncertified. Net income is
+  uncertified. Basic and diluted EPS are certified from
+  `EarningsPerShareBasic` and `EarningsPerShareDiluted`, or from
+  `IncomeLossFromContinuingOperationsPerBasicShare` and
+  `IncomeLossFromContinuingOperationsPerDilutedShare` for a filing that tags
+  only those (MNST, #875). Their facts carry a `continuing_operations_eps`
+  inference, read as the OCF one is, later filings included. The dossier's
+  P/E names that scope in its label and a note. Per-share figures are never
+  derived, so no EPS quarter is computed across filings. Issuers ingested
+  before #875 gain these facts on the next `npm run backfill:sec-statements`.
+  Net income is
   `NetIncomeLoss`, attributable to the parent. `ProfitLoss`, which adds
   noncontrolling interest, is `net_income_consolidated`, the denominator
   of cash conversion (#342). For a period the filer reports no

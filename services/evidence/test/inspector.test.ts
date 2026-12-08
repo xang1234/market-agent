@@ -450,6 +450,16 @@ test("operating cash flow filed for continuing operations names its concept and 
   assert.ok((await fact([])).rows.every((row) => row.label !== "Scope"));
 });
 
+test("EPS filed for continuing operations names its concept and that it excludes discontinued operations (#875)", async () => {
+  const fact = (quality_flags: unknown[]) => inspectFactRow(factRow({
+    value: "1.53", unit: "currency_per_share", currency: "USD", metric_name: "EPS (diluted)",
+    period_kind: "fiscal_y", fiscal_year: 2024, fiscal_period: "FY", quality_flags,
+  }));
+  const scoped = await fact([{ kind: "continuing_operations_eps", concept: "IncomeLossFromContinuingOperationsPerDilutedShare" }]);
+  assert.deepEqual(scoped.rows.at(-1), { label: "Scope", value: "EPS is filed as IncomeLossFromContinuingOperationsPerDilutedShare, which excludes discontinued operations." });
+  assert.ok((await fact([])).rows.every((row) => row.label !== "Scope"));
+});
+
 test("a derived fact lists the facts it was computed from, as their own inspections word them, before its source", async () => {
   const Q3_REVENUE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const Q2_REVENUE = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";

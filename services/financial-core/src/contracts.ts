@@ -151,15 +151,26 @@ export type ContinuingOperationsOcfV1 = {
   concept: "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations";
 };
 
+/**
+ * Basic or diluted EPS a filer tags as
+ * IncomeLossFromContinuingOperationsPer{Basic,Diluted}Share instead of the
+ * total EarningsPerShare{Basic,Diluted} (MNST, #875). It excludes discontinued
+ * operations. A filing that tags both is read as the total.
+ */
+export type ContinuingOperationsEpsV1 = {
+  kind: "continuing_operations_eps";
+  concept: "IncomeLossFromContinuingOperationsPerBasicShare" | "IncomeLossFromContinuingOperationsPerDilutedShare";
+};
+
 /** Why a filed value stands for a metric its concept does not name. */
-export type FactInferenceV1 = NoncontrollingInterestInferenceV1 | ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1;
+export type FactInferenceV1 = NoncontrollingInterestInferenceV1 | ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1;
 
 /**
  * A figure filed under a concept that measures more or less than its metric's
  * reviewed one, so it is a measure of its own, never compared with that
- * concept's (#731, #743).
+ * concept's (#731, #743, #875).
  */
-export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1;
+export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1;
 
 /** What every inspector shows beside such a figure. */
 export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept">): { label: string; text: string } {
@@ -170,6 +181,8 @@ export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept
       return { label: "Scope", text: `Capex is filed as ${inference.concept}, which may include purchased intangibles as well as PP&E.` };
     case "continuing_operations_ocf":
       return { label: "Scope", text: `Operating cash flow is filed as ${inference.concept}, which excludes discontinued operations.` };
+    case "continuing_operations_eps":
+      return { label: "Scope", text: `EPS is filed as ${inference.concept}, which excludes discontinued operations.` };
   }
 }
 

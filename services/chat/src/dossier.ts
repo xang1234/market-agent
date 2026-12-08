@@ -164,7 +164,7 @@ export type FactRow = Readonly<{
   adjustment_basis?: string | null;
   // Split-basis date stored on fact_financial_contexts.as_filed_on (count date for shares_outstanding, filing date for EPS/diluted shares).
   as_filed_on?: IsoDate | null;
-  // Concept scope flags stored on facts.quality_flags (e.g. continuing_operations_ocf, productive_assets_capex).
+  // Concept scope flags stored on facts.quality_flags (e.g. continuing_operations_ocf, continuing_operations_eps, productive_assets_capex).
   concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
 }>;
 
@@ -1064,9 +1064,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
 
   if (eps) {
     if (sameCurrency([eps], priceCurrency)) {
+      // Diluted EPS filed for continuing operations (#875) names that scope in P/E's label, as FCF's does in EV/FCF.
+      const epsScopes = conceptScopesOf([eps]);
+      const epsLabel = epsScopes.length > 0 ? figureLabel("eps_diluted", epsScopes)! : "diluted EPS";
       const restatedEps = restateFact(eps, "per_share");
       if (restatedEps.status === "ok" && rationalSign(restatedEps.value) > 0) {
-        values.pe = plain(`P/E on ${latest!.label} diluted EPS`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+        values.pe = plain(`P/E on ${latest!.label} ${epsLabel}`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+        if (epsScopes.length > 0) notes.push(`Note: ${latest!.label} ${epsLabel}.`);
       } else if (restatedEps.status === "incompatible_basis") {
         notes.push("P/E is not shown: diluted EPS does not have a verifiable as-filed split basis.");
       } else if (restatedEps.status === "split_history_unverified" && shareDecline?.reason !== "split_history_unverified") {
@@ -1439,13 +1443,19 @@ function calendarWarning(companies: ReadonlyArray<CompanyDossier>): string | nul
   return `Fiscal calendars differ: ${listed.join("; ")}. The ${apart.join(" and ")}, so compare periods by end date, never by label.`;
 }
 
+// The figure a scoped derived entry was taken from: P/E's diluted EPS (#875), or any other's free cash flow (#731, #743).
+// ponytail: no entry reads both EPS and a cash flow figure; name both once one does.
+function scopedFigure(scopes: ReadonlyArray<ConceptScopeV1["kind"]>): string {
+  return figureLabel(scopes.includes("continuing_operations_eps") ? "eps_diluted" : "free_cash_flow", scopes)!;
+}
+
 function comparisonMarkdown(companies: ReadonlyArray<CompanyDossier>, comparison: ComparisonSection, entries: ReadonlyMap<string, DossierEntry>, tagged: (id: string) => string | null): string[] {
   const idCell = (pick: Picker, named?: true) => (company: CompanyDossier) => {
     const id = pick(company);
     if (id === undefined) return null;
     const entry = entries.get(id);
     const scopes = entry?.kind === "derived" ? entry.concept_scopes : undefined;
-    const shown = scopes ? `${tagged(id)} (${figureLabel("free_cash_flow", scopes)})` : tagged(id);
+    const shown = scopes ? `${tagged(id)} (${scopedFigure(scopes)})` : tagged(id);
     return named && entry?.kind === "derived" ? `${entry.label}: ${shown}` : shown;
   };
   const periodCell = (row: PeriodRow | undefined) => (row === undefined ? null : `${row.period} (${row.period_end})`);
@@ -1464,7 +1474,7 @@ function comparisonMarkdown(companies: ReadonlyArray<CompanyDossier>, comparison
   const spreads = comparison.spreads.flatMap((pair) => pair.ids).flatMap((id) => {
     const entry = entries.get(id);
     if (entry?.kind !== "derived") return [];
-    const scope = entry.concept_scopes ? ` (${figureLabel("free_cash_flow", entry.concept_scopes)})` : "";
+    const scope = entry.concept_scopes ? ` (${scopedFigure(entry.concept_scopes)})` : "";
     const period = entry.period ? ` (${entry.period})` : "";
     return [`- ${entry.label}${scope}: ${tagged(id)}${period}`];
   });
@@ -1532,7 +1542,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
           const id = row.values[metric];
           if (!id) return [];
           const entry = dossier.entries.get(id)!;
-          const label = (metric === "operating_cash_flow" || metric === "capex" || metric === "free_cash_flow")
+          const label = (metric === "operating_cash_flow" || metric === "capex" || metric === "free_cash_flow" || metric === "eps_diluted")
             && entry.kind !== "claim" && entry.kind !== "series" && entry.label.includes("(")
             ? entry.label
             : METRIC_LABELS[metric];

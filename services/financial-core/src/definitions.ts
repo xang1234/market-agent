@@ -72,6 +72,9 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     // The expense recognized; it can differ from the cash flow add-back.
     metric("stock_based_compensation_expense", "Stock-based compensation expense", "flow", "currency"),
     metric("stock_based_compensation", "Stock-based compensation (cash flow add-back)", "flow", "currency"),
+    // SEC ingestion certifies EarningsPerShareBasic/Diluted, or the
+    // continuing-operations line for a filer that tags only that, with its
+    // scope recorded (ContinuingOperationsEpsV1, #875).
     metric("eps_basic", "EPS (basic)", "per_share", "currency_per_share", "basic"),
     metric("eps_diluted", "EPS (diluted)", "per_share", "currency_per_share", "diluted"),
     metric("weighted_average_basic_shares", "Weighted-average basic shares", "share_count_average", "shares", "basic"),
@@ -227,11 +230,15 @@ export function resolveMetricDefinition(metricKey: MetricKey): MetricDefinition 
   return METRIC_CATALOG_V1.get(metricKey) ?? null;
 }
 
-// How a figure in each concept scope (#731, #743) reads: its own label, and its part of a free cash flow, where the
-// reviewed concepts read "OCF" and "PP&E cash capex".
-const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], Readonly<{ metric_key: MetricKey; label: string; in_free_cash_flow: string }>>> = {
-  productive_assets_capex: { metric_key: "capex", label: "Capital expenditures (productive-asset cash payments, may include intangibles)", in_free_cash_flow: "productive-asset capex" },
-  continuing_operations_ocf: { metric_key: "operating_cash_flow", label: "Operating cash flow (continuing operations, excludes discontinued operations)", in_free_cash_flow: "continuing-operations OCF" },
+// How a figure in each concept scope (#731, #743, #875) reads: its own label, and its part of a free cash flow, where the
+// reviewed concepts read "OCF" and "PP&E cash capex". One EPS scope covers both basic and diluted EPS.
+const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], ReadonlyArray<Readonly<{ metric_key: MetricKey; label: string; in_free_cash_flow?: string }>>>> = {
+  productive_assets_capex: [{ metric_key: "capex", label: "Capital expenditures (productive-asset cash payments, may include intangibles)", in_free_cash_flow: "productive-asset capex" }],
+  continuing_operations_ocf: [{ metric_key: "operating_cash_flow", label: "Operating cash flow (continuing operations, excludes discontinued operations)", in_free_cash_flow: "continuing-operations OCF" }],
+  continuing_operations_eps: [
+    { metric_key: "eps_basic", label: "EPS (basic, continuing operations, excludes discontinued operations)" },
+    { metric_key: "eps_diluted", label: "EPS (diluted, continuing operations, excludes discontinued operations)" },
+  ],
 };
 
 /**
@@ -241,7 +248,7 @@ const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], Readonly<{ metric_ke
  */
 export function figureLabel(metricKey: MetricKey, scope: ReadonlyArray<string> | Pick<FactInferenceV1, "kind"> | undefined): string | null {
   const kinds = scope === undefined ? [] : "kind" in scope ? [scope.kind] : scope;
-  const part = (metric: MetricKey) => kinds.flatMap((kind) => (Object.hasOwn(SCOPE_LABELS, kind) ? [SCOPE_LABELS[kind as ConceptScopeV1["kind"]]] : [])).find((entry) => entry.metric_key === metric);
+  const part = (metric: MetricKey) => kinds.flatMap((kind) => (Object.hasOwn(SCOPE_LABELS, kind) ? SCOPE_LABELS[kind as ConceptScopeV1["kind"]] : [])).find((entry) => entry.metric_key === metric);
   if (metricKey === "free_cash_flow") return `Free cash flow (${part("operating_cash_flow")?.in_free_cash_flow ?? "OCF"} less ${part("capex")?.in_free_cash_flow ?? "PP&E cash capex"})`;
   return part(metricKey)?.label ?? resolveMetricDefinition(metricKey)?.label ?? null;
 }
