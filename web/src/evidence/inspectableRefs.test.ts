@@ -124,3 +124,29 @@ test('extractInspectableRefs reads each source of a linked or struck figure, as 
   })
   assert.deepEqual(refs.map((ref) => `${ref.ref.kind}:${ref.ref.id}`), [`claim:${CLAIM_ID}`, `fact:${FACT_ID}`])
 })
+
+test('extractInspectableRefs opens each comparison bar and KPI cell by its ref kind, fact unless it says series', () => {
+  const SERIES_REF = '77777777-7777-4777-8777-777777777777'
+  const base = { snapshot_id: SNAPSHOT_ID, source_refs: [], as_of: '2026-05-29T00:00:00.000Z' }
+  const bars = extractInspectableRefs({
+    ...base,
+    id: 'cb-1',
+    kind: 'comparison_bars',
+    data_ref: { kind: 'comparison_bars', id: 'cb-1' },
+    title: 'Peers',
+    groups: [
+      { label: 'Revenue', bars: [{ label: 'NVDA', value: 1, format: '$1', value_ref: FACT_ID }] },
+      { label: 'YTD return', bars: [{ label: 'NVDA', value: 5.81, format: '5.81%', value_ref: SERIES_REF, ref_kind: 'series' }] },
+    ],
+  })
+  assert.deepEqual(bars.map((ref) => `${ref.ref.kind}:${ref.ref.id}`), [`fact:${FACT_ID}`, `series:${SERIES_REF}`])
+
+  const kpis = extractInspectableRefs({
+    ...base,
+    id: 'kpi-1',
+    kind: 'metric_row',
+    data_ref: { kind: 'metric_row', id: 'kpi-1' },
+    items: [{ label: 'YTD return', value_ref: SERIES_REF, ref_kind: 'series' }, { label: 'Revenue', value_ref: FACT_ID }],
+  })
+  assert.deepEqual(kpis.map((ref) => `${ref.ref.kind}:${ref.ref.id}`), [`series:${SERIES_REF}`, `fact:${FACT_ID}`])
+})

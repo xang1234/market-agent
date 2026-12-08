@@ -101,3 +101,27 @@ test('MetricRow without a title renders just the cells', () => {
   assert.doesNotMatch(html, /<h4/)
   assert.match(html, /^<ul/)
 })
+
+test('a KPI card shows its tag, a toned headline that opens its ref kind, and its subtitle in place of the pending delta', () => {
+  const SERIES_REF = '44444444-4444-4444-8444-444444444444'
+  const block: MetricRowBlock = {
+    id: 'kpi',
+    kind: 'metric_row',
+    snapshot_id: SNAPSHOT_ID,
+    data_ref: { kind: 'metric_row', id: 'kpi' },
+    source_refs: [],
+    as_of: '2026-09-01T00:00:00.000Z',
+    items: [
+      { label: 'Revenue', value_ref: VALUE_REF, format: '$62.1B', tag: 'FY2026', subtitle: '+12.30% YoY', tone: 'positive', delta_ref: DELTA_REF },
+      { label: 'YTD return', value_ref: SERIES_REF, ref_kind: 'series', format: '5.81%' },
+    ],
+  }
+
+  const html = renderToStaticMarkup(createElement(MetricRow, { block }))
+
+  assert.match(html, /data-testid="block-metric-row-kpi-cell-0-tag"[^>]*>FY2026</)
+  assert.match(html, new RegExp(`data-inspection-kind="fact" data-inspection-id="${VALUE_REF}"[^>]*class="[^"]*text-positive`))
+  assert.match(html, /data-testid="block-metric-row-kpi-cell-0-subtitle"[^>]*>\+12\.30% YoY</)
+  assert.doesNotMatch(html, /Δ pending/)
+  assert.match(html, new RegExp(`data-inspection-kind="series" data-inspection-id="${SERIES_REF}"[^>]*>5\\.81%<`))
+})

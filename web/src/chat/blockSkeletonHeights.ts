@@ -11,6 +11,7 @@ export const SKELETON_HEIGHT_BY_KIND: Record<string, string> = {
   segment_donut: 'h-56',
   segment_trajectory: 'h-56',
   metrics_comparison: 'h-40',
+  comparison_bars: 'h-56',
   analyst_consensus: 'h-32',
   price_target_range: 'h-24',
   eps_surprise: 'h-32',

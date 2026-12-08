@@ -1,4 +1,5 @@
 import type { BlockRegistry } from './Registry.ts'
+import { ComparisonBars } from './ComparisonBars.tsx'
 import { LineChart } from './LineChart.tsx'
 import { MentionVolume } from './MentionVolume.tsx'
 import { MetricsComparison } from './MetricsComparison.tsx'
@@ -16,6 +17,7 @@ export function registerChartBlockRenderers(registry: BlockRegistry): void {
   registry.register('segment_donut', SegmentDonut, 'legacy')
   registry.register('segment_trajectory', SegmentTrajectory, 'legacy')
   registry.register('metrics_comparison', MetricsComparison, 'legacy')
+  registry.register('comparison_bars', ComparisonBars, 'legacy')
   registry.register('sentiment_trend', SentimentTrend)
   registry.register('mention_volume', MentionVolume)
 }

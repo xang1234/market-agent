@@ -1,5 +1,6 @@
 import type {
   AnalystConsensusBlock,
+  ComparisonBarsBlock,
   DisclosureBlock,
   EpsSurpriseBlock,
   FilingsListBlock,
@@ -241,6 +242,40 @@ export const metricsComparisonFixture: MetricsComparisonBlock = {
       { value_ref: '33333333-3333-4333-9333-00000000000b', format: '$7.54' },
       { value_ref: '33333333-3333-4333-9333-00000000000c', format: '23.8×', tone: 'positive' },
     ],
+  ],
+}
+
+export const comparisonBarsFixture: ComparisonBarsBlock = {
+  id: 'cb-1',
+  kind: 'comparison_bars',
+  snapshot_id: FIXTURE_SNAPSHOT_ID,
+  data_ref: { kind: 'comparison_bars', id: 'cb-1' },
+  source_refs: [FIXTURE_SOURCE_REF],
+  as_of: FIXTURE_AS_OF,
+  title: 'AAPL vs MSFT',
+  subtitle: 'Latest fiscal year, filed figures',
+  legend: [
+    { label: 'AAPL', tone: 'primary' },
+    { label: 'MSFT', tone: 'secondary' },
+  ],
+  groups: [
+    {
+      label: 'Revenue',
+      scope: 'FY2024',
+      badge: { text: 'AAPL 1.57x MSFT', tone: 'neutral' },
+      bars: [
+        { label: 'AAPL', value: 385.7, format: '$385.7B', value_ref: '33333333-3333-4333-9333-000000000001', tone: 'primary' },
+        { label: 'MSFT', value: 245.1, format: '$245.1B', value_ref: '33333333-3333-4333-9333-000000000005', tone: 'secondary' },
+      ],
+    },
+    {
+      label: 'YTD return',
+      badge: { text: 'MSFT leads by 2.64 pp', tone: 'positive' },
+      bars: [
+        { label: 'AAPL', value: 3.17, format: '3.17%', value_ref: '33333333-3333-4333-9333-00000000000d', ref_kind: 'series', tone: 'primary' },
+        { label: 'MSFT', value: 5.81, format: '5.81%', value_ref: '33333333-3333-4333-9333-00000000000e', ref_kind: 'series', tone: 'secondary' },
+      ],
+    },
   ],
 }
 
@@ -508,6 +543,7 @@ export const ALL_BLOCK_FIXTURES = [
   segmentDonutFixture,
   segmentTrajectoryFixture,
   metricsComparisonFixture,
+  comparisonBarsFixture,
   sentimentTrendFixture,
   mentionVolumeFixture,
   analystConsensusFixture,

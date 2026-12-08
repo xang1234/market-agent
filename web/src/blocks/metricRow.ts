@@ -10,3 +10,10 @@ export function metricCellDisplayValue(cell: MetricCell): string {
 export function metricCellHasDelta(cell: MetricCell): boolean {
   return (cell.delta_ref?.length ?? 0) > 0
 }
+
+export const METRIC_TONE_CLASS: Readonly<Record<NonNullable<MetricCell['tone']>, string>> = {
+  positive: 'text-positive',
+  negative: 'text-negative',
+  warning: 'text-warning',
+  neutral: 'text-fg',
+}
