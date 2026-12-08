@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { FROZEN_AS_OF, hydrateYtdBars, marketHydrationOrigin, turnNow } from "../src/ytd-hydration.ts";
+import { shiftDate, ytdYear } from "../../market/src/ytd-window.ts";
+import { FROZEN_AS_OF, hydrateYtdBars, marketHydrationOrigin, turnNow, ytdRequestRange } from "../src/ytd-hydration.ts";
 import { GOLDEN_AS_OF } from "./golden/dataset.ts";
 
 const NY = "America/New_York";
@@ -76,12 +77,34 @@ test("the YTD window is requested from before the prior year's last sessions, sp
   assert.equal(request.url, "http://market.test/v1/market/series");
   assert.deepEqual(request.body, {
     subject_refs: LISTINGS.map((listing) => ({ kind: "listing", id: listing.id })),
-    // To the end of the last completed New York session (Aug 31 closed at 16:00).
-    range: { start: "2025-12-20T00:00:00.000Z", end: "2026-09-01T04:00:00.000Z" },
+    // From a year and two weeks before, to the end of the last completed New York session (Aug 31 closed at 16:00).
+    range: { start: "2025-08-18T00:00:00.000Z", end: "2026-09-01T04:00:00.000Z" },
     interval: "1d",
     basis: "split_adjusted",
     normalization: "raw",
   });
+});
+
+test("every day of the year, the range reaches back over the prior year-end and a year and a week, inside two years", () => {
+  const DAY = 86_400_000;
+  for (const timeZone of [NY, "Asia/Tokyo", "Pacific/Kiritimati"]) {
+    // Through Dec cutoffs, the Jan 1-7 wraparound, and a Feb 29.
+    for (let date = "2026-12-01"; date <= "2028-03-10"; date = shiftDate(date, 1)) {
+      for (const hour of ["00", "09", "15", "21"]) {
+        const now = `${date}T${hour}:30:00.000Z`;
+        const { start, end } = ytdRequestRange(now, timeZone);
+        const yearBefore = new Date(now);
+        yearBefore.setUTCFullYear(yearBefore.getUTCFullYear() - 1);
+        assert.ok(start <= `${ytdYear(now, timeZone) - 1}-12-20T00:00:00.000Z`, `${now} ${timeZone}: YTD baseline`);
+        assert.ok(Date.parse(start) <= yearBefore.getTime() - 7 * DAY, `${now} ${timeZone}: a year and a week`);
+        assert.ok(Date.parse(start) >= Date.parse(end) - 400 * DAY, `${now} ${timeZone}: inside two years`);
+        assert.equal(start.slice(10), "T00:00:00.000Z");
+      }
+    }
+  }
+  // Two cutoffs on the same session still produce the same range.
+  assert.deepEqual(ytdRequestRange("2027-01-05T21:30:00.000Z", NY), ytdRequestRange("2027-01-06T04:30:00.000Z", NY));
+  assert.deepEqual(ytdRequestRange("2027-01-05T21:30:00.000Z", NY), { start: "2025-12-23T00:00:00.000Z", end: "2027-01-06T05:00:00.000Z" });
 });
 
 test("if any company lacks a split-adjusted window, all are fetched dividend-adjusted, so one basis can chart them", async () => {

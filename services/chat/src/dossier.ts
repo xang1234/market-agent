@@ -1245,7 +1245,7 @@ function performanceSection(read: PerfRead, company: Company, book: Book, charts
       oneYear = book.derived({ company, label: "One-year price return (split-adjusted closes)", period: `${read.one_year.start_date} close to ${read.one_year.end_date} close`, value: growth, unit: "percent",
         formula: "(end close − start close) / start close", primary: null, operands: [], sources: [read.one_year.source_id] });
     }
-  } else notes.push("A one-year return is not shown: no stored close from a year before the cutoff.");
+  } else notes.push("A one-year return is not shown: no current close with one from a year earlier is stored.");
   const ytd = series("Price return");
   const close = series("Last close");
   return ytd === null && close === null && oneYear === null ? { status: "not_on_file" } : { status: "ok", data: { ytd_return: ytd, last_close: close, one_year_return: oneYear, notes } };

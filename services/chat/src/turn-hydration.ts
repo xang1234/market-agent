@@ -1,10 +1,10 @@
 // Fetches what a turn's companies lack before the turn reads them: SEC
 // filings for a company with none on file, its latest 8-Ks and its latest
 // 10-K's segment revenue when none recent are (#853), daily bars for one whose
-// listing lacks a bar from the last completed regular session, and the split
-// history of a listing not checked through the cutoff (#851), so a ticker named
-// in chat is answered and valued from its own data without first opening its
-// page. A turn that charts a YTD window has every company's bars fetched to the
+// listing lacks a bar from the last completed regular session or a year of
+// them, and the split history of a listing not checked through the cutoff
+// (#851), so a ticker named in chat is answered and valued from its own data
+// without first opening its page. A turn that charts a YTD window has every company's bars fetched to the
 // window's cutoff (#232). With unofficial dev providers on, a company with no
 // analyst consensus captured in the dossier's window has Finviz's fetched
 // (#876). The fetches run together inside one budget per turn;
@@ -23,7 +23,7 @@ import type { QueryExecutor } from "../../shared/src/http.ts";
 import { US_EQUITY_MICS } from "../../shared/src/identifiers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
-import { CONSENSUS_DAYS } from "./dossier-loaders.ts";
+import { CONSENSUS_DAYS, ONE_YEAR_LOOKBACK } from "./dossier-loaders.ts";
 import { companyListings, listingsForComparison, listingTimeZones } from "./perf-block.ts";
 import { frozenDataMode, marketHydrationOrigin, ytdRequestRange, type HydrationListing } from "./ytd-hydration.ts";
 
@@ -258,7 +258,11 @@ const TURN_READS: ReadonlyArray<Readonly<{
 // Each company's listing the chart and dossier price read (perf-block.ts
 // priceListingsForTurn): the one the turn named, else its first active by
 // ticker at the cutoff; with `staleOnly`, only a listing without a usable daily
-// bar on or after the last completed regular session (matching loadLatestPrice).
+// bar on or after the last completed regular session (matching loadLatestPrice)
+// in a range that starts a year back (ONE_YEAR_LOOKBACK). A range that starts
+// later, as YTD fetches did, is fetched once more for the one-year return; one
+// that starts a year back but holds fewer bars, as a recent listing's does,
+// was already asked for the year and is not.
 async function listingsToPrice(
   db: QueryExecutor,
   companies: ReadonlyArray<TurnCompany>,
@@ -287,6 +291,7 @@ async function listingsToPrice(
           where r.interval = '1d'
             and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
             and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+            and r.range_start <= $3::timestamptz - interval '${ONE_YEAR_LOOKBACK}'
             and r.as_of <= $3::timestamptz
             and b.ts <= $3::timestamptz
             and b.ts < listing.completed_end
