@@ -133,7 +133,8 @@ const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
 // there, by CIK, each with the balance it was reviewed with. Applies across
 // future 10-Ks of that issuer (like HOLDS_NO_COMPONENT). The same line on
 // another issuer's balance sheet, or with another balance, reads as any other
-// line does: a company line proves nothing. Reviewed (MetaLinks.json, companyfacts
+// line does: a company line proves nothing. A 10-K never says what one holds:
+// none anchors it to a us-gaap concept (ADR 0006). Reviewed (MetaLinks.json, companyfacts
 // and the XBRL instance of each filing):
 // - MNST FY2025 10-K (0001104659-26-020831): accrued promotional allowances, 384.070M
 //   owed to bottlers, distributors and retailers, under current liabilities.
