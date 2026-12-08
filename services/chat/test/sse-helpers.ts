@@ -46,7 +46,7 @@ export async function startChatTestServer(
   t: TestContext,
   options: Parameters<typeof createChatServer>[0] = {},
 ): Promise<string> {
-  const server = createChatServer(options);
+  const server = createChatServer({ heartbeatIntervalMs: 250, ...options });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
   const { port } = server.address() as AddressInfo;

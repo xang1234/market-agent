@@ -235,6 +235,30 @@ test("per-thread coordinator bounds completed turn history retention", async () 
   assert.deepEqual(completedRuns, ["run-1", "run-2"]);
 });
 
+test("per-thread coordinator keeps its newest tombstones up to the cap and drops expired ones", async () => {
+  let clock = 0;
+  const coordinator = createChatCoordinator({
+    maxCompletedTurns: 0,
+    maxCompletedTurnTombstones: 2,
+    completedTurnTombstoneRetentionMs: 100,
+    now: () => clock,
+    runner: ({ emit, runId }) => {
+      emit("turn.started", { stub: true });
+      emit("turn.completed", { message_id: `message-${runId}` });
+    },
+  });
+  for (const runId of ["run-1", "run-2", "run-3"]) {
+    clock += 1;
+    await coordinator.getOrCreateTurn({ threadId: "thread-1", runId }).completed;
+  }
+  assert.equal(coordinator.stats().completedTurnTombstoneCount, 2);
+  assert.throws(() => coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-3" }), ChatTurnUnavailableError);
+  assert.throws(() => coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-2" }), ChatTurnUnavailableError);
+  clock += 200;
+  assert.equal(coordinator.stats().completedTurnTombstoneCount, 0);
+  await coordinator.getOrCreateTurn({ threadId: "thread-1", runId: "run-1" }).completed;
+});
+
 test("per-thread coordinator keeps distinct turn ids under the same run id separate", async () => {
   const coordinator = createChatCoordinator({
     runner: ({ emit, turnId }) => {

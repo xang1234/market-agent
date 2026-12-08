@@ -390,46 +390,40 @@ export function createChatCoordinator(
   const turns = new Map<string, TurnRecord>();
   const completedTurnTombstones = new Map<string, number>();
 
-  const pruneCompletedTurnTombstones = (currentTime = now()) => {
+  // A tombstone is set once, when its turn is evicted, so the map's order is
+  // the order they were set in: the oldest go first, with no sort.
+  const pruneCompletedTurnTombstones = (currentTime: number) => {
     const cutoff = currentTime - completedTurnTombstoneRetentionMs;
     for (const [key, tombstonedAt] of completedTurnTombstones) {
-      if (tombstonedAt < cutoff) {
+      if (tombstonedAt < cutoff || completedTurnTombstones.size > maxCompletedTurnTombstones) {
         completedTurnTombstones.delete(key);
       }
     }
-
-    const tombstones = [...completedTurnTombstones.entries()].sort((left, right) => left[1] - right[1]);
-    while (tombstones.length > maxCompletedTurnTombstones) {
-      const [oldestKey] = tombstones.shift()!;
-      completedTurnTombstones.delete(oldestKey);
-    }
   };
 
-  const rememberEvictedCompletedTurn = (key: string, currentTime = now()) => {
+  const evictCompletedTurn = (key: string, currentTime: number) => {
     completedTurnTombstones.set(key, currentTime);
-    pruneCompletedTurnTombstones(currentTime);
+    turns.delete(key);
   };
 
   const pruneCompletedTurns = () => {
     const currentTime = now();
-    pruneCompletedTurnTombstones(currentTime);
     const cutoff = currentTime - completedTurnRetentionMs;
+    let completedCount = 0;
     for (const [key, record] of turns) {
-      if (record.completedAt !== null && record.completedAt < cutoff) {
-        rememberEvictedCompletedTurn(key, currentTime);
-        turns.delete(key);
-      }
+      if (record.completedAt === null) continue;
+      if (record.completedAt < cutoff) evictCompletedTurn(key, currentTime);
+      else completedCount += 1;
     }
 
-    const completed = [...turns.entries()]
-      .filter((entry): entry is [string, TurnRecord & { completedAt: number }] => entry[1].completedAt !== null)
-      .sort((left, right) => left[1].completedAt - right[1].completedAt);
-
-    while (completed.length > maxCompletedTurns) {
-      const [oldestKey] = completed.shift()!;
-      rememberEvictedCompletedTurn(oldestKey);
-      turns.delete(oldestKey);
+    // Turns complete out of creation order, so only an excess sorts them.
+    if (completedCount > maxCompletedTurns) {
+      const completed = [...turns.entries()]
+        .filter((entry): entry is [string, TurnRecord & { completedAt: number }] => entry[1].completedAt !== null)
+        .sort((left, right) => left[1].completedAt - right[1].completedAt);
+      for (const [oldestKey] of completed.slice(0, completedCount - maxCompletedTurns)) evictCompletedTurn(oldestKey, currentTime);
     }
+    pruneCompletedTurnTombstones(currentTime);
   };
 
   return {
@@ -1031,7 +1025,8 @@ class MutableChatTurnHandle implements ChatTurnHandle {
   }
 
   private append(event: ChatSseEvent): ChatSseEvent {
-    const immutableEvent = deepFreeze(cloneEvent(event));
+    // A delta is plain JSON and comes many times an answer, so it is copied and frozen in one pass.
+    const immutableEvent = event.type === "block.delta" ? frozenJsonCopy(event) : deepFreeze(cloneEvent(event));
     // Nothing a stopped turn's work goes on to emit reaches its stream.
     if (this.#terminal?.type === "turn.stopped") return immutableEvent;
     this.#events.push(immutableEvent);
@@ -1470,6 +1465,12 @@ function nonNegativeFiniteNumber(value: number, label: string): number {
 
 function cloneEvent(event: ChatSseEvent): ChatSseEvent {
   return structuredClone(event) as ChatSseEvent;
+}
+
+function frozenJsonCopy<T>(value: T): T {
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return Object.freeze(value.map(frozenJsonCopy)) as T;
+  return Object.freeze(Object.fromEntries(Object.entries(value).map(([key, child]) => [key, frozenJsonCopy(child)]))) as T;
 }
 
 function deepFreeze<T>(value: T, seen = new Set<object>()): T {
