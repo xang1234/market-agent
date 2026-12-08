@@ -263,11 +263,13 @@ async function readMessages(db: ChatMessagePersistenceDb, where: string, values:
     values,
   );
   // Every snapshot a message or any of its blocks names: an imported block keeps
-  // the snapshot it came from.
-  const snapshots = await loadSealedSnapshots(db, rows.flatMap((row) => [row.snapshot_id, ...blockSnapshotIds(row.blocks)]));
-  return rows.map(({ work_summary, ...row }) => Object.freeze({
+  // the snapshot it came from. A message proven before needs none read again.
+  const proven = provenOn(db);
+  const cached = rows.map((row) => proven.get(proofKey(row)));
+  const snapshots = await loadSealedSnapshots(db, rows.flatMap((row, index) => (cached[index] ? [] : snapshotIdsOf(row))));
+  return rows.map(({ work_summary, ...row }, index) => Object.freeze({
     ...row,
-    block_proofs: blockProofs(row, snapshots),
+    block_proofs: cached[index] ?? rememberProofs(proven, row, snapshots),
     // Last, where a turn's completion adds it (work-summary.ts): the two read alike.
     ...(work_summary == null ? {} : { work_summary }),
   }));
@@ -284,6 +286,30 @@ export async function saveChatMessageWorkSummary(
       where message_id = $1::uuid and thread_id = $2::uuid and role = 'assistant'`,
     [input.message_id, input.thread_id, serializeJsonValue(input.work_summary)],
   );
+}
+
+// A message's proofs, by its snapshot and content, per database read: both
+// sealed snapshots and stored blocks never change, so a proof read once holds.
+// Only proofs whose every snapshot was found are kept, as a missing one may yet be sealed.
+// ponytail: insertion-order eviction at PROOFS_KEPT; an LRU if hot threads fall out.
+const PROOFS_KEPT = 2_000;
+type Proven = Map<string, Readonly<Record<string, BlockProof>>>;
+const PROVEN = new WeakMap<object, Proven>();
+function provenOn(db: object): Proven {
+  let proven = PROVEN.get(db);
+  if (!proven) PROVEN.set(db, (proven = new Map()));
+  return proven;
+}
+const proofKey = (row: Pick<ChatMessageRow, "snapshot_id" | "content_hash">) => `${row.snapshot_id}\0${row.content_hash}`;
+const snapshotIdsOf = (row: Pick<ChatMessageRow, "blocks" | "snapshot_id">) => [row.snapshot_id, ...blockSnapshotIds(row.blocks)];
+
+function rememberProofs(proven: Proven, row: Pick<ChatMessageRow, "blocks" | "snapshot_id" | "content_hash">, snapshots: ReadonlyMap<string, SealedSnapshotRecord>): Record<string, BlockProof> {
+  const proofs = Object.freeze(blockProofs(row, snapshots));
+  if (snapshotIdsOf(row).every((id) => snapshots.has(id))) {
+    proven.set(proofKey(row), proofs);
+    if (proven.size > PROOFS_KEPT) proven.delete(proven.keys().next().value!);
+  }
+  return proofs;
 }
 
 function blockSnapshotIds(blocks: JsonValue): string[] {
@@ -554,57 +580,46 @@ async function persistSealedChatMessage(
 ): Promise<PersistChatMessageAfterSnapshotSealResult & { ok: true }> {
   const snapshotId = seal.snapshot.snapshot_id;
   let messageId: string;
-  await db.query("begin");
-  try {
-    const { rows } = await db.query<{ message_id: string }>(
-      `insert into chat_messages
+  // One statement, so the message and its thread's latest snapshot commit together.
+  const { rows } = await db.query<{ message_id: string }>(
+    `with inserted as (
+       insert into chat_messages
          (message_id, thread_id, role, snapshot_id, blocks, content_hash, answered_by, research_scope)
        values ($8::uuid, $1::uuid, $2::chat_role, $3::uuid, $4::jsonb, $5, $6, $7::jsonb)
        on conflict (message_id) do nothing
-       returning message_id::text as message_id`,
-      [
-        input.thread_id,
-        input.role,
-        snapshotId,
-        serializeJsonValue(input.blocks),
-        input.content_hash,
-        input.answered_by ?? null,
-        input.research_scope === undefined ? null : serializeJsonValue(input.research_scope),
-        input.message_id ?? randomUUID(),
-      ],
+       returning message_id
+     ), touched as (
+       update chat_threads
+          set latest_snapshot_id = $3::uuid,
+              updated_at = now()
+        where thread_id = $1::uuid and exists (select 1 from inserted)
+     )
+     select message_id::text as message_id from inserted`,
+    [
+      input.thread_id,
+      input.role,
+      snapshotId,
+      serializeJsonValue(input.blocks),
+      input.content_hash,
+      input.answered_by ?? null,
+      input.research_scope === undefined ? null : serializeJsonValue(input.research_scope),
+      input.message_id ?? randomUUID(),
+    ],
+  );
+  const inserted = rows[0];
+  if (inserted === undefined) {
+    if (input.message_id === undefined) {
+      throw new Error("persistChatMessageAfterSnapshotSeal: chat message insert returned no row");
+    }
+    // A turn re-run after a restart keeps the answer its first attempt saved.
+    const held = await db.query(
+      `select 1 from chat_messages where message_id = $1::uuid and thread_id = $2::uuid and role = $3::chat_role`,
+      [input.message_id, input.thread_id, input.role],
     );
-    const inserted = rows[0];
-    if (inserted === undefined) {
-      if (input.message_id === undefined) {
-        throw new Error("persistChatMessageAfterSnapshotSeal: chat message insert returned no row");
-      }
-      // A turn re-run after a restart keeps the answer its first attempt saved.
-      const held = await db.query(
-        `select 1 from chat_messages where message_id = $1::uuid and thread_id = $2::uuid and role = $3::chat_role`,
-        [input.message_id, input.thread_id, input.role],
-      );
-      if (held.rows.length === 0) throw new ChatMessageIdTakenError(input.message_id);
-      messageId = input.message_id;
-    } else {
-      messageId = inserted.message_id;
-      await db.query(
-        `update chat_threads
-            set latest_snapshot_id = $2::uuid,
-                updated_at = now()
-          where thread_id = $1::uuid`,
-        [input.thread_id, snapshotId],
-      );
-    }
-    await db.query("commit");
-  } catch (error) {
-    try {
-      await db.query("rollback");
-    } catch (rollbackError) {
-      if (error !== null && typeof error === "object") {
-        (error as { rollback_error?: unknown }).rollback_error = rollbackError;
-      }
-    }
-    throw error;
+    if (held.rows.length === 0) throw new ChatMessageIdTakenError(input.message_id);
+    messageId = input.message_id;
+  } else {
+    messageId = inserted.message_id;
   }
 
   // Read back through the read model, so the caller holds what any later read returns.

@@ -195,7 +195,7 @@ export const generateThreadTitle: ChatThreadTitleGenerator = async (job) =>
 async function sealAssistantMessageSnapshot(input: ChatAssistantMessagePersistenceInput): Promise<ChatSealResult> {
   const snapshotId = snapshotIdFromBlocks(input.blocks);
   const asOf = maxBlockAsOf(input.blocks) ?? turnNow(process.env);
-  const userId = await threadUserId(input.threadId);
+  const userId = input.userId ?? await threadUserId(input.threadId);
   return withPoolClient(pool(), async (client: PoolClient) => {
     try {
       await client.query("begin");
@@ -205,6 +205,7 @@ async function sealAssistantMessageSnapshot(input: ChatAssistantMessagePersisten
       // On this client alone: one waiting for another while it holds its locks
       // would stall the pool once every client did.
       const manifest = await manifestFromBlockRefs(client, {
+        loggedHashes: loggedResultHashes(input.tool_calls ?? []),
         subjectRefs: subjectRefsFromBlocks(blocks, input.threadId),
         asOf,
         modelVersion: "chat-local-runtime",
@@ -271,13 +272,14 @@ async function threadUserId(threadId: string): Promise<string | null> {
 }
 
 async function manifestFromBlockRefs(db: PoolClient, input: {
+  loggedHashes: ReadonlyMap<string, string>;
   subjectRefs: ReadonlyArray<SnapshotSubjectRef>;
   asOf: string;
   modelVersion: string;
   blocks: ReadonlyArray<Record<string, unknown>>;
 }): Promise<SnapshotManifestDraft> {
   const toolCallIds = uuidRefsFromBlocks(input.blocks, "tool_call_ids");
-  const toolCallResultHashes = await loadToolCallResultHashes(db, toolCallIds);
+  const toolCallResultHashes = await loadToolCallResultHashes(db, toolCallIds, input.loggedHashes);
   const seriesSpecs = input.blocks.flatMap((block) =>
     Array.isArray(block.provenance_series_specs) ? block.provenance_series_specs as JsonValue[] : []
   );
@@ -320,21 +322,29 @@ function seriesSemantics(specs: ReadonlyArray<JsonValue>): {
   };
 }
 
+// What writeLocalToolCallLogs stored for the turn's calls: each ok call with a result, by its hash.
+function loggedResultHashes(toolCalls: ReadonlyArray<ChatAnalystToolCall>): Map<string, string> {
+  return new Map(toolCalls.flatMap((call) => (call.status === "ok" && call.result !== undefined ? [[call.tool_call_id, hashJsonValue(call.result)] as const] : [])));
+}
+
+// The cited calls' logged hashes: this turn's as it logged them, any other's as stored.
 async function loadToolCallResultHashes(
   db: PoolClient,
   toolCallIds: ReadonlyArray<string>,
+  logged: ReadonlyMap<string, string>,
 ): Promise<ReadonlyArray<{ tool_call_id: string; result_hash: string }>> {
   if (toolCallIds.length === 0) return Object.freeze([]);
-  const { rows } = await db.query<{ tool_call_id: string; result_hash: string }>(
+  const unknown = toolCallIds.filter((id) => !logged.has(id));
+  const { rows } = unknown.length === 0 ? { rows: [] } : await db.query<{ tool_call_id: string; result_hash: string }>(
     `select tool_call_id::text as tool_call_id,
             result_hash
        from tool_call_logs
       where tool_call_id = any($1::uuid[])
         and status = 'ok'
         and result_hash is not null`,
-    [toolCallIds],
+    [unknown],
   );
-  const byId = new Map(rows.map((row) => [row.tool_call_id, row.result_hash]));
+  const byId = new Map([...logged, ...rows.map((row) => [row.tool_call_id, row.result_hash] as const)]);
   return Object.freeze(
     toolCallIds.flatMap((tool_call_id) => {
       const result_hash = byId.get(tool_call_id);
@@ -347,30 +357,26 @@ export async function writeLocalToolCallLogs(
   threadId: string,
   toolCalls: ReadonlyArray<ChatAnalystToolCall>,
 ): Promise<void> {
-  for (const toolCall of toolCalls) {
-    if (toolCall.status !== "ok" || toolCall.result === undefined) continue;
-    const args = (toolCall.arguments ?? {}) as JsonValue;
-    const result = toolCall.result;
-    await pool().query(
-      `insert into tool_call_logs
-         (tool_call_id, thread_id, tool_name, args, result_hash, duration_ms, status, error_code)
-       values ($1::uuid, $2::uuid, $3, $4::jsonb, $5, $6, $7, $8)
-       on conflict (tool_call_id) do update
-          set result_hash = excluded.result_hash,
-              status = excluded.status,
-              error_code = excluded.error_code`,
-      [
-        toolCall.tool_call_id,
-        threadId,
-        toolCall.tool_name,
-        serializeJsonValue(toolCallArgsDigest(args)),
-        hashJsonValue(result),
-        0,
-        "ok",
-        null,
-      ],
-    );
-  }
+  // One row per call, its last report winning as one insert after another did.
+  const logged = [...new Map(toolCalls.flatMap((call) => (call.status === "ok" && call.result !== undefined ? [[call.tool_call_id, call] as const] : []))).values()];
+  if (logged.length === 0) return;
+  await pool().query(
+    `insert into tool_call_logs
+       (tool_call_id, thread_id, tool_name, args, result_hash, duration_ms, status, error_code)
+     select id, $1::uuid, name, args, hash, 0, 'ok', null
+       from unnest($2::uuid[], $3::text[], $4::jsonb[], $5::text[]) as t(id, name, args, hash)
+     on conflict (tool_call_id) do update
+        set result_hash = excluded.result_hash,
+            status = excluded.status,
+            error_code = excluded.error_code`,
+    [
+      threadId,
+      logged.map((call) => call.tool_call_id),
+      logged.map((call) => call.tool_name),
+      logged.map((call) => serializeJsonValue(toolCallArgsDigest((call.arguments ?? {}) as JsonValue))),
+      logged.map((call) => hashJsonValue(call.result!)),
+    ],
+  );
 }
 
 function uuidRefsFromBlocks(

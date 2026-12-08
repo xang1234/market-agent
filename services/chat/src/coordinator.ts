@@ -150,6 +150,9 @@ export type ChatAssistantMessagePersistenceInput = {
   content_hash: string;
   answered_by?: string;
   research_scope?: ResearchScope;
+  // The turn's user and logged tool calls, which the seal would otherwise read again.
+  userId?: string;
+  tool_calls?: ReadonlyArray<ChatAnalystToolCall>;
   // The blocks to seal and save in place of `blocks` when the seal leaves out
   // claims they quote that are no longer citable or cannot be checked (#557).
   // Without it, a seal that would leave one out is refused.
@@ -669,6 +672,8 @@ async function emitAnalystAnswer(
         blocks: saved.blocks,
         content_hash: saved.content_hash,
         ...answeredBy,
+        ...(context.userId ? { userId: context.userId } : {}),
+        tool_calls: result.tool_calls,
         ...(result.research_scope ? { research_scope: result.research_scope } : {}),
         ...(result.without
           ? {

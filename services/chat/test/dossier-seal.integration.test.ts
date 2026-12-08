@@ -89,7 +89,8 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const [chart] = perf(nvdaRead).chart_blocks;
     assert.deepEqual((chart!.series as Array<{ name: string }>).map((line) => line.name), [nvdaRead!.company, amdRead!.company]);
     assert.deepEqual(perf(amdRead).chart_blocks, []);
-    assert.deepEqual([nvdaRead, amdRead].map((company) => [...new Set(perf(company).figures.map((figure) => figure.company))]), [[nvdaRead!.company], [amdRead!.company]]);
+    const specs = (chart!.provenance_series_specs as Array<{ series_ref: string }>).map((spec) => spec.series_ref);
+    assert.deepEqual([nvdaRead, amdRead].map((company) => [...new Set(perf(company).figures.map((figure) => figure.series_ref))]), [[specs[0]], [specs[1]]]);
   });
 
   await t.test("the per-section helpers read the same rows on their own", async () => {

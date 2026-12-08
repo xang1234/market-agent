@@ -20,6 +20,8 @@ import { dataRefSeriesRefs, extractBlockRefs, type VerifierBlock } from "./snaps
 import type { JsonObject } from "./manifest-staging.ts";
 import { isRecord } from "../../shared/src/http.ts";
 
+type BlockRefs = ReturnType<typeof extractBlockRefs>;
+
 export type BlockProof = {
   evidence: "linked" | "unknown";
   calculation: "verified" | "not_verified";
@@ -68,8 +70,9 @@ function citesOnlySealed(block: Record<string, unknown>, snapshot: SealedSnapsho
   if (typeof block.kind === "string" && LITERAL_VALUE_KINDS.has(block.kind)) return false;
   try {
     if (block.kind === "perf_comparison" && !eachLineHasItsOwnSeries(block, snapshot)) return false;
-    if (!citedSeriesAllChecked(block, snapshot)) return false;
-    return citedRefsAllSealed(block, snapshot);
+    const refs = extractBlockRefs(block as unknown as VerifierBlock);
+    if (!citedSeriesAllChecked(refs, snapshot)) return false;
+    return citedRefsAllSealed(block, refs, snapshot);
   } catch {
     return false;
   }
@@ -88,12 +91,12 @@ function eachLineHasItsOwnSeries(block: Record<string, unknown>, snapshot: Seale
 
 // A price return in prose shows its line's last point (#317): the seal checks it
 // against a line whose points it checked only since #236.
-function citedSeriesAllChecked(block: Record<string, unknown>, snapshot: SealedSnapshotRecord): boolean {
+function citedSeriesAllChecked(refs: BlockRefs, snapshot: SealedSnapshotRecord): boolean {
   const checked = new Set(snapshot.checked_series_refs);
-  return extractBlockRefs(block as unknown as VerifierBlock).every((ref) => ref.ref_kind !== "series" || checked.has(ref.ref_id));
+  return refs.every((ref) => ref.ref_kind !== "series" || checked.has(ref.ref_id));
 }
 
-function citedRefsAllSealed(block: Record<string, unknown>, snapshot: SealedSnapshotRecord): boolean {
+function citedRefsAllSealed(block: Record<string, unknown>, refs: BlockRefs, snapshot: SealedSnapshotRecord): boolean {
   const params = isRecord(block.data_ref) && isRecord(block.data_ref.params) ? block.data_ref.params : {};
   // Both forms the seal accepts: series_ref and series_refs.
   const seriesRefs = dataRefSeriesRefs(params as JsonObject);
@@ -106,7 +109,7 @@ function citedRefsAllSealed(block: Record<string, unknown>, snapshot: SealedSnap
     series: new Set(snapshot.series_refs),
   };
   const cited = [
-    ...extractBlockRefs(block as unknown as VerifierBlock).map((ref) => [ref.ref_kind, ref.ref_id] as const),
+    ...refs.map((ref) => [ref.ref_kind, ref.ref_id] as const),
     ...seriesRefs.map((id) => ["series", id] as const),
     ...(Array.isArray(params.fact_bindings) ? params.fact_bindings : [])
       .flatMap((binding) => isRecord(binding) && typeof binding.fact_id === "string" ? [["fact", binding.fact_id] as const] : []),

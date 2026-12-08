@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -64,7 +65,7 @@ test("chat message persistence inserts only after snapshot sealing succeeds", as
 
   assert.equal(result.ok, true);
   assert.equal(result.message.snapshot_id, "22222222-2222-4222-a222-222222222222");
-  assert.deepEqual(steps, ["seal", "begin", "insert", "update-thread", "commit", "select-message", "select-snapshots"]);
+  assert.deepEqual(steps, ["seal", "insert", "select-message", "select-snapshots"]);
 
   const insert = db.queries.find((query) => query.text.includes("insert into chat_messages"));
   assert.ok(insert, "expected chat message insert");
@@ -158,7 +159,7 @@ test("chat message persistence with pool pins insert transaction to one client",
   });
 
   assert.equal(result.ok, true);
-  assert.deepEqual(steps, ["seal", "begin", "insert", "update-thread", "commit", "select-message", "select-snapshots", "release"]);
+  assert.deepEqual(steps, ["seal", "insert", "select-message", "select-snapshots", "release"]);
   assert.equal(pool.releasedWith, undefined);
 });
 
@@ -181,7 +182,7 @@ test("a committed message that cannot be read back fails the write, and the clie
       }),
     /persistChatMessageAfterSnapshotSeal: the committed message 33333333-3333-4333-a333-333333333333 could not be read back/,
   );
-  assert.deepEqual(steps, ["begin", "insert", "update-thread", "commit", "select-message"]);
+  assert.deepEqual(steps, ["insert", "select-message"]);
   assert.equal(released, 1);
 });
 
@@ -210,7 +211,7 @@ test("a committed message whose read-back fails completes the turn with its id a
   assert.equal(completed.message_id, "33333333-3333-4333-a333-333333333333");
   assert.equal("message" in completed, false);
   assert.equal(events.find((event) => event.type === "snapshot.staged")?.snapshot_id, "22222222-2222-4222-a222-222222222222");
-  assert.deepEqual(steps, ["begin", "insert", "update-thread", "commit", "select-message"]);
+  assert.deepEqual(steps, ["insert", "select-message"]);
   assert.equal(logged.mock.callCount(), 1);
   const [note, cause] = logged.mock.calls[0]!.arguments as [string, Error];
   assert.equal(note, "[chat] the committed message 33333333-3333-4333-a333-333333333333 could not be read back; its turn completes without it");
@@ -259,10 +260,7 @@ test("chat message persistence adapter wires coordinator persistence through sea
   // Read on the pinned client after commit, before it goes back to the pool.
   assert.deepEqual(steps, [
     "seal:11111111-1111-4111-a111-111111111111:assistant",
-    "begin",
     "insert",
-    "update-thread",
-    "commit",
     "select-message",
     "select-snapshots",
     "release",
@@ -466,6 +464,33 @@ test("each block is judged against its own snapshot, as imported blocks keep the
   assert.equal(proofs.imported.evidence, "linked", "sealed in the snapshot it came from");
   assert.equal(proofs.local.evidence, "unknown", "the row snapshot did not seal its fact");
   assert.deepEqual(queried, [[ROW, ORIGIN]], "malformed ids never reach the uuid cast");
+});
+
+test("a message's proofs are read once per database, unless a snapshot it names was not yet sealed", async () => {
+  const SEALED = "22222222-2222-4222-a222-222222222222";
+  const PENDING = "55555555-5555-4555-a555-555555555555";
+  const FACT = "00000000-0000-4000-8000-0000000000f1";
+  const message = (snapshot_id: string, content_hash: string) => ({
+    message_id: randomUUID(), thread_id: "11111111-1111-4111-a111-111111111111", role: "assistant", snapshot_id,
+    blocks: [{ id: "b", kind: "metric_row", items: [{ label: "Revenue", value_ref: FACT, format: "$1B" }] }],
+    content_hash, created_at: "2026-05-06T00:00:00.000Z",
+  });
+  const rows = [message(SEALED, "sha256:sealed"), message(PENDING, "sha256:pending")];
+  const queried: unknown[] = [];
+  const db = messageListDb((text, values) => {
+    if (text.includes("from chat_threads")) return [{ owned: true }];
+    if (text.includes("from chat_messages")) return rows;
+    if (text.includes("from snapshots")) {
+      queried.push(values?.[0]);
+      return [{ snapshot_id: SEALED, fact_refs: [FACT], claim_refs: [], event_refs: [], document_refs: [], source_ids: [], series_specs: [] }];
+    }
+    throw new Error(`unexpected query: ${text}`);
+  });
+  const read = () => listChatMessagesForThread(db, { thread_id: "11111111-1111-4111-a111-111111111111", user_id: "00000000-0000-4000-8000-000000000001" });
+  const [first, second] = [await read(), await read()];
+  assert.deepEqual(second, first);
+  assert.deepEqual(first!.messages.map((entry) => entry.block_proofs.b!.evidence), ["linked", "unknown"]);
+  assert.deepEqual(queried, [[SEALED, PENDING], [PENDING]]);
 });
 
 test("blocks sharing an id share no proof: the id claims nothing (#193)", async () => {
