@@ -42,7 +42,12 @@ import { derivationValue } from "../../financial-core/src/derivation.ts";
 import type { ShareBasis } from "../../financial-core/src/evidence-vocabulary.ts";
 import { explainedBySplits, filingRounding, sameRoundedFigure, splitHistoryCovers, splitsRestate, sumWithinRounding, type RoundedFigure } from "../../financial-core/src/split-adjustment.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { checkTokenAgainstStoredValue, recordFactPrecisionAttestation } from "../../evidence/src/financial-attestations.ts";
+import {
+  checkTokenAgainstStoredValue,
+  recordFactFinancialContexts,
+  recordFactPrecisionAttestation,
+  recordFactPrecisionAttestations,
+} from "../../evidence/src/financial-attestations.ts";
 import { recordFactFinancialContext } from "../../evidence/src/financial-context.ts";
 import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned-transaction.ts";
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
@@ -308,15 +313,9 @@ async function hydrateSecPeriods(
   } catch (error) {
     secFailure = { error };
   }
-  const stored: Array<Awaited<ReturnType<typeof storeFiling>> & { extracted: ExtractedFiling }> = [];
-  for (const filing of filings) {
-    try {
-      stored.push({ ...(await storeFiling(db, filing, clock)), extracted: filing });
-    } catch (error) {
-      if (!(error instanceof FundamentalsDataUnavailableError)) throw error;
-      secFailure ??= { error, fiscal_year: filing.target.fiscal_year, fiscal_period: filing.target.fiscal_period };
-    }
-  }
+  const stored = await storeFilings(db, filings, clock, (filing, error) => {
+    secFailure ??= { error, fiscal_year: filing.target.fiscal_year, fiscal_period: filing.target.fiscal_period };
+  });
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings: stored.flatMap((entry) => (entry.filing ? [entry.filing] : [])), logger });
   // ponytail: the newest stored 10-K only, the balance net cash and EV read;
   // an older year's dropped line stays unproven until its own 10-K is read.
@@ -403,10 +402,9 @@ export async function backfillSecCompanionStatements(
   const metaLinksFetcher = memoizeMetaLinksFetcher(input.fetcher);
   const periods = new Map(rows.map((row) => [`${row.fiscal_year}|${row.fiscal_period}`, row]));
   for (const fiscal_year of tenKFiscalYears(fetched.facts, history)) periods.set(`${fiscal_year}|FY`, { fiscal_year, fiscal_period: "FY" });
-  const filings: SecFilingRef[] = [];
-  const onFile: Array<{ fiscal_year: number; fiscal_period: FiscalPeriod }> = [];
+  const extracted: ExtractedFiling[] = [];
   for (const period of periods.values()) {
-    const extracted = await extractFiling({
+    extracted.push(await extractFiling({
       fetched,
       cik,
       issuerId: input.issuerId,
@@ -416,11 +414,11 @@ export async function backfillSecCompanionStatements(
       income: "repair",
       fetcher: metaLinksFetcher,
       logger: input.logger ?? console,
-    });
-    const { filing, stored } = await storeFiling(db, extracted, input.clock ?? (() => new Date()));
-    if (filing) filings.push(filing);
-    if (stored) onFile.push({ fiscal_year: period.fiscal_year, fiscal_period: period.fiscal_period });
+    }));
   }
+  const stored = await storeFilings(db, extracted, input.clock ?? (() => new Date()));
+  const filings = stored.flatMap((entry) => (entry.filing ? [entry.filing] : []));
+  const onFile = stored.flatMap((entry) => (entry.stored ? [{ fiscal_year: entry.extracted.target.fiscal_year, fiscal_period: entry.extracted.target.fiscal_period }] : []));
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings, logger: input.logger ?? console });
   return isNonEmpty(onFile) ? { status: "stored", rows: onFile } : { status: "empty", reason: "missing_coverage" };
 }
@@ -586,6 +584,85 @@ async function laterBalanceLines(input: IngestInput, companions: ReadonlyArray<E
   }));
 }
 
+type StoredFiling = { statement: NormalizedStatement | null; filing: SecFilingRef | null; stored: boolean; extracted: ExtractedFiling };
+
+/** What one download's filings share, worked out once for all of them. */
+type DownloadState = {
+  registry: MetricRegistry;
+  /** The download's newest filing date (newestFiledDate). */
+  newestFiled: string;
+  /** Whether a committed filing has retired the inferences this download refutes. */
+  inferencesChecked: boolean;
+};
+
+// Stores one download's filings (all of one issuer), each in its own
+// transaction. The last one also retires the golden facts they replace and
+// walks the issuer's restatements (issuerWideRecords), once for them all: the
+// walk reads every filing on file. When the last stores nothing, a transaction
+// of its own does it. `unavailable` takes SEC's failure of one filing's data,
+// which costs only that filing; without it, that failure throws.
+async function storeFilings(
+  db: FundamentalsTransactionalQueryExecutor,
+  filings: ReadonlyArray<ExtractedFiling>,
+  clock: () => Date,
+  unavailable?: (filing: ExtractedFiling, error: FundamentalsDataUnavailableError) => void,
+): Promise<StoredFiling[]> {
+  const [first] = filings;
+  if (!first) return [];
+  const { input } = first;
+  const download: DownloadState = {
+    registry: await loadMetricRegistry(db, filings.flatMap(filingMetricKeys)),
+    newestFiled: newestFiledDate(input.fetched),
+    inferencesChecked: false,
+  };
+  const stored: StoredFiling[] = [];
+  let walked = false;
+  for (const [index, filing] of filings.entries()) {
+    try {
+      const outcome = await storeFiling(db, filing, download, clock, index === filings.length - 1);
+      walked = outcome.walked;
+      stored.push({ statement: outcome.statement, filing: outcome.filing, stored: outcome.stored, extracted: filing });
+    } catch (error) {
+      if (!unavailable || !(error instanceof FundamentalsDataUnavailableError)) throw error;
+      unavailable(filing, error);
+    }
+  }
+  if (!walked && stored.some((entry) => entry.stored)) {
+    await withPinnedTransaction(db, async (client) => {
+      await lockIssuer(client, input.issuerId);
+      if (await issuerHoldsCik(client, input.issuerId, input.cik)) await issuerWideRecords(client, input, clock);
+    });
+  }
+  return stored;
+}
+
+// Retires the golden facts SEC facts replace, and records the restatements
+// the download shows of every original on file.
+async function issuerWideRecords(db: FundamentalsQueryExecutor, input: IngestInput, clock: () => Date): Promise<void> {
+  await retireGoldenFacts(db, input.issuerId);
+  await recordSecRestatements(db, {
+    facts: input.fetched.facts,
+    cik: input.cik,
+    issuerId: input.issuerId,
+    evidence: input.fetched.evidence,
+    clock,
+  });
+}
+
+function filingMetricKeys({ income, companions, coverCount, laterBalance }: ExtractedFiling): string[] {
+  return [
+    ...[...(income ? [income] : []), ...companions].flatMap((entry) => entry.statement.lines.map((line) => line.metric_key)),
+    ...(coverCount ? [coverCount.line.metric_key] : []),
+    ...laterBalance.map((entry) => entry.line.metric_key),
+  ];
+}
+
+// Each ingest of an issuer checks its inferences against what it reads, so
+// two at once could each re-store a figure the other refutes (#342).
+async function lockIssuer(db: FundamentalsQueryExecutor, issuerId: UUID): Promise<void> {
+  await db.query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))", [issuerId]);
+}
+
 // Stores one filing's statements for a fiscal period from a companyfacts
 // download, in one transaction: the income statement, and the same filing's
 // cash flow and balance sheet beside it. Income is "require" (a lookup: it must
@@ -598,14 +675,13 @@ async function laterBalanceLines(input: IngestInput, companions: ReadonlyArray<E
 async function storeFiling(
   db: FundamentalsTransactionalQueryExecutor,
   { input, accessionNumber, source, sourceId, target, income, companions, coverCount, laterBalance }: ExtractedFiling,
+  download: DownloadState,
   clock: () => Date,
-): Promise<{ statement: NormalizedStatement | null; filing: SecFilingRef | null; stored: boolean }> {
+  // Whether this filing's transaction runs issuerWideRecords for the download.
+  walk: boolean,
+): Promise<Omit<StoredFiling, "extracted"> & { walked: boolean }> {
   const asOf = input.fetched.evidence.completed_at;
-  const registry = await loadMetricRegistry(db, [
-    ...[...(income ? [income] : []), ...companions].flatMap((entry) => entry.statement.lines.map((line) => line.metric_key)),
-    ...(coverCount ? [coverCount.line.metric_key] : []),
-    ...laterBalance.map((entry) => entry.line.metric_key),
-  ]);
+  const { registry } = download;
   const mapped = [
     ...(income ? [{ ...income, mapped: mapSecStatement(registry, income.statement) }] : []),
     ...mapCompanions(registry, companions, target, input.logger),
@@ -614,18 +690,16 @@ async function storeFiling(
   const later = laterBalance.flatMap((entry) => mapPointLine(registry, entry, target, input.logger) ?? []);
   if (mapped.length === 0 && !cover) {
     if (source) await upsertSecFilingSource(db, source);
-    return { statement: income?.statement ?? null, filing: null, stored: false };
+    return { statement: income?.statement ?? null, filing: null, stored: false, walked: false };
   }
   const stored = await withPinnedTransaction(db, async (client) => {
-    // Each ingest of an issuer checks its inferences against what it reads, so
-    // two at once could each re-store a figure the other refutes (#342).
-    await client.query("select pg_advisory_xact_lock(hashtextextended($1::text, 0))", [input.issuerId]);
+    await lockIssuer(client, input.issuerId);
     if (!(await issuerHoldsCik(client, input.issuerId, input.cik))) return false;
     if (source) await upsertSecFilingSource(client, source);
     // A download older than one already stored may lack the noncontrolling
     // interest the newer one reported, so it leaves every figure it would
     // infer as it is: none stored, none retired.
-    const newest = await isNewestDownload(client, input.issuerId, input.fetched);
+    const newest = await isNewestDownload(client, input.issuerId, download.newestFiled);
     if (!newest && (income?.inferences.size ?? 0) > 0) {
       input.logger?.warn(`sec: a download older than one stored for issuer ${input.issuerId} infers no net income`);
     }
@@ -636,6 +710,10 @@ async function storeFiling(
       : new Map<string, string[]>();
     if (!newest) for (const metricKey of income?.inferences.keys() ?? []) stale.delete(metricKey);
     if (stale.size > 0) await invalidateWithDependents(client, input.issuerId, [...stale.values()].flat());
+    // Before any fact is stored, so none conflicts with a refuted inference
+    // still active. The download's own inferences are never refuted by it, so
+    // once one filing has committed this, the rest need not.
+    if (!download.inferencesChecked) await retireRefutedInferences(client, input.issuerId, input.fetched.facts);
     for (const entry of mapped) {
       const statement = newest ? entry.mapped : { ...entry.mapped, lines: entry.mapped.lines.filter((line) => !entry.inferences.has(line.metric_key)) };
       const inserted = await persistStatementFacts(client, statement, clock, {
@@ -675,15 +753,7 @@ async function storeFiling(
       });
       await recordSecFetchPublication(client, { sourceId: laterSourceId, accessionNumber: entry.token.accn, evidence: input.fetched.evidence });
     }
-    await retireRefutedInferences(client, input.issuerId, input.fetched.facts);
-    await retireGoldenFacts(client, input.issuerId);
-    await recordSecRestatements(client, {
-      facts: input.fetched.facts,
-      cik: input.cik,
-      issuerId: input.issuerId,
-      evidence: input.fetched.evidence,
-      clock,
-    });
+    if (walk) await issuerWideRecords(client, input, clock);
     if (accessionNumber) {
       await recordSecFetchPublication(client, { sourceId, accessionNumber, evidence: input.fetched.evidence });
     }
@@ -691,9 +761,10 @@ async function storeFiling(
   });
   if (!stored) {
     input.logger.warn(`sec: issuer ${input.issuerId} no longer holds CIK ${input.cik}; its download is not stored`);
-    return { statement: null, filing: null, stored: false };
+    return { statement: null, filing: null, stored: false, walked: false };
   }
-  return { statement: income?.statement ?? null, filing: accessionNumber ? { sourceId, accessionNumber } : null, stored: true };
+  download.inferencesChecked = true;
+  return { statement: income?.statement ?? null, filing: accessionNumber ? { sourceId, accessionNumber } : null, stored: true, walked: walk };
 }
 
 // A metric our registry lacks is ours and throws as it is. A line SEC tagged
@@ -941,12 +1012,14 @@ export type SecBackedStatsRepositoryOptions = {
   // The fiscal year to load (a question that names one, #180); default the latest.
   fiscalYear?: number;
   fetcher?: SecEdgarFetcher | null;
+  // The fallback source of an issuer hydrated cold (see hydrateSecIssuer).
+  sourceId: UUID;
   clock?: () => Date;
   logger?: Pick<Console, "warn">;
 };
 
 export function createSecBackedStatsRepository(
-  db: FundamentalsQueryExecutor,
+  db: FundamentalsTransactionalQueryExecutor,
   options: SecBackedStatsRepositoryOptions,
 ): StatsRepository {
   const clock = options.clock ?? (() => new Date());
@@ -955,29 +1028,17 @@ export function createSecBackedStatsRepository(
   return {
     async find(issuer_id: UUID): Promise<KeyStatsEnvelope | null> {
       const year = (options.fiscalYear === undefined ? null : { fiscal_year: options.fiscalYear })
-        ?? await loadLatestFiscalYear(db, issuer_id, options.cutoff)
-        // A cutoff-scoped lookup never discovers live (see the statement repository).
-        ?? (options.cutoff === undefined
-          ? await discoverLatestFiscalYear(db, issuer_id, options.fetcher ?? null, logger)
-          : null);
-      if (!year) return null;
-
-      const current = await options.statements.find({
-        issuer_id,
-        family: "income",
-        basis: "as_reported",
-        fiscal_year: year.fiscal_year,
-        fiscal_period: "FY",
-      });
-      if (!current) return null;
-
-      const prior = await options.statements.find({
-        issuer_id,
-        family: "income",
-        basis: "as_reported",
-        fiscal_year: year.fiscal_year - 1,
-        fiscal_period: "FY",
-      });
+        ?? await loadLatestFiscalYear(db, issuer_id, options.cutoff);
+      // An issuer with no year on file is hydrated from one download: the
+      // latest 10-K year and the one before it. A cutoff-scoped lookup never
+      // discovers live (see the statement repository).
+      const statements = year
+        ? await storedStatements(options.statements, issuer_id, year.fiscal_year)
+        : options.cutoff === undefined && options.fetcher
+          ? await hydrateLatestTwoYears(db, issuer_id, { fetcher: options.fetcher, sourceId: options.sourceId, clock, logger })
+          : null;
+      if (!statements) return null;
+      const { current, prior } = statements;
       const registry = await loadMetricRegistry(
         db,
         Array.from(new Set([
@@ -995,31 +1056,34 @@ export function createSecBackedStatsRepository(
   };
 }
 
-async function discoverLatestFiscalYear(
-  db: FundamentalsQueryExecutor,
-  issuerId: UUID,
-  fetcher: SecEdgarFetcher | null,
-  logger: Pick<Console, "warn">,
-): Promise<{ fiscal_year: number } | null> {
-  if (!fetcher) return null;
-  const issuer = await loadIssuer(db, issuerId);
-  if (!issuer?.cik) return null;
-  const cikNumber = Number(issuer.cik);
-  if (!Number.isInteger(cikNumber) || cikNumber <= 0) return null;
+type YearStatements = { current: NormalizedStatement; prior: NormalizedStatement | null };
 
-  try {
-    const { facts } = await fetchCompanyFacts(fetcher, cikNumber);
-    const fiscalYear = latestAnnualRevenueYear(facts);
-    return fiscalYear === null ? null : { fiscal_year: fiscalYear };
-  } catch (error) {
-    const unavailable = classifySecIngestionError(error);
-    logger.warn("sec_edgar latest fiscal year lookup failed", {
-      issuer_id: issuerId,
-      error: error instanceof Error ? error.message : String(error),
-    });
-    if (!unavailable) return null;
-    throw unavailable;
-  }
+async function storedStatements(statements: StatementRepository, issuer_id: UUID, fiscal_year: number): Promise<YearStatements | null> {
+  const lookup = { issuer_id, family: "income", basis: "as_reported", fiscal_period: "FY" } as const;
+  const current = await statements.find({ ...lookup, fiscal_year });
+  if (!current) return null;
+  return { current, prior: await statements.find({ ...lookup, fiscal_year: fiscal_year - 1 }) };
+}
+
+// The latest 10-K year with revenue and the year before it, stored from one
+// companyfacts download. Null when SEC has no such year (a 404, or no us-gaap
+// revenue) or the issuer has no usable CIK; SEC's other failures throw.
+async function hydrateLatestTwoYears(
+  db: FundamentalsTransactionalQueryExecutor,
+  issuerId: UUID,
+  input: { fetcher: SecEdgarFetcher; sourceId: UUID; clock: () => Date; logger: Pick<Console, "warn"> },
+): Promise<YearStatements | null> {
+  const latest = { fiscal_year: null as number | null };
+  const outcome = await hydrateSecPeriods(db, { issuerId, ...input }, (facts) => {
+    latest.fiscal_year = latestAnnualRevenueYear(facts);
+    if (latest.fiscal_year === null) return [];
+    return [{ fiscal_year: latest.fiscal_year, fiscal_period: "FY" }, { fiscal_year: latest.fiscal_year - 1, fiscal_period: "FY" }];
+  });
+  if (outcome.status === "failed") throw outcome.cause;
+  if (outcome.status === "empty") return null;
+  const of = (fiscal_year: number | null) => outcome.rows.find((statement) => statement.fiscal_year === fiscal_year) ?? null;
+  const current = of(latest.fiscal_year);
+  return current ? { current, prior: of(current.fiscal_year - 1) } : null;
 }
 
 function latestAnnualRevenueYear(facts: SecCompanyFacts): number | null {
@@ -1234,7 +1298,7 @@ function firstCurrency(lines: ReadonlyArray<StatementLine>): string | null {
 // strict financial binding treats it as a gap. A line that conflicts with
 // a stored fact whose value and dates equal its token or sum, and whose
 // precision is unproven, revalidates that fact. Each such fact, inserted or
-// already stored, gets its financial context when recordSecOriginalContext
+// already stored, gets its financial context when recordSecOriginalContexts
 // certifies it, unless `certify` is false.
 async function persistStatementFacts(
   db: FundamentalsQueryExecutor,
@@ -1252,8 +1316,9 @@ async function persistStatementFacts(
     logger: Pick<Console, "warn">;
   },
 ): Promise<Map<string, string>> {
-  // The facts this call inserted, by metric_key (a conflicting line inserts none).
-  const insertedIds = new Map<string, string>();
+  const observedAt = clock().toISOString();
+  const lineageSources = new Map<string, UUID>();
+  const lines = [];
   for (const line of statement.lines) {
     const token = provenance.tokens.get(line.metric_key);
     const derivation = provenance.derivations?.get(line.metric_key);
@@ -1285,58 +1350,78 @@ async function persistStatementFacts(
         };
     const inference = provenance.inferences?.get(line.metric_key) ?? null;
     const qualityFlags = [
-      ...(derivation ? [await derivationLineage(db, derivation, provenance.cik, provenance.retrievedAt ?? clock().toISOString())] : []),
+      ...(derivation ? [await derivationLineage(db, derivation, provenance.cik, provenance.retrievedAt ?? observedAt, lineageSources)] : []),
       ...(inference ? [inference] : []),
     ];
-    const inserted = await db.query<{ fact_id: string }>(
-      `insert into facts (
-         subject_kind, subject_id, metric_id, period_kind, period_start,
-         period_end, fiscal_year, fiscal_period, value_num, value_text,
-         unit, currency, scale, as_of, reported_at, observed_at, source_id,
-         method, definition_version, verification_status, freshness_class,
-         coverage_level, confidence, quality_flags
-       ) values (
-         'issuer', $1, $2, $3, $4, $5, $6, $7, $8, $9,
-         $10, $11, $12, $13, $14, $15, $16,
-         'reported', 1, 'authoritative', 'filing_time', $17, 1, $18::jsonb
-       )
-       on conflict do nothing
-       returning fact_id::text as fact_id`,
-      [
-        statement.subject.id,
-        line.metric_id,
-        statement.period_kind,
-        statement.period_start,
-        statement.period_end,
-        statement.fiscal_year,
-        statement.fiscal_period,
-        token?.token ?? derived?.sum ?? line.value_num,
-        line.value_text ?? null,
-        line.unit,
-        line.currency ?? null,
-        line.scale,
-        statement.as_of,
-        statement.reported_at,
-        clock().toISOString(),
-        statement.source_id,
-        line.coverage_level,
-        JSON.stringify(qualityFlags),
-      ],
-    );
-    const factId = inserted.rows[0]?.fact_id;
-    if (factId) insertedIds.set(line.metric_key, factId);
     const exact = token ? { value: token.token, at: token } : proven && { value: proven.sum, at: proven.at };
-    if (!attestation || !exact) continue;
-    const storedId = factId ?? await lockStoredExactFact(db, statement, line, exact.value, inference);
-    if (!storedId) continue;
-    if (factId || !(await hasProvenPrecision(db, storedId))) {
-      await recordFactPrecisionAttestation(db, attestation.precision_class === "source_token_preserved" && !factId
-        ? { ...attestation, fact_id: storedId, precision_class: "revalidated_against_source" }
-        : { ...attestation, fact_id: storedId });
-    }
-    if (provenance.certify !== false && !(derivation && derivedAcrossPerimeters(line.metric_key, derivation))) {
-      await recordSecOriginalContext(db, storedId, line, exact.at, attestation.source_locator, provenance.yearEnd === true);
-    }
+    lines.push({ line, derivation, attestation, inference, qualityFlags, exact, value: token?.token ?? derived?.sum ?? line.value_num });
+  }
+  if (lines.length === 0) return new Map();
+
+  // One insert for every line; a line that conflicts with a stored fact inserts none.
+  const { rows: inserted } = await db.query<{ fact_id: string; metric_id: string }>(
+    `insert into facts (
+       subject_kind, subject_id, metric_id, period_kind, period_start,
+       period_end, fiscal_year, fiscal_period, value_num, value_text,
+       unit, currency, scale, as_of, reported_at, observed_at, source_id,
+       method, definition_version, verification_status, freshness_class,
+       coverage_level, confidence, quality_flags
+     )
+     select 'issuer'::subject_kind, $1::uuid, l.metric_id, $2::text, $3::date, $4::date, $5::integer, $6::text, l.value_num, l.value_text,
+            l.unit, l.currency, l.scale, $7::timestamptz, $8::timestamptz, $9::timestamptz, $10::uuid,
+            'reported'::fact_method, 1, 'authoritative'::verification_status, 'filing_time'::freshness_class, l.coverage_level, 1, l.quality_flags::jsonb
+       from unnest($11::uuid[], $12::numeric[], $13::text[], $14::text[], $15::text[], $16::numeric[], $17::coverage_level[], $18::text[])
+            with ordinality as l(metric_id, value_num, value_text, unit, currency, scale, coverage_level, quality_flags, ord)
+      order by l.ord
+     on conflict do nothing
+     returning fact_id::text as fact_id, metric_id::text as metric_id`,
+    [
+      statement.subject.id,
+      statement.period_kind,
+      statement.period_start,
+      statement.period_end,
+      statement.fiscal_year,
+      statement.fiscal_period,
+      statement.as_of,
+      statement.reported_at,
+      observedAt,
+      statement.source_id,
+      lines.map(({ line }) => line.metric_id),
+      lines.map(({ value }) => value),
+      lines.map(({ line }) => line.value_text ?? null),
+      lines.map(({ line }) => line.unit),
+      lines.map(({ line }) => line.currency ?? null),
+      lines.map(({ line }) => line.scale),
+      lines.map(({ line }) => line.coverage_level),
+      lines.map(({ qualityFlags }) => JSON.stringify(qualityFlags)),
+    ],
+  );
+  const insertedByMetric = new Map(inserted.map((row) => [row.metric_id, row.fact_id]));
+  // The facts this call inserted, by metric_key.
+  const insertedIds = new Map<string, string>();
+  for (const { line } of lines) {
+    const factId = insertedByMetric.get(line.metric_id);
+    if (factId) insertedIds.set(line.metric_key, factId);
+  }
+
+  // A proven line that inserted nothing proves the stored fact it equals, if any.
+  const proving = lines.flatMap((entry) => (entry.attestation && entry.exact ? [{ ...entry, attestation: entry.attestation, exact: entry.exact, factId: insertedByMetric.get(entry.line.metric_id) ?? null }] : []));
+  const lockedIds = await lockStoredExactFacts(db, statement, proving.filter((entry) => entry.factId === null));
+  const stored = proving.flatMap((entry) => {
+    const storedId = entry.factId ?? lockedIds.get(entry.line.metric_id);
+    return storedId ? [{ ...entry, storedId }] : [];
+  });
+  const alreadyProven = await provenPrecisionFacts(db, stored.filter((entry) => entry.factId === null).map((entry) => entry.storedId));
+  await recordFactPrecisionAttestations(db, stored.flatMap(({ attestation, factId, storedId }) => {
+    if (factId === null && alreadyProven.has(storedId)) return [];
+    return [attestation.precision_class === "source_token_preserved" && factId === null
+      ? { ...attestation, fact_id: storedId, precision_class: "revalidated_against_source" as const }
+      : { ...attestation, fact_id: storedId }];
+  }));
+  if (provenance.certify !== false) {
+    await recordSecOriginalContexts(db, stored
+      .filter(({ line, derivation }) => !(derivation && derivedAcrossPerimeters(line.metric_key, derivation)))
+      .map(({ storedId, line, exact, attestation }) => ({ factId: storedId, line, token: exact.at, locator: attestation.source_locator })), provenance.yearEnd === true);
   }
   return insertedIds;
 }
@@ -1347,47 +1432,52 @@ type FactBatch = Pick<
   "subject" | "period_kind" | "period_start" | "period_end" | "fiscal_year" | "fiscal_period" | "as_of" | "reported_at" | "source_id" | "lines"
 >;
 
-// The caller reads the fact's proof in a later statement, which sees a proof
-// a concurrent ingestion committed while this lock waited. A stored fact with
-// another inference claim (`claimOf`) is another figure, never proven by this line.
-async function lockStoredExactFact(
+// The stored active facts, by metric_id, that equal each line's exact value
+// for the statement's period and source, locked. The caller reads their proofs
+// in a later statement, which sees a proof a concurrent ingestion committed
+// while this lock waited. A stored fact with another inference claim
+// (`claimOf`) is another figure, never proven by its line.
+async function lockStoredExactFacts(
   db: FundamentalsQueryExecutor,
   statement: FactBatch,
-  line: MappedStatement["lines"][number],
-  value: string,
-  inference: NoncontrollingInterestInferenceV1 | null,
-): Promise<string | null> {
-  const { rows } = await db.query<{ fact_id: string }>(
-    `select f.fact_id::text as fact_id
-       from facts f
-      where f.subject_kind = 'issuer' and f.subject_id = $1 and f.metric_id = $2 and f.period_kind = $3
-        and f.fiscal_year = $4 and f.fiscal_period = $5 and f.source_id = $6 and f.method = 'reported'
+  lines: ReadonlyArray<{ line: MappedStatement["lines"][number]; exact: { value: string }; inference: NoncontrollingInterestInferenceV1 | null }>,
+): Promise<Map<string, string>> {
+  if (lines.length === 0) return new Map();
+  const { rows } = await db.query<{ metric_id: string; fact_id: string }>(
+    `select f.metric_id::text as metric_id, f.fact_id::text as fact_id
+       from unnest($8::uuid[], $9::numeric[], $10::text[]) as l(metric_id, value_num, inference)
+       join facts f on f.metric_id = l.metric_id and f.value_num = l.value_num
+                   and (${INFERENCE_SQL} - 'checked') is not distinct from (l.inference::jsonb - 'checked')
+      where f.subject_kind = 'issuer' and f.subject_id = $1 and f.period_kind = $2
+        and f.fiscal_year = $3 and f.fiscal_period = $4 and f.source_id = $5 and f.method = 'reported'
         and ${factActiveSql("f")}
-        and f.period_start is not distinct from $7::date and f.period_end = $8::date and f.value_num = $9::numeric
-        and (${INFERENCE_SQL} - 'checked') is not distinct from ($10::jsonb - 'checked')
-      for update`,
+        and f.period_start is not distinct from $6::date and f.period_end = $7::date
+      for update of f`,
     [
       statement.subject.id,
-      line.metric_id,
       statement.period_kind,
       statement.fiscal_year,
       statement.fiscal_period,
       statement.source_id,
       statement.period_start,
       statement.period_end,
-      value,
-      inference === null ? null : JSON.stringify(inference),
+      lines.map(({ line }) => line.metric_id),
+      lines.map(({ exact }) => exact.value),
+      lines.map(({ inference }) => (inference === null ? null : JSON.stringify(inference))),
     ],
   );
-  return rows[0]?.fact_id ?? null;
+  const locked = new Map<string, string>();
+  for (const row of rows) if (!locked.has(row.metric_id)) locked.set(row.metric_id, row.fact_id);
+  return locked;
 }
 
-async function hasProvenPrecision(db: FundamentalsQueryExecutor, factId: string): Promise<boolean> {
-  const { rows } = await db.query(
-    `select 1 from current_fact_precision_attestations where fact_id = $1 and precision_class <> 'legacy_unverified'`,
-    [factId],
+async function provenPrecisionFacts(db: FundamentalsQueryExecutor, factIds: ReadonlyArray<string>): Promise<Set<string>> {
+  if (factIds.length === 0) return new Set();
+  const { rows } = await db.query<{ fact_id: string }>(
+    `select fact_id::text as fact_id from current_fact_precision_attestations where fact_id = any($1::uuid[]) and precision_class <> 'legacy_unverified'`,
+    [factIds],
   );
-  return rows.length > 0;
+  return new Set(rows.map((row) => row.fact_id));
 }
 
 // A split restates per-share values and share counts. A filing states its own
@@ -1410,18 +1500,29 @@ function secSplitBasis(metricKey: string, token: SecValueLocation) {
 // A fact's no_noncontrolling_interest inference (#342), or null.
 const INFERENCE_SQL = `jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "no_noncontrolling_interest")')`;
 
+// The download's newest filing date. A date that is malformed or later than
+// the fetch itself would raise the stored date past every honest download, so
+// it dates nothing.
+function newestFiledDate(fetched: { facts: SecCompanyFacts; evidence: { completed_at: string } }): string {
+  const fetchedOn = fetched.evidence.completed_at.slice(0, 10);
+  let newest = "0001-01-01";
+  for (const concepts of Object.values(fetched.facts.facts)) {
+    for (const concept of Object.values(concepts ?? {})) {
+      for (const values of Object.values(concept?.units ?? {})) {
+        if (!Array.isArray(values)) continue;
+        for (const { filed } of values) {
+          if (typeof filed === "string" && filed > newest && filed <= fetchedOn && /^\d{4}-\d{2}-\d{2}$/.test(filed)) newest = filed;
+        }
+      }
+    }
+  }
+  return newest;
+}
+
 // Records the download's newest filing date for the issuer, and says whether
 // no download stored before it had a newer one. Compared by filing date, so
 // two downloads either side of a filing the same day compare equal.
-async function isNewestDownload(db: FundamentalsQueryExecutor, issuerId: UUID, fetched: { facts: SecCompanyFacts; evidence: { completed_at: string } }): Promise<boolean> {
-  // A date that is malformed or later than the fetch itself would raise the
-  // stored date past every honest download, so it dates nothing.
-  const fetchedOn = fetched.evidence.completed_at.slice(0, 10);
-  const filed = Object.values(fetched.facts.facts).flatMap((concepts) => Object.values(concepts ?? {}))
-    .flatMap((concept) => Object.values(concept?.units ?? {}))
-    .flatMap((values) => (Array.isArray(values) ? values.map((value) => value.filed) : []))
-    .filter((date): date is string => typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date) && date <= fetchedOn);
-  const newest = filed.reduce((max, date) => (date > max ? date : max), "0001-01-01");
+async function isNewestDownload(db: FundamentalsQueryExecutor, issuerId: UUID, newest: string): Promise<boolean> {
   const { rows } = await db.query<{ newest: boolean }>(
     `insert into sec_issuer_downloads (issuer_id, newest_filed) values ($1, $2::date)
      on conflict (issuer_id) do update set newest_filed = greatest(sec_issuer_downloads.newest_filed, excluded.newest_filed)
@@ -1558,33 +1659,38 @@ function derivedAcrossPerimeters(metricKey: string, derivation: SecDerivation): 
 // from a later filing's comparative, so the stored fact is that filing's
 // original disclosure. Companyfacts carries only undimensioned values, which
 // are consolidated.
-async function recordSecOriginalContext(
+async function recordSecOriginalContexts(
   db: FundamentalsQueryExecutor,
-  tokenFactId: string,
-  line: MappedStatement["lines"][number],
-  token: SecValueLocation,
-  locator: string,
+  facts: ReadonlyArray<{ factId: string; line: MappedStatement["lines"][number]; token: SecValueLocation; locator: string }>,
   yearEnd: boolean,
 ): Promise<void> {
-  // The statement contract labels every balance FY of its fiscal year, so a
-  // certified 10-Q balance would be read as the year's closing one. A cover
-  // count keeps its filing's own fiscal period, and a later filing's line for
-  // the 10-K's own balance date is that year's closing balance (#807).
-  if (token.start === null && token.form !== "10-K" && token.concept !== SEC_COVER_COUNT_CONCEPT && !yearEnd) return;
-  const certifiedConcept = SEC_CERTIFIED_CONCEPTS[line.metric_key];
-  const scope = secConceptScope(line.metric_key, token.concept);
-  if (certifiedConcept !== undefined && token.concept !== certifiedConcept && scope === null) return;
+  const certified = facts.flatMap(({ factId, line, token, locator }) => {
+    // The statement contract labels every balance FY of its fiscal year, so a
+    // certified 10-Q balance would be read as the year's closing one. A cover
+    // count keeps its filing's own fiscal period, and a later filing's line for
+    // the 10-K's own balance date is that year's closing balance (#807).
+    if (token.start === null && token.form !== "10-K" && token.concept !== SEC_COVER_COUNT_CONCEPT && !yearEnd) return [];
+    const certifiedConcept = SEC_CERTIFIED_CONCEPTS[line.metric_key];
+    const scope = secConceptScope(line.metric_key, token.concept);
+    if (certifiedConcept !== undefined && token.concept !== certifiedConcept && scope === null) return [];
+    return [{ factId, line, token, locator, scope }];
+  });
+  if (certified.length === 0) return;
   // A fact stored before its concept certified gains the scope with its context.
-  if (scope !== null) {
+  for (const { factId, scope } of certified) {
+    if (scope === null) continue;
     await db.query(
       `update facts set quality_flags = quality_flags || $2::jsonb, updated_at = now() where fact_id = $1 and not quality_flags @> $2::jsonb`,
-      [tokenFactId, JSON.stringify([scope])],
+      [factId, JSON.stringify([scope])],
     );
   }
-  const existing = await db.query(`select 1 from fact_financial_contexts where fact_id = $1`, [tokenFactId]);
-  if (existing.rows.length > 0) return;
-  await recordFactFinancialContext(db, {
-    fact_id: tokenFactId,
+  const { rows: existing } = await db.query<{ fact_id: string }>(
+    `select fact_id::text as fact_id from fact_financial_contexts where fact_id = any($1::uuid[])`,
+    [certified.map(({ factId }) => factId)],
+  );
+  const contexted = new Set(existing.map((row) => row.fact_id));
+  await recordFactFinancialContexts(db, certified.filter(({ factId }) => !contexted.has(factId)).map(({ factId, line, token, locator }) => ({
+    fact_id: factId,
     context_version: SEC_CONTEXT_VERSION,
     period_type: token.start === null ? "instant" : "duration",
     dimension_scope: "consolidated",
@@ -1594,7 +1700,7 @@ async function recordSecOriginalContext(
     fiscal_calendar_version: "sec_filer_fiscal_year.v1",
     disclosure_relation: "original",
     source_context_ref: locator,
-  });
+  })));
 }
 
 // A discrete quarter computed from filed values (a cash flow year to date less
@@ -1608,11 +1714,18 @@ async function derivationLineage(
   derivation: SecDerivation,
   cik: number,
   retrievedAt: string,
+  // Each input filing's source, upserted once per statement.
+  upserted: Map<string, UUID>,
 ): Promise<Record<string, unknown>> {
   const inputs = [derivation.minuend, ...derivation.subtrahends];
   const sources = new Map<string, UUID>();
   for (const accn of new Set(inputs.map((input) => input.accn))) {
-    sources.set(accn, await upsertSecFilingSource(db, secFilingSource(cik, accn, retrievedAt)));
+    let sourceId = upserted.get(accn);
+    if (sourceId === undefined) {
+      sourceId = await upsertSecFilingSource(db, secFilingSource(cik, accn, retrievedAt));
+      upserted.set(accn, sourceId);
+    }
+    sources.set(accn, sourceId);
   }
   return {
     kind: SEC_DERIVATION_KIND,
@@ -1728,7 +1841,7 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
       if (current !== undefined && current.disclosure_relation !== relation) {
         await db.query(`update facts set invalidated_at = now(), updated_at = now() where fact_id = $1`, [current.fact_id]);
       }
-      if (relation !== null) await storeLaterStatement(db, input, memo, original, later, relation);
+      if (relation !== null) await storeLaterStatement(db, input, memo, original, later, relation, current?.disclosure_relation === relation);
     };
     // A year's balance first stated in a 10-Q's comparative (#807) is restated by a later 10-Q too.
     const statements = periodStatements(values, original.period_start, original.period_end, original.fiscal_period === "FY" && !originalValue.form.startsWith("10-Q"));
@@ -1972,7 +2085,10 @@ type FilingRoundings = ReadonlyMap<string, number | null>;
 function filingRoundings(values: ReadonlyArray<SecConceptValue>, valueKind: MetricValueKind): FilingRoundings {
   const tokens = new Map<string, string[]>();
   for (const { accn, val_token } of values) {
-    if (val_token !== undefined) tokens.set(accn, [...(tokens.get(accn) ?? []), val_token]);
+    if (val_token === undefined) continue;
+    const stated = tokens.get(accn);
+    if (stated) stated.push(val_token);
+    else tokens.set(accn, [val_token]);
   }
   return new Map([...tokens].map(([accn, stated]) => [accn, filingRounding(stated, valueKind)]));
 }
@@ -2068,6 +2184,8 @@ async function storeLaterStatement(
   original: SecOriginal,
   later: LaterStatement,
   relation: LaterRelation,
+  // The filing's statement is stored with this relation: only its source and publication are refreshed.
+  alreadyStored: boolean,
 ): Promise<void> {
   const asOf = input.evidence.completed_at;
   let sourceId = memo.sources.get(later.accession);
@@ -2075,6 +2193,14 @@ async function storeLaterStatement(
     sourceId = await upsertSecFilingSource(db, secFilingSource(input.cik, later.accession, asOf));
     memo.sources.set(later.accession, sourceId);
   }
+  // The restating filing need not be the one this ingest is for; this
+  // download listing it proves it was public by the download's completion,
+  // and an earlier download may be the tighter proof of a row already stored.
+  if (!memo.published.has(later.accession)) {
+    await recordSecFetchPublication(db, { sourceId, accessionNumber: later.accession, evidence: input.evidence });
+    memo.published.add(later.accession);
+  }
+  if (alreadyStored) return;
   const sourceToken = (statement: LaterStatement): SecSourceToken => ({
     token: statement.token,
     concept: statement.concept,
@@ -2113,13 +2239,6 @@ async function storeLaterStatement(
       original.fiscal_period,
     ],
   );
-  // The restating filing need not be the one this ingest is for; this
-  // download listing it proves it was public by the download's completion,
-  // and an earlier download may be the tighter proof of a row already stored.
-  if (!memo.published.has(later.accession)) {
-    await recordSecFetchPublication(db, { sourceId, accessionNumber: later.accession, evidence: input.evidence });
-    memo.published.add(later.accession);
-  }
   const factId = inserted.rows[0]?.fact_id;
   if (!factId) return;
   await recordFactPrecisionAttestation(db, {

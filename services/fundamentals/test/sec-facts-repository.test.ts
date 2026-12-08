@@ -494,6 +494,7 @@ test("SEC-backed stats can ingest latest annual companyfacts on demand", async (
   const statsRepo = createSecBackedStatsRepository(db, {
     statements,
     fetcher,
+    sourceId: SOURCE_ID,
     clock: () => new Date("2026-05-08T00:00:00.000Z"),
   });
 
@@ -505,7 +506,9 @@ test("SEC-backed stats can ingest latest annual companyfacts on demand", async (
   assert.equal(revenueGrowth?.value_num, 0.25);
   assert.equal(db.facts.some((fact) => fact.fiscal_year === 2024), true);
   assert.equal(db.facts.some((fact) => fact.fiscal_year === 2023), true);
-  assert.equal(fetchCount > 0, true);
+  assert.equal(fetchCount, 1, "the latest year and the one before it are stored from one download");
+  assert.equal((await statsRepo.find(ISSUER_ID))?.fiscal_year, 2024);
+  assert.equal(fetchCount, 1, "a stored issuer is read from facts");
 });
 
 test("hydrating an issuer's latest years stores each of them from one download", async () => {
@@ -914,17 +917,20 @@ class FakeFundamentalsDb {
       return rows(fact ? [{ fact_id: fact.fact_id }] : []);
     }
     if (sql.includes("insert into facts")) {
-      const fact = factFromInsert(values);
-      // The active identity is unique (facts_active_reported_identity_idx): a
-      // conflicting insert does nothing.
-      const conflict = this.facts.some((other) =>
-        other.invalidated_at === null && other.subject_id === fact.subject_id && other.metric_id === fact.metric_id &&
-        other.period_kind === fact.period_kind && other.fiscal_year === fact.fiscal_year &&
-        other.fiscal_period === fact.fiscal_period && other.source_id === fact.source_id
-      );
-      if (conflict) return rows([]);
-      this.facts.push(fact);
-      return rows([{ fact_id: fact.fact_id }]);
+      const inserted = [];
+      for (const fact of factsFromInsert(values)) {
+        // The active identity is unique (facts_active_reported_identity_idx): a
+        // conflicting line inserts nothing.
+        const conflict = this.facts.some((other) =>
+          other.invalidated_at === null && other.subject_id === fact.subject_id && other.metric_id === fact.metric_id &&
+          other.period_kind === fact.period_kind && other.fiscal_year === fact.fiscal_year &&
+          other.fiscal_period === fact.fiscal_period && other.source_id === fact.source_id
+        );
+        if (conflict) continue;
+        this.facts.push(fact);
+        inserted.push({ fact_id: fact.fact_id, metric_id: fact.metric_id });
+      }
+      return rows(inserted);
     }
     // The repair's stored SEC facts for a statement's period.
     if (sql.includes("as stored_value")) {
@@ -1035,32 +1041,34 @@ function inferenceOf(fact: FactRecord): unknown {
   return (fact.quality_flags as Array<{ kind?: unknown }>).find((flag) => flag.kind === "no_noncontrolling_interest") ?? null;
 }
 
-function factFromInsert(values: unknown[]): FactRecord {
-  return {
+// One FactRecord per line of persistStatementFacts' bulk insert.
+function factsFromInsert(values: unknown[]): FactRecord[] {
+  const column = <T>(index: number) => values[index] as T[];
+  return column<string>(10).map((metric_id, line) => ({
     // Real facts.fact_id is a gen_random_uuid() v4; mirror that so the
     // load-from-facts path (which now validates line.fact_id as a UUID) accepts it.
     fact_id: crypto.randomUUID(),
     subject_id: values[0] as string,
-    metric_id: values[1] as string,
-    period_kind: values[2] as string,
-    period_start: values[3] as string | null,
-    period_end: values[4] as string,
-    fiscal_year: values[5] as number,
-    fiscal_period: values[6] as string,
-    value_num: values[7] as number | null,
-    value_text: values[8] as string | null,
-    unit: values[9] as string,
-    currency: values[10] as string | null,
-    scale: values[11] as number,
-    as_of: values[12] as string,
-    reported_at: values[13] as string | null,
-    observed_at: values[14] as string,
-    source_id: values[15] as string,
-    coverage_level: values[16] as string,
-    quality_flags: JSON.parse((values[17] as string | undefined) ?? "[]"),
+    metric_id,
+    period_kind: values[1] as string,
+    period_start: values[2] as string | null,
+    period_end: values[3] as string,
+    fiscal_year: values[4] as number,
+    fiscal_period: values[5] as string,
+    value_num: column<number | null>(11)[line]!,
+    value_text: column<string | null>(12)[line]!,
+    unit: column<string>(13)[line]!,
+    currency: column<string | null>(14)[line]!,
+    scale: column<number>(15)[line]!,
+    as_of: values[6] as string,
+    reported_at: values[7] as string | null,
+    observed_at: values[8] as string,
+    source_id: values[9] as string,
+    coverage_level: column<string>(16)[line]!,
+    quality_flags: JSON.parse(column<string>(17)[line]!),
     invalidated_at: null,
     superseded_by: null,
-  };
+  }));
 }
 
 function companyFacts() {
