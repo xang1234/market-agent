@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
-import { recordSecBalanceAbsences, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, unreadBalanceSides } from "../src/sec-balance-absence.ts";
+import { recordSecBalanceAbsences, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceSides } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -24,7 +24,7 @@ function withLine(metaLinks: unknown, name: string, tag: Record<string, unknown>
   return copy;
 }
 
-test("a balance sheet of us-gaap lines lists the monetary concepts it presents with their balance; one with a company monetary line, a line with no balance, or no single balance sheet, proves nothing", () => {
+test("a balance sheet lists the monetary lines it presents with their balance, a company line by its prefix; a line with no balance, or no single balance sheet, proves nothing", () => {
   const msft = secBalanceSheetFace(METALINKS.MSFT);
   assert.ok(msft);
   assert.equal(msft.role, "http://www.microsoft.com/20260630/taxonomy/role/Role_StatementBALANCESHEETS");
@@ -36,7 +36,9 @@ test("a balance sheet of us-gaap lines lists the monetary concepts it presents w
   assert.ok(cost);
   assert.equal(cost.role, "http://www.costco.com/role/ConsolidatedBalanceSheets");
   assert.ok(cost.concepts.has("LongTermDebtNoncurrent") && !cost.concepts.has("OtherShortTermBorrowings"));
-  assert.equal(secBalanceSheetFace(METALINKS.NVDA), null);
+  const nvda = secBalanceSheetFace(METALINKS.NVDA);
+  assert.equal(nvda?.concepts.get("nvda:MarketableSecuritiesAndEquitySecuritiesFVNI"), "debit");
+  assert.deepEqual([...unreadBalanceSides(nvda, { cik: 1045810, lines: new Set(), stated: new Set() })].sort(), ["cash", "debt"], "an unreviewed company line may be any line");
   assert.equal(secBalanceSheetFace(withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent" })), null, "a monetary line with no debit or credit balance has no side");
   assert.equal(secBalanceSheetFace(withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "both" })), null);
 
@@ -102,23 +104,37 @@ test("the newest 10-K's balance sheet proves a line an earlier filing reported a
   assert.equal(extension.requests.length, 1);
   assert.deepEqual(extension.queries, [], "a company monetary line on the balance sheet proves nothing");
 
+  // The 10-K states a line for its balance date: a copy of MSFT's download with one more fact in its column.
+  const stating = (concept: string): SecCompanyFacts => {
+    const copy = structuredClone(MSFT_FACTS);
+    copy.facts["us-gaap"]![concept] = {
+      label: concept, description: "",
+      units: { USD: [{ end: "2026-06-30", val: 1_000_000, accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }] },
+    };
+    return copy;
+  };
   // A borrowing re-tagged under a us-gaap concept the store does not map could be the commercial paper.
   for (const concept of ["ShortTermBankLoansAndNotesPayable", "NotesPayableCurrent", "LinesOfCreditCurrent"]) {
-    const retagged = await record({ metaLinks: withLine(METALINKS.MSFT, `us-gaap_${concept}`, { localname: concept, crdr: "credit" }) });
+    const retagged = await record({ metaLinks: withLine(METALINKS.MSFT, `us-gaap_${concept}`, { localname: concept, crdr: "credit" }), facts: stating(concept) });
     assert.equal(retagged.requests.length, 1);
     assert.deepEqual(retagged.queries, [], `${concept}: an unmapped credit line proves no debt line absent`);
   }
+  // The same line with no value on the balance date (a prior-year column alone) holds nothing.
+  const empty = await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" }) });
+  assert.deepEqual(empty.queries.map((values) => values[1]), [["commercial_paper"]]);
   // Contra-accounts carry the opposite crdr (e.g. debit contra-liability or credit contra-asset) and must fail closed on both sides.
   assert.deepEqual(
-    (await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_DebtInstrumentUnamortizedDiscount", { localname: "DebtInstrumentUnamortizedDiscount", crdr: "debit" }) })).queries,
+    (await record({
+      metaLinks: withLine(METALINKS.MSFT, "us-gaap_DebtInstrumentUnamortizedDiscount", { localname: "DebtInstrumentUnamortizedDiscount", crdr: "debit" }),
+      facts: stating("DebtInstrumentUnamortizedDiscount"),
+    })).queries,
     [],
     "a debit-balance contra-liability must not bypass the debt side",
   );
-  // A custom monetary subtype (non-standard xbrltype with crdr set) must still be caught as a non-us-gaap line.
-  assert.equal(
-    secBalanceSheetFace(withLine(METALINKS.MSFT, "msft_CustomDebt", { nsuri: "http://www.microsoft.com/20260630", localname: "CustomDebt", xbrltype: "customMonetaryItemType", crdr: "credit" })),
-    null,
-  );
+  // A custom monetary subtype (non-standard xbrltype with crdr set) must still be caught as a company line.
+  const customDebt = secBalanceSheetFace(withLine(METALINKS.MSFT, "msft_CustomDebt", { nsuri: "http://www.microsoft.com/20260630", localname: "CustomDebt", xbrltype: "customMonetaryItemType", crdr: "credit" }));
+  assert.deepEqual([...unreadBalanceSides(customDebt, { cik: 789019, lines: new Set(), stated: new Set() })].sort(), ["cash", "debt"]);
+  assert.deepEqual((await record({ metaLinks: withLine(METALINKS.MSFT, "msft_CustomDebt", { nsuri: "http://www.microsoft.com/20260630", localname: "CustomDebt", crdr: "credit" }) })).queries, []);
   // A debt line the balance sheet presents that the stored statement lacks (a dimensional line companyfacts cannot read).
   const unstored = await record({ lines: ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_noncurrent"] });
   assert.equal(unstored.requests.length, 1);
@@ -211,7 +227,11 @@ const NVDA_K26 = {
     ["long_term_debt_noncurrent", "7469000000"],
     ["debt_current", "999000000"],
   ]),
-  unreadSides: unreadBalanceSides(secBalanceSheetFace(METALINKS.NVDA), new Set()),
+  unreadSides: unreadBalanceSides(secBalanceSheetFace(METALINKS.NVDA), {
+    cik: 1045810,
+    lines: new Set(),
+    stated: secStatedConcepts(NVDA_FACTS, "0001045810-26-000021", "2026-01-25"),
+  }),
 };
 const NVDA_K26_LINES = new Set(["total_assets", "total_liabilities", "total_equity", "cash_and_equivalents", "long_term_debt_current", "long_term_debt_noncurrent", "debt_current"]);
 
@@ -346,7 +366,7 @@ test("a balance first reported in a 10-K/A is that amendment's, before any 10-Q 
 
   // Analog Devices pattern (blocking #2): next 10-K adds ShortTermBorrowings totaling existing parts on a fully-read debt side.
   const adiLines = new Set(["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent", "commercial_paper"]);
-  const adiUnread = unreadBalanceSides(secBalanceSheetFace(METALINKS.MSFT), adiLines);
+  const adiUnread = unreadBalanceSides(secBalanceSheetFace(METALINKS.MSFT), { cik: 789019, lines: adiLines, stated: secStatedConcepts(MSFT_FACTS, K26, "2026-06-30") });
   assert.ok(!adiUnread.has("debt"), "MSFT-style all-us-gaap balance sheet reads the debt side in full");
   assert.deepEqual(secLaterBalanceLines(multiFactsOf({
     LongTermDebtCurrent: [{ ...K25, end: "2025-12-31", val_token: "399636000" }, { ...K26_NEXT, end: "2025-12-31", val_token: "399636000" }],
@@ -369,32 +389,102 @@ test("a balance first reported in a 10-K/A is that amendment's, before any 10-Q 
 
 // The FY2025 10-Ks reviewed for #876, cut to their balance sheets (MetaLinks.json).
 const REVIEWED = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-876.json", import.meta.url), "utf8")) as Record<"ZVIA" | "PEP" | "KO" | "KDP" | "MNST", unknown>;
+// MNST's and KDP's downloads, cut to their balance concepts: each us-gaap line the FY2025 10-K's balance sheet
+// presents (that 10-K's values) and each balance component (each filing's value at the balance date, every 10-K
+// value before it, or the newest earlier value when no 10-K reported one).
+const REVIEWED_FACTS = JSON.parse(await readFile(new URL("./sec-balance-876.companyfacts.json", import.meta.url), "utf8")) as Record<"MNST" | "KDP", SecCompanyFacts>;
+const CIK_876 = { ZVIA: 1854139, PEP: 77476, KO: 21344, KDP: 1418135, MNST: 865752 } as const;
+const K_876 = { KDP: { accn: "0001418135-26-000016", filed: "2026-02-24" }, MNST: { accn: "0001104659-26-020831", filed: "2026-02-27" } } as const;
 const TOTALS = ["total_assets", "total_liabilities", "total_equity"];
 const DEBT_COMPONENTS = BALANCE_COMPONENTS.filter((component) => component.side === "debt").map((component) => component.metric_key);
+// Each 10-K's stored lines: the mapped components and totals its FY2025 column states.
+const STORED_876 = {
+  ZVIA: ["cash_and_equivalents"],
+  PEP: ["cash_and_equivalents", "short_term_investments", "debt_current", "long_term_debt_noncurrent"],
+  KO: ["cash_and_equivalents", "marketable_securities", "other_short_term_investments", "commercial_paper", "other_short_term_borrowings", "long_term_debt_and_lease_current", "long_term_debt_and_lease_noncurrent"],
+  KDP: ["cash_and_equivalents", "debt_current", "long_term_debt_current", "long_term_debt_noncurrent"],
+  MNST: ["cash_and_equivalents", "short_term_investments"],
+} as const;
+// The 10-K's own column, where the cut download holds it (MNST, KDP); none for the others.
+const statedOf = (name: keyof typeof REVIEWED) =>
+  name === "MNST" || name === "KDP" ? secStatedConcepts(REVIEWED_FACTS[name], K_876[name].accn, "2025-12-31") : new Set<string>();
+const sides = (name: keyof typeof REVIEWED, options: Readonly<{ metaLinks?: unknown; cik?: number; stated?: ReadonlySet<string> }> = {}) => [...unreadBalanceSides(
+  secBalanceSheetFace(options.metaLinks ?? REVIEWED[name]),
+  { cik: options.cik ?? CIK_876[name], lines: new Set([...TOTALS, ...STORED_876[name]]), stated: options.stated ?? statedOf(name) },
+)].sort();
 
-test("the reviewed 10-Ks read the sides their balance sheets present in full, and an unreviewed or company line still proves nothing (#876)", () => {
-  // Each 10-K's stored lines: the mapped components and totals its FY2025 column states.
-  const sides = (name: keyof typeof REVIEWED, lines: ReadonlyArray<string>) => [...unreadBalanceSides(secBalanceSheetFace(REVIEWED[name]), new Set([...TOTALS, ...lines]))].sort();
-  assert.deepEqual(sides("ZVIA", ["cash_and_equivalents"]), [], "every ZVIA line is reviewed or mapped");
-  assert.deepEqual(sides("PEP", ["cash_and_equivalents", "short_term_investments", "debt_current", "long_term_debt_noncurrent"]), ["cash"], "PEP's equity-method and other investments may hold securities");
-  assert.deepEqual(
-    sides("KO", ["cash_and_equivalents", "marketable_securities", "other_short_term_investments", "long_term_debt_and_lease_current", "long_term_debt_and_lease_noncurrent"]),
-    ["cash", "debt"],
-    "KO's NotesAndLoansPayable may be the borrowings its 10-K does not map",
-  );
-  assert.equal(secBalanceSheetFace(REVIEWED.KDP), null, "kdp:StructuredPayablesCurrent");
-  assert.equal(secBalanceSheetFace(REVIEWED.MNST), null, "mnst:AccruedPromotionalAllowancesLiabilitiesCurrent");
+test("the reviewed 10-Ks read the sides their balance sheets present in full, and an unreviewed line still proves nothing (#876)", () => {
+  assert.deepEqual(sides("ZVIA"), [], "every ZVIA line is reviewed or mapped");
+  assert.deepEqual(sides("PEP"), ["cash"], "PEP's equity-method and other investments may hold securities");
+  assert.deepEqual(sides("KO"), ["cash", "debt"],
+    "KO's NotesAndLoansPayable is unmapped, and its liabilities held for sale hold 1.435B of borrowings in KO's own concepts");
+  assert.deepEqual(sides("KDP"), [], "KDP's structured payables, equity-method investees and restricted cash are reviewed");
+  assert.deepEqual(sides("MNST"), ["cash"], "MNST's long-term investments may hold securities; its debt side reads");
 
-  for (const concept of ["NotesPayableCurrent", "LinesOfCreditCurrent", "LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation"]) {
+  // NotesAndLoansPayable may total current and noncurrent notes (Weyerhaeuser), so it stays an unread line.
+  for (const concept of ["NotesPayableCurrent", "LinesOfCreditCurrent", "NotesAndLoansPayable", "LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation"]) {
     const added = withLine(REVIEWED.ZVIA, `us-gaap_${concept}`, { localname: concept, crdr: "credit" });
-    assert.deepEqual([...unreadBalanceSides(secBalanceSheetFace(added), new Set([...TOTALS, "cash_and_equivalents"]))].sort(), ["cash", "debt"], concept);
+    assert.deepEqual(sides("ZVIA", { metaLinks: added }), ["cash", "debt"], concept);
   }
   for (const concept of ["EquityMethodInvestments", "OtherInvestments"]) {
     const added = withLine(REVIEWED.ZVIA, `us-gaap_${concept}`, { localname: concept, crdr: "debit" });
-    assert.deepEqual([...unreadBalanceSides(secBalanceSheetFace(added), new Set([...TOTALS, "cash_and_equivalents"]))], ["cash"], `${concept} may hold investments, never borrowings`);
+    assert.deepEqual(sides("ZVIA", { metaLinks: added }), ["cash"], `${concept} may hold investments, never borrowings`);
   }
   const company = withLine(REVIEWED.ZVIA, "zvia_AccruedPromotions", { nsuri: "http://www.zevia.com/20251231", localname: "AccruedPromotions", crdr: "credit" });
-  assert.equal(secBalanceSheetFace(company), null);
+  assert.deepEqual(sides("ZVIA", { metaLinks: company }), ["cash", "debt"], "an unreviewed company line may be any line");
+});
+
+test("a company line reads only for the issuer and balance it was reviewed with (#876)", () => {
+  assert.deepEqual(sides("KDP", { cik: CIK_876.PEP }), ["cash", "debt"], "kdp:StructuredPayablesCurrent on another CIK");
+  assert.deepEqual(sides("MNST", { cik: CIK_876.KDP }), ["cash", "debt"], "mnst:AccruedPromotionalAllowancesLiabilitiesCurrent on another CIK");
+  const flipped = withLine(REVIEWED.MNST, "mnst_AccruedPromotionalAllowancesLiabilitiesCurrent", {
+    nsuri: "http://www.monsterbevcorp.com/20251231", localname: "AccruedPromotionalAllowancesLiabilitiesCurrent", crdr: "debit",
+  });
+  assert.deepEqual(sides("MNST", { metaLinks: flipped }), ["cash", "debt"], "a reviewed line with another balance is no reviewed line");
+  const another = withLine(REVIEWED.KDP, "kdp_SupplierFinanceLoans", { nsuri: "http://www.keurigdrpepper.com/20251231", localname: "SupplierFinanceLoans", crdr: "credit" });
+  assert.deepEqual(sides("KDP", { metaLinks: another }), ["cash", "debt"], "an unreviewed line of a reviewed issuer");
+  // KDP's equity-method investees are reviewed for KDP alone: the same us-gaap line still blocks another issuer's cash side.
+  assert.deepEqual(sides("PEP"), ["cash"]);
+});
+
+test("a line the 10-K leaves empty on its balance date holds nothing, only where companyfacts holds every cell (#876)", () => {
+  // MNST's balance sheet presents long-term debt for 2024 alone (373.951M, repaid in April 2025): its 2025 cell is empty.
+  const stated = statedOf("MNST");
+  assert.ok(stated.has("Assets") && !stated.has("LongTermDebtNoncurrent"));
+  assert.deepEqual(sides("MNST", { stated: new Set() }), ["cash", "debt"], "without the 10-K's column the stored statement's lack proves nothing");
+  assert.deepEqual(sides("MNST", { stated: new Set([...stated, "LongTermDebtNoncurrent"]) }), ["cash", "debt"],
+    "a cell the 10-K states that the store lacks stays unread");
+  const dimensional = withLine(REVIEWED.MNST, "us-gaap_DebtInstrumentAxis", { localname: "DebtInstrumentAxis", xbrltype: "stringItemType" });
+  assert.equal(secBalanceSheetFace(dimensional)?.dimensional, true);
+  assert.deepEqual(sides("MNST", { metaLinks: dimensional }), ["cash", "debt"], "on a statement with an axis a cell may be a dimensional fact companyfacts lacks");
+  const member = withLine(REVIEWED.MNST, "us-gaap_RelatedPartyMember", { localname: "RelatedPartyMember", xbrltype: "domainItemType" });
+  assert.deepEqual(sides("MNST", { metaLinks: member }), ["cash", "debt"]);
+  // An empty unmapped line holds nothing either; one with a balance-date value is read as before.
+  const notes = withLine(REVIEWED.MNST, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" });
+  assert.deepEqual(sides("MNST", { metaLinks: notes }), ["cash"]);
+  assert.deepEqual(sides("MNST", { metaLinks: notes, stated: new Set([...stated, "NotesPayableCurrent"]) }), ["cash", "debt"]);
+  assert.equal(secBalanceSheetFace(REVIEWED.KO)?.dimensional, true, "KO's balance sheet presents a scenario axis");
+});
+
+test("MNST's and KDP's FY2025 10-Ks prove their dropped lines absent; another issuer's CIK proves nothing (#876)", async () => {
+  const record = async (name: "MNST" | "KDP", cik: number = CIK_876[name]) => {
+    const queries: unknown[][] = [];
+    const { accn, filed } = K_876[name];
+    await recordSecBalanceAbsences(
+      { query: async (_text: string, values: unknown[] = []) => { queries.push(values); return { rows: [] }; } },
+      async (path) => secFetched(REVIEWED[name], { url: path, completed_at: "2026-12-08T10:00:00.000Z" }),
+      {
+        issuerId: "33333333-3333-4333-8333-333333333333", cik, accessionNumber: accn, sourceId: sourceIdForAccession(accn),
+        balanceDate: "2025-12-31", filed, lines: new Set([...TOTALS, ...STORED_876[name]]), facts: REVIEWED_FACTS[name], logger: { warn: () => {} },
+      },
+    );
+    return queries.map((values) => values[1]);
+  };
+  assert.deepEqual(await record("MNST"), [DEBT_COMPONENTS], "a debt-free balance sheet whose debt side reads proves every debt component absent");
+  assert.deepEqual(await record("KDP"), [["marketable_securities_noncurrent", "long_term_debt_and_lease_noncurrent"]],
+    "the 2017 noncurrent securities and long-term obligations with leases");
+  assert.deepEqual(await record("MNST", CIK_876.ZVIA), []);
+  assert.deepEqual(await record("KDP", CIK_876.PEP), []);
 });
 
 test("a 10-K balance sheet with no debt line proves every debt component absent once its debt side reads in full; a dropped investment line beside it too (#876)", async () => {
@@ -441,8 +531,8 @@ test("a 10-K balance sheet with no debt line proves every debt component absent 
   const borrowing = await record({ metaLinks: withLine(REVIEWED.ZVIA, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" }) });
   assert.deepEqual(borrowing.metrics, [], "an unreviewed line may be borrowings: neither side proves anything");
   const paidOff = await record({ metaLinks: withLine(REVIEWED.ZVIA, "us-gaap_LongTermDebtNoncurrent", { localname: "LongTermDebtNoncurrent", crdr: "credit" }) });
-  assert.deepEqual(paidOff.metrics, [["short_term_investments"]], "a debt line the balance sheet presents but the stored statement lacks leaves the debt side unread");
-  assert.deepEqual((await record({ metaLinks: REVIEWED.MNST })).metrics, [], "a company monetary line proves nothing");
+  assert.deepEqual(paidOff.metrics, [["short_term_investments"]], "a debt line the balance sheet presents but the stored statement lacks, with no cell companyfacts shows empty, leaves the debt side unread");
+  assert.deepEqual((await record({ metaLinks: REVIEWED.MNST })).metrics, [], "a company line reviewed for another issuer proves nothing");
 
   const indebted = await record({ lines: [...TOTALS, "cash_and_equivalents", "long_term_debt_noncurrent"], metaLinks: withLine(REVIEWED.ZVIA, "us-gaap_LongTermDebtNoncurrent", { localname: "LongTermDebtNoncurrent", crdr: "credit" }) });
   assert.deepEqual(indebted.metrics, [["short_term_investments"]], "with a debt line, only components reported before are candidates");
