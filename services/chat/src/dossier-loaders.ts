@@ -241,7 +241,7 @@ export async function loadIssuerProfile(db: QueryExecutor, read: IssuerRead): Pr
        from issuers i
        left join lateral (
          select l.* from instruments n join listings l on l.instrument_id = n.instrument_id
-          where current_issuer_id(n.issuer_id) = i.issuer_id and n.asset_type = 'common_stock'
+          where n.issuer_id = any(issuer_family_ids(i.issuer_id)) and n.asset_type = 'common_stock'
             and (l.active_from is null or l.active_from <= $2::timestamptz)
             and (l.active_to is null or l.active_to > $2::timestamptz)
           order by case when $3::uuid is not null and l.listing_id = $3::uuid then 0 else 1 end, l.ticker, l.listing_id
@@ -516,7 +516,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
        ${PUBLICATION_LATERAL_SQL}
       where f.subject_kind = 'issuer'
-        and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
+        and f.subject_id = any(issuer_family_ids($1::uuid))
         and m.metric_key = any($2::text[])
         and f.period_kind in ('point', 'fiscal_y')
         and f.period_end is not null
@@ -555,7 +555,7 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
        from balance_line_absences a
        join metrics m on m.metric_id = a.metric_id
        join sources s on s.source_id = a.source_id
-      where current_issuer_id(a.issuer_id) = current_issuer_id($1::uuid)
+      where a.issuer_id = any(issuer_family_ids($1::uuid))
         and m.metric_key = any($2::text[])
         and a.reported_at <= $3::timestamptz
         and a.observed_at <= $3::timestamptz
@@ -590,7 +590,7 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
        ${PUBLICATION_LATERAL_SQL}
       where f.subject_kind = 'issuer'
-        and current_issuer_id(f.subject_id) = current_issuer_id($1::uuid)
+        and f.subject_id = any(issuer_family_ids($1::uuid))
         and m.metric_key = any($2::text[])
         and f.value_num is not null
         and f.period_end is not null
@@ -661,7 +661,7 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
        left join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
        ${PUBLICATION_LATERAL_SQL}
-      where current_issuer_id(sg.issuer_id) = current_issuer_id($1::uuid)
+      where sg.issuer_id = any(issuer_family_ids($1::uuid))
         and sg.axis = 'business'
         and sg.parent_segment_id is null
         and sg.definition_as_of <= $3::timestamptz
@@ -880,7 +880,7 @@ export async function loadIssuerGuidance(db: QueryExecutor, read: IssuerRead): P
   const visibleRelease = `from earnings_release_quarters q
        join documents d on d.document_id = q.document_id and d.deleted_at is null and d.parse_status <> 'superseded'
        join sources ds on ds.source_id = d.source_id
-      where current_issuer_id(q.issuer_id) = current_issuer_id($1::uuid)
+      where q.issuer_id = any(issuer_family_ids($1::uuid))
         and q.filed_on <= $3::date
         and q.created_at <= $2::timestamptz
         and coalesce(d.published_at, d.created_at) <= $2::timestamptz
@@ -908,7 +908,7 @@ export async function loadIssuerGuidance(db: QueryExecutor, read: IssuerRead): P
   const { rows: [splits] } = await db.query<{ checked_through: string | null; splits: string[] }>(
     `with listing as (
        select l.listing_id from listings l join instruments i on i.instrument_id = l.instrument_id
-        where i.asset_type = 'common_stock' and current_issuer_id(i.issuer_id) = current_issuer_id($1::uuid))
+        where i.asset_type = 'common_stock' and i.issuer_id = any(issuer_family_ids($1::uuid)))
      select (select case when count(*) > 0 and count(*) = count(c.checked_at)
                          then least((min(c.checked_at) at time zone 'UTC')::date, $2::date)::text end
                from listing left join listing_split_coverage c using (listing_id)) as checked_through,
@@ -951,7 +951,7 @@ export async function loadIssuerInsiders(db: QueryExecutor, read: IssuerRead): P
             t.shares::text as shares, t.price::text as price, coalesce(t.value, t.shares * t.price)::text as value, t.source_id::text as source_id
        from insider_transactions t
        join sources s on s.source_id = t.source_id
-      where current_issuer_id(t.issuer_id) = current_issuer_id($1::uuid)
+      where t.issuer_id = any(issuer_family_ids($1::uuid))
         and t.transaction_code in ('P', 'S')
         and t.insider_role not in ('10% Owner', 'Insider')
         and abs(coalesce(t.value, t.shares * t.price)) >= $5::numeric
@@ -971,7 +971,7 @@ export async function loadIssuerHolders(db: QueryExecutor, read: IssuerRead): Pr
   const { rows } = await db.query<HolderRow>(
     `with visible as (
        select h.* from institutional_holdings h join sources s on s.source_id = h.source_id
-        where current_issuer_id(h.issuer_id) = current_issuer_id($1::uuid)
+        where h.issuer_id = any(issuer_family_ids($1::uuid))
           and h.filing_date <= $3::date
           and h.created_at <= $2::timestamptz
           and (s.user_id is null or s.user_id = $4::uuid)
@@ -999,7 +999,7 @@ export async function loadIssuerEvents(db: QueryExecutor, read: IssuerRead): Pro
        join documents d on d.document_id = c.document_id
        join sources s on s.source_id = c.reported_by_source_id
       where es.subject_kind = 'issuer'
-        and current_issuer_id(es.subject_id) = current_issuer_id($1::uuid)
+        and es.subject_id = any(issuer_family_ids($1::uuid))
         and e.status <> 'canceled'
         and e.payload_json->>'form' like '8-K%'
         and e.occurred_at <= $2::timestamptz
@@ -1045,7 +1045,7 @@ export async function loadIssuerConsensus(db: QueryExecutor, read: IssuerRead): 
   const { rows } = await db.query<ConsensusRow>(
     `with visible as (
        select c.* from consensus_captures c join sources s on s.source_id = c.source_id
-        where current_issuer_id(c.issuer_id) = current_issuer_id($1::uuid)
+        where c.issuer_id = any(issuer_family_ids($1::uuid))
           and c.captured_on <= $3::date and c.captured_on >= $4::date
           and c.retrieved_at <= $2::timestamptz
           and (s.user_id is null or s.user_id = $5::uuid)
@@ -1072,7 +1072,7 @@ export async function searchIssuerDocuments(db: QueryExecutor, read: IssuerRead 
        join documents d on d.document_id = m.document_id
        join sources s on s.source_id = d.source_id
       where m.subject_kind = 'issuer'
-        and current_issuer_id(m.subject_id) = current_issuer_id($1::uuid)
+        and m.subject_id = any(issuer_family_ids($1::uuid))
         and m.prominence in ('headline', 'lead')
         and d.deleted_at is null and d.parse_status <> 'superseded'
         and coalesce(d.published_at, d.created_at) <= $2::timestamptz
@@ -1128,7 +1128,7 @@ const catalystFiledJoin = (issuer: string, cutoff: string) => `left join lateral
          from events e
          join event_subjects es on es.event_id = e.event_id
         where d.kind = 'filing' and d.published_at is null
-          and es.subject_kind = 'issuer' and current_issuer_id(es.subject_id) = current_issuer_id(${issuer})
+          and es.subject_kind = 'issuer' and es.subject_id = any(issuer_family_ids(${issuer}))
           and e.source_ids ? d.source_id::text
           and e.status <> 'canceled'
           and e.payload_json->>'form' = d.title
@@ -1166,7 +1166,7 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
   const limit = bounded(read.limit, CATALYST_LIMIT);
   const recentClaims = () => catalystClaims(db, read,
     `exists (select 1 from claim_arguments ca where ca.claim_id = c.claim_id and ca.role = 'subject' and ca.subject_kind = 'issuer'
-               and current_issuer_id(ca.subject_id) = current_issuer_id($4::uuid) and ca.created_at <= $1::timestamptz)
+               and ca.subject_id = any(issuer_family_ids($4::uuid)) and ca.created_at <= $1::timestamptz)
         and ${CATALYST_DATED} <= $1::timestamptz
         and ${CATALYST_DATED} > $1::timestamptz - make_interval(days => $5::int)
         and c.predicate not like 'business.%' and c.predicate <> 'risk.factor'
@@ -1182,7 +1182,7 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
                               filter (where s.canonical_url is not null), '[]'::jsonb) as sources
               from jsonb_array_elements_text(e.source_ids) x join sources s on s.source_id = x::uuid) src
       where exists (select 1 from event_subjects es where es.event_id = e.event_id and es.subject_kind = 'issuer'
-                      and current_issuer_id(es.subject_id) = current_issuer_id($1::uuid) and es.created_at <= $2::timestamptz)
+                      and es.subject_id = any(issuer_family_ids($1::uuid)) and es.created_at <= $2::timestamptz)
         and src.visible
         and e.status <> 'canceled'
         and e.event_type = any($4::text[])
@@ -1200,7 +1200,7 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
        join sources s on s.source_id = d.source_id
        ${catalystFiledJoin("$1::uuid", "$2::timestamptz")}
       where exists (select 1 from mentions m where m.document_id = d.document_id and m.subject_kind = 'issuer' and m.prominence in ('headline', 'lead')
-                      and current_issuer_id(m.subject_id) = current_issuer_id($1::uuid) and m.created_at <= $2::timestamptz)
+                      and m.subject_id = any(issuer_family_ids($1::uuid)) and m.created_at <= $2::timestamptz)
         and d.deleted_at is null and d.parse_status <> 'superseded'
         and ${CATALYST_DATED} <= $2::timestamptz
         and ${CATALYST_DATED} > $2::timestamptz - make_interval(days => $4::int)

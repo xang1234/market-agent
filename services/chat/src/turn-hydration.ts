@@ -333,7 +333,7 @@ async function issuersWithoutRecent8k(db: Pick<QueryExecutor, "query">, issuerId
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
       where not exists (select 1 from mentions m join documents d on d.document_id = m.document_id
-                         where m.subject_kind = 'issuer' and current_issuer_id(m.subject_id) = current_issuer_id(issuer.id)
+                         where m.subject_kind = 'issuer' and m.subject_id = any(issuer_family_ids(issuer.id))
                            and d.kind = 'filing' and d.title in ('8-K', '8-K/A') and d.deleted_at is null
                            and d.published_at > $2::timestamptz - interval '100 days')`,
     [live, cutoff],
@@ -351,7 +351,7 @@ async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerId
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
       where not exists (select 1 from segments sg
-                         where current_issuer_id(sg.issuer_id) = current_issuer_id(issuer.id) and sg.axis = 'business'
+                         where sg.issuer_id = any(issuer_family_ids(issuer.id)) and sg.axis = 'business'
                            and sg.definition_as_of > $2::timestamptz - interval '15 months')`,
     [live, cutoff],
   );
