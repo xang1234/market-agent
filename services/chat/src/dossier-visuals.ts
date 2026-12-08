@@ -4,7 +4,9 @@
 // each opens in the Evidence Inspector. A derived value (a margin, a growth
 // rate) has no ref the seal can check (citation-resolver.ts keeps it plain
 // text too), so it appears only as a KPI subtitle, with its operand facts
-// sealed on the block.
+// sealed on the block. Badge text, group scope, KPI subtitles, and bar numeric
+// widths are display-only projections derived deterministically from those
+// sealed values; the snapshot seal verifies each cited value_ref and its format.
 
 import { compareRationals, divideRationals, rationalSign, subtractRationals } from "../../financial-core/src/rational.ts";
 import { dayNumber } from "../../financial-core/src/periods.ts";
@@ -23,6 +25,8 @@ export type DossierVisualInput = Readonly<{
   prose: Readonly<Block>;
   // The series whose price chart ships in this message: only those show as the chart labels them.
   charted: ReadonlySet<string>;
+  // Issuers the user asked about; when present, mid-turn peer lookups do not turn a single-company KPI strip into comparison bars.
+  namedIssuerIds?: ReadonlySet<string>;
 }>;
 
 // A value a visual shows: its sealed ref and the exact text it shows.
@@ -57,7 +61,10 @@ const BAR_GROUPS: ReadonlyArray<Readonly<{ label: string; pick: Picker }>> = [
 
 export function buildDossierVisualBlocks(input: DossierVisualInput): Block[] {
   const shown = shownValues(input);
-  const companies = input.dossier.companies;
+  const named = input.namedIssuerIds;
+  const companies = named && named.size > 0
+    ? input.dossier.companies.filter((company) => named.has(company.issuer_id))
+    : input.dossier.companies;
   if (companies.length === 1) return kpiStrip(input, companies[0]!, shown);
   return companies.length >= 2 ? comparisonBars(input, companies.slice(0, MAX_COMPANIES), shown) : [];
 }
@@ -120,8 +127,13 @@ function comparisonBars(input: DossierVisualInput, companies: ReadonlyArray<Comp
       return value === null ? [] : [{ company, index, value, end: value.entry.kind === "series" ? undefined : value.entry.period_end ?? undefined }];
     });
     if (sides.length < 2) return [];
-    cited.push(...sides.map((side) => side.value.entry));
     const series = sides[0]!.value.ref_kind === "series";
+    // Never plot or rank monetary figures reported in different currencies on one axis.
+    if (!series) {
+      const currencies = new Set(sides.map((side) => (side.value.entry.kind === "fact" ? (side.value.entry.currency ?? "USD").trim().toUpperCase() : "")));
+      if (currencies.size > 1) return [];
+    }
+    cited.push(...sides.map((side) => side.value.entry));
     // Fiscal years compare by end date, never by label; price returns by their window and basis.
     const ends = sides.flatMap((side) => (side.end ? [dayNumber(side.end)] : []));
     const comparable = series
@@ -156,9 +168,12 @@ function comparisonBars(input: DossierVisualInput, companies: ReadonlyArray<Comp
   })];
 }
 
+const MIN_RATIO_BADGE = rational("1.05")!;
+const MAX_RATIO_BADGE = rational("100")!;
+
 // The leader and its spread over the runner-up: percentage points between two
 // returns, or how many times the runner-up a positive amount is. Green when the
-// first company leads.
+// first company leads; neutral when another company leads.
 function leaderBadge(sides: ReadonlyArray<Readonly<{ company: CompanyDossier; index: number; value: Shown }>>) {
   const ranked = sides.flatMap((side) => {
     const value = exact(side.value.entry);
@@ -167,12 +182,18 @@ function leaderBadge(sides: ReadonlyArray<Readonly<{ company: CompanyDossier; in
   const [high, next] = ranked;
   if (high === undefined || next === undefined || ranked.length < sides.length || compareRationals(high.exact, next.exact) === 0) return null;
   const unit = high.value.entry.unit;
-  const text = unit === "percent"
-    ? `${high.company.company} leads by ${displayValue(subtractRationals(high.exact, next.exact)!, "percentage_points")}`
-    : rationalSign(next.exact) > 0
-      ? `${high.company.company} ${displayValue(divideRationals(high.exact, next.exact)!, "multiple")} ${next.company.company}`
+  let text: string;
+  if (unit === "percent") {
+    text = `${high.company.company} leads by ${displayValue(subtractRationals(high.exact, next.exact)!, "percentage_points")}`;
+  } else if (rationalSign(next.exact) > 0) {
+    const ratio = divideRationals(high.exact, next.exact)!;
+    text = compareRationals(ratio, MIN_RATIO_BADGE) >= 0 && compareRationals(ratio, MAX_RATIO_BADGE) <= 0
+      ? `${high.company.company} ${displayValue(ratio, "multiple")} ${next.company.company}`
       : `${high.company.company} highest`;
-  return { text, tone: high.index === 0 ? "positive" : "warning" };
+  } else {
+    text = `${high.company.company} highest`;
+  }
+  return { text, tone: high.index === 0 ? "positive" : "neutral" };
 }
 
 // A price return's window and price basis, as dossier.ts comparableBasis reads them.

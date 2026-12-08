@@ -96,7 +96,48 @@ test("a price return shows as a series bar only when its chart ships, in percent
   assert.ok(!groupsOf(new Set()).some((group) => group.label === "YTD return"), "no chart, no price return");
   const ytd = groupsOf(new Set([acmeRef, peerRef])).find((group) => group.label === "YTD return")!;
   assert.deepEqual(ytd.bars.map((bar) => [bar.value_ref, bar.ref_kind, bar.format]), [[acmeRef, "series", "5%"], [peerRef, "series", "12.5%"]]);
-  assert.deepEqual(ytd.badge, { text: "PEER leads by 7.50 pp", tone: "warning" });
+  assert.deepEqual(ytd.badge, { text: "PEER leads by 7.50 pp", tone: "neutral" });
+});
+
+test("mixed reporting currencies drop fact bar groups instead of ranking raw numbers across currencies", () => {
+  const twdRows = year("2026-01-31", 2026, { revenue: "2890000000000", net_income: "1150000000000" })
+    .map((row) => ({ ...row, fact_id: stableUuid(`TSMC:${row.fact_id}`), currency: "TWD", unit: "TWD" }));
+  const tsmc = companyRead(twdRows, { issuer_id: stableUuid("visuals-test:TSMC"), company: "TSMC" });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [filer("NVDA", "2026-01-25", ACME), tsmc] });
+  assert.deepEqual(visuals(dossier), [], "mixed TWD vs USD monetary groups are dropped rather than producing a bogus 22x ratio");
+});
+
+test("namedIssuerIds keeps a single-company KPI strip when the model also reads a peer mid-turn", () => {
+  const acme = filer("ACME", "2026-01-25", ACME);
+  const peer = filer("PEER", "2026-01-31", PEER);
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [acme, peer] });
+  const [strip, ...rest] = buildDossierVisualBlocks({
+    dossier,
+    snapshot_id: SNAPSHOT,
+    as_of: AS_OF,
+    prose: { kind: "rich_text", segments: [] },
+    charted: new Set(),
+    namedIssuerIds: new Set([acme.issuer_id]),
+  });
+  assert.equal(rest.length, 0);
+  assert.equal(strip!.kind, "metric_row");
+  assert.equal(strip!.title, "ACME key figures");
+});
+
+test("near-equal (<1.05x) and extreme (>100x) multiples fall back to a plain leader badge", () => {
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      filer("ACME", "2026-01-25", { revenue: "102000000000", net_income: "500000000000" }),
+      filer("PEER", "2026-01-31", { revenue: "100000000000", net_income: "1000000000" }),
+    ],
+  });
+  const [bars] = visuals(dossier);
+  const groups = bars!.groups as Array<{ label: string; badge?: Item }>;
+  assert.deepEqual(groups.map((group) => [group.label, group.badge?.text]), [
+    ["Revenue", "ACME highest"],
+    ["Net income", "ACME highest"],
+  ]);
 });
 
 test("nothing is drawn without a figure to show: no filed figures, or one company with a single one", () => {

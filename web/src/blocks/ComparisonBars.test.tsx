@@ -9,10 +9,11 @@ import { renderToStaticMarkup } from 'react-dom/server'
 import { installDomGlobals } from '../test/testDom.ts'
 import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from '../evidence/evidenceInspectorContext.ts'
 import { ComparisonBars } from './ComparisonBars.tsx'
-import { barWidths } from './comparisonBars.ts'
+import { barGroupLayout, barWidths } from './comparisonBars.ts'
 import { comparisonBarsFixture } from './fixtures.ts'
 
 const widths = (...values: number[]) => barWidths(values.map((value) => ({ value })))
+const layout = (...values: number[]) => barGroupLayout(values.map((value) => ({ value })))
 
 test('bar widths scale to the largest magnitude in their group, keep a small value visible, and leave zero empty', () => {
   assert.deepEqual(widths(200, 100), [100, 50])
@@ -20,6 +21,43 @@ test('bar widths scale to the largest magnitude in their group, keep a small val
   assert.deepEqual(widths(1000, 1), [100, 4])
   assert.deepEqual(widths(5, 0), [100, 0])
   assert.deepEqual(widths(0, 0), [0, 0])
+})
+
+test('a group with negative values switches to a zero-centered diverging track where losses grow left', () => {
+  const positive = layout(200, 100)
+  assert.equal(positive.diverging, false)
+  assert.deepEqual(positive.segments, [
+    { left: 0, width: 100, negative: false },
+    { left: 0, width: 50, negative: false },
+  ])
+
+  const mixed = layout(-20, 10)
+  assert.equal(mixed.diverging, true)
+  assert.deepEqual(mixed.segments, [
+    { left: 0, width: 50, negative: true },
+    { left: 50, width: 25, negative: false },
+  ])
+
+  const html = renderToStaticMarkup(
+    <ComparisonBars
+      block={{
+        ...comparisonBarsFixture,
+        groups: [
+          {
+            label: 'YTD return',
+            bars: [
+              { label: 'NVDA', value: 5, format: '+5.0%', value_ref: comparisonBarsFixture.groups[1]!.bars[0]!.value_ref, ref_kind: 'series', tone: 'primary' },
+              { label: 'AMD', value: -20, format: '-20.0%', value_ref: comparisonBarsFixture.groups[1]!.bars[1]!.value_ref, ref_kind: 'series', tone: 'secondary' },
+            ],
+          },
+        ],
+      }}
+    />,
+  )
+  assert.match(html, /data-testid="block-comparison-bars-[^"]+-group-0-zero"/)
+  assert.match(html, /bg-negative[^>]*style="left:0%;width:50%"/)
+  assert.match(html, /bg-accent[^>]*style="left:50%;width:12\.5%"/)
+  assert.match(html, /title="NVDA"/)
 })
 
 test('every bar figure is an inspectable control naming its sealed fact or series', () => {
