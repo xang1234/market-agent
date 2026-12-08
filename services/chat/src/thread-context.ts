@@ -41,18 +41,22 @@ export async function loadPriorSubjects(
   // The labels that answer's scope gave its companies, by issuer.
   const labels = new Map((parseResearchScope(rows[0]?.research_scope ?? null)?.companies ?? [])
     .flatMap((company) => company.label === undefined ? [] : [[company.issuer_id.toLowerCase(), company.label] as const]));
-  const handoffs = new Map<string, HydratedSubjectHandoff>();
-  for (const ref of refs) {
-    if (!isCompanyRef(ref)) continue;
+  // Hydrated side by side (db is the runtime's pool), kept in the answer's order.
+  const hydrated = await Promise.all(refs.filter(isCompanyRef).map(async (ref) => {
     try {
-      // An issuer merged away since hydrates as the one it merged into (#705); two merged into one carry once.
-      const handoff = withListingTicker(await hydrate(db, ref), labels.get(ref.id.toLowerCase()));
-      const key = `${handoff.subject_ref.kind}:${handoff.subject_ref.id}`;
-      if (!handoffs.has(key)) handoffs.set(key, handoff);
+      return withListingTicker(await hydrate(db, ref), labels.get(ref.id.toLowerCase()));
     } catch (reason) {
       // A company that no longer hydrates is dropped; the turn still answers.
       console.warn("[chat] could not carry a previous subject forward", reason);
+      return null;
     }
+  }));
+  // An issuer merged away since hydrates as the one it merged into (#705); two merged into one carry once.
+  const handoffs = new Map<string, HydratedSubjectHandoff>();
+  for (const handoff of hydrated) {
+    if (handoff === null) continue;
+    const key = `${handoff.subject_ref.kind}:${handoff.subject_ref.id}`;
+    if (!handoffs.has(key)) handoffs.set(key, handoff);
   }
   return [...handoffs.values()].map(resolutionFromHandoff);
 }

@@ -134,10 +134,10 @@ test("deleteWatchlist deletes non-default lists and relies on member cascade", a
 
   await deleteWatchlist(db, USER_ID, WATCHLIST_ID);
 
-  assert.equal(queries.length, 2);
-  assert.match(queries[1].text, /delete from watchlists/i);
-  assert.match(queries[1].text, /where watchlist_id = \$1 and user_id = \$2/);
-  assert.deepEqual(queries[1].values, [WATCHLIST_ID, USER_ID]);
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].text, /delete from watchlists/i);
+  assert.match(queries[0].text, /where watchlist_id = \$1 and user_id = \$2/);
+  assert.deepEqual(queries[0].values, [WATCHLIST_ID, USER_ID]);
 });
 
 test("deleteWatchlist rejects the implicit default list with a typed error", async () => {
@@ -149,7 +149,7 @@ test("deleteWatchlist rejects the implicit default list with a typed error", asy
     deleteWatchlist(db, USER_ID, DEFAULT_WATCHLIST_ID),
     (err: Error) => err instanceof DefaultWatchlistDeleteError,
   );
-  assert.equal(queries.length, 1, "default delete must fail before delete SQL");
+  assert.equal(queries.length, 1, "the default is refused by the one statement that deletes others");
 });
 
 test("renameWatchlist and deleteWatchlist report missing user-owned rows", async () => {

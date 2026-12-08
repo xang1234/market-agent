@@ -78,12 +78,12 @@ class MemoryWatchlistsDb implements QueryExecutor {
       );
     }
 
-    if (normalized.startsWith("delete from watchlists")) {
+    // deleteWatchlist: the owner's list is found and, unless it is the default, deleted.
+    if (normalized.startsWith("with target as") && normalized.includes("delete from watchlists")) {
       const [watchlistId, userId] = values.map(String);
-      this.watchlists = this.watchlists.filter(
-        (row) => !(row.watchlist_id === watchlistId && row.user_id === userId),
-      );
-      return result([]);
+      const target = this.watchlists.find((row) => row.watchlist_id === watchlistId && row.user_id === userId);
+      if (target && !target.is_default) this.watchlists = this.watchlists.filter((row) => row !== target);
+      return result(target ? [{ is_default: target.is_default }] : []);
     }
 
     throw new Error(`unexpected SQL in HTTP CRUD test: ${text}`);

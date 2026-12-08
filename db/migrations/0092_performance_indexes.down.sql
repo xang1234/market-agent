@@ -1,0 +1,15 @@
+drop index if exists events_source_ids_gin_idx;
+drop index if exists claims_reported_by_source_idx;
+drop index if exists institutional_holdings_accession_idx;
+drop index if exists instruments_us_isin_cusip_idx;
+drop index if exists instruments_upper_cusip_idx;
+drop index if exists issuer_aliases_normalized_name_pattern_idx;
+drop index if exists sources_canonical_url_idx;
+drop index if exists documents_raw_blob_id_idx;
+drop index if exists documents_live_published_idx;
+drop index if exists market_bar_ranges_lookup_idx;
+drop index if exists market_quote_snapshots_listing_asof_idx;
+drop index if exists market_quote_snapshots_listing_fetched_idx;
+drop index if exists price_observations_unknown_pub_idx;
+drop index if exists price_observations_latest_idx;
+drop function if exists issuer_family_ids(uuid);

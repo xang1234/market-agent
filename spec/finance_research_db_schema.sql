@@ -117,6 +117,20 @@ as $$
   select coalesce((select m.kept_issuer_id from issuer_merges m where m.dropped_issuer_id = issuer_id), issuer_id)
 $$;
 
+-- Every id that names the issuer target names now (migration 0092): merges are
+-- one hop, so `col = any(issuer_family_ids($1))` matches what
+-- `current_issuer_id(col) = current_issuer_id($1)` does, on an index of col.
+create function issuer_family_ids(target uuid) returns uuid[]
+language sql stable
+as $$
+  with keep as (select current_issuer_id(target) as id)
+  select array(
+    select id from keep
+    union all
+    select m.dropped_issuer_id from issuer_merges m, keep where m.kept_issuer_id = keep.id
+  )
+$$;
+
 create function normalize_issuer_alias_name(alias_name text) returns text
 language sql
 immutable
@@ -1432,3 +1446,28 @@ create table non_gaap_reconciliations (
   reconciliations jsonb not null check (jsonb_typeof(reconciliations) = 'array'),
   read_at timestamptz not null default now()
 );
+
+-- Read-path indexes (migration 0092).
+create index price_observations_latest_idx
+  on price_observations(listing_id, source_id, observed_at desc, known_at desc) where known_at is not null;
+create index price_observations_unknown_pub_idx
+  on price_observations(listing_id, observed_at) where known_at is null;
+create index market_quote_snapshots_listing_fetched_idx
+  on market_quote_snapshots(listing_id, fetched_at desc, as_of desc);
+create index market_quote_snapshots_listing_asof_idx
+  on market_quote_snapshots(listing_id, as_of desc, fetched_at desc);
+create index market_bar_ranges_lookup_idx
+  on market_bar_ranges(listing_id, interval, adjustment_basis, range_start, range_end, fetched_at desc);
+create index documents_live_published_idx
+  on documents(published_at desc nulls last, document_id desc) where deleted_at is null;
+create index documents_raw_blob_id_idx on documents(raw_blob_id);
+create index sources_canonical_url_idx on sources(canonical_url) where canonical_url is not null;
+create index issuer_aliases_normalized_name_pattern_idx
+  on issuer_aliases(normalized_name text_pattern_ops);
+create index instruments_upper_cusip_idx on instruments(upper(cusip)) where cusip is not null;
+create index instruments_us_isin_cusip_idx
+  on instruments(upper(substr(isin, 3, 9))) where isin like 'US%';
+create index institutional_holdings_accession_idx on institutional_holdings(accession);
+create index claims_reported_by_source_idx
+  on claims(reported_by_source_id) where superseded_at is null;
+create index events_source_ids_gin_idx on events using gin (source_ids);

@@ -5,7 +5,7 @@ import {
   createWatchlist,
   deleteWatchlist,
   findDefaultManualWatchlistId,
-  listMembers,
+  listDefaultMembers,
   listWatchlists,
   MemberNotFoundError,
   renameWatchlist,
@@ -94,13 +94,13 @@ export function createWatchlistsServer(
         return;
       }
 
-      const watchlistId = await findDefaultManualWatchlistId(db, userId);
-
       if (route.action === "list") {
-        const members = await listMembers(db, watchlistId);
+        const members = await listDefaultMembers(db, userId);
         respondJson(res, 200, { members } satisfies ListMembersResponse);
         return;
       }
+
+      const watchlistId = await findDefaultManualWatchlistId(db, userId);
 
       if (route.action === "add") {
         const parsed = await readJsonObject(req, res);

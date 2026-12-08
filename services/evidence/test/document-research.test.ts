@@ -103,7 +103,7 @@ test("searchEvidenceDocuments clamps caller-provided limits before querying", as
     limit: 10_000,
   });
 
-  assert.equal(queries[0]!.values?.[8], 100);
+  assert.equal(queries[0]!.values?.at(-1), 100);
 });
 
 test("fetchEvidenceDocumentMetadata returns GDELT disclosure and no raw blob handle for an ephemeral document", async () => {
@@ -144,9 +144,9 @@ test("searchEvidenceDocuments normalizes domain filters to host-boundary matchin
     domain: "WWW.Reuters.com",
   });
 
-  assert.match(queries[0]!.text, /canonical_host = \$4::text/i);
-  assert.match(queries[0]!.text, /canonical_host like \('%\.' \|\| \$4::text\)/i);
-  assert.equal(queries[0]!.values?.[3], "reuters.com");
+  assert.match(queries[0]!.text, /canonical_host = \$1::text/i);
+  assert.match(queries[0]!.text, /canonical_host like \('%\.' \|\| \$1::text\)/i);
+  assert.equal(queries[0]!.values?.[0], "reuters.com");
 });
 
 test("searchEvidenceDocuments rejects domain filters that are not host names", async () => {

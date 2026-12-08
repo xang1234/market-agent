@@ -15,6 +15,7 @@ import { createSqlPeerSetResolver } from "../../fundamentals/src/peer-set-resolv
 import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmMessage, type LlmReasoningLevel, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
 import { runToolLoop, type ToolLoopPolicy, type ToolLoopResult } from "../../llm/src/tool-loop.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
+import type { HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
@@ -40,7 +41,7 @@ import {
   loadIssuerGuidance,
   loadIssuerHolders,
   loadIssuerInsiders,
-  loadIssuerProfile,
+  loadIssuerProfiles,
   loadIssuerSegments,
   loadRecentCatalysts,
   loadTurnDossier,
@@ -48,6 +49,7 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import { liveProse } from "./live-prose.ts";
+import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures, requestedListingsOf } from "./perf-block.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
@@ -140,10 +142,17 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   if (!context.userId || !isUuid(context.threadId)) return null;
   checkSignal(signal);
   const question = context.userIntent ?? "";
+  const routing = deps.router();
+  void routing.catch(() => {});
   const companies = await raceSignal(signal, turnCompanies(deps, context));
   if (companies.named.length === 0) return null;
+  // The conversation and the prior scope are read while the filings load and the model answers.
+  const conversation = deps.conversation?.(context.threadId) ?? Promise.resolve([]);
+  void conversation.catch(() => {});
+  const scoping = deps.researchScope?.(context);
+  void scoping?.catch(() => {});
   checkSignal(signal);
-  const router = await raceSignal(signal, deps.router());
+  const router = await raceSignal(signal, routing);
   if (!router) throw new Error("no analyst model is configured (AGENT_LITELLM_MODEL, else LITELLM_MODEL)");
 
   const turnId = context.turnId ?? context.runId;
@@ -176,7 +185,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       const dossier = await raceSignal(signal, loadTurnDossier(db, { issuer_ids: issuerIds, listing_ids: listingIds, ...read }));
       return { value: dossier, status: "ok", result: { status: "ok", companies: dossier.companies.map((company) => company.company), entry_count: dossier.entries.size } };
     }),
-    deps.conversation?.(context.threadId) ?? Promise.resolve([]),
+    conversation,
   ]));
 
   checkSignal(signal);
@@ -232,8 +241,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
 
   checkSignal(signal);
   const named = new Map(companies.named.map((company) => [company.issuer_id, company.label]));
-  const scope = deps.researchScope
-    ? await raceSignal(signal, deps.researchScope(context))
+  const scope = scoping
+    ? await raceSignal(signal, scoping)
       .catch((reason: unknown) => {
         if (reason instanceof TurnDeadline || signal.aborted || !isDatabaseError(reason)) throw reason;
         console.warn("[chat] research scope unavailable; saving the analyst's answer without it", reason);
@@ -261,7 +270,7 @@ type TurnCompanies = Readonly<{ named: ReadonlyArray<Named>; resolved: ReadonlyA
 async function turnCompanies(deps: CachedAnalystDeps, context: ChatTurnRunContext): Promise<TurnCompanies> {
   const preset = context.subjectPreResolutions ?? [];
   const named = await Promise.all(preset.map(async (subject) => {
-    const issuer = await issuerOf(deps.db(), subject.subject_ref);
+    const issuer = issuerInHandoff(subject.subject_ref, subject.handoff) ?? await issuerOf(deps.db(), subject.subject_ref);
     return issuer === null ? [] : [{ issuer_id: issuer, label: subject.handoff?.display_labels?.ticker ?? subject.display_label }];
   }));
   return { named: distinctIssuers(named.flat()), resolved: preset, notFound: context.unresolvedMentions ?? [] };
@@ -279,6 +288,12 @@ async function issuerOf(db: QueryExecutor, ref: Readonly<{ kind: string; id: str
   if (sql === undefined) return null;
   const { rows } = await db.query<{ issuer_id: string }>(sql, [ref.id]);
   return rows[0]?.issuer_id.toLowerCase() ?? null;
+}
+
+// The issuer the resolver's hydrated handoff names for a listing or instrument, which saves reading it again.
+function issuerInHandoff(ref: Readonly<{ kind: string }>, handoff: HydratedSubjectHandoff | undefined): string | null {
+  if (!ISSUER_OF.has(ref.kind) || handoff?.context === undefined) return null;
+  return structuredRefsFromHandoff(handoff).issuer?.id.toLowerCase() ?? null;
 }
 
 const distinctIssuers = (named: ReadonlyArray<Named>) => named.filter((company, index) => named.findIndex((other) => other.issuer_id === company.issuer_id) === index);
@@ -461,7 +476,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     if (typeof name !== "string" || name.trim() === "") return null;
     const resolution = await deps.resolveMention(name.trim());
     if (resolution.status !== "resolved") return null;
-    const issuer = await issuerOf(db, resolution.subject_ref);
+    const issuer = issuerInHandoff(resolution.subject_ref, resolution.handoff) ?? await issuerOf(db, resolution.subject_ref);
     if (issuer === null) return null;
     const listingId = resolution.subject_ref.kind === "listing"
       ? resolution.subject_ref.id.toLowerCase()
@@ -520,8 +535,8 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     get_peer_set: forCompany(async (found, args) => {
       const limit = typeof args.limit === "number" && Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), PEERS_SHOWN) : PEERS_SHOWN;
       const peers = await createSqlPeerSetResolver(db).resolvePeers(found.issuer_id, { limit });
-      const profiles = await Promise.all(peers.map(async (peer) => ({ peer, profile: await loadIssuerProfile(db, issuerRead(peer.id)) })));
-      return rows(found, profiles.map(({ peer, profile }) => ({
+      const profiles = await loadIssuerProfiles(db, peers.map((peer) => issuerRead(peer.id)));
+      return rows(found, peers.map((peer, index) => ({ peer, profile: profiles[index]! })).map(({ peer, profile }) => ({
         company: profile.status === "ok" ? profile.data.ticker ?? profile.data.legal_name : peer.id,
         name: profile.status === "ok" ? profile.data.legal_name : null,
         in_dossier: companyIn(live, peer.id) !== undefined,

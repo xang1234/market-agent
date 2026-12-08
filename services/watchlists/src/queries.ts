@@ -176,23 +176,24 @@ export async function deleteWatchlist(
   userId: string,
   watchlistId: string,
 ): Promise<void> {
-  const existing = await db.query<WatchlistDbRow>(
-    `select ${WATCHLIST_SELECT_COLUMNS}
-       from watchlists
-      where watchlist_id = $1 and user_id = $2`,
-    [watchlistId, userId],
-  );
-  const row = existing.rows[0];
-  if (!row) throw new WatchlistNotFoundError("watchlist not found");
-  if (row.is_default) throw new DefaultWatchlistDeleteError();
-
+  // One statement: the list is found and, unless it is the default, deleted.
   // watchlist_members.watchlist_id is ON DELETE CASCADE, so deleting a
   // list intentionally deletes only membership rows owned by that list.
-  await db.query(
-    `delete from watchlists
-      where watchlist_id = $1 and user_id = $2`,
+  const { rows: [row] } = await db.query<{ is_default: boolean }>(
+    `with target as (
+       select watchlist_id, is_default
+         from watchlists
+        where watchlist_id = $1 and user_id = $2
+     ), deleted as (
+       delete from watchlists w
+        using target t
+        where w.watchlist_id = t.watchlist_id and not t.is_default
+     )
+     select is_default from target`,
     [watchlistId, userId],
   );
+  if (!row) throw new WatchlistNotFoundError("watchlist not found");
+  if (row.is_default) throw new DefaultWatchlistDeleteError();
 }
 
 export type WatchlistMember = {
@@ -220,6 +221,35 @@ export async function listMembers(
     subject_ref: { kind: row.subject_kind, id: row.subject_id },
     created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
   }));
+}
+
+/** The user's default manual watchlist's members, as listMembers reads them, in one statement. */
+export async function listDefaultMembers(
+  db: QueryExecutor,
+  userId: string,
+): Promise<WatchlistMember[]> {
+  const result = await db.query<{
+    subject_kind: SubjectKind | null;
+    subject_id: string | null;
+    created_at: Date | string | null;
+  }>(
+    `with list as (
+       select watchlist_id
+         from watchlists
+        where user_id = $1 and mode = 'manual' and is_default
+        limit 1
+     )
+     select m.subject_kind, m.subject_id, m.created_at
+       from list
+       left join watchlist_members m on m.watchlist_id = list.watchlist_id
+      order by m.created_at asc, m.watchlist_member_id asc`,
+    [userId],
+  );
+  if (result.rows.length === 0) throw new WatchlistNotFoundError();
+  return result.rows.flatMap((row) => (row.subject_kind === null || row.subject_id === null || row.created_at === null ? [] : [{
+    subject_ref: { kind: row.subject_kind, id: row.subject_id },
+    created_at: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+  }]));
 }
 
 export type AddMemberResult =

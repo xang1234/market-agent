@@ -75,7 +75,7 @@ export async function loadGuidanceRecord(db: QueryExecutor, issuerId: string): P
        from earnings_release_quarters q
        join documents d on d.document_id = q.document_id and d.deleted_at is null
        join issuers i on i.issuer_id = q.issuer_id
-      where current_issuer_id(q.issuer_id) = current_issuer_id($1::uuid)`,
+      where q.issuer_id = any(issuer_family_ids($1::uuid))`,
     [issuerId],
   );
   const { rows: figures } = await db.query<StoredFigure>(
@@ -84,7 +84,7 @@ export async function loadGuidanceRecord(db: QueryExecutor, issuerId: string): P
        from earnings_release_figures f
        join earnings_release_quarters q on q.document_id = f.document_id
        left join claims c on c.claim_id = f.claim_id
-      where current_issuer_id(q.issuer_id) = current_issuer_id($1::uuid)
+      where q.issuer_id = any(issuer_family_ids($1::uuid))
         and (f.claim_id is null or (c.status in ('extracted', 'corroborated') and c.superseded_at is null))`,
     [issuerId],
   );
@@ -92,7 +92,7 @@ export async function loadGuidanceRecord(db: QueryExecutor, issuerId: string): P
   const { rows: [splits] } = await db.query<SplitHistory>(
     `with listing as (
        select l.listing_id from listings l join instruments i on i.instrument_id = l.instrument_id
-        where i.asset_type = 'common_stock' and current_issuer_id(i.issuer_id) = current_issuer_id($1::uuid))
+        where i.asset_type = 'common_stock' and i.issuer_id = any(issuer_family_ids($1::uuid)))
      select (select case when count(*) > 0 and count(*) = count(c.checked_at) then (min(c.checked_at) at time zone 'UTC')::date::text end
                from listing left join listing_split_coverage c using (listing_id)) as checked_through,
             array(select distinct s.execution_date::text from listing join listing_splits s using (listing_id) order by 1) as splits`,

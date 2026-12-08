@@ -31,7 +31,8 @@ import {
 } from "../../shared/src/request-auth.ts";
 import { respondJson } from "../../shared/src/http.ts";
 
-const HEARTBEAT_INTERVAL_MS = 250;
+// Keeps an idle stream open through proxies; tests pass a shorter one.
+const HEARTBEAT_INTERVAL_MS = 15_000;
 const MAX_PENDING_SSE_FRAMES = 100;
 const INVALID_LAST_EVENT_ID = Symbol("INVALID_LAST_EVENT_ID");
 const LAST_EVENT_ID_PATTERN = /^(0|[1-9][0-9]*)$/;
@@ -64,6 +65,7 @@ type SseFrameEvent = {
 const INVALID_STREAM_ROUTE = Symbol("INVALID_STREAM_ROUTE");
 
 export type ChatServerOptions = ChatCoordinatorOptions & {
+  heartbeatIntervalMs?: number;
   coordinator?: ChatCoordinator;
   runActivityHub?: RunActivityHub;
   auth?: RequestAuthConfig;
@@ -74,6 +76,7 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
   const runActivityHub = options.runActivityHub ?? createRunActivityHub();
   const coordinator = options.coordinator ?? createChatCoordinator(options);
   const threadsDb = options.threadsDb;
+  const heartbeatMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
 
   return createServer(async (req, res) => {
     if (threadsDb && (await tryHandleThreadsRequest(threadsDb, req, res, coordinator, options.auth))) {
@@ -86,7 +89,7 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
     }
 
     if (matchRunActivityStreamRoute(req.method ?? "GET", req.url ?? "/")) {
-      handleRunActivityStreamRequest(runActivityHub, req, res, options.auth);
+      handleRunActivityStreamRequest(runActivityHub, req, res, heartbeatMs, options.auth);
       return;
     }
 
@@ -179,7 +182,7 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
 
     const heartbeat = setInterval(() => {
       writer.writeHeartbeat({ threadId: route.threadId, runId, turnId });
-    }, HEARTBEAT_INTERVAL_MS);
+    }, heartbeatMs);
 
     let cleanedUp = false;
     const cleanup = () => {
@@ -251,6 +254,7 @@ function handleRunActivityStreamRequest(
   hub: RunActivityHub,
   req: IncomingMessage,
   res: ServerResponse,
+  heartbeatMs: number,
   auth: RequestAuthConfig = {},
 ) {
   const userId = readAuthenticatedUserId(req, auth);
@@ -300,7 +304,7 @@ function handleRunActivityStreamRequest(
 
   const heartbeat = setInterval(() => {
     writer.writeHeartbeat({ stream: "run-activities" });
-  }, HEARTBEAT_INTERVAL_MS);
+  }, heartbeatMs);
 
   let cleanedUp = false;
   const cleanup = () => {

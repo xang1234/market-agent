@@ -344,11 +344,24 @@ export async function loadPeriodClaimEvidence(
   db: RowQueryExecutor,
   input: PeriodClaimLookup,
 ): Promise<LocalRuntimeEvidence> {
+  const { period, ...rest } = input;
+  const byEnd = await loadMultiPeriodClaimEvidence(db, { ...rest, period_kind: period.kind, period_ends: [period.end] });
+  return byEnd.get(period.end)!;
+}
+
+// loadPeriodClaimEvidence for several ends of one period kind, in one query:
+// each end keeps its own repeats, first claims and limit.
+export async function loadMultiPeriodClaimEvidence(
+  db: RowQueryExecutor,
+  input: Omit<PeriodClaimLookup, "period"> & { period_kind: ClaimPeriod["kind"]; period_ends: ReadonlyArray<string> },
+): Promise<Map<string, LocalRuntimeEvidence>> {
   const subjectRefs = normalizeSubjectRefs([{ kind: "issuer", id: input.issuer_id }]);
-  if (subjectRefs.length === 0) return emptyEvidence(subjectRefs);
+  const ends = [...new Set(input.period_ends)];
+  const out = new Map(ends.map((end) => [end, emptyEvidence(subjectRefs)]));
+  if (subjectRefs.length === 0 || ends.length === 0) return out;
   const { patterns, tiers } = prefixPatterns(input.predicate_prefixes);
   const firstClaimIds = unique(input.first_claim_ids ?? []);
-  const { rows } = await db.query<ClaimEvidenceRow & { matched: string }>(
+  const { rows } = await db.query<ClaimEvidenceRow & { matched: string; period_end: string }>(
     `with bound as (
        select c.claim_id::text as claim_id,
               c.document_id::text as document_id,
@@ -371,14 +384,15 @@ export async function loadPeriodClaimEvidence(
               coalesce(c.effective_time, d.published_at, c.created_at) as dated,
               coalesce(d.published_at, c.created_at) as first_published,
               c.predicate || '|' || lower(c.text_canonical) as repeat_key,
-              array_position($10::uuid[], c.claim_id) as first_rank
+              array_position($10::uuid[], c.claim_id) as first_rank,
+              c.period_end::text as period_end
          from claims c
          join documents d
            on d.document_id = c.document_id
          join sources s
            on s.source_id = c.reported_by_source_id
         where c.period_kind = $5::text
-          and c.period_end = $6::date
+          and c.period_end = any($6::date[])
           and c.predicate like any($3::text[])
           and exists (
             select 1
@@ -401,32 +415,42 @@ export async function loadPeriodClaimEvidence(
      -- is another's repeat; a copy nobody quoted is still the quoted one's.
      -- ponytail: exact text only; paraphrases are not caught.
      kept as (
-       select distinct on (case when first_rank is not null then claim_id else repeat_key end) *
+       select distinct on (period_end, case when first_rank is not null then claim_id else repeat_key end) *
          from bound b
         where b.first_rank is not null
-           or not exists (select 1 from bound q where q.first_rank is not null and q.repeat_key = b.repeat_key)
-        order by case when first_rank is not null then claim_id else repeat_key end, first_published, claim_id
+           or not exists (select 1 from bound q where q.first_rank is not null and q.repeat_key = b.repeat_key and q.period_end = b.period_end)
+        order by period_end, case when first_rank is not null then claim_id else repeat_key end, first_published, claim_id
+     ),
+     -- Only the company's own claims asked to come first can take a period
+     -- past its limit; matched counts every claim the limit chose from.
+     ranked as (
+       select *,
+              count(*) over (partition by period_end) as matched,
+              count(first_rank) over (partition by period_end) as firsts,
+              row_number() over (partition by period_end order by first_rank nulls last, tier, dated desc, claim_id) as rn
+         from kept
      )
-     -- Only the company's own claims asked to come first can take it past
-     -- its limit; matched counts every claim the limit chose from.
-     select *, count(*) over () as matched
-       from kept
-      order by first_rank nulls last, tier, dated desc, claim_id
-      limit greatest($2::int, (select count(*) from kept where first_rank is not null)::int)`,
+     select * from ranked
+      where rn <= greatest($2::int, firsts)
+      order by period_end, rn`,
     [
       subjectRefs[0]!.id,
       input.limit ?? 5,
       patterns,
       tiers,
-      input.period.kind,
-      input.period.end,
+      input.period_kind,
+      ends,
       input.as_of ?? null,
       unique(input.exclude_claim_ids ?? []),
       userIdOrNull(input.user_id),
       firstClaimIds,
     ],
   );
-  return Object.freeze({ ...evidenceFromClaimRows(subjectRefs, rows, true), truncated: Number(rows[0]?.matched ?? 0) > rows.length });
+  for (const end of ends) {
+    const own = rows.filter((row) => row.period_end === end);
+    out.set(end, Object.freeze({ ...evidenceFromClaimRows(subjectRefs, own, true), truncated: Number(own[0]?.matched ?? 0) > own.length }));
+  }
+  return out;
 }
 
 export type FilingClaimLookup = {

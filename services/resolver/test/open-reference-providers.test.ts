@@ -437,3 +437,37 @@ test("fallback discovery can use open reference coverage after paid discovery ha
   assert.equal(discovered[0].ticker, "AMD");
   assert.equal(discovered[0].mic, "XNAS");
 });
+
+test("open reference provider reads Nasdaq's directories once an hour, and again after one failed to load", async () => {
+  let clock = 0;
+  let otherDown = true;
+  const fetched: string[] = [];
+  const provider = createOpenReferenceTickerDiscoveryProvider({
+    nasdaqTrader: { enabled: true, baseUrl: "https://nasdaq.test" },
+    openfigi: { enabled: false, baseUrl: "https://openfigi.test", apiKey: null },
+    gleif: { enabled: false, baseUrl: "https://gleif.test/api/v1" },
+    now: () => clock,
+    fetchImpl: async (input) => {
+      const url = input instanceof URL ? input.toString() : String(input);
+      fetched.push(url.endsWith("nasdaqlisted.txt") ? "listed" : "other");
+      if (url.endsWith("nasdaqlisted.txt")) {
+        return textResponse([
+          "Symbol|Security Name|Market Category|Test Issue|Financial Status|Round Lot Size|ETF|NextShares",
+          "MSFT|Microsoft Corporation Common Stock|Q|N|N|100|N|N",
+          "AAPL|Apple Inc. Common Stock|Q|N|N|100|N|N",
+          "File Creation Time: 0529202618:03|||||||",
+        ].join("\n"));
+      }
+      return otherDown ? textResponse("temporary unavailable", 503) : textResponse(EMPTY_OTHER_LISTED);
+    },
+  });
+
+  assert.equal((await provider.discoverTicker("MSFT"))[0]?.legal_name, "Microsoft Corporation");
+  otherDown = false;
+  assert.equal((await provider.discoverTicker("AAPL"))[0]?.legal_name, "Apple Inc.");
+  assert.equal((await provider.discoverTicker("MSFT")).length, 1);
+  assert.deepEqual(fetched, ["listed", "other", "listed", "other"], "a partial read is not kept; a complete one is");
+  clock = 60 * 60_000;
+  await provider.discoverTicker("MSFT");
+  assert.deepEqual(fetched.length, 6, "read again after an hour");
+});

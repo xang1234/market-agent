@@ -76,6 +76,45 @@ export async function searchEvidenceDocuments(
   input: EvidenceDocumentResearchInput,
 ): Promise<SearchEvidenceDocumentsResult> {
   const normalized = normalizeSearchInput(input);
+  // Only the filters given reach the query, so each one present can use its index.
+  const values: unknown[] = [];
+  const param = (value: unknown) => {
+    values.push(value);
+    return `$${values.length}`;
+  };
+  const where = ["d.deleted_at is null"];
+  if (normalized.query !== null) {
+    const query = param(normalized.query);
+    where.push(`(d.title ilike ('%' || ${query}::text || '%')
+          or d.author ilike ('%' || ${query}::text || '%')
+          or s.provider ilike ('%' || ${query}::text || '%')
+          or s.canonical_url ilike ('%' || ${query}::text || '%'))`);
+  }
+  if (normalized.subjectRefs.length > 0) {
+    where.push(`exists (
+            select 1
+              from mentions m
+              join jsonb_to_recordset(${param(JSON.stringify(normalized.subjectRefs))}::jsonb) as refs(kind text, id text)
+                on m.subject_kind = refs.kind::subject_kind
+               and m.subject_id = refs.id::uuid
+             where m.document_id = d.document_id
+          )`);
+  }
+  if (normalized.canonicalUrl !== null) where.push(`s.canonical_url = ${param(normalized.canonicalUrl)}::text`);
+  let hostJoin = "";
+  if (normalized.domainFilter !== null) {
+    hostJoin = `left join lateral (
+         select lower(regexp_replace(substring(s.canonical_url from '^[a-z][a-z0-9+.-]*://([^/?#]+)'), ':[0-9]+$', '')) as canonical_host
+       ) host on true`;
+    const domain = param(normalized.domainFilter);
+    where.push(`(host.canonical_host = ${domain}::text or host.canonical_host like ('%.' || ${domain}::text))`);
+  }
+  if (normalized.kind !== null) where.push(`d.kind = ${param(normalized.kind)}::document_kind`);
+  if (normalized.publishedFrom !== null) where.push(`d.published_at >= ${param(normalized.publishedFrom)}::timestamptz`);
+  if (normalized.publishedTo !== null) where.push(`d.published_at <= ${param(normalized.publishedTo)}::timestamptz`);
+  const user = param(normalized.userId);
+  where.push(`(s.user_id is null or (${user}::uuid is not null and s.user_id = ${user}::uuid))`);
+  const limit = param(normalized.limit);
   const { rows } = await db.query<DocumentResearchRow>(
     `select d.document_id::text as document_id,
             d.source_id::text as source_id,
@@ -91,52 +130,12 @@ export async function searchEvidenceDocuments(
        from documents d
        join sources s
          on s.source_id = d.source_id
-       left join lateral (
-         select lower(regexp_replace(substring(s.canonical_url from '^[a-z][a-z0-9+.-]*://([^/?#]+)'), ':[0-9]+$', '')) as canonical_host
-       ) host on true
-      where d.deleted_at is null
-        and (
-          $1::text is null
-          or d.title ilike ('%' || $1::text || '%')
-          or d.author ilike ('%' || $1::text || '%')
-          or s.provider ilike ('%' || $1::text || '%')
-          or s.canonical_url ilike ('%' || $1::text || '%')
-        )
-        and (
-          $2::jsonb = '[]'::jsonb
-          or exists (
-            select 1
-              from mentions m
-              join jsonb_to_recordset($2::jsonb) as refs(kind text, id text)
-                on m.subject_kind = refs.kind::subject_kind
-               and m.subject_id = refs.id::uuid
-             where m.document_id = d.document_id
-          )
-        )
-        and ($3::text is null or s.canonical_url = $3::text)
-        and (
-          $4::text is null
-          or host.canonical_host = $4::text
-          or host.canonical_host like ('%.' || $4::text)
-        )
-        and ($5::text is null or d.kind = $5::document_kind)
-        and ($6::timestamptz is null or d.published_at >= $6::timestamptz)
-        and ($7::timestamptz is null or d.published_at <= $7::timestamptz)
-        and (s.user_id is null or ($8::uuid is not null and s.user_id = $8::uuid))
+       ${hostJoin}
+      where ${where.join("\n        and ")}
       order by d.published_at desc nulls last,
                d.document_id desc
-      limit $9`,
-    [
-      normalized.query,
-      JSON.stringify(normalized.subjectRefs),
-      normalized.canonicalUrl,
-      normalized.domainFilter,
-      normalized.kind,
-      normalized.publishedFrom,
-      normalized.publishedTo,
-      normalized.userId,
-      normalized.limit,
-    ],
+      limit ${limit}`,
+    values,
   );
 
   return Object.freeze({

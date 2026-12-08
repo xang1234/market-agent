@@ -48,7 +48,8 @@ const LOOKBACK_DAYS = 7;
 const SHORT_PERIOD_CURRENT_DAYS = 3;
 
 type PerfInput = {
-  listings: ReadonlyArray<{ id: string; label: string }>;
+  // A listing's time zone, when the caller has read it, saves reading it again.
+  listings: ReadonlyArray<{ id: string; label: string; timezone?: string }>;
   snapshotId: string;
   asOf: string;
   // Visible sources: public rows plus this user's own (public-only when omitted).
@@ -163,7 +164,9 @@ export async function loadPricePerformance(
   db: QueryExecutor,
   input: PerfInput,
 ): Promise<Block> {
-  const zones = await listingTimeZones(db, input.listings);
+  const zones = input.listings.every((listing) => listing.timezone)
+    ? new Map(input.listings.map((listing) => [listing.id, listing.timezone!]))
+    : await listingTimeZones(db, input.listings);
   const zoneOf = (listingId: string) => zones.get(listingId) ?? "UTC";
   const period = input.period ?? "ytd";
   const starts = new Set(input.listings.map((listing) => periodStart(period, input.asOf, zoneOf(listing.id))));
@@ -429,7 +432,7 @@ function iso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
-export type CompanyListing = { listing_id: string | null; label: string };
+export type CompanyListing = { listing_id: string | null; label: string; timezone?: string };
 
 const PEER_LIMIT = 4;
 
@@ -496,15 +499,16 @@ export async function companyListings(
   issuerIds: ReadonlyArray<string>,
   asOf: string,
 ): Promise<Map<string, CompanyListing>> {
-  const { rows } = await db.query<{ issuer_id: string; listing_id: string | null; ticker: string | null; legal_name: string }>(
+  const { rows } = await db.query<{ issuer_id: string; listing_id: string | null; ticker: string | null; timezone: string | null; legal_name: string }>(
     `select r.id::text as issuer_id,
             l.listing_id::text as listing_id,
             l.ticker,
+            l.timezone,
             i.legal_name
        from unnest($1::uuid[]) as r(id)
        join issuers i on i.issuer_id = current_issuer_id(r.id)
        left join lateral (
-         select l.listing_id, l.ticker
+         select l.listing_id, l.ticker, l.timezone
            from instruments ins
            join listings l on l.instrument_id = ins.instrument_id
           where ins.issuer_id = i.issuer_id
@@ -516,5 +520,5 @@ export async function companyListings(
        ) l on true`,
     [issuerIds, asOf],
   );
-  return new Map(rows.map((row) => [row.issuer_id, { listing_id: row.listing_id, label: row.ticker ?? row.legal_name }]));
+  return new Map(rows.map((row) => [row.issuer_id, { listing_id: row.listing_id, label: row.ticker ?? row.legal_name, ...(row.timezone ? { timezone: row.timezone } : {}) }]));
 }

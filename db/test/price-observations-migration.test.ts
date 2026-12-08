@@ -68,6 +68,8 @@ test("0069 price observations", { timeout: 300_000 }, async (t) => {
     await applyMigration(db, "0069", "down");
     assert.equal((await db.query(`select to_regclass('price_observations')::text as t`)).rows[0].t, null);
     await applyMigration(db, "0069", "up");
+    // 0092 indexes the table 0069 builds.
+    await applyMigration(db, "0092", "up");
     assert.deepEqual(await catalogSnapshot(db), canonical);
   });
 

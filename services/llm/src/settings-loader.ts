@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 
 import {
   buildLlmDeploymentOrder,
@@ -33,7 +33,7 @@ export async function loadLlmSettingsFromEnv(
     return parseLlmEnv(env);
   }
 
-  const fileEnv = parseLlmEnvFileText(await readFile(envFile, "utf8"));
+  const fileEnv = await readEnvFile(envFile);
   // The dev shell exports the same file at startup; a key the Settings page has since
   // removed must not come back from that stale copy, so the file alone configures models.
   const shellEnv = Object.fromEntries(Object.entries(env).filter(([key]) => !isModelConfigKey(key)));
@@ -41,6 +41,19 @@ export async function loadLlmSettingsFromEnv(
     ...shellEnv,
     ...fileEnv,
   });
+}
+
+// The settings file as last parsed, read again when the Settings page (or anyone) changes it.
+// ponytail: keyed by mtime and size, so an edit within the same tick at the same size is missed until the next.
+let parsedEnvFile: { path: string; version: string; env: ReturnType<typeof parseLlmEnvFileText> } | null = null;
+
+async function readEnvFile(path: string): Promise<ReturnType<typeof parseLlmEnvFileText>> {
+  const { mtimeMs, size } = await stat(path);
+  const version = `${mtimeMs}:${size}`;
+  if (parsedEnvFile?.path === path && parsedEnvFile.version === version) return parsedEnvFile.env;
+  const env = parseLlmEnvFileText(await readFile(path, "utf8"));
+  parsedEnvFile = { path, version, env };
+  return env;
 }
 
 function isModelConfigKey(key: string): boolean {

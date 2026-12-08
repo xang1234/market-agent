@@ -251,10 +251,12 @@ async function listingsToPrice(
   const ids = companies.map((company) => company.issuer_id);
   const named = new Map(companies.flatMap((company) => (company.listing_id ? [[company.issuer_id, { listing_id: company.listing_id.toLowerCase(), label: company.label ?? company.listing_id }] as const] : [])));
   const listed = [...listingsForComparison(ids, named, await companyListings(db, ids, cutoff))]
-    .flatMap(([issuer_id, listing]) => (listing.listing_id ? [{ issuer_id, id: listing.listing_id, label: listing.label }] : []));
+    .flatMap(([issuer_id, listing]) => (listing.listing_id ? [{ issuer_id, id: listing.listing_id, label: listing.label, timezone: listing.timezone }] : []));
   if (listed.length === 0) return [];
-  const zones = await listingTimeZones(db, listed);
-  const withZones = listed.map((listing) => ({ ...listing, timeZone: zones.get(listing.id) ?? "UTC" }));
+  // An active listing came with its time zone; only a named one is read for it.
+  const unzoned = listed.filter((listing) => listing.timezone === undefined);
+  const zones = unzoned.length === 0 ? new Map<string, string>() : await listingTimeZones(db, unzoned);
+  const withZones = listed.map(({ timezone, ...listing }) => ({ ...listing, timeZone: timezone ?? zones.get(listing.id) ?? "UTC" }));
   if (!staleOnly) return withZones;
   const { rows } = await db.query<{ listing_id: string; latest_ts: Date | string }>(
     `select listing.id::text as listing_id, max(b.ts) as latest_ts
@@ -333,7 +335,7 @@ async function issuersWithoutRecent8k(db: Pick<QueryExecutor, "query">, issuerId
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
       where not exists (select 1 from mentions m join documents d on d.document_id = m.document_id
-                         where m.subject_kind = 'issuer' and current_issuer_id(m.subject_id) = current_issuer_id(issuer.id)
+                         where m.subject_kind = 'issuer' and m.subject_id = any(issuer_family_ids(issuer.id))
                            and d.kind = 'filing' and d.title in ('8-K', '8-K/A') and d.deleted_at is null
                            and d.published_at > $2::timestamptz - interval '100 days')`,
     [live, cutoff],
@@ -351,7 +353,7 @@ async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerId
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
       where not exists (select 1 from segments sg
-                         where current_issuer_id(sg.issuer_id) = current_issuer_id(issuer.id) and sg.axis = 'business'
+                         where sg.issuer_id = any(issuer_family_ids(issuer.id)) and sg.axis = 'business'
                            and sg.definition_as_of > $2::timestamptz - interval '15 months')`,
     [live, cutoff],
   );

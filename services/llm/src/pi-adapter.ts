@@ -147,7 +147,19 @@ export type CreatePiLlmChatClientInput = {
   clampLevel?: (model: PiModel, level: LlmReasoningLevel) => LlmReasoningLevel;
 };
 
-export async function createDefaultPiLlmChatClient(): Promise<LlmChatClient> {
+// The client holds no settings (each call names its deployment), so one serves
+// the process and its model catalog is indexed once, not on every turn.
+let defaultClient: Promise<LlmChatClient> | null = null;
+
+export function createDefaultPiLlmChatClient(): Promise<LlmChatClient> {
+  const building = defaultClient ??= buildDefaultPiLlmChatClient();
+  building.catch(() => {
+    if (defaultClient === building) defaultClient = null;
+  });
+  return building;
+}
+
+async function buildDefaultPiLlmChatClient(): Promise<LlmChatClient> {
   const [pi, completions, anthropic, builtins] = await Promise.all([
     import("@earendil-works/pi-ai"),
     import("@earendil-works/pi-ai/api/openai-completions"),

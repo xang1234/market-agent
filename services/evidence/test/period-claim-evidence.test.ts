@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import { createClaim, listClaimsForDocument, type ClaimPeriod } from "../src/claim-repo.ts";
-import { loadLocalRuntimeEvidence, loadPeriodClaimEvidence, lockCitableClaims } from "../src/local-runtime-evidence.ts";
+import { loadLocalRuntimeEvidence, loadMultiPeriodClaimEvidence, loadPeriodClaimEvidence, lockCitableClaims } from "../src/local-runtime-evidence.ts";
 import type { QueryExecutor } from "../src/types.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
 
@@ -262,6 +262,20 @@ test("a period lookup returns a company's claims bound to that period (#542)", a
     await claim(db, acme, margin("Gross margin fell on lower yields.", "2025-08-04T20:00:00Z", Q2));
     const read = async (limit: number) => (await loadPeriodClaimEvidence(db, { issuer_id: acme, period: Q2, predicate_prefixes: [GROSS_MARGIN], limit })).truncated;
     assert.deepEqual([await read(1), await read(2)], [true, false]);
+  });
+
+  await t.test("one read of several quarters returns what each quarter's own read does, each with its own limit and repeats", async () => {
+    const acme = await company(db);
+    await claim(db, acme, margin("Gross margin fell on a reserve.", "2025-08-05T20:00:00Z", Q2));
+    await claim(db, acme, margin("Gross margin fell on lower yields.", "2025-08-04T20:00:00Z", Q2));
+    await claim(db, acme, margin("Gross margin fell on lower yields.", "2025-10-30T20:00:00Z", Q3));
+    await claim(db, acme, margin("Gross margin rose on mix.", "2025-10-29T20:00:00Z", Q3));
+    const Q1: ClaimPeriod = { kind: "fiscal_q", end: "2025-03-29" };
+    const batch = await loadMultiPeriodClaimEvidence(db, { issuer_id: acme, period_kind: "fiscal_q", period_ends: [Q3.end, Q2.end, Q1.end], predicate_prefixes: [GROSS_MARGIN], limit: 1 });
+    for (const period of [Q3, Q2, Q1]) {
+      assert.deepEqual(batch.get(period.end), await loadPeriodClaimEvidence(db, { issuer_id: acme, period, predicate_prefixes: [GROSS_MARGIN], limit: 1 }), period.end);
+    }
+    assert.deepEqual([...batch.values()].map((read) => [read.claim_refs.length, read.truncated]), [[1, true], [1, true], [0, false]]);
   });
 
   await t.test("an issuer merged into the company since reads the company's claims (#705)", async () => {
