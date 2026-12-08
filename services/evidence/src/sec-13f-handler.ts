@@ -14,7 +14,7 @@ import { createClaimArgument } from "./claim-argument-repo.ts";
 import { parse13fInfoTable, classify13fAmendment } from "./sec-13f-extractor.ts";
 import { isSuperinvestorFiler, superinvestorName } from "./superinvestor-filers.ts";
 import { resolveHoldingsByIssuer } from "./sec-13f-resolve.ts";
-import { insertHolding, holdingsByFiler, priorPeriodForFiler, supersede13fFiling, findFilerIssuerHolding, recordFilingPeriod, periodRestatedBy } from "./institutional-holdings-repo.ts";
+import { insertHoldings, holdingsByFiler, priorPeriodForFiler, supersede13fFiling, recordFilingPeriod, periodRestatedBy } from "./institutional-holdings-repo.ts";
 
 export type Form13fFilingRef = Pick<FilingIndexEntry, "cik" | "accession" | "form" | "filedDate">;
 
@@ -203,37 +203,41 @@ export const handle13f = async (entry: Form13fFilingRef, deps: FormHandlerDeps):
       }
     }
     // Recorded even when no row below is stored, so an emptied period stays the next
-    // quarter's prior (insertHolding records it too, idempotently).
+    // quarter's prior; the holdings below are stored without marking it again.
     await recordFilingPeriod(tx.db, filerCik, period, restate ? entry.accession : null);
 
     // Insert each resolved holding and emit a notable change vs the prior quarter. A NEW
-    // HOLDINGS supplement is add-only: insertHolding upserts on (filer, issuer, period), so
+    // HOLDINGS supplement is add-only: holdings upsert on (filer, issuer, period), so
     // an issuer already held that period — e.g. the original reported GOOGL and the
     // supplement adds GOOG, both resolving to the same issuer — is SKIPPED, not merged or
     // overwritten. Merging would also need the original's position_change claim retired and
     // an amendment-aware reprocess (fra-f1hx), so the overlap under-reports the extra class
     // until then. An original/restatement is the full portfolio, so it overwrites as-is.
-    for (const h of resolved) {
-      const { shares, valueUsd } = h;
-      if (supplemental && (await findFilerIssuerHolding(tx.db, filerCik, h.issuerId, period))) {
-        console.warn(
-          `[sec-13f] ${entry.accession} (13F-HR/A NEW HOLDINGS): ${h.nameOfIssuer} already held by ` +
-            `${filerName} @ ${period} — overlapping share class skipped (fra-f1hx)`,
-        );
-        continue;
-      }
-      await insertHolding(tx.db, {
-        filer_cik: filerCik,
-        filer_name: filerName,
-        issuer_id: h.issuerId,
-        cusip: h.cusip,
-        shares,
-        value_usd: valueUsd,
-        filing_period: period,
-        filing_date: entry.filedDate,
-        source_id: source.source_id,
-        accession: entry.accession,
-      });
+    // `resolved` holds one row per issuer, so the period's holdings read once before the
+    // inserts answer for every row.
+    const heldAlready = supplemental ? new Set((await holdingsByFiler(tx.db, filerCik, period)).map((h) => h.issuer_id)) : new Set<string>();
+    const stored = resolved.filter((h) => {
+      if (!heldAlready.has(h.issuerId)) return true;
+      console.warn(
+        `[sec-13f] ${entry.accession} (13F-HR/A NEW HOLDINGS): ${h.nameOfIssuer} already held by ` +
+          `${filerName} @ ${period} — overlapping share class skipped (fra-f1hx)`,
+      );
+      return false;
+    });
+    await insertHoldings(tx.db, stored.map((h) => ({
+      filer_cik: filerCik,
+      filer_name: filerName,
+      issuer_id: h.issuerId,
+      cusip: h.cusip,
+      shares: h.shares,
+      value_usd: h.valueUsd,
+      filing_period: period,
+      filing_date: entry.filedDate,
+      source_id: source.source_id,
+      accession: entry.accession,
+    })));
+    for (const h of stored) {
+      const { shares } = h;
       if (priorPeriod === null) continue; // baseline period
       const kind = classifyChange(shares, priorByIssuer.get(h.issuerId)?.shares);
       if (kind === null) continue; // routine rebalance → read-model only

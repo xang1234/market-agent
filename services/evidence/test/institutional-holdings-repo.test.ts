@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   insertHolding,
+  insertHoldings,
   topHoldersByIssuer,
   holdingsByFiler,
   findFilerIssuerHolding,
@@ -45,6 +46,24 @@ test("insertHolding upserts on (filer_cik, issuer_id, filing_period) with all co
     BERKSHIRE, "BERKSHIRE HATHAWAY INC", ISSUER, "037833100", 915_560_382, 174_300_000_000,
     "2026-03-31", "2026-05-15", SOURCE, "0001193125-26-226661",
   ]);
+});
+
+test("insertHoldings upserts every row in one statement and leaves the filing period to its caller", async () => {
+  const { db, calls } = fakeDb();
+  const row = {
+    filer_cik: BERKSHIRE, filer_name: "BERKSHIRE HATHAWAY INC", issuer_id: ISSUER, cusip: "037833100", shares: 1, value_usd: 2,
+    filing_period: "2026-03-31", filing_date: "2026-05-15", source_id: SOURCE, accession: "0001193125-26-226661",
+  };
+  const other = { ...row, issuer_id: "33333333-3333-4333-8333-333333333333", cusip: "594918104", shares: 3, value_usd: 4 };
+  await insertHoldings(db, [row, other]);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0].text, /on conflict \(filer_cik, issuer_id, filing_period\) do update/i);
+  assert.deepEqual(calls[0].values, [
+    [BERKSHIRE, BERKSHIRE], ["BERKSHIRE HATHAWAY INC", "BERKSHIRE HATHAWAY INC"], [ISSUER, other.issuer_id], ["037833100", "594918104"],
+    [1, 3], [2, 4], ["2026-03-31", "2026-03-31"], ["2026-05-15", "2026-05-15"], [SOURCE, SOURCE], [row.accession, row.accession],
+  ]);
+  await insertHoldings(db, []);
+  assert.equal(calls.length, 1, "no rows, no statement");
 });
 
 test("topHoldersByIssuer scopes to the issuer's latest period and maps numerics", async () => {
