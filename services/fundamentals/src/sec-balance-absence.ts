@@ -5,15 +5,31 @@
 // renderer's index of the filing (MetaLinks.json) lists every element each
 // statement presents, with its debit or credit balance. A balance sheet whose
 // monetary lines on a component's side (debit for cash, credit for debt) are
-// each that side's components the statement stored, or a line known to hold
-// none, has no line for any other component on that side.
+// each that side's components the statement stored, a line known to hold none,
+// or a line the 10-K leaves empty on its balance date, has no line for any
+// other component on that side.
 
 import { BALANCE_COMPONENTS, explainsAbsence } from "../../financial-core/src/definitions.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
 
-export type SecBalanceSheetFace = Readonly<{ role: string; concepts: ReadonlyMap<string, "debit" | "credit"> }>;
+export type SecBalanceSheetFace = Readonly<{
+  role: string;
+  /** Each monetary line with its balance: a us-gaap line by its name, any other as prefix:name (kdp:StructuredPayablesCurrent). */
+  concepts: ReadonlyMap<string, "debit" | "credit">;
+  /** Whether the statement presents an axis, member, or table, so a line may hold a dimensional fact companyfacts lacks. */
+  dimensional: boolean;
+}>;
+
+/** A 10-K's balance statement as stored, with the issuer and what the 10-K itself states for the balance date. */
+export type SecBalanceStatement = Readonly<{
+  cik: number;
+  /** Metric keys the stored statement holds. */
+  lines: ReadonlySet<string>;
+  /** us-gaap concepts the 10-K states for the date outside any dimension (secStatedConcepts). */
+  stated: ReadonlySet<string>;
+}>;
 
 const US_GAAP_NAMESPACE = /^http:\/\/fasb\.org\/us-gaap\/\d{4}$/u;
 
@@ -22,31 +38,48 @@ export function secMetaLinksUrl(cik: number, accessionNumber: string): string {
 }
 
 /**
- * The us-gaap monetary lines a filing's balance sheet presents, each with its
- * balance: its one statement role that presents both Assets and
+ * The monetary lines a filing's balance sheet presents, each with its balance:
+ * its one statement role that presents both us-gaap Assets and
  * LiabilitiesAndStockholdersEquity. Null when there is not exactly one, or
- * when it presents a monetary line from another taxonomy, since a company
- * concept may be any line, or one with no debit or credit balance to side it.
+ * when it presents a monetary line with no debit or credit balance to side it.
  */
 export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | null {
   const instances = isRecord(metaLinks) && isRecord(metaLinks.instance) ? Object.values(metaLinks.instance) : [];
   const [instance] = instances;
   if (instances.length !== 1 || !isRecord(instance) || !isRecord(instance.report) || !isRecord(instance.tag)) return null;
-  const tags = Object.values(instance.tag).filter(isRecord);
-  const presented = (role: string) => tags.filter((tag) => Array.isArray(tag.presentation) && tag.presentation.includes(role));
+  const tags = Object.entries(instance.tag).filter((entry): entry is [string, Record<string, unknown>] => isRecord(entry[1]));
+  const presented = (role: string) => tags.filter(([, tag]) => Array.isArray(tag.presentation) && tag.presentation.includes(role));
   const usGaap = (tag: Record<string, unknown>) => typeof tag.nsuri === "string" && US_GAAP_NAMESPACE.test(tag.nsuri) && typeof tag.localname === "string";
   const roles = Object.values(instance.report).filter(isRecord).flatMap((report) => {
     if (report.groupType !== "statement" || typeof report.role !== "string") return [];
     const roleLines = presented(report.role);
-    const hasAssets = roleLines.some((tag) => usGaap(tag) && tag.localname === "Assets");
-    const hasLiabilitiesAndEquity = roleLines.some((tag) => usGaap(tag) && tag.localname === "LiabilitiesAndStockholdersEquity");
+    const hasAssets = roleLines.some(([, tag]) => usGaap(tag) && tag.localname === "Assets");
+    const hasLiabilitiesAndEquity = roleLines.some(([, tag]) => usGaap(tag) && tag.localname === "LiabilitiesAndStockholdersEquity");
     return hasAssets && hasLiabilitiesAndEquity ? [report.role] : [];
   });
   const [role] = roles;
   if (roles.length !== 1 || role === undefined) return null;
-  const lines = presented(role).filter((tag) => tag.xbrltype === "monetaryItemType" || tag.crdr !== undefined);
-  if (lines.some((tag) => !usGaap(tag) || (tag.crdr !== "debit" && tag.crdr !== "credit"))) return null;
-  return { role, concepts: new Map(lines.map((tag) => [tag.localname as string, tag.crdr as "debit" | "credit"] as const)) };
+  const onRole = presented(role);
+  const lines = onRole.filter(([, tag]) => tag.xbrltype === "monetaryItemType" || tag.crdr !== undefined);
+  if (lines.some(([, tag]) => typeof tag.localname !== "string" || (tag.crdr !== "debit" && tag.crdr !== "credit"))) return null;
+  // MetaLinks ids are prefix_name, so a company line reads kdp:StructuredPayablesCurrent; a us-gaap name never has a colon.
+  const name = ([id, tag]: [string, Record<string, unknown>]) => {
+    const localname = tag.localname as string;
+    return usGaap(tag) ? localname : `${id.slice(0, Math.max(0, id.length - localname.length - 1))}:${localname}`;
+  };
+  return {
+    role,
+    concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
+    dimensional: onRole.some(([, tag]) => tag.xbrltype === "domainItemType" || (typeof tag.localname === "string" && (tag.localname.endsWith("Axis") || tag.localname.endsWith("Table")))),
+  };
+}
+
+/** The us-gaap concepts a filing states for a date outside any dimension, as companyfacts holds them. */
+export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: string, date: string): ReadonlySet<string> {
+  return new Set(Object.entries(facts.facts["us-gaap"] ?? {})
+    .filter(([, concept]) => Object.values(concept.units).some((values) =>
+      values.some((value) => value.accn === accessionNumber && value.start === undefined && value.end === date)))
+    .map(([concept]) => concept));
 }
 
 // Unmapped us-gaap lines that hold no standalone cash or debt component, as the
@@ -62,11 +95,12 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
 // - PEP FY2025 10-K (0000077476-26-000007): the debt side reads; the cash side
 //   does not (EquityMethodInvestments, OtherInvestments).
 // - KO FY2025 10-K (0001628280-26-010047): proves neither side. NotesAndLoansPayable
-//   (its commercial paper and other borrowings) and the disposal group's liabilities
-//   are unmapped lines that may be borrowings.
-// - KDP FY2025 10-K (0001418135-26-000016) and MNST FY2025 10-K
-//   (0001104659-26-020831): prove nothing, each presents a company monetary line
-//   (kdp:StructuredPayablesCurrent, mnst:AccruedPromotionalAllowancesLiabilitiesCurrent).
+//   (1.551B: its 1.495B commercial paper and 56M other borrowings) and the disposal
+//   group's liabilities (2.570B, 1.435B of them borrowings in KO's own concepts:
+//   187M loans and notes payable, 398M current maturities, 850M long-term debt) are
+//   unmapped lines that hold borrowings. NotesAndLoansPayable stays unmapped: by its
+//   definition it may total current and noncurrent notes, as Weyerhaeuser's does.
+// - KDP and MNST FY2025 10-Ks: their company lines are in REVIEWED_ISSUER_LINES.
 // ponytail: grows by reviewed 10-K; an issuer with an unreviewed line proves nothing.
 const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   // Debit: assets that are not standalone cash or investments, and treasury stock.
@@ -95,6 +129,27 @@ const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
   "RestrictedCashAndCashEquivalentsAtCarryingValue",
   "AssetsOfDisposalGroupIncludingDiscontinuedOperation",
 ]);
+// Lines one issuer's reviewed 10-K presents that hold no cash or debt component
+// there, by CIK, each with the balance it was reviewed with. Applies across
+// future 10-Ks of that issuer (like HOLDS_NO_COMPONENT). The same line on
+// another issuer's balance sheet, or with another balance, reads as any other
+// line does: a company line proves nothing. Reviewed (MetaLinks.json, companyfacts
+// and the XBRL instance of each filing):
+// - MNST FY2025 10-K (0001104659-26-020831): accrued promotional allowances, 384.070M
+//   owed to bottlers, distributors and retailers, under current liabilities.
+// - KDP FY2025 10-K (0001418135-26-000016): structured payables, 25M of supplier
+//   arrangements KDP's note calls more representative of a financing transaction,
+//   carrying interest, presented apart from its borrowings under current
+//   liabilities. They read by that balance-sheet classification, as working
+//   capital (owner's Option A, ADR 0006). Equity-method investments, 1.660B, are
+//   its named investees (Nutrabolt 1.168B, Chobani 359M, Athletic Brewing 53M,
+//   Tractor 52M, others 28M); restricted cash is 18M, current.
+const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string; crdr: "debit" | "credit" }>> = [
+  { cik: 865752, name: "mnst:AccruedPromotionalAllowancesLiabilitiesCurrent", crdr: "credit" },
+  { cik: 1418135, name: "kdp:StructuredPayablesCurrent", crdr: "credit" },
+  { cik: 1418135, name: "EquityMethodInvestments", crdr: "debit" },
+  { cik: 1418135, name: "RestrictedCashAndCashEquivalentsAtCarryingValue", crdr: "debit" },
+];
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
 const CONCEPT_OF_METRIC: ReadonlyMap<string, string> = new Map(
@@ -108,22 +163,30 @@ const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
 
 /**
  * The balance-sheet sides (cash, debt) that have at least one unread monetary
- * line on a 10-K's balance sheet: an unmapped concept not known to hold no
- * component, or a mapped component the stored statement lacks (such as a
- * dimensional line companyfacts cannot read). When the balance sheet index
- * cannot be read into a single us-gaap face (e.g. a company monetary line such
- * as NVDA's), both sides are unread.
+ * line on a 10-K's balance sheet: an unmapped us-gaap concept not known to hold
+ * no component, or a mapped component the stored statement lacks (such as a
+ * dimensional line companyfacts cannot read). A company line not reviewed for
+ * this issuer (NVDA's, JPM's) may be any line, so both sides are unread, as
+ * they are when the balance sheet index cannot be read. A us-gaap line whose
+ * cell for the balance date the 10-K leaves empty holds nothing: on a statement
+ * with no axis, member, or table every us-gaap cell is a fact companyfacts
+ * holds, so MNST's long-term debt, stated for the prior year alone, is no
+ * unread line.
  */
 export function unreadBalanceSides(
   face: SecBalanceSheetFace | null,
-  lines: ReadonlySet<string>,
+  statement: SecBalanceStatement,
 ): ReadonlySet<"cash" | "debt"> {
   if (face === null) return new Set(ALL_SIDES);
+  const cellsKnown = !face.dimensional && statement.stated.has("Assets");
   const unread = new Set<"cash" | "debt">();
-  for (const [concept] of face.concepts) {
+  for (const [concept, crdr] of face.concepts) {
+    if (REVIEWED_ISSUER_LINES.some((line) => line.cik === statement.cik && line.name === concept && line.crdr === crdr)) continue;
+    if (concept.includes(":")) return new Set(ALL_SIDES);
+    if (cellsKnown && !statement.stated.has(concept)) continue;
     const metric = METRIC_OF_CONCEPT.get(concept);
     const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
-    if (side !== undefined && !lines.has(metric!)) unread.add(side);
+    if (side !== undefined && !statement.lines.has(metric!)) unread.add(side);
     if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
       if (CASH_SIDE_ONLY_UNMAPPED.has(concept)) {
         unread.add("cash");
@@ -197,7 +260,11 @@ export async function resolveSecLaterBalanceLines(
   let unreadSides: ReadonlySet<"cash" | "debt"> | undefined;
   try {
     const fetched = await fetcher(secMetaLinksUrl(balance.cik, balance.accessionNumber));
-    unreadSides = unreadBalanceSides(secBalanceSheetFace(fetched.json), balance.lines);
+    unreadSides = unreadBalanceSides(secBalanceSheetFace(fetched.json), {
+      cik: balance.cik,
+      lines: balance.lines,
+      stated: secStatedConcepts(facts, balance.accessionNumber, balance.date),
+    });
   } catch (error) {
     balance.logger.warn("sec_edgar balance sheet index fetch failed", {
       cik: balance.cik,
@@ -295,11 +362,8 @@ function preservesReportedSide(
  * the statement has no debt line, every debt component), that the 10-K's balance
  * statement lacks, and that no line on it (or recovered for it)
  * explains, when every monetary line on the component's side of the balance
- * sheet is read. A line is unread when it is an unmapped concept not known to
- * hold no component, or a mapped component the stored statement lacks (a
- * dimensional line companyfacts cannot read). One request, made only when there
- * is such a component; a failed or unreadable one proves nothing and records
- * nothing.
+ * sheet is read (unreadBalanceSides). One request, made only when there is such
+ * a component; a failed or unreadable one proves nothing and records nothing.
  */
 export async function recordSecBalanceAbsences(
   db: FundamentalsQueryExecutor,
@@ -339,7 +403,11 @@ export async function recordSecBalanceAbsences(
   }
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) return;
-  const unread = unreadBalanceSides(face, input.lines);
+  const unread = unreadBalanceSides(face, {
+    cik: input.cik,
+    lines: input.lines,
+    stated: secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate),
+  });
   const absent = candidates.filter((component) => !unread.has(component.side));
   if (absent.length === 0) return;
   try {
