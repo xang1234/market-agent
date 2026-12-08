@@ -19,7 +19,11 @@ export type FetchImpl = typeof fetch;
 export type OpenReferenceTickerDiscoveryProviderOptions = OpenReferenceProviderConfig & {
   fetchImpl?: FetchImpl;
   timeoutMs?: number;
+  now?: () => number;
 };
+
+// Nasdaq Trader rewrites its symbol directories once a day.
+const DIRECTORY_TTL_MS = 60 * 60_000;
 
 type NasdaqSecurityDirectoryRow = {
   "Symbol"?: string;
@@ -112,6 +116,18 @@ export function createOpenReferenceTickerDiscoveryProvider(
 ): TickerDiscoveryProvider {
   const fetchImpl = options.fetchImpl ?? fetch;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const now = options.now ?? Date.now;
+  // Both directories, parsed once and kept for DIRECTORY_TTL_MS; one that failed to load is fetched again next time.
+  let directory: { at: number; read: Promise<NasdaqDirectory> } | null = null;
+  const listingsOf = async (ticker: string): Promise<DiscoveredListing[]> => {
+    if (directory === null || now() - directory.at >= DIRECTORY_TTL_MS) {
+      directory = { at: now(), read: fetchNasdaqDirectory(options.nasdaqTrader.baseUrl, fetchImpl, timeoutMs) };
+    }
+    const current = directory;
+    const { byTicker, complete } = await current.read;
+    if (!complete && directory === current) directory = null;
+    return (byTicker.get(ticker) ?? []).map((listing) => ({ ...listing }));
+  };
 
   return {
     async discoverTicker(ticker: string): Promise<DiscoveredListing[]> {
@@ -119,12 +135,7 @@ export function createOpenReferenceTickerDiscoveryProvider(
       const normalizedTicker = ticker.trim().toUpperCase();
       if (!normalizedTicker) return [];
 
-      const listings = await fetchNasdaqListings(
-        options.nasdaqTrader.baseUrl,
-        normalizedTicker,
-        fetchImpl,
-        timeoutMs,
-      );
+      const listings = await listingsOf(normalizedTicker);
       return Promise.all(listings.map(async (listing) => {
         const [figi, lei] = await Promise.all([
           options.openfigi.enabled
@@ -140,26 +151,34 @@ export function createOpenReferenceTickerDiscoveryProvider(
   };
 }
 
-async function fetchNasdaqListings(
+type NasdaqDirectory = { byTicker: Map<string, DiscoveredListing[]>; complete: boolean };
+
+// Every listing in both directories by ticker, Nasdaq's first; complete when both loaded.
+async function fetchNasdaqDirectory(
   baseUrl: string,
-  requestedTicker: string,
   fetchImpl: FetchImpl,
   timeoutMs: number,
-): Promise<DiscoveredListing[]> {
+): Promise<NasdaqDirectory> {
   const [listed, otherListed] = await Promise.allSettled([
     fetchText(joinUrlPath(baseUrl, NASDAQ_LISTED_PATH), fetchImpl, timeoutMs),
     fetchText(joinUrlPath(baseUrl, NASDAQ_OTHER_LISTED_PATH), fetchImpl, timeoutMs),
   ]);
-  return [
-    ...(listed.status === "fulfilled" ? parseNasdaqListed(listed.value, requestedTicker) : []),
-    ...(otherListed.status === "fulfilled" ? parseNasdaqOtherListed(otherListed.value, requestedTicker) : []),
-  ];
+  const byTicker = new Map<string, DiscoveredListing[]>();
+  for (const listing of [
+    ...(listed.status === "fulfilled" ? parseNasdaqListed(listed.value) : []),
+    ...(otherListed.status === "fulfilled" ? parseNasdaqOtherListed(otherListed.value) : []),
+  ]) {
+    const same = byTicker.get(listing.ticker);
+    if (same) same.push(listing);
+    else byTicker.set(listing.ticker, [listing]);
+  }
+  return { byTicker, complete: listed.status === "fulfilled" && otherListed.status === "fulfilled" };
 }
 
-function parseNasdaqListed(text: string, requestedTicker: string): DiscoveredListing[] {
+function parseNasdaqListed(text: string): DiscoveredListing[] {
   return parsePipeRows<NasdaqSecurityDirectoryRow>(text).flatMap((row) => {
     const ticker = stringValue(row.Symbol)?.toUpperCase();
-    if (ticker !== requestedTicker || stringValue(row["Test Issue"])?.toUpperCase() === "Y") {
+    if (!ticker || stringValue(row["Test Issue"])?.toUpperCase() === "Y") {
       return [];
     }
     const securityName = stringValue(row["Security Name"]);
@@ -173,11 +192,11 @@ function parseNasdaqListed(text: string, requestedTicker: string): DiscoveredLis
   });
 }
 
-function parseNasdaqOtherListed(text: string, requestedTicker: string): DiscoveredListing[] {
+function parseNasdaqOtherListed(text: string): DiscoveredListing[] {
   return parsePipeRows<NasdaqOtherListedRow>(text).flatMap((row) => {
     const ticker = stringValue(row["ACT Symbol"])?.toUpperCase();
     const mic = OTHER_LISTED_EXCHANGE_TO_MIC[stringValue(row.Exchange)?.toUpperCase() ?? ""];
-    if (ticker !== requestedTicker || stringValue(row["Test Issue"])?.toUpperCase() === "Y" || !mic) {
+    if (!ticker || stringValue(row["Test Issue"])?.toUpperCase() === "Y" || !mic) {
       return [];
     }
     const securityName = stringValue(row["Security Name"]);

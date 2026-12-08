@@ -44,7 +44,7 @@ type InstrumentRow = {
   legal_name: string;
 };
 
-type ListingRow = {
+export type ListingRow = {
   listing_id: string;
   instrument_id: string;
   issuer_id: string;
@@ -52,6 +52,7 @@ type ListingRow = {
   ticker: string;
   share_class: string | null;
   legal_name: string;
+  cik: string | null;
 };
 
 type TickerInput = { kind: "ticker"; value: string; mic?: string };
@@ -150,7 +151,7 @@ export async function resolveByShortName(
   const normalized = normalizeNameForLookup(name);
   const first = normalized.replace(/^the /, "").charAt(0);
   if (!first) return notFound({ normalized_input: normalized, reason: "no_candidates" });
-  // ponytail: a sequential scan for the names with the input's first letter, 5.5 to 14 ms over 10k aliases under load; index normalized_name with text_pattern_ops if that grows tenfold.
+  // The names with the input's first letter, read by issuer_aliases_normalized_name_pattern_idx (migration 0092).
   const result: QueryResult<IssuerRow & { cik: string | null; normalized_name: string }> = await db.query(
     `select iss.issuer_id, iss.legal_name, iss.cik, ia.normalized_name
        from issuer_aliases ia
@@ -260,10 +261,19 @@ export async function resolveByTicker(
   ticker: string,
   opts: { mic?: string } = {},
 ): Promise<ResolverEnvelope> {
+  return tickerEnvelope(ticker, await readTickerListings(db, ticker, opts));
+}
+
+/** The active listings a ticker names, as resolveByTicker reads them, with each issuer's CIK. */
+export async function readTickerListings(
+  db: QueryExecutor,
+  ticker: string,
+  opts: { mic?: string } = {},
+): Promise<ListingRow[]> {
   const normalized = ticker.trim().toUpperCase();
 
   const base = `select l.listing_id, l.instrument_id, l.mic, l.ticker,
-                       i.issuer_id, i.share_class, iss.legal_name
+                       i.issuer_id, i.share_class, iss.legal_name, iss.cik
                   from listings l
                   join instruments i on i.instrument_id = l.instrument_id
                   join issuers iss on iss.issuer_id = i.issuer_id
@@ -280,7 +290,13 @@ export async function resolveByTicker(
   } else {
     result = await db.query(`${base} order by l.mic`, [normalized]);
   }
+  return result.rows;
+}
 
+/** resolveByTicker's envelope over the listings readTickerListings read. */
+export function tickerEnvelope(ticker: string, rows: ReadonlyArray<ListingRow>): ResolverEnvelope {
+  const normalized = ticker.trim().toUpperCase();
+  const result = { rows };
   if (result.rows.length === 0) {
     return notFound({ normalized_input: normalized, reason: "unknown_ticker" });
   }
@@ -435,10 +451,22 @@ export function goesBy(legalName: string): string {
 
 /** The entries a name names by the names they go by (namesGoneBy), at the most specific level any matches. */
 export function namedBy<T>(name: string, entries: ReadonlyArray<T>, nameOf: (entry: T) => string): T[] {
-  const named = entries.map((entry) => ({ entry, names: namesGoneBy(normalizeNameForLookup(nameOf(entry)), STORED_FORM) }));
-  return namesGoneBy(normalizeNameForLookup(name), ASKED_FORM)
-    .map((level) => named.filter(({ names }) => names.includes(level)).map(({ entry }) => entry))
-    .find((found) => found.length > 0) ?? [];
+  return nameIndex(entries, nameOf)(name);
+}
+
+/** namedBy over entries indexed once by every name each goes by, so each lookup reads only its own names. */
+export function nameIndex<T>(entries: ReadonlyArray<T>, nameOf: (entry: T) => string): (name: string) => T[] {
+  const byName = new Map<string, T[]>();
+  for (const entry of entries) {
+    for (const name of new Set(namesGoneBy(normalizeNameForLookup(nameOf(entry)), STORED_FORM))) {
+      const named = byName.get(name);
+      if (named) named.push(entry);
+      else byName.set(name, [entry]);
+    }
+  }
+  return (name) => [...(namesGoneBy(normalizeNameForLookup(name), ASKED_FORM)
+    .map((level) => byName.get(level) ?? [])
+    .find((found) => found.length > 0) ?? [])];
 }
 
 // ponytail: a brand that is no legal name ("Google", "AMD") stays unresolved; a sourced alias feed would cover it.

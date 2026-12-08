@@ -17,7 +17,10 @@ import {
   resolveByLei,
   resolveByNameCandidate,
   resolveByShortName,
+  readTickerListings,
   resolveByTicker,
+  tickerEnvelope,
+  type ListingRow,
   type QueryExecutor,
 } from "./lookup.ts";
 import { upsertDiscoveredListing, type DiscoveredListing, type TickerDiscoveryProvider } from "./discovery.ts";
@@ -298,17 +301,16 @@ export async function searchSubjectCandidates(
     }
   }
 
-  const candidateEnvelopes: ResolverEnvelope[] = [];
-
-  if (n.ticker_candidate) {
-    const envelope = await resolveTickerWithDiscovery(db, n.ticker_candidate, options);
-    if (!isNotFound(envelope)) candidateEnvelopes.push(envelope);
-  }
-
-  if (n.name_candidate) {
-    const envelope = await resolveByNameCandidate(db, n.name_candidate);
-    if (!isNotFound(envelope)) candidateEnvelopes.push(envelope);
-  }
+  // The ticker and the name are looked up side by side; a discovery that
+  // stored listings may have stored the name, so it is looked up again then.
+  const tickerCandidate = n.ticker_candidate;
+  const nameCandidate = n.name_candidate;
+  const [ticker, named] = await inParallel(db, [
+    () => (tickerCandidate ? resolveTickerWithDiscovery(db, tickerCandidate, options) : Promise.resolve(null)),
+    () => (nameCandidate ? resolveByNameCandidate(db, nameCandidate) : Promise.resolve(null)),
+  ] as const);
+  const name = nameCandidate && ticker?.discovered ? await resolveByNameCandidate(db, nameCandidate) : named;
+  const candidateEnvelopes = [ticker?.envelope ?? null, name].filter((envelope): envelope is ResolverEnvelope => envelope !== null && !isNotFound(envelope));
 
   if (candidateEnvelopes.length > 0) {
     return {
@@ -357,28 +359,37 @@ async function resolveNameWithDiscovery(
     (options.discoveryLogger ?? console).warn("company name lookup failed", error);
     return none;
   }
-  const found: ResolverEnvelope[] = [];
-  for (const company of companies) {
-    const envelope = await resolveTickerWithDiscovery(db, company.ticker, options, company.cik);
-    if (!isNotFound(envelope)) found.push(envelope);
-  }
+  const found = (await inParallel(db, companies.map((company) => async () => (await resolveTickerWithDiscovery(db, company.ticker, options, company.cik)).envelope)))
+    .filter((envelope) => !isNotFound(envelope));
   // The one company found of several a name names would be a guess.
   if (found.length === 0 || (companies.length > 1 && found.length < 2)) return none;
   return mergeCandidateEnvelopes(found);
 }
 
+// A pool runs queries side by side; one client takes them one at a time.
+async function inParallel<T extends ReadonlyArray<() => Promise<unknown>>>(db: QueryExecutor, tasks: T): Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }> {
+  if (typeof (db as { totalCount?: unknown }).totalCount === "number") {
+    return Promise.all(tasks.map((task) => task())) as Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }>;
+  }
+  const results: unknown[] = [];
+  for (const task of tasks) results.push(await task());
+  return results as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
+}
+
+// The ticker's envelope, and whether a discovery stored listings for it.
 async function resolveTickerWithDiscovery(
   db: QueryExecutor,
   ticker: string,
   options: SearchToSubjectOptions,
   cik?: string,
-): Promise<ResolverEnvelope> {
-  const initial = await resolveByTicker(db, ticker);
+): Promise<{ envelope: ResolverEnvelope; discovered: boolean }> {
+  const rows = await readTickerListings(db, ticker);
+  const initial = { envelope: tickerEnvelope(ticker, rows), discovered: false };
   if (!options.tickerDiscoveryProvider) return initial;
-  if (isNotFound(initial) && initial.reason !== "unknown_ticker") return initial;
-  const claimed = isNotFound(initial)
+  if (isNotFound(initial.envelope) && initial.envelope.reason !== "unknown_ticker") return initial;
+  const claimed = isNotFound(initial.envelope)
     ? TICKER_SHAPE.test(normalizedTicker(ticker)) && claimDiscovery(ticker, options)
-    : await claimCiklessDiscovery(db, ticker, options);
+    : claimCiklessDiscovery(rows, ticker, options);
   if (!claimed) {
     return initial;
   }
@@ -389,7 +400,7 @@ async function resolveTickerWithDiscovery(
       await upsertDiscoveredListing(db, listing);
     }
     if (discovered.length === 0) return initial;
-    return await resolveByTicker(db, ticker);
+    return { envelope: await resolveByTicker(db, ticker), discovered: true };
   } catch (error) {
     const logger = options.discoveryLogger ?? console;
     logger.warn("ticker discovery failed", error);
@@ -436,27 +447,18 @@ function claimDiscovery(ticker: string, options: SearchToSubjectOptions): boolea
 }
 
 // A locally known ticker whose issuers all lack a CIK has no fundamentals
-// coverage (#403), so it runs discovery once per cooldown.
-async function claimCiklessDiscovery(
-  db: QueryExecutor,
+// coverage (#403), so it runs discovery once per cooldown. Its rows are the
+// ticker's active listings, as resolveByTicker read them.
+function claimCiklessDiscovery(
+  rows: ReadonlyArray<ListingRow>,
   ticker: string,
   options: SearchToSubjectOptions,
-): Promise<boolean> {
+): boolean {
   const attempts = options.discoveryAttempts;
   if (!attempts) return false;
   const last = attempts.get(normalizedTicker(ticker));
   if (last !== undefined && (options.now ?? Date.now)() - last < DISCOVERY_COOLDOWN_MS) return false;
-  const result = await db.query<{ has_cik: boolean | null }>(
-    `select bool_or(iss.cik is not null) as has_cik
-       from listings l
-       join instruments i on i.instrument_id = l.instrument_id
-       join issuers iss on iss.issuer_id = i.issuer_id
-      where l.ticker = $1
-        and (l.active_from is null or l.active_from <= now())
-        and (l.active_to is null or l.active_to > now())`,
-    [normalizedTicker(ticker)],
-  );
-  return result.rows[0]?.has_cik === false && claimDiscovery(ticker, options);
+  return rows.length > 0 && rows.every((row) => row.cik === null) && claimDiscovery(ticker, options);
 }
 
 function normalizedTicker(ticker: string): string {

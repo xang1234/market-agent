@@ -1,4 +1,4 @@
-import { goesBy, namedBy } from "./lookup.ts";
+import { goesBy, nameIndex } from "./lookup.ts";
 import { normalizeCik } from "./normalize.ts";
 
 // A SEC registrant in company_tickers.json: its CIK, the first ticker SEC lists
@@ -43,21 +43,49 @@ export function secCompanies(json: unknown): SecCompany[] {
  * "Gaming", which starts one outside the largest, name none.
  */
 export function companiesNamed(companies: ReadonlyArray<SecCompany>, name: string): SecCompany[] {
-  const goingBy = namedBy(name, companies, (company) => company.title);
+  const directory = directoryOf(companies);
+  const goingBy = directory.goingBy(name);
   if (goingBy.length > 0) {
     const largest = goingBy.filter((company) => company.rank < LARGEST);
     return largest.length > 0 ? largest : goingBy;
   }
   const asked = goesBy(name);
   if (!asked) return [];
-  const starting = companies.filter((company) => goesBy(company.title).startsWith(`${asked} `));
+  const starting = (directory.byFirstWord.get(firstWord(asked)) ?? [])
+    .filter((entry) => entry.short.startsWith(`${asked} `))
+    .map((entry) => entry.company);
   return starting.length === 1 && starting[0]!.rank < LARGEST ? starting : [];
 }
 
+type Directory = Readonly<{
+  goingBy: (name: string) => SecCompany[];
+  // By the first word of the name each goes by, as a name that starts one starts with it.
+  byFirstWord: ReadonlyMap<string, ReadonlyArray<{ company: SecCompany; short: string }>>;
+}>;
+
+const DIRECTORIES = new WeakMap<ReadonlyArray<SecCompany>, Directory>();
+const firstWord = (name: string) => name.split(" ", 1)[0]!;
+
+// SEC's list indexed once, so a lookup reads the few names it could match, not all 8k.
+function directoryOf(companies: ReadonlyArray<SecCompany>): Directory {
+  const known = DIRECTORIES.get(companies);
+  if (known) return known;
+  const byFirstWord = new Map<string, Array<{ company: SecCompany; short: string }>>();
+  for (const company of companies) {
+    const short = goesBy(company.title);
+    const entries = byFirstWord.get(firstWord(short));
+    if (entries) entries.push({ company, short });
+    else byFirstWord.set(firstWord(short), [{ company, short }]);
+  }
+  const directory = { goingBy: nameIndex(companies, (company) => company.title), byFirstWord };
+  DIRECTORIES.set(companies, directory);
+  return directory;
+}
+
 /**
- * companiesNamed over SEC's list, which `load` fetches once per process, so
- * every later lookup is a scan of memory (about 20 ms). A failed load is
- * retried by the next lookup.
+ * companiesNamed over SEC's list, which `load` fetches once per process and
+ * indexes on first use, so every later lookup reads memory by name. A failed
+ * load is retried by the next lookup.
  */
 // ponytail: loaded once per process, so a company SEC adds after it loads
 // stays unknown until a restart; reload daily if processes run that long.
