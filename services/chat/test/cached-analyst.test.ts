@@ -134,7 +134,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
 
     assert.equal(result.blocks[0]!.kind, "rich_text", "the prose comes first");
     assert.equal(result.blocks.filter((block) => block.kind === "financial_answer").length, 0);
-    assert.equal(result.blocks.length, 1, "no chart for a question about valuation that cites none");
+    assert.deepEqual(result.blocks.map((block) => block.kind), ["rich_text", "metric_row"], "no chart for a question about valuation that cites none; the company's key figures follow the prose");
     const refs = segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "ref");
     assert.deepEqual(refs.map((segment) => segment.ref_kind), ["fact", "claim"], "the reverse DCF rests on no one filed fact, so its growth shows as text");
     assert.ok(segmentsOf(result.blocks[0]!).every((segment) => !segment.text?.includes("[")), "no raw tag is left");

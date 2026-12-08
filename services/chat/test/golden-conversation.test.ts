@@ -98,6 +98,22 @@ test("golden conversation", { skip: !dockerAvailable(), timeout: 240_000 }, asyn
     assert.match((disclosure?.items as string[] | undefined)?.join(" ") ?? "", /end-of-day/u, "the pricing basis is disclosed (#191)");
   });
 
+  await t.test("one company's answer carries its KPI strip and two companies' their comparison bars, sealed and source-linked", () => {
+    const visualOf = (message: ChatMessage, kind: string) => {
+      assert.deepEqual(message.blocks.filter((block) => block.kind === "metric_row" || block.kind === "comparison_bars").map((block) => block.kind), [kind]);
+      const block = message.blocks.find((entry) => entry.kind === kind)!;
+      const proofs = (message as ChatMessage & { block_proofs: Record<string, { evidence: string }> }).block_proofs;
+      assert.equal(proofs[block.id!]?.evidence, "linked", `${kind} cites only sealed refs`);
+      return block;
+    };
+    const strip = visualOf(analyze.message, "metric_row");
+    assert.equal((strip.items as Array<{ label: string }>)[0]!.label, "Revenue");
+    const bars = visualOf(compare.message, "comparison_bars");
+    assert.deepEqual((bars.legend as Array<{ label: string }>).map((entry) => entry.label), ["NVDA", "AMD"]);
+    const ytd = (bars.groups as Array<{ label: string; bars: Array<{ format: string; ref_kind?: string }> }>).find((group) => group.label === "YTD return")!;
+    assert.deepEqual(ytd.bars.map((bar) => [bar.ref_kind, bar.format]), [["series", "5.81%"], ["series", "3.17%"]], "each price return as its chart labels it");
+  });
+
   await t.test("'Explain the differences and show the evidence' keeps both companies and their chart, and quotes the charge AMD filed with its document", async () => {
     assert.deepEqual(explain.completed.data.subject_refs, [{ kind: "issuer", id: NVDA.issuer_id }, { kind: "issuer", id: AMD.issuer_id }]);
     assert.deepEqual(linesOf(chartOf(explain.message)).map((line) => line.name), ["NVDA", "AMD"]);

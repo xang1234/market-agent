@@ -32,6 +32,7 @@ import {
   type ChatTurnRunContext,
   type DroppedClaims,
 } from "./coordinator.ts";
+import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
 import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
@@ -239,11 +240,13 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const markdown = [written || fallback, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
   const charts = shippedCharts(dossier, turn.charts(), markdown, question);
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
-  const blocksOf = (dropped?: DroppedClaims) => [
-    buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: chartSeriesRefs(charts), tool_call_ids: readCalls }).block,
-    ...charts,
-    ...perfDisclosureBlocks(...charts),
-  ];
+  const charted = chartSeriesRefs(charts);
+  const blocksOf = (dropped?: DroppedClaims) => {
+    const prose = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls }).block;
+    // An unfinished turn shows its notice alone.
+    const visuals = written ? buildDossierVisualBlocks({ dossier, snapshot_id: snapshotId, as_of: finalAsOf, prose, charted }) : [];
+    return [prose, ...visuals, ...charts, ...perfDisclosureBlocks(...charts)];
+  };
   if (deps.logToolCalls) await raceSignal(signal, deps.logToolCalls(context.threadId, toolCalls));
 
   checkSignal(signal);
