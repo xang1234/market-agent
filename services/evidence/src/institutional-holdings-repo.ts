@@ -49,6 +49,39 @@ export async function insertHolding(db: QueryExecutor, input: InstitutionalHoldi
   await recordFilingPeriod(db, input.filer_cik, input.filing_period);
 }
 
+// insertHolding's upsert for many rows in one statement, without marking the period
+// filed: a caller that stores a whole filing marks its period once. Each row's
+// (filer_cik, issuer_id, filing_period) must be distinct.
+export async function insertHoldings(db: QueryExecutor, inputs: ReadonlyArray<InstitutionalHoldingInput>): Promise<void> {
+  if (inputs.length === 0) return;
+  const column = <T>(read: (input: InstitutionalHoldingInput) => T) => inputs.map(read);
+  await db.query(
+    `insert into institutional_holdings
+       (filer_cik, filer_name, issuer_id, cusip, shares, value_usd, filing_period, filing_date, source_id, accession)
+     select * from unnest($1::text[], $2::text[], $3::uuid[], $4::text[], $5::numeric[], $6::numeric[], $7::date[], $8::date[], $9::uuid[], $10::text[])
+     on conflict (filer_cik, issuer_id, filing_period) do update
+       set filer_name = excluded.filer_name,
+           cusip = excluded.cusip,
+           shares = excluded.shares,
+           value_usd = excluded.value_usd,
+           filing_date = excluded.filing_date,
+           source_id = excluded.source_id,
+           accession = excluded.accession`,
+    [
+      column((input) => input.filer_cik),
+      column((input) => input.filer_name),
+      column((input) => input.issuer_id),
+      column((input) => input.cusip),
+      column((input) => input.shares),
+      column((input) => input.value_usd),
+      column((input) => input.filing_period),
+      column((input) => input.filing_date),
+      column((input) => input.source_id),
+      column((input) => input.accession),
+    ],
+  );
+}
+
 // Mark (filer, period) as filed, idempotently. insertHolding does this for every row;
 // the 13F handler also calls it directly so a period that stores NO rows (an empty
 // restatement or portfolio) still counts as the next quarter's prior period (fra-zpet).

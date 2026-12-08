@@ -5,7 +5,7 @@
 // value normalization, the "don't guess on a miss" policy — live in exactly one place.
 import type { QueryExecutor } from "./types.ts";
 import type { Form13fFiling, Form13fHolding } from "./sec-13f-extractor.ts";
-import { resolveIssuerByCusip } from "./cusip-issuer-map.ts";
+import { resolveIssuersByCusip } from "./cusip-issuer-map.ts";
 
 // SEC switched 13F <value> from thousands to whole USD for filings on/after this date.
 export const WHOLE_USD_FROM = "2023-01-01";
@@ -61,8 +61,10 @@ export async function resolveHoldingsByIssuer(
   const valueMultiplier = filedDate < WHOLE_USD_FROM ? 1000 : 1;
   const byIssuer = new Map<string, ResolvedHolding>();
   const unresolved: UnresolvedHolding[] = [];
-  for (const [cusip, agg] of aggregateByCusip(filing.holdings)) {
-    const issuerId = await resolveIssuerByCusip(db, cusip);
+  const byCusip = aggregateByCusip(filing.holdings);
+  const issuers = await resolveIssuersByCusip(db, [...byCusip.keys()]);
+  for (const [cusip, agg] of byCusip) {
+    const issuerId = issuers.get(cusip) ?? null;
     if (issuerId === null) {
       unresolved.push({ cusip, nameOfIssuer: agg.nameOfIssuer });
       continue;

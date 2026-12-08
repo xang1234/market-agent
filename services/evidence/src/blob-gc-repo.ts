@@ -213,27 +213,44 @@ export async function runObjectBlobGcBatch(
   const skippedReferenced: string[] = [];
   const failed: string[] = [];
 
-  await db.query("begin");
-  try {
-    const pending = await db.query<RawBlobRow>(
-      `select raw_blob_id
-         from object_blob_gc_queue
-        where deleted_at is null
-          and next_attempt_at <= now()
-          and not (raw_blob_id = any($2::text[]))
-        order by next_attempt_at, queued_at, raw_blob_id
-        limit $1
-        for update skip locked`,
-      [limit, options.skipRawBlobIds ?? []],
-    );
+  const pending = await db.query<RawBlobRow>(
+    `select raw_blob_id
+       from object_blob_gc_queue
+      where deleted_at is null
+        and next_attempt_at <= now()
+        and not (raw_blob_id = any($2::text[]))
+      order by next_attempt_at, queued_at, raw_blob_id
+      limit $1`,
+    [limit, options.skipRawBlobIds ?? []],
+  );
+  const rawBlobIds = pending.rows.map((row) => row.raw_blob_id);
+  for (const rawBlobId of rawBlobIds) assertRawBlobId(rawBlobId);
+  // A blob a document references now is deferred without another look; any
+  // other is checked again under its lock, since an ingest may reference it since.
+  const referenced = await referencedRawBlobIds(db, rawBlobIds);
 
-    for (const row of pending.rows) {
-      const rawBlobId = row.raw_blob_id;
-      assertRawBlobId(rawBlobId);
+  // Each blob in a transaction of its own: its queue row and advisory lock are
+  // held across its one object-store delete, never across the batch's.
+  for (const rawBlobId of rawBlobIds) {
+    await db.query("begin");
+    try {
+      const claimed = await db.query<RawBlobRow>(
+        `select raw_blob_id
+           from object_blob_gc_queue
+          where raw_blob_id = $1 and deleted_at is null and next_attempt_at <= now()
+          for update skip locked`,
+        [rawBlobId],
+      );
+      // Another worker holds it, or collected it since the batch was read.
+      if (claimed.rows.length === 0) {
+        await db.query("commit");
+        continue;
+      }
       await lockRawBlobId(db, rawBlobId);
 
-      if (await blobStillReferenced(db, rawBlobId)) {
+      if (referenced.has(rawBlobId) || (await blobStillReferenced(db, rawBlobId))) {
         await markReferencedForRetry(db, rawBlobId, referencedRetryAfterMs);
+        await db.query("commit");
         skippedReferenced.push(rawBlobId);
         continue;
       }
@@ -250,9 +267,9 @@ export async function runObjectBlobGcBatch(
             where raw_blob_id = $1`,
           [rawBlobId],
         );
+        await db.query("commit");
         deleted.push(rawBlobId);
       } catch (error) {
-        failed.push(rawBlobId);
         await db.query(
           `update object_blob_gc_queue
               set attempts = attempts + 1,
@@ -263,19 +280,20 @@ export async function runObjectBlobGcBatch(
             where raw_blob_id = $1`,
           [rawBlobId, failureRetryAfterMs, errorMessage(error)],
         );
+        await db.query("commit");
+        failed.push(rawBlobId);
       }
+    } catch (error) {
+      await db.query("rollback");
+      throw error;
     }
-
-    await db.query("commit");
-    return Object.freeze({
-      deleted_raw_blob_ids: Object.freeze(deleted),
-      skipped_referenced_raw_blob_ids: Object.freeze(skippedReferenced),
-      failed_raw_blob_ids: Object.freeze(failed),
-    });
-  } catch (error) {
-    await db.query("rollback");
-    throw error;
   }
+
+  return Object.freeze({
+    deleted_raw_blob_ids: Object.freeze(deleted),
+    skipped_referenced_raw_blob_ids: Object.freeze(skippedReferenced),
+    failed_raw_blob_ids: Object.freeze(failed),
+  });
 }
 
 export async function runObjectBlobGcBatchWithPool(
@@ -326,6 +344,15 @@ export function createObjectBlobGcWorker(config: ObjectBlobGcWorkerConfig): Obje
       timer = null;
     },
   });
+}
+
+async function referencedRawBlobIds(db: QueryExecutor, rawBlobIds: readonly string[]): Promise<Set<string>> {
+  if (rawBlobIds.length === 0) return new Set();
+  const result = await db.query<RawBlobRow>(
+    `select distinct raw_blob_id from documents where raw_blob_id = any($1::text[])`,
+    [rawBlobIds],
+  );
+  return new Set(result.rows.map((row) => row.raw_blob_id));
 }
 
 async function blobStillReferenced(db: QueryExecutor, rawBlobId: string): Promise<boolean> {

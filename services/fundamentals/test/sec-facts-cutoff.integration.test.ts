@@ -75,7 +75,7 @@ test("the SEC statement and stats repositories read as of the cutoff", { skip: !
 
   await t.test("the latest fiscal year is the latest known at the cutoff", async () => {
     const stats = (cutoff?: string) =>
-      createSecBackedStatsRepository(client, { statements: statementsAt(cutoff), fetcher: null, ...(cutoff ? { cutoff } : {}) });
+      createSecBackedStatsRepository(client as never, { statements: statementsAt(cutoff), fetcher: null, sourceId: sourceA, ...(cutoff ? { cutoff } : {}) });
     assert.equal((await stats(CUTOFF).find(ISSUER_ID))?.fiscal_year, 2024);
     assert.equal((await stats().find(ISSUER_ID))?.fiscal_year, 2025);
   });
@@ -86,7 +86,7 @@ test("the SEC statement and stats repositories read as of the cutoff", { skip: !
     assert.equal(await statements.find({ ...lookup, fiscal_year: 2030 }), null);
     const otherIssuer = "22222222-2222-4222-8222-222222222222";
     await client.query(`insert into issuers (issuer_id, legal_name, cik) values ($1::uuid, 'Other Co', '0000000001')`, [otherIssuer]);
-    const stats = createSecBackedStatsRepository(client, { statements, fetcher, cutoff: CUTOFF });
+    const stats = createSecBackedStatsRepository(client as never, { statements, fetcher, sourceId: sourceA, cutoff: CUTOFF });
     assert.equal(await stats.find(otherIssuer), null);
   });
 

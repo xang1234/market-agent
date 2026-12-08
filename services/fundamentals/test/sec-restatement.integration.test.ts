@@ -776,4 +776,77 @@ test("SEC restatements", { timeout: 300_000 }, async (t) => {
       assert.deepEqual(await issuer.storedRows(), before);
     });
   }
+
+  await t.test("a mid-loop filing throw still records restatements for earlier committed filings", async () => {
+    const issuerId = "33000000-0000-4000-8000-0000000005f1";
+    const cik = 320991;
+    await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'MidLoop Corp', $2)`, [issuerId, String(cik)]);
+    const facts = restatingFacts(cik, ["100", "95", "95"], 2);
+    // Ingest FY2023 and FY2024 income first without balance companions, then run
+    // backfillSecCompanionStatements across both years while filing 2's transaction fails.
+    const k23 = year("0000320991-24-000010", 2023, "2024-01-10");
+    const k24 = year("0000320991-25-000010", 2024, "2025-01-10");
+    const initialFacts = {
+      ...facts,
+      facts: {
+        "us-gaap": {
+          Revenues: concept("USD", [k23(2023, "100"), k24(2024, "110")]),
+          NetIncomeLoss: concept("USD", [k23(2023, "40"), k24(2024, "44")]),
+        },
+      },
+    };
+    const repo = createSecBackedStatementRepository(db, {
+      fetcher: secCompanyFetcher(() => initialFacts, { completed_at: "2025-02-01T15:00:00.000Z" }),
+      sourceId: FALLBACK_SOURCE_ID,
+      logger: { warn: () => {} },
+    });
+    await repo.find({ issuer_id: issuerId, family: "income", basis: "as_reported", fiscal_year: 2023, fiscal_period: "FY" });
+    await repo.find({ issuer_id: issuerId, family: "income", basis: "as_reported", fiscal_year: 2024, fiscal_period: "FY" });
+
+    // Now backfill with a download that restates FY2023 revenue (100 -> 95) and adds cash companions,
+    // failing on the 2nd filing transaction while letting filing 1 and the fallback walk commit.
+    const restatingWithCash = {
+      ...facts,
+      facts: {
+        "us-gaap": {
+          ...facts.facts["us-gaap"],
+          CashAndCashEquivalentsAtCarryingValue: {
+            label: "",
+            description: "",
+            units: {
+              USD: [
+                { end: "2023-12-31", val: 50, val_token: "50", accn: "0000320991-24-000010", fy: 2023, fp: "FY", form: "10-K", filed: "2024-01-10" },
+                { end: "2024-12-31", val: 60, val_token: "60", accn: "0000320991-25-000010", fy: 2024, fp: "FY", form: "10-K", filed: "2025-01-10" },
+              ],
+            },
+          },
+        },
+      },
+    };
+    let connects = 0;
+    const flakyDb = {
+      query: db.query.bind(db),
+      connect: async () => {
+        connects += 1;
+        if (connects === 2) throw new Error("simulated second-filing failure");
+        return db.connect();
+      },
+    };
+    await assert.rejects(
+      backfillSecCompanionStatements(flakyDb, {
+        issuerId,
+        fetcher: secCompanyFetcher(() => restatingWithCash, { completed_at: "2025-02-02T15:00:00.000Z" }),
+        sourceId: FALLBACK_SOURCE_ID,
+        logger: { warn: () => {} },
+      }),
+      /simulated second-filing failure/,
+    );
+    const restated = (await db.query<{ value: string }>(
+      `select f.value_num::text as value
+         from facts f join metrics m on m.metric_id = f.metric_id
+        where f.subject_id = $1 and f.fiscal_year = 2023 and f.method = 'restated' and m.metric_key = 'revenue'`,
+      [issuerId],
+    )).rows;
+    assert.deepEqual(restated, [{ value: "95" }]);
+  });
 });

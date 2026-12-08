@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { resolveIssuerByCusip } from "../src/cusip-issuer-map.ts";
+import { resolveIssuerByCusip, resolveIssuersByCusip } from "../src/cusip-issuer-map.ts";
 import type { QueryExecutor } from "../src/types.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
 
@@ -43,4 +43,14 @@ test("resolveIssuerByCusip matches an explicit cusip and derives from a US ISIN"
   );
   await client.query(`insert into instruments (issuer_id, asset_type, cusip) values ($1, 'common_stock', '111111111')`, [d.rows[0]!.issuer_id]);
   assert.equal(await resolveIssuerByCusip(db, "111111111"), null, "ambiguous direct match → null, not an arbitrary issuer");
+
+  // A US ISIN that derives the ambiguous CUSIP never rescues it: the explicit phase decided.
+  await client.query(`insert into instruments (issuer_id, asset_type, isin) values ($1, 'common_stock', 'US1111111119')`, [issuerA]);
+  const cusips = ["037833100", "594918104", "037833100".toLowerCase(), "000000000", "12345", "111111111"];
+  const queries: string[] = [];
+  const counting = { query: (sql: string, values?: unknown[]) => (queries.push(sql), db.query(sql, values)) } as QueryExecutor;
+  const batch = await resolveIssuersByCusip(counting, cusips);
+  assert.equal(queries.length, 2, "one query a phase for the whole list");
+  for (const cusip of cusips) assert.equal(batch.get(cusip), await resolveIssuerByCusip(db, cusip), cusip);
+  assert.equal(batch.get("111111111"), null);
 });

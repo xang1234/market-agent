@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
+import { extractXbrlExtensionSegments } from "../../evidence/src/reader/xbrl-segment-extractor.ts";
 import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-edgar.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { buildSecSource, sourceIdForAccession } from "../src/sec-edgar.ts";
@@ -12,6 +13,18 @@ import { annualSegmentRevenue, hydrateSecIssuerSegments, type SecArchiveClient }
 const fixture = (name: string) => readFile(join(import.meta.dirname, "fixtures", "sec-xbrl", name), "utf8");
 const brief = (rows: ReadonlyArray<{ segment: string; fiscal_year: number; period_start: string; period_end: string; token: string }>) =>
   rows.map((row) => [row.segment, row.fiscal_year, row.period_start, row.period_end, row.token]);
+
+test("extraction targeted at the revenue concepts keeps exactly the facts of those concepts that a full extraction gives", async () => {
+  for (const name of ["meta-20251231-segments_htm.xml", "msft-20260630-segments_htm.xml"]) {
+    const xbrl = await fixture(name);
+    const concepts = ["us-gaap:Revenues", "us-gaap:RevenueFromContractWithCustomerExcludingAssessedTax"];
+    const input = { xbrl, source_id: "", as_of: "2026-06-30" };
+    const full = extractXbrlExtensionSegments(input).items.filter((item) => item.item_type !== "xbrl_segment_definition" && concepts.includes(item.concept.name));
+    const targeted = extractXbrlExtensionSegments({ ...input, concepts }).items.filter((item) => item.item_type !== "xbrl_segment_definition");
+    assert.ok(full.length > 0, name);
+    assert.deepEqual(targeted, full, name);
+  }
+});
 
 test("a 10-K instance gives each business segment's revenue for three fiscal years, never a product slice of it (META)", async () => {
   const read = annualSegmentRevenue(await fixture("meta-20251231-segments_htm.xml"));

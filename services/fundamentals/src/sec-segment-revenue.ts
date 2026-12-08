@@ -51,7 +51,8 @@ export function annualSegmentRevenue(xbrl: string): Readonly<{ period_end: strin
   const focus = /<dei:DocumentFiscalYearFocus\b[^>]*>\s*(\d{4})\s*</u.exec(xbrl)?.[1];
   const end = /<dei:DocumentPeriodEndDate\b[^>]*>\s*(\d{4}-\d{2}-\d{2})\s*</u.exec(xbrl)?.[1];
   if (focus === undefined || end === undefined) return null;
-  const facts = extractXbrlExtensionSegments({ xbrl, source_id: "", as_of: end }).items.filter((item): item is XbrlSegmentFactItem & { currency: string; period_start: string } =>
+  const concepts = REVENUE_CONCEPTS.map((concept) => `us-gaap:${concept}`);
+  const facts = extractXbrlExtensionSegments({ xbrl, source_id: "", as_of: end, concepts }).items.filter((item): item is XbrlSegmentFactItem & { currency: string; period_start: string } =>
     item.item_type === "xbrl_segment_fact"
     && item.axis.name === SEGMENTS_AXIS
     && item.context_dimensions.every((dimension) => dimension.axis.name === SEGMENTS_AXIS || `${dimension.axis.name}=${dimension.member.name}` === OPERATING_SEGMENT)

@@ -36,7 +36,7 @@ test("supersedeFilingArtifacts soft-supersedes claims, hard-deletes events, mark
   // Events: hard-delete by event_type + jsonb source overlap.
   assert.match(calls[1].text, /delete from events/i);
   assert.match(calls[1].text, /event_type = \$2/i);
-  assert.match(calls[1].text, /jsonb_array_elements_text\(source_ids\)/i);
+  assert.match(calls[1].text, /source_ids \?\| \$1::text\[\]/i);
   assert.deepEqual(calls[1].values, [[S1, S2], "insider_transaction"]);
 
   // Documents: mark superseded (idempotent).

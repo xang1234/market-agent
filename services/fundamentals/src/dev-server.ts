@@ -57,7 +57,7 @@ export async function buildFundamentalsDevServer(
     fetcher: secFetcher,
     sourceId: SEC_EDGAR_FILING_SOURCE_ID,
   });
-  const stats = createSecBackedStatsRepository(pool, { statements, fetcher: secFetcher });
+  const stats = createSecBackedStatsRepository(pool, { statements, fetcher: secFetcher, sourceId: SEC_EDGAR_FILING_SOURCE_ID });
   const segments = createUnsupportedSegmentsRepository();
   const consensus = devProviderRuntime?.consensus ?? createUnsupportedConsensusRepository();
   const earnings = devProviderRuntime?.earnings ?? createUnsupportedEarningsRepository();

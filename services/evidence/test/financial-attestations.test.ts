@@ -5,7 +5,9 @@ import { hashCanonical } from "../../financial-core/src/canonical.ts";
 import type { DerivationProofV1 } from "../../financial-core/src/contracts.ts";
 import {
   FinancialAttestationError,
+  recordFactFinancialContexts,
   recordFactPrecisionAttestation,
+  recordFactPrecisionAttestations,
   recordSourcePublicationAttestation,
   supersedeSourcePublicationAttestation,
 } from "../src/financial-attestations.ts";
@@ -242,5 +244,59 @@ test("financial attestation writers", { timeout: 180_000 }, async (t) => {
     await recordFactFinancialContext(db, asFiled);
     const stored = (await db.query(`select adjustment_basis, as_filed_on::text as as_filed_on, share_basis from fact_financial_contexts where fact_id = $1`, [IDS.original])).rows[0];
     assert.deepEqual(stored, { adjustment_basis: "as_filed", as_filed_on: "2024-02-21", share_basis: "diluted" });
+  });
+
+  await t.test("a batch of precision proofs and contexts stores what the single writers store, or nothing", async () => {
+    const [singleA, singleB, batchA, batchB] = [IDS.estimated, IDS.candidate, IDS.exportOnly, IDS.derived];
+    const valueOf = async (factId: string) => (await db.query<{ value: string }>(`select value_num::text as value from facts where fact_id = $1`, [factId])).rows[0]!.value;
+    const proof = async (fact_id: string, locator: string) => ({
+      fact_id,
+      precision_class: "source_token_preserved" as const,
+      raw_token: await valueOf(fact_id),
+      token_proof_hash: H.v1,
+      source_locator: locator,
+      validation_method: "test",
+    });
+    const proofs = (rows: Array<Record<string, unknown>>) => rows.map(({ precision_attestation_id: _id, attested_at: _at, fact_id: _fact, supersedes, ...rest }) => ({ ...rest, superseded: supersedes !== null }));
+
+    // A bad proof, or a fact twice, writes nothing.
+    const [proofA, proofB] = [await proof(batchA, "a"), await proof(batchB, "b")];
+    await assert.rejects(() => recordFactPrecisionAttestations(db, [proofA, { ...proofB, raw_token: "1" }]), /does not equal the stored fact value/);
+    await assert.rejects(() => recordFactPrecisionAttestations(db, [proofA, proofA]), /attests each fact once/);
+    assert.equal((await db.query(`select 1 from fact_precision_attestations where fact_id = any($1::uuid[])`, [[batchA, batchB]])).rows.length, 0);
+
+    const single = [await recordFactPrecisionAttestation(db, await proof(singleA, "a")), await recordFactPrecisionAttestation(db, await proof(singleB, "b"))];
+    const batch = await recordFactPrecisionAttestations(db, [await proof(batchA, "a"), await proof(batchB, "b")]);
+    assert.deepEqual(batch.map((row) => row.fact_id), [batchA, batchB], "rows come back in input order");
+    assert.deepEqual(proofs(batch), proofs(single));
+    // A second batch supersedes each fact's current proof, as the single writer does.
+    const again = await recordFactPrecisionAttestations(db, [await proof(batchA, "a2")]);
+    assert.equal(again[0]!.supersedes, batch[0]!.precision_attestation_id);
+
+    const context = (fact_id: string) => ({
+      fact_id,
+      context_version: "context.v1",
+      period_type: "duration" as const,
+      dimension_scope: "consolidated" as const,
+      dimension_members: [],
+      reporting_basis: "as_reported" as const,
+      adjustment_basis: "as_filed" as const,
+      as_filed_on: "2024-02-21",
+      share_basis: "diluted" as const,
+      fiscal_calendar_version: "fiscal-calendar.v1",
+      disclosure_relation: "original" as const,
+      source_context_ref: `ref-${fact_id === singleA || fact_id === batchA ? "a" : "b"}`,
+    });
+    await assert.rejects(() => recordFactFinancialContexts(db, [context(batchA), { ...context(batchB), reporting_basis: "guessed" as "as_reported" }]), /reporting_basis/);
+    await recordFactFinancialContext(db, context(singleA));
+    await recordFactFinancialContext(db, { ...context(singleB), adjustment_basis: "unadjusted", as_filed_on: undefined } as never);
+    await recordFactFinancialContexts(db, [context(batchA), { ...context(batchB), adjustment_basis: "unadjusted", as_filed_on: undefined } as never]);
+    const contexts = async (ids: string[]) => (await db.query(
+      `select context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis, as_filed_on::text as as_filed_on,
+              share_basis, fiscal_calendar_version, disclosure_relation, source_context_ref
+         from fact_financial_contexts where fact_id = any($1::uuid[]) order by source_context_ref`,
+      [ids],
+    )).rows;
+    assert.deepEqual(await contexts([batchA, batchB]), await contexts([singleA, singleB]));
   });
 });

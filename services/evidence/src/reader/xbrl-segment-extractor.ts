@@ -80,6 +80,10 @@ export type ExtractXbrlExtensionSegmentsInput = {
   source_id: string;
   as_of: string;
   definition_as_of?: string;
+  // Only the facts of these concepts, as the instance names them (e.g.
+  // "us-gaap:Revenues"); every fact when omitted. Every other fact is skipped
+  // unparsed, and so is every context no kept fact references.
+  concepts?: ReadonlyArray<string>;
 };
 
 export type ExtractXbrlExtensionSegmentsResult = {
@@ -90,7 +94,8 @@ type XbrlContext = {
   id: string;
   period_start: string | null;
   period_end: string | null;
-  dimensions: ReadonlyArray<XbrlDimension>;
+  // Parsed from the context's body when a fact first reads them.
+  readonly dimensions: ReadonlyArray<XbrlDimension>;
 };
 
 type XbrlFact = {
@@ -135,7 +140,7 @@ export function extractXbrlExtensionSegments(
   }
   const contexts = parseContexts(input.xbrl);
   const units = parseUnits(input.xbrl);
-  const facts = parseFacts(input.xbrl);
+  const facts = parseFacts(input.xbrl, input.concepts === undefined ? null : new Set(input.concepts));
   const fallbackDefinitionAsOf =
     input.definition_as_of ??
     latestContextEnd(contexts) ??
@@ -232,12 +237,15 @@ function parseContexts(xbrl: string): Map<string, XbrlContext> {
     const body = match[2] ?? "";
     const period_start = readFirstTagText(body, "startDate");
     const period_end = readFirstTagText(body, "endDate") ?? readFirstTagText(body, "instant");
-    const dimensions = parseExplicitMembers(body);
+    let dimensions: ReadonlyArray<XbrlDimension> | undefined;
     contexts.set(id, {
       id,
       period_start,
       period_end,
-      dimensions: Object.freeze(dimensions),
+      get dimensions() {
+        dimensions ??= Object.freeze(parseExplicitMembers(body));
+        return dimensions;
+      },
     });
   }
   return contexts;
@@ -286,16 +294,18 @@ function parseUnits(xbrl: string): Map<string, { unit: string; currency?: string
   return units;
 }
 
-function parseFacts(xbrl: string): XbrlFact[] {
-  return [...parseInlineFacts(xbrl), ...parseRegularFacts(xbrl)];
+// `concepts` null keeps every fact.
+function parseFacts(xbrl: string, concepts: ReadonlySet<string> | null): XbrlFact[] {
+  return [...parseInlineFacts(xbrl, concepts), ...parseRegularFacts(xbrl, concepts)];
 }
 
-function parseInlineFacts(xbrl: string): XbrlFact[] {
+function parseInlineFacts(xbrl: string, concepts: ReadonlySet<string> | null): XbrlFact[] {
   const facts: XbrlFact[] = [];
   const inlinePattern = /<[\w.-]*:?nonFraction\b([^>]*)>([\s\S]*?)<\/[\w.-]*:?nonFraction>/gi;
   for (const match of xbrl.matchAll(inlinePattern)) {
     const attrs = parseAttributes(match[1] ?? "");
     if (!attrs.name || !attrs.contextRef || !attrs.unitRef) continue;
+    if (concepts !== null && !concepts.has(attrs.name.trim())) continue;
     const value_num = numericText(match[2] ?? "", scaleMultiplier(attrs.scale), attrs.sign);
     if (value_num === null) continue;
     facts.push(freezeFact({
@@ -311,16 +321,36 @@ function parseInlineFacts(xbrl: string): XbrlFact[] {
   return facts;
 }
 
-function parseRegularFacts(xbrl: string): XbrlFact[] {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function parseRegularFacts(xbrl: string, concepts: ReadonlySet<string> | null): XbrlFact[] {
   const facts: XbrlFact[] = [];
-  const factPattern = /<([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)\b([^>]*)>([\s\S]*?)<\/\1>/g;
+  let factPattern: RegExp;
+  if (concepts !== null) {
+    const allowed = [...concepts].filter(
+      (tagName) =>
+        tagName.length > 0 &&
+        !tagName.startsWith("ix:") &&
+        !tagName.startsWith("xbrli:") &&
+        !tagName.startsWith("xbrldi:"),
+    );
+    if (allowed.length === 0) return facts;
+    // Match only requested concepts directly in the regex so multi-MB *TextBlock
+    // disclosures and thousands of unrelated facts are never captured.
+    factPattern = new RegExp(`<(${allowed.map(escapeRegExp).join("|")})\\b([^>]*)>([\\s\\S]*?)<\\/\\1>`, "g");
+  } else {
+    factPattern = /<([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)\b([^>]*)>([\s\S]*?)<\/\1>/g;
+  }
   for (const match of xbrl.matchAll(factPattern)) {
     const tagName = match[1];
     if (
       !tagName ||
       tagName.startsWith("ix:") ||
       tagName.startsWith("xbrli:") ||
-      tagName.startsWith("xbrldi:")
+      tagName.startsWith("xbrldi:") ||
+      (concepts !== null && !concepts.has(tagName))
     ) {
       continue;
     }

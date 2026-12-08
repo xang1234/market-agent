@@ -20,6 +20,7 @@ import {
   type PrecisionClass,
   type PublicationTimingPrecision,
 } from "../../financial-core/src/evidence-vocabulary.ts";
+import { assertFactFinancialContext, type FactFinancialContext } from "./financial-context.ts";
 import type { RowQueryExecutor } from "./types.ts";
 import { assertIso8601WithOffset, assertNonEmptyString, assertOneOf, assertUuidV4 } from "./validators.ts";
 
@@ -137,38 +138,92 @@ export async function recordFactPrecisionAttestation(
   db: RowQueryExecutor,
   input: FactPrecisionAttestationInput,
 ): Promise<FactPrecisionAttestationRow> {
-  assertUuidV4(input.fact_id, "fact_id");
-  assertOneOf(input.precision_class, PRECISION_CLASSES, "precision_class");
-  assertNonEmptyString(input.validation_method, "validation_method");
-  const fact = (await db.query<{
-    source_id: string;
-    value_text: string | null;
-    scale_text: string;
-    period_start: string | null;
-    period_end: string;
-    fiscal_year: number;
-    metric_key: string | null;
-  }>(
-    `select f.source_id::text, f.value_num::text as value_text, f.scale::text as scale_text,
+  return (await recordFactPrecisionAttestations(db, [input]))[0]!;
+}
+
+type AttestedFact = {
+  fact_id: string;
+  source_id: string;
+  value_text: string | null;
+  scale_text: string;
+  period_start: string | null;
+  period_end: string;
+  fiscal_year: number;
+  metric_key: string | null;
+};
+
+type PrecisionProof = {
+  raw_token: string | null;
+  token_proof_hash: string | null;
+  value_text: string | null;
+  scale_text: string | null;
+  source_locator: string | null;
+  derivation: DerivationProofV1 | null;
+};
+
+/**
+ * Records precision evidence for several stored facts in three statements,
+ * each checked as recordFactPrecisionAttestation checks one. A batch attests
+ * each fact once, and nothing is written unless every proof holds. Rows come
+ * back in input order.
+ */
+export async function recordFactPrecisionAttestations(
+  db: RowQueryExecutor,
+  inputs: ReadonlyArray<FactPrecisionAttestationInput>,
+): Promise<FactPrecisionAttestationRow[]> {
+  if (inputs.length === 0) return [];
+  for (const input of inputs) {
+    assertUuidV4(input.fact_id, "fact_id");
+    assertOneOf(input.precision_class, PRECISION_CLASSES, "precision_class");
+    assertNonEmptyString(input.validation_method, "validation_method");
+  }
+  const factIds = inputs.map((input) => input.fact_id);
+  if (new Set(factIds).size !== factIds.length) throw new FinancialAttestationError("a batch attests each fact once");
+  const facts = new Map((await db.query<AttestedFact>(
+    `select f.fact_id::text, f.source_id::text, f.value_num::text as value_text, f.scale::text as scale_text,
             f.period_start::text, f.period_end::text, f.fiscal_year, m.metric_key
        from facts f left join metrics m on m.metric_id = f.metric_id
-      where f.fact_id = $1`,
-    [input.fact_id],
-  )).rows[0];
-  if (!fact) throw new FinancialAttestationError("fact does not exist");
-  const previous = (await db.query<{ precision_attestation_id: string }>(
-    `select precision_attestation_id::text from current_fact_precision_attestations where fact_id = $1`,
-    [input.fact_id],
-  )).rows[0];
+      where f.fact_id = any($1::uuid[])`,
+    [factIds],
+  )).rows.map((fact) => [fact.fact_id, fact]));
+  const previous = new Map((await db.query<{ fact_id: string; precision_attestation_id: string }>(
+    `select fact_id::text, precision_attestation_id::text from current_fact_precision_attestations where fact_id = any($1::uuid[])`,
+    [factIds],
+  )).rows.map((row) => [row.fact_id, row.precision_attestation_id]));
+  const rows = inputs.map((input) => {
+    const fact = facts.get(input.fact_id);
+    if (!fact) throw new FinancialAttestationError("fact does not exist");
+    return { input, fact, proof: precisionProof(input, fact) };
+  });
 
-  let proof: {
-    raw_token: string | null;
-    token_proof_hash: string | null;
-    value_text: string | null;
-    scale_text: string | null;
-    source_locator: string | null;
-    derivation: DerivationProofV1 | null;
-  } = { raw_token: null, token_proof_hash: null, value_text: null, scale_text: null, source_locator: null, derivation: null };
+  const inserted = await db.query<FactPrecisionAttestationRow>(
+    `insert into fact_precision_attestations
+       (fact_id, source_id, precision_class, raw_token, token_proof_hash, value_text, scale_text, source_locator, validation_method, supersedes, derivation)
+     select r.fact_id, r.source_id, r.precision_class, r.raw_token, r.token_proof_hash, r.value_text, r.scale_text, r.source_locator,
+            r.validation_method, r.supersedes, r.derivation::jsonb
+       from unnest($1::uuid[], $2::uuid[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::uuid[], $11::text[])
+            as r(fact_id, source_id, precision_class, raw_token, token_proof_hash, value_text, scale_text, source_locator, validation_method, supersedes, derivation)
+     returning precision_attestation_id::text, fact_id::text, source_id::text, precision_class, raw_token, token_proof_hash,
+               value_text, scale_text, source_locator, validation_method, attested_at::text, supersedes::text, derivation`,
+    [
+      rows.map(({ input }) => input.fact_id),
+      rows.map(({ fact }) => fact.source_id),
+      rows.map(({ input }) => input.precision_class),
+      rows.map(({ proof }) => proof.raw_token),
+      rows.map(({ proof }) => proof.token_proof_hash),
+      rows.map(({ proof }) => proof.value_text),
+      rows.map(({ proof }) => proof.scale_text),
+      rows.map(({ proof }) => proof.source_locator),
+      rows.map(({ input }) => input.validation_method),
+      rows.map(({ input }) => previous.get(input.fact_id) ?? null),
+      rows.map(({ proof }) => (proof.derivation === null ? null : JSON.stringify(proof.derivation))),
+    ],
+  );
+  const byFact = new Map(inserted.rows.map((row) => [row.fact_id, row]));
+  return factIds.map((factId) => byFact.get(factId)!);
+}
+
+function precisionProof(input: FactPrecisionAttestationInput, fact: AttestedFact): PrecisionProof {
   if (input.precision_class === "derived_from_source_tokens") {
     // Hashed only once valid: a malformed proof is refused, not thrown inside canonical JSON.
     const checked = validateDerivationProof(input.derivation);
@@ -182,7 +237,7 @@ export async function recordFactPrecisionAttestation(
     });
     if (issue !== null) throw new FinancialAttestationError(DERIVATION_REFUSALS[issue]);
     const sum = canonicalDecimalString(derivationValue(input.derivation)!);
-    proof = {
+    return {
       raw_token: sum,
       token_proof_hash,
       value_text: sum,
@@ -190,43 +245,58 @@ export async function recordFactPrecisionAttestation(
       source_locator: input.source_locator,
       derivation: input.derivation,
     };
-  } else if (input.precision_class !== "legacy_unverified") {
-    if (!SHA256_HEX.test(input.token_proof_hash)) throw new FinancialAttestationError("token_proof_hash must be a sha256 hex digest");
-    const check = checkTokenAgainstStoredValue(input.raw_token, fact.value_text);
-    if (check.status !== "match") {
-      throw new FinancialAttestationError(check.status === "invalid_token" ? "raw_token is not a supported decimal" : "raw_token does not equal the stored fact value");
-    }
-    proof = {
-      raw_token: input.raw_token,
-      token_proof_hash: input.token_proof_hash,
-      value_text: canonicalDecimalString(check.token),
-      scale_text: storedScale(fact.scale_text),
-      source_locator: input.source_locator,
-      derivation: null,
-    };
   }
+  if (input.precision_class === "legacy_unverified") {
+    return { raw_token: null, token_proof_hash: null, value_text: null, scale_text: null, source_locator: null, derivation: null };
+  }
+  if (!SHA256_HEX.test(input.token_proof_hash)) throw new FinancialAttestationError("token_proof_hash must be a sha256 hex digest");
+  const check = checkTokenAgainstStoredValue(input.raw_token, fact.value_text);
+  if (check.status !== "match") {
+    throw new FinancialAttestationError(check.status === "invalid_token" ? "raw_token is not a supported decimal" : "raw_token does not equal the stored fact value");
+  }
+  return {
+    raw_token: input.raw_token,
+    token_proof_hash: input.token_proof_hash,
+    value_text: canonicalDecimalString(check.token),
+    scale_text: storedScale(fact.scale_text),
+    source_locator: input.source_locator,
+    derivation: null,
+  };
+}
 
-  const inserted = await db.query<FactPrecisionAttestationRow>(
-    `insert into fact_precision_attestations
-       (fact_id, source_id, precision_class, raw_token, token_proof_hash, value_text, scale_text, source_locator, validation_method, supersedes, derivation)
-     values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
-     returning precision_attestation_id::text, fact_id::text, source_id::text, precision_class, raw_token, token_proof_hash,
-               value_text, scale_text, source_locator, validation_method, attested_at::text, supersedes::text, derivation`,
+/**
+ * Records several facts' financial contexts in one statement, each validated
+ * as recordFactFinancialContext validates one. Contexts are append-only, so a
+ * fact that already has one fails the whole batch.
+ */
+export async function recordFactFinancialContexts(db: RowQueryExecutor, contexts: ReadonlyArray<FactFinancialContext>): Promise<void> {
+  if (contexts.length === 0) return;
+  for (const context of contexts) assertFactFinancialContext(context);
+  const column = <T>(read: (context: FactFinancialContext) => T) => contexts.map(read);
+  await db.query(
+    `insert into fact_financial_contexts
+       (fact_id, context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis,
+        as_filed_on, share_basis, fiscal_calendar_version, disclosure_relation, source_context_ref)
+     select c.fact_id, c.context_version, c.period_type, c.dimension_scope, c.dimension_members::jsonb, c.reporting_basis, c.adjustment_basis,
+            c.as_filed_on, c.share_basis, c.fiscal_calendar_version, c.disclosure_relation, c.source_context_ref
+       from unnest($1::uuid[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::date[], $9::text[], $10::text[], $11::text[], $12::text[])
+            as c(fact_id, context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis,
+                 as_filed_on, share_basis, fiscal_calendar_version, disclosure_relation, source_context_ref)`,
     [
-      input.fact_id,
-      fact.source_id,
-      input.precision_class,
-      proof.raw_token,
-      proof.token_proof_hash,
-      proof.value_text,
-      proof.scale_text,
-      proof.source_locator,
-      input.validation_method,
-      previous?.precision_attestation_id ?? null,
-      proof.derivation === null ? null : JSON.stringify(proof.derivation),
+      column((context) => context.fact_id),
+      column((context) => context.context_version),
+      column((context) => context.period_type),
+      column((context) => context.dimension_scope),
+      column((context) => JSON.stringify(context.dimension_members)),
+      column((context) => context.reporting_basis),
+      column((context) => context.adjustment_basis),
+      column((context) => context.as_filed_on ?? null),
+      column((context) => context.share_basis),
+      column((context) => context.fiscal_calendar_version),
+      column((context) => context.disclosure_relation),
+      column((context) => context.source_context_ref),
     ],
   );
-  return inserted.rows[0]!;
 }
 
 function storedScale(scaleText: string): string {
