@@ -217,6 +217,55 @@ test('SubjectDetailShell hydrates a bare listing route before child sections nee
   }
 })
 
+test('a listing route loads its Overview price bars alongside hydration, and a revisit renders from the cached hydration', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  const originalFetch = globalThis.fetch
+  const calls: string[] = []
+  let hydrate: ((response: Response) => void) | null = null
+  try {
+    globalThis.fetch = async (input) => {
+      const url = String(input)
+      calls.push(url)
+      if (url === '/v1/subjects/hydrate') return new Promise<Response>((resolve) => { hydrate = resolve })
+      return new Response(JSON.stringify({ unavailable: { detail: 'test unavailable' } }), { status: 404, headers: { 'content-type': 'application/json' } })
+    }
+    const mount = async () => {
+      const root = createRoot(dom.window.document.getElementById('root')!)
+      await act(async () => {
+        root.render(wrapShell(
+          <MemoryRouter initialEntries={[`/symbol/listing%3A${LISTING_ID}/overview`]}>
+            <Routes>
+              <Route path="/symbol/:subjectRef" element={<SubjectDetailShell />}>
+                <Route path="overview" element={<SubjectIssuerProbe />} />
+              </Route>
+            </Routes>
+          </MemoryRouter>,
+        ))
+      })
+      return root
+    }
+    const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+
+    const first = await mount()
+    await settle()
+    assert.equal(dom.window.document.querySelector('[data-testid="issuer-id"]'), null, 'sections wait for hydration')
+    assert.ok(calls.includes('/v1/market/series'), `price bars requested while hydrating: ${calls.join(', ')}`)
+    await act(async () => hydrate!(new Response(JSON.stringify({ subject: HYDRATED_LISTING }), { status: 200, headers: { 'content-type': 'application/json' } })))
+    await settle()
+    assert.equal(dom.window.document.querySelector('[data-testid="issuer-id"]')?.textContent, ISSUER_ID)
+    await act(async () => first.unmount())
+
+    const second = await mount()
+    assert.equal(dom.window.document.querySelector('[data-testid="issuer-id"]')?.textContent, ISSUER_ID, 'no skeleton on a revisit')
+    assert.equal(calls.filter((url) => url === '/v1/subjects/hydrate').length, 1)
+    await act(async () => second.unmount())
+  } finally {
+    globalThis.fetch = originalFetch
+    restoreGlobals()
+  }
+})
+
 test('an issuer route on an issuer merged away since shows the issuer it merged into (#705)', async () => {
   const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
   const restoreGlobals = installDomGlobals(dom.window as unknown as Window)

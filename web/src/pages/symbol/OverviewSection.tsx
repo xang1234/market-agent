@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { useSubjectDetailContext } from '../../shell/subjectDetailOutletContext.ts'
 import { Card } from '../../symbol/Card.tsx'
 import { FetchStateView, RefreshFailedNote } from '../../symbol/FetchStateView.tsx'
@@ -11,7 +11,7 @@ import {
 } from '../../symbol/profile.ts'
 import { keyStats } from '../../symbol/stats.ts'
 import { listingIdForQuote } from '../../symbol/quote.ts'
-import { liveDailySeries, type NormalizedBar, type PriceWindow } from '../../symbol/series.ts'
+import { DEFAULT_PRICE_WINDOW, liveDailySeries, type NormalizedBar, type PriceWindow } from '../../symbol/series.ts'
 import { SeriesChart } from '../../blocks/SeriesChart.tsx'
 import { SegmentedToggle } from '../../symbol/SegmentedToggle.tsx'
 import { SectorChip } from '../../symbol/SectorChip.tsx'
@@ -38,7 +38,7 @@ export function OverviewSection() {
   const profile = useResource(issuerProfile, issuerId)
   const stats = useResource(keyStats, issuerId)
 
-  const [priceWindow, setPriceWindow] = useState<PriceWindow>('1M')
+  const [priceWindow, setPriceWindow] = useState<PriceWindow>(DEFAULT_PRICE_WINDOW)
   const series = useResource(
     liveDailySeries,
     listingId === null ? null : { listingId, window: priceWindow },
@@ -229,17 +229,17 @@ function ExchangeBadge({ exchange }: { exchange: IssuerProfileExchange }) {
 function PriceSparkline({ bars, windowLabel }: { bars: NormalizedBar[]; windowLabel: string }) {
   const first = bars[0].close
   const last = bars[bars.length - 1].close
+  // Stable while the bars are, so the chart's geometry is computed once per load.
+  const series = useMemo(
+    () => [{ name: 'Close', points: bars.map((bar) => ({ x: bar.ts.slice(0, 10), y: bar.close })) }],
+    [bars],
+  )
   return (
     <div className="flex flex-col gap-2">
       <SeriesChart
         testId="overview-hero-chart"
         ariaLabel={`${windowLabel} price line from ${formatPrice(first)} to ${formatPrice(last)}`}
-        series={[
-          {
-            name: 'Close',
-            points: bars.map((bar) => ({ x: bar.ts.slice(0, 10), y: bar.close })),
-          },
-        ]}
+        series={series}
       />
       <div className="flex items-center justify-between text-xs num text-muted">
         <span>{formatPrice(first)}</span>

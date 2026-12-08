@@ -106,6 +106,8 @@ export async function fetchSeries(
 // Ranges behind the Overview price-range toggle. 1M preserves the prior fixed
 // 30-day window, so the default view is unchanged when no selection is made.
 export type PriceWindow = '5D' | '1M' | '6M' | 'YTD' | '1Y' | '5Y'
+// The window the Overview chart opens on.
+export const DEFAULT_PRICE_WINDOW: PriceWindow = '1M'
 
 // ── Canonical range-label vocabulary ─────────────────────────────────────────
 // Single source of truth for "range label → day span" and "label → daily
