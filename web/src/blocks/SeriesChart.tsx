@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type PointerEvent, type ReactElement } from 'react'
+import { memo, useId, useMemo, useState, type PointerEvent, type ReactElement } from 'react'
 import type { Series } from './types.ts'
 import { computeSeriesGeometry, type SeriesGeometry } from './seriesGeometry.ts'
 
@@ -32,13 +32,6 @@ export function SeriesChart({
   // useId() contains colons (":r0:") which break url(#…) gradient references.
   const gradientId = `series-fill-${useId().replace(/:/g, '')}`
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
-  // The wrapper's box, read once per hover rather than on every move.
-  const rectRef = useRef<DOMRect | null>(null)
-  useEffect(() => {
-    const forget = () => { rectRef.current = null }
-    window.addEventListener('resize', forget)
-    return () => window.removeEventListener('resize', forget)
-  }, [])
   if (geometry === null) return null
 
   // Crosshair index from pointer position: points are evenly spaced on x, so
@@ -48,7 +41,7 @@ export function SeriesChart({
 
   function onPointerMove(event: PointerEvent<HTMLDivElement>) {
     if (maxPoints < 2) return
-    const rect = (rectRef.current ??= event.currentTarget.getBoundingClientRect())
+    const rect = event.currentTarget.getBoundingClientRect()
     if (rect.width === 0) return
     const rel = (event.clientX - rect.left) / rect.width
     setHoverIndex(Math.max(0, Math.min(maxPoints - 1, Math.round(rel * (maxPoints - 1)))))
@@ -59,12 +52,8 @@ export function SeriesChart({
     <div data-testid={testId} className="flex flex-col gap-2">
       <div
         className="relative"
-        onPointerEnter={(event) => { rectRef.current = event.currentTarget.getBoundingClientRect() }}
         onPointerMove={onPointerMove}
-        onPointerLeave={() => {
-          rectRef.current = null
-          setHoverIndex(null)
-        }}
+        onPointerLeave={() => setHoverIndex(null)}
       >
         <SeriesPlot testId={testId} ariaLabel={ariaLabel} geometry={geometry} gradientId={gradientId} />
         {hoverIndex !== null ? (

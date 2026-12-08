@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 
-import { authenticatedFetch, authenticatedJson } from '../http/authFetch.ts'
+import { authenticatedFetch, authenticatedJson, HttpJsonError } from '../http/authFetch.ts'
 import {
   INITIAL_CHAT_SESSION,
   MAX_REOPENS,
@@ -18,7 +18,7 @@ import { openChatTurnStream } from './openChatTurnStream.ts'
 import type { ChatSseEvent } from './sseEventTypes.ts'
 import { persistUserChatTurn } from './persistUserChatTurn.ts'
 import { createThread } from './threadActions.ts'
-import { cachedThreadHistory, rememberThreadHistory } from './threadHistoryCache.ts'
+import { cachedThreadHistory, forgetThreadHistory, rememberThreadHistory } from './threadHistoryCache.ts'
 
 const HISTORY_TIMEOUT_MS = 10_000
 // A stop the stream hasn't confirmed by then gives the Stop button back.
@@ -215,7 +215,7 @@ export function useChatSession({ userId, threadId, navigate, onThreadCreated }: 
   // The thread as last seen, for the next time it opens. A cached list is
   // kept only once its load has confirmed it.
   const { threadId: shownThreadId, history: shownHistory, messages: shownMessages } = view
-  const confirmed = !state.history.cached
+  const confirmed = !state.history.cached && state.history.refreshError === undefined
   useEffect(() => {
     if (shownThreadId !== null && shownHistory === 'ready' && confirmed) rememberThreadHistory(userId, shownThreadId, shownMessages)
   }, [userId, shownThreadId, shownHistory, shownMessages, confirmed])
@@ -337,7 +337,9 @@ export function useChatSession({ userId, threadId, navigate, onThreadCreated }: 
       (body) => store.dispatch({ type: 'history.loaded', threadId: loadThreadId, gen: loadGen, ...parseThreadMessages(body) }),
       (caught: unknown) => {
         if (controller.signal.aborted) return
-        store.dispatch({ type: 'history.failed', threadId: loadThreadId, gen: loadGen, message: errorText(caught) })
+        const status = caught instanceof HttpJsonError ? caught.status : undefined
+        if (status === 403 || status === 404) forgetThreadHistory(userId, loadThreadId)
+        store.dispatch({ type: 'history.failed', threadId: loadThreadId, gen: loadGen, message: errorText(caught), status })
       },
     )
     return () => controller.abort()

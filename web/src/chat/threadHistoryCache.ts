@@ -32,6 +32,11 @@ export function rememberThreadHistory(userId: string, threadId: string, messages
   }
 }
 
+export function forgetThreadHistory(userId: string, threadId: string): void {
+  if (!userId) return
+  histories.delete(keyOf(userId, threadId))
+}
+
 export function forgetThreadHistories(): void {
   histories.clear()
 }

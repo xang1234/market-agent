@@ -14,7 +14,40 @@ const MAX_CACHED_INSPECTIONS = 100
 
 // The panel loads with the first inspection, not with every page.
 const loadPanel = () => import('./EvidenceInspectorPanel.tsx')
-const EvidenceInspectorPanel = lazy(() => loadPanel().then((module) => ({ default: module.EvidenceInspectorPanel })))
+
+function PanelChunkError({ onClose }: { onClose: () => void }) {
+  return (
+    <aside
+      aria-label="Evidence inspector"
+      className="flex h-full flex-col gap-3 border-l border-line bg-surface p-4 text-sm text-fg"
+    >
+      <p className="font-medium">Couldn't load the evidence panel.</p>
+      <p className="text-xs text-fg-soft">Reload the page to pick up the latest version.</p>
+      <div className="flex gap-2">
+        <button
+          type="button"
+          onClick={() => window.location.reload()}
+          className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2"
+        >
+          Reload page
+        </button>
+        <button
+          type="button"
+          onClick={onClose}
+          className="rounded-md border border-line px-3 py-1.5 text-xs text-fg-soft hover:bg-surface-2"
+        >
+          Close
+        </button>
+      </div>
+    </aside>
+  )
+}
+
+const EvidenceInspectorPanel = lazy(() =>
+  loadPanel()
+    .then((module) => ({ default: module.EvidenceInspectorPanel }))
+    .catch(() => ({ default: PanelChunkError })),
+)
 
 type Navigation = 'open' | 'push'
 
@@ -82,7 +115,7 @@ export function EvidenceInspectorProvider({ children }: { children: ReactNode })
 
     function show(navigation: Navigation, page: InspectorPage) {
       // Starts the panel's chunk with the click, alongside the inspection's request.
-      void loadPanel()
+      void loadPanel().catch(() => {})
       if (navigation === 'open') {
         releaseOrigin()
         const origin = lastClickedRef.current ?? openerElement()

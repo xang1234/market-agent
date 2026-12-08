@@ -164,6 +164,15 @@ function ChatThreadView({ chat, threadName }: { chat: ChatSession; threadName: s
             <FailureNotice message="Couldn't load this chat." detail={view.historyError ?? ''} onRetry={chat.reload} />
           </ThreadColumn>
         ) : null}
+        {view.historyRefreshError !== null ? (
+          <ThreadColumn>
+            <FailureNotice
+              message="Couldn't refresh this chat. Showing last saved messages."
+              detail={view.historyRefreshError}
+              onRetry={chat.reload}
+            />
+          </ThreadColumn>
+        ) : null}
         {view.listMounted ? (
           <section className="flex min-h-0 flex-1 flex-col" aria-label="Persisted message history">
             <OpenClarificationContext.Provider value={open?.id ?? null}>

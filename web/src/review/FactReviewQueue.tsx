@@ -54,25 +54,27 @@ type PendingReviewIds = Record<string, true>
 
 type RowAction = 'edit' | 'approve' | 'reject'
 
+type ScopedError<K> = { scope: K; message: string }
+
 // Rows keep their own drafts: an approval elsewhere in the queue leaves every
 // other row's edits and notes as typed. A row's candidate text resets only when
 // the server sends that row a different candidate.
 export function FactReviewQueue({ items, onApprove, onEdit, onReject, onApproveAllLow }: FactReviewQueueProps) {
-  const [validationErrors, setValidationErrors] = useState<Record<string, string | null>>({})
-  const [actionErrors, setActionErrors] = useState<Record<string, string | null>>({})
+  const [validationErrors, setValidationErrors] = useState<Record<string, ScopedError<FactReviewCandidate> | null>>({})
+  const [actionErrors, setActionErrors] = useState<Record<string, ScopedError<ReadonlyArray<FactReviewQueueItem>> | null>>({})
   const [pendingReviewIds, setPendingReviewIds] = useState<PendingReviewIds>({})
 
-  const onAction = useCallback((action: RowAction, reviewId: string, draft: DraftState) => {
+  const onAction = useCallback((action: RowAction, item: FactReviewQueueItem, draft: DraftState) => {
     if (action === 'reject') {
-      void submitRejectAction(reviewId, draft, onReject, { setActionErrors, setPendingReviewIds })
+      void submitRejectAction(item.review_id, items, draft, onReject, { setActionErrors, setPendingReviewIds })
       return
     }
-    void submitCandidateAction(reviewId, draft, action === 'edit' ? onEdit : onApprove, {
+    void submitCandidateAction(item, items, draft, action === 'edit' ? onEdit : onApprove, {
       setValidationErrors,
       setActionErrors,
       setPendingReviewIds,
     })
-  }, [onApprove, onEdit, onReject])
+  }, [items, onApprove, onEdit, onReject])
 
   if (items.length === 0) {
     return (
@@ -87,16 +89,20 @@ export function FactReviewQueue({ items, onApprove, onEdit, onReject, onApproveA
     <section className="flex flex-col gap-3">
       <QueueSummary items={items} onApproveAllLow={onApproveAllLow} />
       <ul className="flex flex-col gap-3">
-        {items.map((item) => (
-          <ReviewRow
-            key={item.review_id}
-            item={item}
-            validationError={validationErrors[item.review_id] ?? null}
-            actionError={actionErrors[item.review_id] ?? null}
-            isPending={pendingReviewIds[item.review_id] === true}
-            onAction={onAction}
-          />
-        ))}
+        {items.map((item) => {
+          const validation = validationErrors[item.review_id]
+          const action = actionErrors[item.review_id]
+          return (
+            <ReviewRow
+              key={item.review_id}
+              item={item}
+              validationError={validation && validation.scope === item.candidate ? validation.message : null}
+              actionError={action && action.scope === items ? action.message : null}
+              isPending={pendingReviewIds[item.review_id] === true}
+              onAction={onAction}
+            />
+          )
+        })}
       </ul>
     </section>
   )
@@ -113,14 +119,14 @@ const ReviewRow = memo(function ReviewRow({
   validationError: string | null
   actionError: string | null
   isPending: boolean
-  onAction: (action: RowAction, reviewId: string, draft: DraftState) => void
+  onAction: (action: RowAction, item: FactReviewQueueItem, draft: DraftState) => void
 }) {
   const candidateRef = useRef<HTMLTextAreaElement>(null)
   const notesRef = useRef<HTMLTextAreaElement>(null)
   const candidateJson = useMemo(() => JSON.stringify(item.candidate, null, 2), [item.candidate])
   const severity = severityForItem(item)
   const isStale = isStaleItem(item)
-  const act = (action: RowAction) => onAction(action, item.review_id, {
+  const act = (action: RowAction) => onAction(action, item, {
     candidateJson: candidateRef.current?.value ?? '',
     notes: notesRef.current?.value ?? '',
   })
@@ -328,18 +334,26 @@ function ConfidenceChip({ label, value }: { label: string; value: number }) {
 }
 
 async function submitCandidateAction(
-  reviewId: string,
+  item: FactReviewQueueItem,
+  items: ReadonlyArray<FactReviewQueueItem>,
   draft: DraftState,
   callback: (action: FactReviewQueueAction) => void | Promise<void>,
   state: {
-    setValidationErrors: (updater: (errors: Record<string, string | null>) => Record<string, string | null>) => void
-    setActionErrors: (updater: (errors: Record<string, string | null>) => Record<string, string | null>) => void
+    setValidationErrors: (
+      updater: (errors: Record<string, ScopedError<FactReviewCandidate> | null>) => Record<string, ScopedError<FactReviewCandidate> | null>,
+    ) => void
+    setActionErrors: (
+      updater: (
+        errors: Record<string, ScopedError<ReadonlyArray<FactReviewQueueItem>> | null>,
+      ) => Record<string, ScopedError<ReadonlyArray<FactReviewQueueItem>> | null>,
+    ) => void
     setPendingReviewIds: (updater: (pending: PendingReviewIds) => PendingReviewIds) => void
   },
 ) {
+  const reviewId = item.review_id
   const parsed = parseCandidateJson(draft.candidateJson)
   if (!parsed.ok) {
-    state.setValidationErrors((errors) => ({ ...errors, [reviewId]: parsed.error }))
+    state.setValidationErrors((errors) => ({ ...errors, [reviewId]: { scope: item.candidate, message: parsed.error } }))
     return
   }
   state.setPendingReviewIds((pending) => ({ ...pending, [reviewId]: true }))
@@ -354,7 +368,7 @@ async function submitCandidateAction(
   } catch (error) {
     state.setActionErrors((errors) => ({
       ...errors,
-      [reviewId]: error instanceof Error ? error.message : String(error),
+      [reviewId]: { scope: items, message: error instanceof Error ? error.message : String(error) },
     }))
   } finally {
     state.setPendingReviewIds((pending) => withoutPendingReviewId(pending, reviewId))
@@ -363,10 +377,15 @@ async function submitCandidateAction(
 
 async function submitRejectAction(
   reviewId: string,
+  items: ReadonlyArray<FactReviewQueueItem>,
   draft: DraftState,
   callback: (action: FactReviewQueueRejectAction) => void | Promise<void>,
   state: {
-    setActionErrors: (updater: (errors: Record<string, string | null>) => Record<string, string | null>) => void
+    setActionErrors: (
+      updater: (
+        errors: Record<string, ScopedError<ReadonlyArray<FactReviewQueueItem>> | null>,
+      ) => Record<string, ScopedError<ReadonlyArray<FactReviewQueueItem>> | null>,
+    ) => void
     setPendingReviewIds: (updater: (pending: PendingReviewIds) => PendingReviewIds) => void
   },
 ) {
@@ -380,7 +399,7 @@ async function submitRejectAction(
   } catch (error) {
     state.setActionErrors((errors) => ({
       ...errors,
-      [reviewId]: error instanceof Error ? error.message : String(error),
+      [reviewId]: { scope: items, message: error instanceof Error ? error.message : String(error) },
     }))
   } finally {
     state.setPendingReviewIds((pending) => withoutPendingReviewId(pending, reviewId))

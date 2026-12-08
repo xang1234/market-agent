@@ -16,6 +16,16 @@ test('a streaming source is cut before each block a blank line closed off, never
   assert.deepEqual(splitFinishedBlocks(['One.\n\nTwo.\n\nThr']), [['One.\n\n'], ['Two.\n\n'], ['Thr']])
   assert.deepEqual(splitFinishedBlocks(['One.\n\n']), [['One.\n\n']], 'no block after the blank line yet')
   assert.deepEqual(splitFinishedBlocks(['```\na\n\nb\n```\n\nAfter']), [['```\na\n\nb\n```\n\n'], ['After']])
+  assert.deepEqual(
+    splitFinishedBlocks(['~~~md\n```js\n\nx = 1\n~~~\n\nAfter']),
+    [['~~~md\n```js\n\nx = 1\n~~~\n\n'], ['After']],
+    'tilde fence ignores inner backtick fence',
+  )
+  assert.deepEqual(
+    splitFinishedBlocks(['````md\n```js\n\nx = 1\n````\n\nAfter']),
+    [['````md\n```js\n\nx = 1\n````\n\n'], ['After']],
+    'longer fence ignores shorter inner fence',
+  )
   assert.deepEqual(splitFinishedBlocks(['- a\n\n  more\n\nNext']), [['- a\n\n  more\n\n'], ['Next']])
   assert.deepEqual(splitFinishedBlocks(['Revenue was ', ref, '.\n\n', ref, ' rose']), [['Revenue was ', ref, '.\n\n'], [ref, ' rose']])
   const inline = { inline: <span>+12%</span> }

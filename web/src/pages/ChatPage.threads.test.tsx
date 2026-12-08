@@ -808,7 +808,7 @@ test('coming back to a thread shows its last messages at once, holds Send until 
   }
 })
 
-test('a failed revalidation keeps the cached messages and lets the reader ask', async () => {
+test('a failed revalidation keeps the cached messages with a refresh notice and lets the reader retry or ask', async () => {
   const server = new FakeServer()
   server.threads = [...TWO_THREADS]
   let t1Reads = 0
@@ -822,7 +822,28 @@ test('a failed revalidation keeps the cached messages and lets the reader ask', 
     await h.navigate('/chat/T2')
     await h.navigate('/chat/T1')
     assert.match(h.text(), /How are chips\?/)
+    assert.match(h.text(), /Couldn't refresh this chat\. Showing last saved messages\./)
     assert.equal(h.sendable(), true)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('a 404 revalidation drops cached messages and shows the load error', async () => {
+  const server = new FakeServer()
+  server.threads = [...TWO_THREADS]
+  let t1Reads = 0
+  server.history = (threadId) => {
+    if (threadId === 'T2') return { body: { messages: [] } }
+    t1Reads += 1
+    return t1Reads === 1 ? { body: { messages: [chatMessage('T1', 't1-q', 'user', 'How are chips?')] } } : { status: 404, body: {} }
+  }
+  const h = await renderChat('/chat/T1', server)
+  try {
+    await h.navigate('/chat/T2')
+    await h.navigate('/chat/T1')
+    assert.doesNotMatch(h.text(), /How are chips\?/)
+    assert.match(h.text(), /Couldn't load this chat\./)
   } finally {
     await h.cleanup()
   }
