@@ -617,22 +617,34 @@ async function storeFilings(
   };
   const stored: StoredFiling[] = [];
   let walked = false;
-  for (const [index, filing] of filings.entries()) {
-    try {
-      const outcome = await storeFiling(db, filing, download, clock, index === filings.length - 1);
-      walked = outcome.walked;
-      stored.push({ statement: outcome.statement, filing: outcome.filing, stored: outcome.stored, extracted: filing });
-    } catch (error) {
-      if (!unavailable || !(error instanceof FundamentalsDataUnavailableError)) throw error;
-      unavailable(filing, error);
+  let caught: unknown;
+  let failed = false;
+  try {
+    for (const [index, filing] of filings.entries()) {
+      try {
+        const outcome = await storeFiling(db, filing, download, clock, index === filings.length - 1);
+        walked = outcome.walked;
+        stored.push({ statement: outcome.statement, filing: outcome.filing, stored: outcome.stored, extracted: filing });
+      } catch (error) {
+        if (!unavailable || !(error instanceof FundamentalsDataUnavailableError)) throw error;
+        unavailable(filing, error);
+      }
     }
+  } catch (error) {
+    caught = error;
+    failed = true;
   }
   if (!walked && stored.some((entry) => entry.stored)) {
-    await withPinnedTransaction(db, async (client) => {
-      await lockIssuer(client, input.issuerId);
-      if (await issuerHoldsCik(client, input.issuerId, input.cik)) await issuerWideRecords(client, input, clock);
-    });
+    try {
+      await withPinnedTransaction(db, async (client) => {
+        await lockIssuer(client, input.issuerId);
+        if (await issuerHoldsCik(client, input.issuerId, input.cik)) await issuerWideRecords(client, input, clock);
+      });
+    } catch (fallbackError) {
+      if (!failed) throw fallbackError;
+    }
   }
+  if (failed) throw caught;
   return stored;
 }
 

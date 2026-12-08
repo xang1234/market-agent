@@ -134,17 +134,41 @@ export type SecResponseCacheOptions = {
 // failure is never cached. The oldest entry goes first once maxEntries are held.
 export function withSecResponseCache(fetcher: SecEdgarFetcher, options: SecResponseCacheOptions = {}): SecEdgarFetcher {
   const ttlMs = options.ttlMs ?? 60_000;
-  const maxEntries = options.maxEntries ?? 32;
+  const maxEntries = options.maxEntries ?? 16;
   const now = options.now ?? Date.now;
+  const useRealClock = options.now === undefined;
   const entries = new Map<string, { at: number; result: Promise<SecFetchResult> }>();
+  let sweepTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const sweep = (at: number) => {
+    // Map order is insertion order, so expired entries sit at the front.
+    for (const [key, entry] of entries) {
+      if (at - entry.at < ttlMs) break;
+      entries.delete(key);
+    }
+  };
+
+  const scheduleSweep = () => {
+    if (!useRealClock || sweepTimer !== null || entries.size === 0) return;
+    const oldest = entries.values().next().value!;
+    const delay = Math.max(1, ttlMs - (Date.now() - oldest.at));
+    sweepTimer = setTimeout(() => {
+      sweepTimer = null;
+      sweep(Date.now());
+      scheduleSweep();
+    }, delay);
+    sweepTimer.unref();
+  };
+
   return (path) => {
+    const at = now();
+    sweep(at);
     const held = entries.get(path);
-    if (held && now() - held.at < ttlMs) return held.result;
-    entries.delete(path);
+    if (held) return held.result;
     const result = fetcher(path);
-    entries.set(path, { at: now(), result });
-    // Map order is insertion order, so the first key is the oldest.
+    entries.set(path, { at, result });
     if (entries.size > maxEntries) entries.delete(entries.keys().next().value!);
+    scheduleSweep();
     result.catch(() => {
       if (entries.get(path)?.result === result) entries.delete(path);
     });

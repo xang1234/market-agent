@@ -87,23 +87,24 @@ export async function crawlDailyFilings(
   };
 
   // The index lists a filing once per filer CIK (a Form 4's issuer and each
-  // reporting owner); each filing is dispatched once, from its first row.
+  // reporting owner, or co-registrants on an 8-K); dispatch each accession once,
+  // preferring a tracked issuer's row so handlers that resolve by entry.cik see it.
   const filings = Map.groupBy(entries, (entry) => entry.accession);
   // Dedup is infrastructure: a DB fault here must abort the crawl loudly
   // rather than be downgraded to a silently-skipped filing. Only the handler
   // call is wrapped below, so a parser/persistence bug isolates to its form.
   const stored = await storedAccessions(deps.db, [...filings.keys()]);
-  const tracked = await trackedIssuerCiks(deps.db, entries.filter((entry) => ISSUER_FORMS.has(entry.form)).map((entry) => entry.cik));
+  const tracked = await trackedIssuerCiks(deps.db, entries.map((entry) => entry.cik));
 
   for (const rows of filings.values()) {
-    const entry = rows[0]!;
+    const entry = rows.find((row) => tracked.has(row.cik)) ?? rows[0]!;
     const outcome = byForm[entry.form];
     outcome.total += 1;
     if (stored.has(entry.accession)) {
       skip(outcome, "already_stored");
       continue;
     }
-    if (ISSUER_FORMS.has(entry.form) && !rows.some((row) => tracked.has(row.cik))) {
+    if (ISSUER_FORMS.has(entry.form) && !tracked.has(entry.cik)) {
       skip(outcome, "issuer_not_tracked");
       continue;
     }

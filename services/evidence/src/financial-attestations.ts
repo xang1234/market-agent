@@ -20,7 +20,7 @@ import {
   type PrecisionClass,
   type PublicationTimingPrecision,
 } from "../../financial-core/src/evidence-vocabulary.ts";
-import { recordFactFinancialContext, type FactFinancialContext } from "./financial-context.ts";
+import { assertFactFinancialContext, type FactFinancialContext } from "./financial-context.ts";
 import type { RowQueryExecutor } from "./types.ts";
 import { assertIso8601WithOffset, assertNonEmptyString, assertOneOf, assertUuidV4 } from "./validators.ts";
 
@@ -264,9 +264,6 @@ function precisionProof(input: FactPrecisionAttestationInput, fact: AttestedFact
   };
 }
 
-// recordFactFinancialContext run against this validates a context and writes nothing.
-const VALIDATE_ONLY: RowQueryExecutor = { query: async () => ({ rows: [] }) } as unknown as RowQueryExecutor;
-
 /**
  * Records several facts' financial contexts in one statement, each validated
  * as recordFactFinancialContext validates one. Contexts are append-only, so a
@@ -274,7 +271,7 @@ const VALIDATE_ONLY: RowQueryExecutor = { query: async () => ({ rows: [] }) } as
  */
 export async function recordFactFinancialContexts(db: RowQueryExecutor, contexts: ReadonlyArray<FactFinancialContext>): Promise<void> {
   if (contexts.length === 0) return;
-  for (const context of contexts) await recordFactFinancialContext(VALIDATE_ONLY, context);
+  for (const context of contexts) assertFactFinancialContext(context);
   const column = <T>(read: (context: FactFinancialContext) => T) => contexts.map(read);
   await db.query(
     `insert into fact_financial_contexts

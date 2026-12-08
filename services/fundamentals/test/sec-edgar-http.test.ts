@@ -62,4 +62,15 @@ test("the response cache coalesces concurrent fetches, answers repeats within it
   fail = false;
   await cached("/d");
   assert.deepEqual(calls.slice(-2), ["/d", "/d"], "a failure is fetched again");
+
+  // Expired entries are swept before capacity eviction so a later burst doesn't retain stale payloads.
+  clock = 5_000;
+  await cached("/e");
+  clock = 5_500;
+  await cached("/f");
+  clock = 6_001;
+  await cached("/g");
+  assert.equal(calls.at(-1), "/g");
+  await cached("/f");
+  assert.deepEqual(calls.slice(-2), ["/f", "/g"], "/e was swept on expiry so /f stayed cached");
 });

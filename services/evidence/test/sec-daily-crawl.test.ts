@@ -178,7 +178,26 @@ test("a Form 4 listed under several CIKs is fetched once, and one whose CIKs no 
     { db: d.db, client: d.client, objectStore: {} as never },
     { date: new Date("2026-06-12T00:00:00Z"), handlers: { "4": handler } },
   );
-  assert.deepEqual(dispatched, ["1900001:0001900001-26-000001"]);
+  assert.deepEqual(dispatched, ["320193:0001900001-26-000001"]);
   assert.deepEqual(result.byForm["4"], { total: 2, ingested: 1, skipped: 1, status: "succeeded", skipReasons: { issuer_not_tracked: 1 }, failures: [] });
   assert.equal(d.queries.filter((sql) => /from documents/i.test(sql)).length, 1, "stored accessions are read in one query");
+});
+
+test("a co-registrant 8-K listed under an untracked CIK first still dispatches with the tracked issuer CIK", async () => {
+  const filing = (cik: number, accession: string): FilingIndexEntry =>
+    ({ cik, company: String(cik), form: "8-K", filedDate: "2026-06-12", fileName: `edgar/data/${cik}/${accession}.txt`, accession });
+  const entries = [
+    filing(2_000_001, "0002000001-26-000010"),
+    filing(789019, "0002000001-26-000010"),
+  ];
+  const dispatched: string[] = [];
+  const handler: FormHandler = async (entry) => { dispatched.push(`${entry.cik}:${entry.accession}`); return STORED(entry.accession); };
+  const d = deps({ entries, untrackedCiks: new Set([2_000_001]) });
+  const result = await crawlDailyFilings(
+    { db: d.db, client: d.client, objectStore: {} as never },
+    { date: new Date("2026-06-12T00:00:00Z"), handlers: { "8-K": handler } },
+  );
+  assert.deepEqual(dispatched, ["789019:0002000001-26-000010"]);
+  assert.equal(result.byForm["8-K"].ingested, 1);
+  assert.equal(result.byForm["8-K"].skipped, 0);
 });

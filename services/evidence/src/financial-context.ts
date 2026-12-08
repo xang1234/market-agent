@@ -36,7 +36,7 @@ export type FinancialContextFields = Readonly<{
 
 export type FactFinancialContext = Readonly<{ fact_id: string }> & FinancialContextFields;
 
-export async function recordFactFinancialContext(db: RowQueryExecutor, context: FactFinancialContext): Promise<FactFinancialContext> {
+export function assertFactFinancialContext(context: FactFinancialContext): void {
   assertUuidV4(context.fact_id, "fact_id");
   assertNonEmptyString(context.context_version, "context_version");
   assertOneOf(context.period_type, PERIOD_TYPES, "period_type");
@@ -52,6 +52,10 @@ export async function recordFactFinancialContext(db: RowQueryExecutor, context: 
     assertNonEmptyString(member.axis, "dimension_members.axis");
     assertNonEmptyString(member.member, "dimension_members.member");
   }
+}
+
+export async function recordFactFinancialContext(db: RowQueryExecutor, context: FactFinancialContext): Promise<FactFinancialContext> {
+  assertFactFinancialContext(context);
   await db.query(
     `insert into fact_financial_contexts
        (fact_id, context_version, period_type, dimension_scope, dimension_members, reporting_basis, adjustment_basis,
