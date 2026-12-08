@@ -151,10 +151,10 @@ export function withSecResponseCache(fetcher: SecEdgarFetcher, options: SecRespo
   const scheduleSweep = () => {
     if (!useRealClock || sweepTimer !== null || entries.size === 0) return;
     const oldest = entries.values().next().value!;
-    const delay = Math.max(1, ttlMs - (Date.now() - oldest.at));
+    const delay = Math.max(1, ttlMs - (now() - oldest.at));
     sweepTimer = setTimeout(() => {
       sweepTimer = null;
-      sweep(Date.now());
+      sweep(now());
       scheduleSweep();
     }, delay);
     sweepTimer.unref();

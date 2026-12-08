@@ -321,9 +321,28 @@ function parseInlineFacts(xbrl: string, concepts: ReadonlySet<string> | null): X
   return facts;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 function parseRegularFacts(xbrl: string, concepts: ReadonlySet<string> | null): XbrlFact[] {
   const facts: XbrlFact[] = [];
-  const factPattern = /<([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)\b([^>]*)>([\s\S]*?)<\/\1>/g;
+  let factPattern: RegExp;
+  if (concepts !== null) {
+    const allowed = [...concepts].filter(
+      (tagName) =>
+        tagName.length > 0 &&
+        !tagName.startsWith("ix:") &&
+        !tagName.startsWith("xbrli:") &&
+        !tagName.startsWith("xbrldi:"),
+    );
+    if (allowed.length === 0) return facts;
+    // Match only requested concepts directly in the regex so multi-MB *TextBlock
+    // disclosures and thousands of unrelated facts are never captured.
+    factPattern = new RegExp(`<(${allowed.map(escapeRegExp).join("|")})\\b([^>]*)>([\\s\\S]*?)<\\/\\1>`, "g");
+  } else {
+    factPattern = /<([A-Za-z_][\w.-]*:[A-Za-z_][\w.-]*)\b([^>]*)>([\s\S]*?)<\/\1>/g;
+  }
   for (const match of xbrl.matchAll(factPattern)) {
     const tagName = match[1];
     if (
