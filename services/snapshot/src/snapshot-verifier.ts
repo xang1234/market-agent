@@ -120,6 +120,8 @@ export type VerifierBlock = {
   // metrics_comparison value matrix; a null entry is a gap. value_ref is a
   // sealed fact ref; format is what the cell shows for it.
   cells?: ReadonlyArray<ReadonlyArray<{ value_ref: string; format?: string } | null>>;
+  // comparison_bars metric groups, each with its bars.
+  groups?: ReadonlyArray<unknown>;
 };
 
 export type VerifierToolAction = {
@@ -216,6 +218,7 @@ const REGISTERED_BLOCK_KINDS = new Set([
   "segment_donut",
   "segment_trajectory",
   "metrics_comparison",
+  "comparison_bars",
   "analyst_consensus",
   "price_target_range",
   "eps_surprise",
@@ -524,6 +527,7 @@ function normalizeBlock(block: VerifierBlock, index: number): VerifierBlock {
   const bars = optionalArray<unknown>(block.bars, `verifySnapshotSeal.blocks[${index}].bars`);
   const distribution = optionalArray<unknown>(block.distribution, `verifySnapshotSeal.blocks[${index}].distribution`);
   const quarters = optionalArray<unknown>(block.quarters, `verifySnapshotSeal.blocks[${index}].quarters`);
+  const groups = optionalArray<unknown>(block.groups, `verifySnapshotSeal.blocks[${index}].groups`);
   // Only a price chart's points and labels are checked against its sealed series.
   const series = block.kind === "perf_comparison"
     ? optionalArray<unknown>(block.series, `verifySnapshotSeal.blocks[${index}].series`)
@@ -581,6 +585,7 @@ function normalizeBlock(block: VerifierBlock, index: number): VerifierBlock {
     ...(bars === undefined ? {} : { bars: Object.freeze([...bars]) }),
     ...(distribution === undefined ? {} : { distribution: Object.freeze([...distribution]) }),
     ...(quarters === undefined ? {} : { quarters: Object.freeze([...quarters]) }),
+    ...(groups === undefined ? {} : { groups: Object.freeze([...groups]) }),
     ...(series === undefined
       ? {}
       : {
@@ -1347,17 +1352,19 @@ function shownSeries(input: NormalizedInput): Map<string, Set<string>> {
   return shown;
 }
 
-// A series chip in prose is a price return or a close, as a chart shows it
-// (shownSeries), so a chip no chart draws has nothing verified to show and fails.
+// A series chip in prose, or a series value a KPI row or comparison bar shows,
+// is a price return or a close, as a chart shows it (shownSeries), so one no
+// chart draws has nothing verified to show and fails.
 function verifySeriesRefFormats(
   input: NormalizedInput,
   shown: ReadonlyMap<string, ReadonlySet<string>>,
   addFailure: (reason: SnapshotVerifierReasonCode, details: JsonObject) => void,
 ): void {
   for (const block of flattenBlocks(input.blocks)) {
-    if (block.kind !== "rich_text") continue;
-    for (const segment of (block.segments ?? []).flatMap(segmentRefs)) {
-      if (segment.ref_kind !== "series") continue;
+    const cited = block.kind === "rich_text"
+      ? (block.segments ?? []).flatMap(segmentRefs).filter((segment) => segment.ref_kind === "series")
+      : shownValues(block).filter((entry) => valueRefKind(entry) === "series").map((entry) => ({ ref_id: entry.value_ref, format: entry.format }));
+    for (const segment of cited) {
       if (typeof segment.ref_id !== "string") continue;
       const labels = shown.get(segment.ref_id) ?? new Set<string>();
       if (typeof segment.format === "string" && labels.has(segment.format)) continue;
@@ -1398,10 +1405,27 @@ function segmentRefs(segment: unknown): ReadonlyArray<Record<string, unknown>> {
 
 // The block entries that show a fact's value_ref beside its format.
 function shownFactEntries(block: VerifierBlock): ReadonlyArray<unknown> {
-  if (block.kind === "metric_row") return block.items ?? [];
+  if (block.kind === "metric_row" || block.kind === "comparison_bars") return shownValues(block).filter((entry) => valueRefKind(entry) === "fact");
   if (block.kind === "revenue_bars") return block.bars ?? [];
   if (block.kind === "metrics_comparison") return (block.cells ?? []).flat();
   return [];
+}
+
+// The values a KPI row or comparison bars show, each a value_ref of its ref_kind beside its format.
+function shownValues(block: VerifierBlock): ReadonlyArray<Record<string, unknown>> {
+  if (block.kind === "metric_row") return (block.items ?? []).filter(isRecord);
+  if (block.kind === "comparison_bars") {
+    return (block.groups ?? []).filter(isRecord).flatMap((group) => (Array.isArray(group.bars) ? group.bars.filter(isRecord) : []));
+  }
+  return [];
+}
+
+// A shown value names a fact unless it says series; any other ref_kind fails
+// the seal rather than leave its value_ref unchecked.
+function valueRefKind(entry: Record<string, unknown>): "fact" | "series" {
+  if (entry.ref_kind === undefined || entry.ref_kind === "fact") return "fact";
+  if (entry.ref_kind === "series") return "series";
+  throw new Error(`verifySnapshotSeal: unsupported value ref_kind ${JSON.stringify(entry.ref_kind)}`);
 }
 
 function flattenBlocks(blocks: ReadonlyArray<VerifierBlock>): VerifierBlock[] {
@@ -1594,11 +1618,14 @@ export function extractBlockRefs(block: VerifierBlock): ReadonlyArray<ExtractedB
     }
   }
 
+  // Every value a KPI row or comparison bar shows cites its own ref.
+  for (const entry of shownValues(block)) {
+    const ref_kind = valueRefKind(entry);
+    refs.push({ ref_kind, ref_id: assertUuidV4(entry.value_ref, `verifySnapshotSeal.${ref_kind}_ref`) });
+  }
   if (block.kind === "metric_row") {
     for (const item of block.items ?? []) {
-      if (!isRecord(item)) continue;
-      pushTypedRef(refs, "fact", item.value_ref);
-      pushTypedRef(refs, "fact", item.delta_ref);
+      if (isRecord(item)) pushTypedRef(refs, "fact", item.delta_ref);
     }
   }
 

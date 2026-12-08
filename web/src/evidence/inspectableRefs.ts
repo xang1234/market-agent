@@ -50,8 +50,17 @@ function collectBlockRefs(block: Record<string, unknown>, refs: InspectableBlock
   if (block.kind === 'metric_row') {
     for (const item of arrayValue(block.items)) {
       if (!isRecord(item)) continue
-      push('fact', item.value_ref)
+      push(valueRefKind(item), item.value_ref)
       push('fact', item.delta_ref)
+    }
+  }
+
+  if (block.kind === 'comparison_bars') {
+    for (const group of arrayValue(block.groups)) {
+      if (!isRecord(group)) continue
+      for (const bar of arrayValue(group.bars)) {
+        if (isRecord(bar)) push(valueRefKind(bar), bar.value_ref)
+      }
     }
   }
 
@@ -138,6 +147,11 @@ function dedupeInspectableRefs(refs: InspectableBlockRef[]): ReadonlyArray<Inspe
 
 function arrayValue(value: unknown): ReadonlyArray<unknown> {
   return Array.isArray(value) ? value : []
+}
+
+// A value_ref names a fact unless its entry says series (ValueRefKind).
+export function valueRefKind(entry: Readonly<Record<string, unknown>>): EvidenceInspectionRef['kind'] {
+  return entry.ref_kind === 'series' ? 'series' : 'fact'
 }
 
 function isInspectionKind(value: unknown): value is EvidenceInspectionRef['kind'] {

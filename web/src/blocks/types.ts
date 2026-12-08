@@ -11,6 +11,7 @@ export const CHART_COMPARISON_BLOCK_KINDS = [
   'segment_donut',
   'segment_trajectory',
   'metrics_comparison',
+  'comparison_bars',
   'sentiment_trend',
   'mention_volume',
 ] as const
@@ -138,11 +139,19 @@ export type SectionBlock = BaseBlock & {
   collapsible?: boolean
 }
 
+// What a value_ref names; absent means 'fact'. A series ref is a sealed price
+// series whose chart ships in the same message.
+export type ValueRefKind = 'fact' | 'series'
+
 export type MetricCell = {
   label: string
   value_ref: string
   format?: string
   delta_ref?: string
+  subtitle?: string
+  tone?: 'positive' | 'negative' | 'warning' | 'neutral'
+  tag?: string
+  ref_kind?: ValueRefKind
 }
 
 export type MetricRowBlock = BaseBlock & {
@@ -255,6 +264,32 @@ export type MetricsComparisonBlock = BaseBlock & {
   primary_subject_ref?: SubjectRef
 }
 
+export type ComparisonBarTone = 'primary' | 'secondary' | 'neutral' | 'positive' | 'negative' | 'warning'
+
+export type ComparisonBar = {
+  label: string
+  value: number
+  format: string
+  value_ref: string
+  ref_kind?: ValueRefKind
+  tone?: ComparisonBarTone
+}
+
+export type ComparisonBarGroup = {
+  label: string
+  scope?: string
+  badge?: { text: string; tone: 'positive' | 'negative' | 'warning' | 'neutral' }
+  bars: ReadonlyArray<ComparisonBar>
+}
+
+export type ComparisonBarsBlock = BaseBlock & {
+  kind: 'comparison_bars'
+  title: string
+  subtitle?: string
+  legend?: ReadonlyArray<{ label: string; tone: ComparisonBarTone }>
+  groups: ReadonlyArray<ComparisonBarGroup>
+}
+
 export type SentimentTrendBlock = BaseBlock & {
   kind: 'sentiment_trend'
   series: ReadonlyArray<Series>
@@ -272,6 +307,7 @@ export type ChartComparisonBlock =
   | SegmentDonutBlock
   | SegmentTrajectoryBlock
   | MetricsComparisonBlock
+  | ComparisonBarsBlock
   | SentimentTrendBlock
   | MentionVolumeBlock
 

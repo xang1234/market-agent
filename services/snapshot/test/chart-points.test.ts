@@ -395,3 +395,37 @@ test("a series spec whose end close is not its bars', or whose currency is not i
   const currency = await verifySnapshotSeal(sealInput(WEEK, { window: WEEK_WINDOW, closes: [{ end_close: 120, currency: "EUR" }, CLOSES[1]!] }), barsDb(WEEK.bars));
   assert.deepEqual(pointsFailures(currency), [{ block_id: "perf", series_ref: nvdaSeries, reason: "range" }]);
 });
+
+// KPI cells and comparison bars that show a price return cite its series, as a prose chip does.
+function withSeriesValues(input: SnapshotVerificationInput, values: Array<[string, string]>): SnapshotVerificationInput {
+  const base = { snapshot_id: snapshotId, source_refs: [sourceId], as_of: AS_OF };
+  const bars = {
+    ...base,
+    id: "bars",
+    kind: "comparison_bars",
+    data_ref: { kind: "comparison_bars", id: "bars" },
+    title: "YTD return",
+    groups: [{ label: "YTD return", bars: values.map(([value_ref, format], index) => ({ label: `#${index}`, value: 1, format, value_ref, ref_kind: "series" })) }],
+  } as VerifierBlock;
+  const kpis = {
+    ...base,
+    id: "kpis",
+    kind: "metric_row",
+    data_ref: { kind: "metric_row", id: "kpis" },
+    items: values.map(([value_ref, format]) => ({ label: "YTD return", value_ref, format, ref_kind: "series" })),
+  } as VerifierBlock;
+  return { ...input, blocks: [bars, kpis, ...input.blocks] };
+}
+
+test("KPI cells and comparison bars showing each line's last point as the chart labels it seal", async () => {
+  const result = await verifySnapshotSeal(withSeriesValues(sealInput(LATEST), [[nvdaSeries, "21%"], [amdSeries, "10%"]]), barsDb(LATEST.bars));
+  assert.deepEqual(result, { ok: true, failures: [] });
+});
+
+test("a KPI cell or comparison bar showing anything but its series' charted label fails", async () => {
+  const result = await verifySnapshotSeal(withSeriesValues(sealInput(LATEST), [[nvdaSeries, "20%"]]), barsDb(LATEST.bars));
+  assert.deepEqual(failures(result), [
+    ["series_ref_format_mismatch", { block_id: "bars", series_ref: nvdaSeries, format: "20%", shown: ["21%"] }],
+    ["series_ref_format_mismatch", { block_id: "kpis", series_ref: nvdaSeries, format: "20%", shown: ["21%"] }],
+  ]);
+});

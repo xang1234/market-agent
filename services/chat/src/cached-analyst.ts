@@ -32,6 +32,7 @@ import {
   type ChatTurnRunContext,
   type DroppedClaims,
 } from "./coordinator.ts";
+import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
 import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
@@ -239,11 +240,20 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const markdown = [written || fallback, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
   const charts = shippedCharts(dossier, turn.charts(), markdown, question);
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
-  const blocksOf = (dropped?: DroppedClaims) => [
-    buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: chartSeriesRefs(charts), tool_call_ids: readCalls }).block,
-    ...charts,
-    ...perfDisclosureBlocks(...charts),
-  ];
+  const charted = chartSeriesRefs(charts);
+  const namedIssuerIds = new Set(companies.named.map((company) => company.issuer_id));
+  const blocksOf = (dropped?: DroppedClaims) => {
+    const prose = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls }).block;
+    // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
+    const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
+      const s = segment as Record<string, unknown>;
+      return s.type === "ref" && (s.ref_kind === "fact" || s.ref_kind === "series");
+    }));
+    const visuals = written && citesNumeric
+      ? buildDossierVisualBlocks({ dossier, snapshot_id: snapshotId, as_of: finalAsOf, prose, charted, namedIssuerIds })
+      : [];
+    return [prose, ...visuals, ...charts, ...perfDisclosureBlocks(...charts)];
+  };
   if (deps.logToolCalls) await raceSignal(signal, deps.logToolCalls(context.threadId, toolCalls));
 
   checkSignal(signal);

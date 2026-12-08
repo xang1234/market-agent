@@ -1,30 +1,20 @@
 import type { ReactElement } from 'react'
 import { InspectableRef } from '../evidence/InspectableRef.tsx'
-import { extractInspectableRefs, type InspectableBlockRef } from '../evidence/inspectableRefs.ts'
-import type { EvidenceInspectionRef } from '../evidence/inspectionTypes.ts'
+import { valueRefKind } from '../evidence/inspectableRefs.ts'
 import type { MetricCell, MetricRowBlock } from './types.ts'
-import { metricCellDisplayValue, metricCellHasDelta } from './metricRow.ts'
-import { INSET_SURFACE_CLASS } from '../symbol/surfaceStyles.ts'
+import { METRIC_TONE_CLASS, metricCellDisplayValue, metricCellHasDelta } from './metricRow.ts'
 
 type MetricRowProps = { block: MetricRowBlock }
 
 export function MetricRow({ block }: MetricRowProps): ReactElement {
-  const inspectableRefs = extractInspectableRefs(block)
   const row = (
     <ul
       data-testid={`block-metric-row-${block.id}`}
       data-block-kind="metric_row"
-      className="flex list-none flex-wrap gap-2 p-0"
+      className="m-0 grid list-none grid-cols-2 gap-2.5 p-0 sm:grid-cols-4"
     >
       {block.items.map((cell, index) => (
-        <MetricChip
-          key={`${block.id}-${index}`}
-          snapshotId={block.snapshot_id}
-          valueRef={findInspectableRef(inspectableRefs, 'fact', cell.value_ref)}
-          blockId={block.id}
-          index={index}
-          cell={cell}
-        />
+        <MetricCard key={`${block.id}-${index}`} snapshotId={block.snapshot_id} blockId={block.id} index={index} cell={cell} />
       ))}
     </ul>
   )
@@ -42,49 +32,47 @@ export function MetricRow({ block }: MetricRowProps): ReactElement {
   )
 }
 
-type MetricChipProps = {
+type MetricCardProps = {
   snapshotId: string
-  valueRef: EvidenceInspectionRef
   blockId: string
   index: number
   cell: MetricCell
 }
 
-function MetricChip({ snapshotId, valueRef, blockId, index, cell }: MetricChipProps): ReactElement {
+function MetricCard({ snapshotId, blockId, index, cell }: MetricCardProps): ReactElement {
+  const testId = `block-metric-row-${blockId}-cell-${index}`
   return (
     <li
-      data-testid={`block-metric-row-${blockId}-cell-${index}`}
+      data-testid={testId}
       data-value-ref={cell.value_ref}
       data-delta-ref={cell.delta_ref}
-      className={`flex flex-col gap-0.5 ${INSET_SURFACE_CLASS} px-3 py-2`}
+      className="flex min-w-0 flex-col gap-1 rounded-xl border border-line bg-surface p-3.5"
     >
-      <span className="text-xs uppercase tracking-wide text-muted">
-        {cell.label}
-      </span>
+      <div className="flex items-start justify-between gap-2">
+        <span className="text-[11px] uppercase tracking-wide text-muted">{cell.label}</span>
+        {cell.tag ? (
+          <span className="num shrink-0 rounded bg-surface-2 px-1.5 py-0.5 text-[10px] text-muted" data-testid={`${testId}-tag`}>
+            {cell.tag}
+          </span>
+        ) : null}
+      </div>
       <InspectableRef
         snapshotId={snapshotId}
-        inspectionRef={valueRef}
+        inspectionRef={{ kind: valueRefKind(cell), id: cell.value_ref }}
         shownAs={cell.format || undefined}
-        className="num text-left text-sm font-medium text-fg underline decoration-dotted underline-offset-2"
+        className={`num text-left text-xl font-bold tracking-tight ${METRIC_TONE_CLASS[cell.tone ?? 'neutral']} underline decoration-dotted decoration-1 underline-offset-4`}
       >
         {metricCellDisplayValue(cell)}
       </InspectableRef>
-      {metricCellHasDelta(cell) ? (
-        <span
-          className="text-xs text-muted"
-          data-testid={`block-metric-row-${blockId}-cell-${index}-delta`}
-        >
+      {cell.subtitle ? (
+        <span className="num text-xs text-muted" data-testid={`${testId}-subtitle`}>
+          {cell.subtitle}
+        </span>
+      ) : metricCellHasDelta(cell) ? (
+        <span className="text-xs text-muted" data-testid={`${testId}-delta`}>
           Δ pending
         </span>
       ) : null}
     </li>
   )
-}
-
-function findInspectableRef(
-  refs: ReadonlyArray<InspectableBlockRef>,
-  kind: EvidenceInspectionRef['kind'],
-  id: string,
-): EvidenceInspectionRef {
-  return refs.find((candidate) => candidate.ref.kind === kind && candidate.ref.id === id)?.ref ?? { kind, id }
 }

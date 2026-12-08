@@ -609,6 +609,14 @@
       ],
       "unevaluatedProperties": false
     },
+    "ValueRefKind": {
+      "description": "What a value_ref names: a sealed fact, or a sealed price series whose chart ships in the same message. Absent means fact.",
+      "type": "string",
+      "enum": [
+        "fact",
+        "series"
+      ]
+    },
     "MetricCell": {
       "type": "object",
       "required": [
@@ -627,6 +635,24 @@
         },
         "delta_ref": {
           "$ref": "#/$defs/UUID"
+        },
+        "subtitle": {
+          "type": "string"
+        },
+        "tone": {
+          "type": "string",
+          "enum": [
+            "positive",
+            "negative",
+            "warning",
+            "neutral"
+          ]
+        },
+        "tag": {
+          "type": "string"
+        },
+        "ref_kind": {
+          "$ref": "#/$defs/ValueRefKind"
         }
       },
       "additionalProperties": false
@@ -1031,6 +1057,144 @@
           "required": [
             "subjects",
             "metrics"
+          ]
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "ComparisonBars": {
+      "allOf": [
+        {
+          "$ref": "#/$defs/BaseBlock"
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "const": "comparison_bars"
+            },
+            "title": {
+              "type": "string"
+            },
+            "subtitle": {
+              "type": "string"
+            },
+            "legend": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "required": [
+                  "label",
+                  "tone"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "tone": {
+                    "type": "string",
+                    "enum": [
+                      "primary",
+                      "secondary",
+                      "neutral",
+                      "positive",
+                      "negative",
+                      "warning"
+                    ]
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            "groups": {
+              "description": "One metric per group, each bar one subject's sealed value. Bar widths scale within their group.",
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "required": [
+                  "label",
+                  "bars"
+                ],
+                "properties": {
+                  "label": {
+                    "type": "string"
+                  },
+                  "scope": {
+                    "type": "string"
+                  },
+                  "badge": {
+                    "type": "object",
+                    "required": [
+                      "text",
+                      "tone"
+                    ],
+                    "properties": {
+                      "text": {
+                        "type": "string"
+                      },
+                      "tone": {
+                        "type": "string",
+                        "enum": [
+                          "positive",
+                          "negative",
+                          "warning",
+                          "neutral"
+                        ]
+                      }
+                    },
+                    "additionalProperties": false
+                  },
+                  "bars": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": {
+                      "type": "object",
+                      "required": [
+                        "label",
+                        "value",
+                        "format",
+                        "value_ref"
+                      ],
+                      "properties": {
+                        "label": {
+                          "type": "string"
+                        },
+                        "value": {
+                          "type": "number"
+                        },
+                        "format": {
+                          "type": "string"
+                        },
+                        "value_ref": {
+                          "$ref": "#/$defs/UUID"
+                        },
+                        "ref_kind": {
+                          "$ref": "#/$defs/ValueRefKind"
+                        },
+                        "tone": {
+                          "type": "string",
+                          "enum": [
+                            "primary",
+                            "secondary",
+                            "neutral",
+                            "positive",
+                            "negative",
+                            "warning"
+                          ]
+                        }
+                      },
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "title",
+            "groups"
           ]
         }
       ],
@@ -1487,6 +1651,9 @@
         },
         {
           "$ref": "#/$defs/MetricsComparison"
+        },
+        {
+          "$ref": "#/$defs/ComparisonBars"
         },
         {
           "$ref": "#/$defs/AnalystConsensus"

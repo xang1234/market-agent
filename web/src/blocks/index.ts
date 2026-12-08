@@ -5,6 +5,10 @@ export type {
   Block,
   ChartComparisonBlock,
   ChartComparisonBlockKind,
+  ComparisonBar,
+  ComparisonBarGroup,
+  ComparisonBarsBlock,
+  ComparisonBarTone,
   DataRef,
   DisclosureBlock,
   DisclosureTier,
@@ -50,6 +54,7 @@ export type {
   TextSegment,
   TrustProvenanceBlock,
   TrustProvenanceBlockKind,
+  ValueRefKind,
   XAxisType,
 } from './types.ts'
 export {
@@ -100,6 +105,7 @@ export { PerfComparison } from './PerfComparison.tsx'
 export { SegmentDonut } from './SegmentDonut.tsx'
 export { SegmentTrajectory } from './SegmentTrajectory.tsx'
 export { MetricsComparison } from './MetricsComparison.tsx'
+export { ComparisonBars } from './ComparisonBars.tsx'
 export { SentimentTrend } from './SentimentTrend.tsx'
 export { MentionVolume } from './MentionVolume.tsx'
 export { AnalystConsensus } from './AnalystConsensus.tsx'

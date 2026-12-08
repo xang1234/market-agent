@@ -19,6 +19,8 @@ import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import { STAGED_SNAPSHOT_MANIFEST, type SnapshotManifestDraft } from "../../snapshot/src/manifest-staging.ts";
 import { sealSnapshotInTransaction, snapshotTransactionClient } from "../../snapshot/src/snapshot-sealer.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
+import { buildDossierVisualBlocks } from "../src/dossier-visuals.ts";
+import { listChatMessagesForThread } from "../src/messages.ts";
 import { buildTurnDossier, renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
 import { loadBalanceComponentPresence, loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadCompanyReads, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
 import { computeValuation } from "../src/valuation-tool.ts";
@@ -136,7 +138,15 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.ok(segments.some((segment) => segment.type === "text" && String(segment.text).includes("$96.90B")));
     assert.ok(segments.every((segment) => segment.type !== "text" || !String(segment.text).includes("[")), "no raw tag is left in the prose");
 
-    const blocks = [block, ...chart];
+    const visuals = buildDossierVisualBlocks({ dossier, snapshot_id: snapshotId, as_of: GOLDEN_AS_OF, prose: block, charted: chartSeriesRefs(chart) });
+    assert.deepEqual(visuals.map((visual) => visual.kind), ["comparison_bars"], "two companies are compared in bars, with no KPI strip");
+    const bars = visuals[0]!.groups as Array<{ label: string; bars: Array<{ label: string; value_ref: string; ref_kind?: string; format: string }> }>;
+    assert.ok(bars.some((group) => group.label === "Revenue") && bars.some((group) => group.label === "YTD return"), JSON.stringify(bars.map((group) => group.label)));
+    const ytdBars = bars.find((group) => group.label === "YTD return")!.bars;
+    assert.deepEqual(ytdBars.map((bar) => bar.ref_kind), ["series", "series"]);
+    assert.equal(ytdBars[0]!.format, "value_text" in ytd ? ytd.value_text : "", "a price return shows as its chart labels it");
+
+    const blocks = [block, ...visuals, ...chart];
     assert.equal(blocks.filter((entry) => entry.kind === "financial_answer").length, 0);
     const manifest = manifestOf(blocks, GOLDEN_AS_OF, hashJsonValue(toolResult));
     const db = await pool.connect();
@@ -169,6 +179,73 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(inspection.kind, "fact");
     assert.equal(inspection.ref.id, cited);
     assert.ok(inspection.related_refs.some((ref) => ref.kind === "source" && ref.id === (revenue.kind === "fact" ? revenue.source_id : "")), JSON.stringify(inspection.related_refs));
+
+    // Every bar opens in the inspector, and the saved bars read back source-linked.
+    for (const bar of bars.flatMap((group) => group.bars)) {
+      const opened = await loadEvidenceInspection(client, { user_id: USER_ID, snapshot_id: snapshotId, ref: { kind: bar.ref_kind === "series" ? "series" : "fact", id: bar.value_ref } });
+      assert.equal(opened.ref.id, bar.value_ref, `${bar.label} ${bar.format}`);
+    }
+    const [saved] = (await listChatMessagesForThread(client, { thread_id: threadId, user_id: USER_ID }))!.messages;
+    assert.equal(saved!.block_proofs[visuals[0]!.id as string]!.evidence, "linked");
+  });
+
+  await t.test("one company's KPI strip seals in strict mode, showing a figure its prose cites exactly as the chip shows it", async () => {
+    const kpiSnapshot = randomUUID();
+    const kpiThread = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'KPI')`, [kpiThread, USER_ID]);
+    const single = await loadTurnDossier(client, { issuer_ids: [NVDA], ...read, snapshot_id: kpiSnapshot, frozen_prices: true });
+    const year = single.companies[0]!.annual_financials.status === "ok" ? single.companies[0]!.annual_financials.data[0]! : assert.fail("years");
+    const revenue = single.entries.get(year.values.revenue!)!;
+    if (revenue.kind !== "fact") return assert.fail("revenue is a filed fact");
+    // One decimal fewer than the dossier prints: the chip keeps the writer's text, so the strip must show it too.
+    const written = `$${(Number(revenue.numeric_value) / 1e9).toFixed(1)}B`;
+    assert.notEqual(written, revenue.value_text);
+    const chart = single.chart_blocks.filter((entry) => entry.snapshot_id === kpiSnapshot);
+    const toolCallId = randomUUID();
+    const toolResult = { tool: "company_dossier", as_of: GOLDEN_AS_OF, entries: single.entries.size };
+    await client.query(
+      `insert into tool_call_logs (tool_call_id, thread_id, tool_name, args, result_hash, duration_ms, status) values ($1::uuid, $2::uuid, 'company_dossier', $3::jsonb, $4, 0, 'ok')`,
+      [toolCallId, kpiThread, JSON.stringify({ issuer_ids: [NVDA] }), hashJsonValue(toolResult)],
+    );
+    const markdown = `NVIDIA's ${year.period} revenue was ${written} [${revenue.id}].`;
+    const { block } = buildDossierRichTextBlock({ snapshot_id: kpiSnapshot, as_of: GOLDEN_AS_OF, markdown, dossier: single, includeSeriesRefs: chartSeriesRefs(chart), tool_call_ids: [toolCallId] });
+    const [strip, ...others] = buildDossierVisualBlocks({ dossier: single, snapshot_id: kpiSnapshot, as_of: GOLDEN_AS_OF, prose: block, charted: chartSeriesRefs(chart) });
+    assert.equal(others.length, 0);
+    assert.equal(strip!.kind, "metric_row");
+    const items = strip!.items as Array<{ label: string; value_ref: string; format: string; ref_kind?: string; subtitle?: string }>;
+    assert.deepEqual([items[0]!.label, items[0]!.value_ref, items[0]!.format], ["Revenue", revenue.fact_id, written]);
+    assert.match(items[0]!.subtitle ?? "", /% YoY$/u);
+    assert.ok(items.length >= 2 && items.length <= 4);
+
+    const blocks = [block, strip!, ...chart];
+    const manifest = manifestOf(blocks, GOLDEN_AS_OF, hashJsonValue(toolResult));
+    const db = await pool.connect();
+    try {
+      await db.query("begin");
+      const rows = await loadVerifierRowsForRefs(db, { source_ids: manifest.source_ids, document_refs: manifest.document_refs, claim_refs: manifest.claim_refs, user_id: USER_ID });
+      const facts = await loadVerifierFactsForRefs(db, { fact_refs: manifest.fact_refs, cutoff: GOLDEN_AS_OF });
+      const seal = await sealSnapshotInTransaction(snapshotTransactionClient(db), {
+        snapshot_id: kpiSnapshot, thread_id: kpiThread, manifest, blocks: blocks as never, facts, sources: rows.sources, documents: rows.documents, claims: rows.claims,
+      });
+      await db.query("commit");
+      assert.deepEqual(seal.verification.failures, []);
+      assert.equal(seal.ok, true);
+    } catch (error) {
+      await db.query("rollback").catch(() => {});
+      throw error;
+    } finally {
+      db.release();
+    }
+    await client.query(
+      `insert into chat_messages (thread_id, role, snapshot_id, blocks, content_hash) values ($1::uuid, 'assistant', $2::uuid, $3::jsonb, 'sha256:kpi')`,
+      [kpiThread, kpiSnapshot, JSON.stringify(blocks)],
+    );
+    const [saved] = (await listChatMessagesForThread(client, { thread_id: kpiThread, user_id: USER_ID }))!.messages;
+    assert.equal(saved!.block_proofs[strip!.id as string]!.evidence, "linked");
+    for (const item of items) {
+      const opened = await loadEvidenceInspection(client, { user_id: USER_ID, snapshot_id: kpiSnapshot, ref: { kind: item.ref_kind === "series" ? "series" : "fact", id: item.value_ref } });
+      assert.equal(opened.ref.id, item.value_ref, item.label);
+    }
   });
 
   await t.test("private market bar ranges owned by another user are excluded, and listing_ids picks a requested share class", async () => {
