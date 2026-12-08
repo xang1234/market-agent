@@ -1,5 +1,4 @@
 import type { ReactElement, ReactNode } from 'react'
-import { CARD_CLASS } from '../symbol/surfaceStyles.ts'
 
 type DataAttrs = { [K in `data-${string}`]?: string }
 
@@ -23,10 +22,10 @@ export function ChartCard({
       data-testid={testId}
       data-block-kind={blockKind}
       {...dataAttrs}
-      className={`flex flex-col gap-2 ${CARD_CLASS} p-3`}
+      className="flex flex-col gap-3 rounded-xl border border-line bg-surface p-4 shadow-sm"
     >
       {title ? (
-        <figcaption className="text-sm font-medium text-fg">
+        <figcaption className="text-sm font-semibold tracking-tight text-fg">
           {title}
         </figcaption>
       ) : null}
