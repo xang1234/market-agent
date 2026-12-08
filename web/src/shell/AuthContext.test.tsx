@@ -10,6 +10,7 @@ import { JSDOM } from 'jsdom'
 
 import { writeDraft } from '../chat/composerDrafts.ts'
 import { startThreadDelete, UNDO_DELETE_MS } from '../chat/threadDeletes.ts'
+import { cachedThreadHistory, rememberThreadHistory } from '../chat/threadHistoryCache.ts'
 import { AuthProvider } from './AuthContext.tsx'
 import { AuthContext, DEFAULT_MOCK_SESSION, type AuthContextValue } from './authTypes.ts'
 
@@ -69,5 +70,23 @@ test('signing out leaves no unsent chat draft behind', async () => {
   } finally {
     await act(async () => root.unmount())
     delete (window as { localStorage?: Storage }).localStorage
+  }
+})
+
+test('signing out forgets the cached chat histories', async () => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  let auth: AuthContextValue | null = null
+  function Probe() {
+    auth = useContext(AuthContext)
+    return null
+  }
+  const root = createRoot(document.createElement('div'))
+  try {
+    await act(async () => root.render(<AuthProvider initialSession={DEFAULT_MOCK_SESSION}><Probe /></AuthProvider>))
+    rememberThreadHistory(DEFAULT_MOCK_SESSION.userId, 'T1', [])
+    await act(async () => auth!.signOut())
+    assert.equal(cachedThreadHistory(DEFAULT_MOCK_SESSION.userId, 'T1'), undefined)
+  } finally {
+    await act(async () => root.unmount())
   }
 })

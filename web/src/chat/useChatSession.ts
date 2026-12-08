@@ -15,8 +15,10 @@ import {
 } from './chatSession.ts'
 import { parseThreadMessages, type ChatMessage, type RunRef } from './messageTypes.ts'
 import { openChatTurnStream } from './openChatTurnStream.ts'
+import type { ChatSseEvent } from './sseEventTypes.ts'
 import { persistUserChatTurn } from './persistUserChatTurn.ts'
 import { createThread } from './threadActions.ts'
+import { cachedThreadHistory, rememberThreadHistory } from './threadHistoryCache.ts'
 
 const HISTORY_TIMEOUT_MS = 10_000
 // A stop the stream hasn't confirmed by then gives the Stop button back.
@@ -39,20 +41,24 @@ export type ChatSession = {
 type SessionStore = {
   getState(): ChatSessionState
   dispatch(action: ChatSessionAction): void
+  // Applies the actions in order and tells listeners once.
+  dispatchAll(actions: ReadonlyArray<ChatSessionAction>): void
   subscribe(listener: () => void): () => void
 }
 
 function createSessionStore(initial: ChatSessionState): SessionStore {
   let state = initial
   const listeners = new Set<() => void>()
+  const dispatchAll = (actions: ReadonlyArray<ChatSessionAction>) => {
+    const next = actions.reduce(reduceChatSession, state)
+    if (next === state) return
+    state = next
+    for (const listener of listeners) listener()
+  }
   return {
     getState: () => state,
-    dispatch(action) {
-      const next = reduceChatSession(state, action)
-      if (next === state) return
-      state = next
-      for (const listener of listeners) listener()
-    },
+    dispatch: (action) => dispatchAll([action]),
+    dispatchAll,
     subscribe(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
@@ -62,7 +68,40 @@ function createSessionStore(initial: ChatSessionState): SessionStore {
 
 // A stream handle. A released one dispatches stream events no more. reached:
 // the server answered or sent an event, so the run exists or existed.
-type RunStream = { source: EventSource; live: boolean; reached: boolean }
+// discard drops the text deltas still waiting for their frame.
+type RunStream = { source: EventSource; live: boolean; reached: boolean; discard: () => void }
+
+// Text deltas wait for the next frame and apply together, so a fast stream
+// renders once per frame, not once per token. Any other event applies the
+// waiting deltas first, in order, then itself.
+export function frameBatcher(apply: (events: ReadonlyArray<ChatSseEvent>) => void) {
+  let waiting: ChatSseEvent[] = []
+  let frame: number | null = null
+  const flush = () => {
+    if (frame !== null) cancelAnimationFrame(frame)
+    frame = null
+    const events = waiting
+    waiting = []
+    if (events.length > 0) apply(events)
+  }
+  return {
+    push(event: ChatSseEvent) {
+      if (event.type !== 'block.delta' || typeof requestAnimationFrame !== 'function') {
+        waiting.push(event)
+        flush()
+        return
+      }
+      waiting.push(event)
+      frame ??= requestAnimationFrame(flush)
+    },
+    flush,
+    discard() {
+      if (frame !== null) cancelAnimationFrame(frame)
+      frame = null
+      waiting = []
+    },
+  }
+}
 
 const CONNECTING = 0
 
@@ -82,7 +121,10 @@ function createRunStreams(store: SessionStore) {
   const open = (target: StreamTarget, live: boolean, starts = 0): RunStream => {
     const { threadId, run } = target
     const mode = target.attach ? { attach: true as const, afterSeq: target.afterSeq } : { userIntent: target.userIntent }
-    const stream: RunStream = { source: null as unknown as EventSource, live, reached: false }
+    const batch = frameBatcher((events) => {
+      if (stream.live) store.dispatchAll(events.map((event) => ({ type: 'stream.event', threadId, event })))
+    })
+    const stream: RunStream = { source: null as unknown as EventSource, live, reached: false, discard: batch.discard }
     stream.source = openChatTurnStream({ threadId, runId: run.runId, turnId: run.turnId, userId, ...mode }, {
       onOpen: () => {
         stream.reached = true
@@ -95,9 +137,10 @@ function createRunStreams(store: SessionStore) {
       },
       onEvent: (event) => {
         stream.reached = true
-        if (stream.live) store.dispatch({ type: 'stream.event', threadId, event })
+        if (stream.live) batch.push(event)
       },
       onError: () => {
+        batch.flush()
         if (stream.live) {
           store.dispatch({ type: 'stream.dropped', threadId, runId: run.runId })
           return
@@ -109,6 +152,7 @@ function createRunStreams(store: SessionStore) {
   }
   const release = (stream: RunStream) => {
     stream.live = false
+    stream.discard()
     if (stream.source.readyState !== CONNECTING) stream.source.close()
   }
   const sync = () => {
@@ -154,15 +198,27 @@ type ChatSessionDeps = {
 }
 
 export function useChatSession({ userId, threadId, navigate, onThreadCreated }: ChatSessionDeps): ChatSession {
-  const [store] = useState(() =>
-    createSessionStore(reduceChatSession(INITIAL_CHAT_SESSION, { type: 'thread.opened', threadId })))
+  const [store] = useState(() => createSessionStore(reduceChatSession(
+    INITIAL_CHAT_SESSION,
+    { type: 'thread.opened', threadId, cached: cachedThreadHistory(userId, threadId) },
+  )))
   const [streams] = useState(() => createRunStreams(store))
   const state = useSyncExternalStore(store.subscribe, store.getState, store.getState)
   const view = useMemo(() => selectThreadView(state), [state])
 
   useLayoutEffect(() => {
-    store.dispatch({ type: 'thread.opened', threadId })
-  }, [store, threadId])
+    // The store ignores a thread it already shows, so the cache is read only to open a new one.
+    if (store.getState().threadId === threadId) return
+    store.dispatch({ type: 'thread.opened', threadId, cached: cachedThreadHistory(userId, threadId) })
+  }, [store, threadId, userId])
+
+  // The thread as last seen, for the next time it opens. A cached list is
+  // kept only once its load has confirmed it.
+  const { threadId: shownThreadId, history: shownHistory, messages: shownMessages } = view
+  const confirmed = !state.history.cached
+  useEffect(() => {
+    if (shownThreadId !== null && shownHistory === 'ready' && confirmed) rememberThreadHistory(userId, shownThreadId, shownMessages)
+  }, [userId, shownThreadId, shownHistory, shownMessages, confirmed])
 
   useEffect(() => {
     streams.mount(userId)

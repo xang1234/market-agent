@@ -1,5 +1,5 @@
 import { Circle, CircleCheck, CircleX, LoaderCircle, type LucideIcon } from 'lucide-react'
-import { useCallback, useRef, useState, type ReactElement } from 'react'
+import { memo, useCallback, useLayoutEffect, useRef, useState, type ReactElement } from 'react'
 
 import type { StreamPlanStep, StreamPlanStepStatus } from './streamPlan.ts'
 import { formatElapsed } from './workSummary.ts'
@@ -20,11 +20,12 @@ const STATUS_VIEW: Readonly<Record<StreamPlanStepStatus, StatusView>> = {
   error: { Icon: CircleX, icon: 'text-negative', row: 'text-negative', label: 'text-fg' },
 }
 
-export function AgentPlanPanel({ steps: streamed, active }: AgentPlanPanelProps): ReactElement | null {
+// Memoized: its steps change with tool and block events, not with every streamed token.
+export const AgentPlanPanel = memo(function AgentPlanPanel({ steps: streamed, active }: AgentPlanPanelProps): ReactElement | null {
   // ponytail: the stream events carry no timestamps, so the clock starts when the turn's view mounts.
   const [startedAt] = useState(() => Date.now())
   // Each step's clock, by step_id: from the first render that shows it running to the first that shows it ended.
-  const stepTimes = useRef(new Map<string, StepTime>())
+  const [stepTimes] = useState(() => new Map<string, StepTime>())
   const steps = active ? streamed : streamed.map((step) => step.status === 'running' ? { ...step, status: 'error' as const } : step)
   // A step that failed mid-turn ends only itself; the turn works on while any step runs or waits.
   const working = active && steps.some((step) => step.status === 'running' || step.status === 'waiting')
@@ -58,11 +59,7 @@ export function AgentPlanPanel({ steps: streamed, active }: AgentPlanPanelProps)
               <view.Icon aria-hidden="true" className={`mt-0.5 size-4 shrink-0 ${view.icon}`} />
               <div className="min-w-0">
                 <strong className={`font-semibold ${view.label}`}>{step.label}</strong>
-                <span
-                  data-testid="step-time"
-                  className="ml-2 text-xs text-muted tabular-nums"
-                  ref={(node) => { if (node !== null) node.textContent = stepTime(stepTimes.current, step, Date.now()) }}
-                />
+                <StepClock times={stepTimes} stepId={step.step_id} status={step.status} />
                 <span className="sr-only"> {step.status}</span>
                 <p className="mt-0.5">{step.detail}</p>
               </div>
@@ -72,14 +69,23 @@ export function AgentPlanPanel({ steps: streamed, active }: AgentPlanPanelProps)
       </ol>
     </section>
   )
+})
+
+// Written when the step's status changes, not on every render of the panel.
+function StepClock({ times, stepId, status }: { times: Map<string, StepTime>; stepId: string; status: StreamPlanStepStatus }): ReactElement {
+  const ref = useRef<HTMLSpanElement>(null)
+  useLayoutEffect(() => {
+    if (ref.current !== null) ref.current.textContent = stepTime(times, stepId, status, Date.now())
+  }, [times, stepId, status])
+  return <span ref={ref} data-testid="step-time" className="ml-2 text-xs text-muted tabular-nums" />
 }
 
 type StepTime = { start?: number; end?: number }
 
-function stepTime(times: Map<string, StepTime>, step: StreamPlanStep, now: number): string {
-  const time = times.get(step.step_id) ?? {}
-  times.set(step.step_id, time)
-  if (step.status === 'running') time.start ??= now
-  else if (step.status !== 'waiting' && time.start !== undefined) time.end ??= now
+function stepTime(times: Map<string, StepTime>, stepId: string, status: StreamPlanStepStatus, now: number): string {
+  const time = times.get(stepId) ?? {}
+  times.set(stepId, time)
+  if (status === 'running') time.start ??= now
+  else if (status !== 'waiting' && time.start !== undefined) time.end ??= now
   return time.start === undefined || time.end === undefined ? '' : formatElapsed(time.end - time.start)
 }

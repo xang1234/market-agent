@@ -1,8 +1,9 @@
 import { createPortal } from 'react-dom'
-import { useCallback, useContext, useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Link, useMatch, useNavigate } from 'react-router-dom'
 import { Pencil, Trash2 } from 'lucide-react'
 
+import { BlockRegistryProvider, createDefaultBlockRegistry } from '../blocks'
 import { PRIMARY_BUTTON_CLASS } from '../shell/buttonStyles.ts'
 import { VirtualizedMessageList } from '../chat'
 import { ChatComposer, type ChatComposerHandle } from '../chat/ChatComposer.tsx'
@@ -24,6 +25,8 @@ import { useThreadList, useTitleFollowUp, type ThreadListState } from '../chat/u
 import { useSidebarSlot } from '../shell/useSidebarSlot.ts'
 import { moveDraft } from '../chat/composerDrafts.ts'
 
+// Only chat renders blocks, so the renderers and Markdown load with its chunk.
+const blockRegistry = createDefaultBlockRegistry()
 
 export function ChatLayout() {
   const { session } = useAuth()
@@ -76,34 +79,36 @@ export function ChatLayout() {
   }, [setClaimed])
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
-      {sidebar.node && !sidebar.collapsed
-        ? createPortal(
-            <ThreadList
-              userId={userId}
-              state={threads.state}
-              activeThreadId={activeThreadId}
-              activeName={threadName}
-              refresh={threads.refresh}
-            />,
-            sidebar.node,
-          )
-        : null}
-      {chat.view.canvas === 'thread'
-        ? <ChatThreadView chat={chat} threadName={threadName} />
-        : <ChatEmptyState chat={chat} />}
-      <ChatComposer
-        ref={composer}
-        draftScope={draftScope}
-        canAsk={chat.view.canAsk}
-        onAsk={chat.ask}
-        stop={chat.view.stop}
-        onStop={chat.stop}
-        queued={chat.view.queued}
-        onSendQueued={chat.sendQueued}
-        onRemoveQueued={chat.removeQueued}
-      />
-    </div>
+    <BlockRegistryProvider registry={blockRegistry}>
+      <div className="flex min-h-0 flex-1 flex-col">
+        {sidebar.node && !sidebar.collapsed
+          ? createPortal(
+              <ThreadList
+                userId={userId}
+                state={threads.state}
+                activeThreadId={activeThreadId}
+                activeName={threadName}
+                refresh={threads.refresh}
+              />,
+              sidebar.node,
+            )
+          : null}
+        {chat.view.canvas === 'thread'
+          ? <ChatThreadView chat={chat} threadName={threadName} />
+          : <ChatEmptyState chat={chat} />}
+        <ChatComposer
+          ref={composer}
+          draftScope={draftScope}
+          canAsk={chat.view.canAsk}
+          onAsk={chat.ask}
+          stop={chat.view.stop}
+          onStop={chat.stop}
+          queued={chat.view.queued}
+          onSendQueued={chat.sendQueued}
+          onRemoveQueued={chat.removeQueued}
+        />
+      </div>
+    </BlockRegistryProvider>
   )
 }
 
@@ -181,7 +186,9 @@ function ChatThreadView({ chat, threadName }: { chat: ChatSession; threadName: s
   )
 }
 
-function ThreadList({
+// Memoized: its props hold still while an answer streams, so a streamed token
+// never re-renders the chat list.
+const ThreadList = memo(function ThreadList({
   userId,
   state,
   activeThreadId,
@@ -257,6 +264,7 @@ function ThreadList({
       undoLostFocus.current = { button, row, neighbour: row?.nextElementSibling ?? row?.previousElementSibling ?? null }
     }
   }, [])
+  // Undo leaves the list only when the pending delete or the list changes.
   useEffect(() => {
     const lost = undoLostFocus.current
     if (lost === null) return
@@ -267,7 +275,7 @@ function ThreadList({
     if (activeElement !== null && activeElement !== body && activeElement !== lost.button) return
     const link = [lost.row, lost.neighbour].find((row) => row?.isConnected)?.querySelector('a')
     ;(link ?? newChatButton.current)?.focus()
-  })
+  }, [pending, state])
 
   return (
     <nav aria-label="Chats" className="flex min-h-0 flex-1 flex-col gap-2">
@@ -340,13 +348,7 @@ function ThreadList({
                   className={`block rounded-md py-2 pl-2.5 pr-14 text-sm transition-colors ${active ? 'bg-accent-soft' : 'hover:bg-surface-hover'}`}
                 >
                   <span className={`block truncate font-medium ${active ? 'text-accent-ink' : 'text-fg'}`}>{name}</span>
-                  <time
-                    dateTime={thread.updated_at}
-                    title={new Date(thread.updated_at).toLocaleString()}
-                    className="mt-0.5 block text-[11px] text-muted"
-                  >
-                    {formatRelativeTime(thread.updated_at, now)}
-                  </time>
+                  <ThreadTime updatedAt={thread.updated_at} now={now} />
                 </Link>
                 <div className="absolute right-1.5 top-1/2 flex -translate-y-1/2 gap-0.5 opacity-0 transition focus-within:opacity-100 group-hover:opacity-100">
                   <button
@@ -378,7 +380,16 @@ function ThreadList({
       )}
     </nav>
   )
-}
+})
+
+const ThreadTime = memo(function ThreadTime({ updatedAt, now }: { updatedAt: string; now: Date }) {
+  const title = useMemo(() => new Date(updatedAt).toLocaleString(), [updatedAt])
+  return (
+    <time dateTime={updatedAt} title={title} className="mt-0.5 block text-[11px] text-muted">
+      {formatRelativeTime(updatedAt, now)}
+    </time>
+  )
+})
 
 // Enter saves, Escape cancels, and leaving the field saves. A name left as it
 // opened is a cancel, even if the row's name changed meanwhile. `settled` stops

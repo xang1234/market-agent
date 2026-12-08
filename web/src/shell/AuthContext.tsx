@@ -1,6 +1,7 @@
 import { useCallback, useMemo, useState, type ReactNode } from 'react'
 import { forgetDrafts } from '../chat/composerDrafts.ts'
 import { forgetThreadDeletes } from '../chat/threadDeletes.ts'
+import { forgetThreadHistories } from '../chat/threadHistoryCache.ts'
 import { forgetUserData } from '../fetch/resource.ts'
 import { AuthContext, DEFAULT_MOCK_SESSION, type AuthContextValue, type AuthSession } from './authTypes'
 
@@ -19,12 +20,14 @@ export function AuthProvider({
   const signIn = useCallback((next?: AuthSession) => {
     forgetUserData()
     forgetThreadDeletes()
+    forgetThreadHistories()
     setSession(next ?? DEFAULT_MOCK_SESSION)
   }, [])
 
   const signOut = useCallback(() => {
     forgetUserData()
     forgetThreadDeletes()
+    forgetThreadHistories()
     forgetDrafts()
     setSession(null)
   }, [])

@@ -1,13 +1,17 @@
-import { createContext, useContext, useState, type ReactElement } from 'react'
+import { createContext, isValidElement, memo, useContext, useMemo, useState, type ReactElement } from 'react'
 import ReactMarkdown, { type Components, type ExtraProps } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
+import { splitFinishedBlocks, type MarkdownPart } from './markdownBlocks.ts'
 import type { Element, ElementContent, Root, RootContent } from 'hast'
 
 // Markdown source: text runs are Markdown, elements are embedded inline exactly
 // where they sit between runs and never pass through the parser.
 // An element is interactive (a ref chip) unless wrapped as { inline }: a
 // styled run that may sit inside a link.
-type MarkdownSource = string | ReadonlyArray<string | ReactElement | { inline: ReactElement }>
+type MarkdownSource = string | ReadonlyArray<MarkdownPart>
+
+const REMARK_PLUGINS = [remarkGfm]
+const NO_PLUGINS: never[] = []
 
 const EMBED_TAG = 'md-embed'
 
@@ -115,29 +119,64 @@ function rehypeEmbeds(token: string, parts: ReadonlyArray<string | number>, inte
 
 // Themed GFM renderer for analyst answers. Block-level output (tables, headings)
 // means the caller must render this inside a <div>, never a <p>.
-export function Markdown({ text, unverified = false }: { text: MarkdownSource; unverified?: boolean }): ReactElement {
-  const [token] = useState(newPlaceholderToken)
-  const embeds: ReactElement[] = []
-  // Text runs as written and embeds by index, for the in-order fallback.
-  const interactive = new Set<number>()
-  const parts = typeof text === 'string' ? [text] : text.map((part) => {
-    if (typeof part === 'string') return part
-    if ('inline' in part) return embeds.push(part.inline) - 1
-    interactive.add(embeds.length)
-    return embeds.push(part) - 1
-  })
-  const source = parts.map((part) => (typeof part === 'number' ? `${token}${part}x` : part)).join('')
+// streaming: the text is still growing at its end. Each finished top-level
+// block then parses once into a chunk of its own, and a frame re-parses only
+// the block being written. The finished text renders as one document.
+export function Markdown({ text, unverified = false, streaming = false }: { text: MarkdownSource; unverified?: boolean; streaming?: boolean }): ReactElement {
+  const chunks = streaming ? splitFinishedBlocks(typeof text === 'string' ? [text] : text) : null
   return (
     <div className="text-sm leading-6 text-fg-soft [&>*:first-child]:mt-0 [&>*:last-child]:mb-0">
-      <EmbedsContext.Provider value={embeds}>
-        <ReactMarkdown
-          remarkPlugins={[remarkGfm]}
-          rehypePlugins={embeds.length > 0 ? [rehypeEmbeds(token, parts, interactive)] : []}
-          components={unverified ? UNVERIFIED_COMPONENTS : COMPONENTS}
-        >
-          {source}
-        </ReactMarkdown>
-      </EmbedsContext.Provider>
+      {chunks === null
+        ? <MarkdownBody text={text} unverified={unverified} />
+        : chunks.map((chunk, index) => (
+          <MarkdownBody key={index === chunks.length - 1 ? 'writing' : index} text={chunk} unverified={unverified} />
+        ))}
     </div>
   )
+}
+
+// Re-parses only when its source changed: the same text and embeds with the
+// same props, even as new elements.
+const MarkdownBody = memo(function MarkdownBody({ text, unverified }: { text: MarkdownSource; unverified: boolean }): ReactElement {
+  const [token] = useState(newPlaceholderToken)
+  const { embeds, source, rehypePlugins } = useMemo(() => {
+    const embeds: ReactElement[] = []
+    // Text runs as written and embeds by index, for the in-order fallback.
+    const interactive = new Set<number>()
+    const parts = typeof text === 'string' ? [text] : text.map((part) => {
+      if (typeof part === 'string') return part
+      if ('inline' in part) return embeds.push(part.inline) - 1
+      interactive.add(embeds.length)
+      return embeds.push(part) - 1
+    })
+    return {
+      embeds,
+      source: parts.map((part) => (typeof part === 'number' ? `${token}${part}x` : part)).join(''),
+      rehypePlugins: embeds.length > 0 ? [rehypeEmbeds(token, parts, interactive)] : NO_PLUGINS,
+    }
+  }, [text, token])
+  return (
+    <EmbedsContext.Provider value={embeds}>
+      <ReactMarkdown
+        remarkPlugins={REMARK_PLUGINS}
+        rehypePlugins={rehypePlugins}
+        components={unverified ? UNVERIFIED_COMPONENTS : COMPONENTS}
+      >
+        {source}
+      </ReactMarkdown>
+    </EmbedsContext.Provider>
+  )
+}, (prev, next) => prev.unverified === next.unverified && sameNode(prev.text, next.text))
+
+function sameNode(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((item, i) => sameNode(item, b[i]))
+  if (isValidElement(a) || isValidElement(b)) {
+    return isValidElement(a) && isValidElement(b) && a.type === b.type && a.key === b.key && sameNode(a.props, b.props)
+  }
+  if (a === null || b === null || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length
+    && keys.every((key) => Object.hasOwn(b, key) && sameNode((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key]))
 }
