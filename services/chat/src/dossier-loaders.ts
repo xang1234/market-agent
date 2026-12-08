@@ -289,25 +289,32 @@ function latestQuarterEnds(rows: ReadonlyArray<FactRow>): string[] {
 // Profile and facts
 
 export async function loadIssuerProfile(db: QueryExecutor, read: IssuerRead): Promise<SectionStatus<Profile>> {
-  const { rows } = await db.query<Omit<Profile, "exchange"> & { mic: string | null }>(
-    `select i.legal_name, i.cik, i.sector, i.industry,
+  return (await loadIssuerProfiles(db, [read]))[0]!;
+}
+
+/** loadIssuerProfile for several issuers in one query, in the order given. */
+export async function loadIssuerProfiles(db: QueryExecutor, reads: ReadonlyArray<IssuerRead>): Promise<Array<SectionStatus<Profile>>> {
+  if (reads.length === 0) return [];
+  const { rows } = await db.query<Omit<Profile, "exchange"> & { mic: string | null; n: string }>(
+    `select r.n::text as n, i.legal_name, i.cik, i.sector, i.industry,
             l.listing_id::text as listing_id, l.ticker, l.mic, l.timezone as listing_timezone
-       from issuers i
+       from unnest($1::uuid[], $2::timestamptz[], $3::uuid[]) with ordinality as r(id, as_of, listing_id, n)
+       join issuers i on i.issuer_id = current_issuer_id(r.id)
        left join lateral (
          select l.* from instruments n join listings l on l.instrument_id = n.instrument_id
           where n.issuer_id = any(issuer_family_ids(i.issuer_id)) and n.asset_type = 'common_stock'
-            and (l.active_from is null or l.active_from <= $2::timestamptz)
-            and (l.active_to is null or l.active_to > $2::timestamptz)
-          order by case when $3::uuid is not null and l.listing_id = $3::uuid then 0 else 1 end, l.ticker, l.listing_id
+            and (l.active_from is null or l.active_from <= r.as_of)
+            and (l.active_to is null or l.active_to > r.as_of)
+          order by case when r.listing_id is not null and l.listing_id = r.listing_id then 0 else 1 end, l.ticker, l.listing_id
           limit 1
-       ) l on true
-      where i.issuer_id = current_issuer_id($1::uuid)`,
-    [read.issuer_id, read.as_of, read.listing_id ?? null],
+       ) l on true`,
+    [reads.map((read) => read.issuer_id), reads.map((read) => read.as_of), reads.map((read) => read.listing_id ?? null)],
   );
-  const row = rows[0];
-  if (row === undefined) return { status: "not_on_file" };
-  const { mic, ...profile } = row;
-  return { status: "ok", data: { ...profile, exchange: mic } };
+  const byIndex = new Map(rows.map(({ n, mic, ...profile }) => [Number(n) - 1, { ...profile, exchange: mic }]));
+  return reads.map((_, index) => {
+    const profile = byIndex.get(index);
+    return profile === undefined ? { status: "not_on_file" } : { status: "ok", data: profile };
+  });
 }
 
 type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes" | "coverage_level" | "adjustment_basis" | "as_filed_on"> & {
