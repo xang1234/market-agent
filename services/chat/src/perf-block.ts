@@ -48,7 +48,8 @@ const LOOKBACK_DAYS = 7;
 const SHORT_PERIOD_CURRENT_DAYS = 3;
 
 type PerfInput = {
-  listings: ReadonlyArray<{ id: string; label: string }>;
+  // A listing's time zone, when the caller has read it, saves reading it again.
+  listings: ReadonlyArray<{ id: string; label: string; timezone?: string }>;
   snapshotId: string;
   asOf: string;
   // Visible sources: public rows plus this user's own (public-only when omitted).
@@ -163,7 +164,9 @@ export async function loadPricePerformance(
   db: QueryExecutor,
   input: PerfInput,
 ): Promise<Block> {
-  const zones = await listingTimeZones(db, input.listings);
+  const zones = input.listings.every((listing) => listing.timezone)
+    ? new Map(input.listings.map((listing) => [listing.id, listing.timezone!]))
+    : await listingTimeZones(db, input.listings);
   const zoneOf = (listingId: string) => zones.get(listingId) ?? "UTC";
   const period = input.period ?? "ytd";
   const starts = new Set(input.listings.map((listing) => periodStart(period, input.asOf, zoneOf(listing.id))));

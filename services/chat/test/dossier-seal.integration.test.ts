@@ -20,7 +20,7 @@ import { STAGED_SNAPSHOT_MANIFEST, type SnapshotManifestDraft } from "../../snap
 import { sealSnapshotInTransaction, snapshotTransactionClient } from "../../snapshot/src/snapshot-sealer.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { buildTurnDossier, renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
-import { loadBalanceComponentPresence, loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
+import { loadBalanceComponentPresence, loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadCompanyReads, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
 import { computeValuation } from "../src/valuation-tool.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -78,6 +78,18 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(result.status, "ok");
     assert.equal(result.companies[0]!.status, "ok");
     assert.deepEqual(result.companies[1] && result.companies[1].status === "declined" ? result.companies[1].reason_code : null, "missing_inputs");
+  });
+
+  await t.test("two companies share one year-to-date chart, each holding its own figures, read alike from a pool or one client", async () => {
+    const input = { issuer_ids: [NVDA, AMD], ...read, snapshot_id: snapshotId, frozen_prices: true };
+    const [fromClient, fromPool] = [await loadCompanyReads(client, input), await loadCompanyReads(pool, input)];
+    assert.deepEqual(fromPool, fromClient);
+    const [nvdaRead, amdRead] = fromClient;
+    const perf = (company: typeof nvdaRead) => (company!.perf.status === "ok" ? company!.perf.data : assert.fail("perf"));
+    const [chart] = perf(nvdaRead).chart_blocks;
+    assert.deepEqual((chart!.series as Array<{ name: string }>).map((line) => line.name), [nvdaRead!.company, amdRead!.company]);
+    assert.deepEqual(perf(amdRead).chart_blocks, []);
+    assert.deepEqual([nvdaRead, amdRead].map((company) => [...new Set(perf(company).figures.map((figure) => figure.company))]), [[nvdaRead!.company], [amdRead!.company]]);
   });
 
   await t.test("the per-section helpers read the same rows on their own", async () => {

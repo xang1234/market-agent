@@ -9,7 +9,7 @@ import { guidanceRecord, type StoredFigure, type StoredRelease } from "../../evi
 import { citableClaimSql } from "../../evidence/src/citable-claim.ts";
 import type { EventType } from "../../evidence/src/event-repo.ts";
 import { factActiveSql, factKnownAtSql, factVisibleAtSql } from "../../evidence/src/fact-activity.ts";
-import { loadLatestFilingClaims, loadPeriodClaimEvidence } from "../../evidence/src/local-runtime-evidence.ts";
+import { loadLatestFilingClaims, loadMultiPeriodClaimEvidence } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { sourceDisclosure } from "../../evidence/src/source-disclosure.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
@@ -104,14 +104,20 @@ export type TurnDossierInput = Readonly<{
 }>;
 
 // A pg Pool (identifiable by numeric totalCount) runs queries concurrently across pooled clients;
-// a single PoolClient warns in pg@8 and errors in pg@9 if queried concurrently, so run sequentially on one.
+// a single PoolClient warns in pg@8 and errors in pg@9 if queried concurrently, so its reads queue.
 const canParallelize = (db: QueryExecutor): boolean => typeof (db as { totalCount?: unknown }).totalCount === "number";
 
-async function mapWork<T, R>(items: ReadonlyArray<T>, parallel: boolean, fn: (item: T) => Promise<R>): Promise<R[]> {
-  if (parallel) return Promise.all(items.map(fn));
-  const out: R[] = [];
-  for (const item of items) out.push(await fn(item));
-  return out;
+/** db, or for one client a view of it that runs one query at a time, so callers may read concurrently. */
+export function concurrentReads(db: QueryExecutor): QueryExecutor {
+  if (canParallelize(db)) return db;
+  let tail: Promise<unknown> = Promise.resolve();
+  return {
+    query: (text, values) => {
+      const run = tail.then(() => db.query(text, values));
+      tail = run.catch(() => undefined);
+      return run;
+    },
+  } as QueryExecutor;
 }
 
 /** Every named company's dossier, read at the cutoff, companies in the order named. */
@@ -124,11 +130,52 @@ export async function loadTurnDossier(db: QueryExecutor, input: TurnDossierInput
 
 /** Each named company's reads at the cutoff, in the order named, for a dossier to build or extend (extendTurnDossier). */
 export async function loadCompanyReads(db: QueryExecutor, input: TurnDossierInput): Promise<CompanyRead[]> {
-  const parallel = canParallelize(db);
-  const reads = await mapWork([...new Set(input.issuer_ids)], parallel, (issuer_id) =>
-    loadCompanyRead(db, { issuer_id, as_of: input.as_of, user_id: input.user_id, listing_id: input.listing_ids?.[issuer_id] ?? input.listing_ids?.[issuer_id.toLowerCase()] ?? null }, input, parallel),
-  );
-  return combineYtdCharts(db, reads, input);
+  const reader = concurrentReads(db);
+  const issuerIds = [...new Set(input.issuer_ids)];
+  const shared = issuerIds.length >= 2 ? sharedYtdChart(reader, input, issuerIds) : null;
+  const reads = await Promise.all(issuerIds.map((issuer_id, index) =>
+    loadCompanyRead(reader, { issuer_id, as_of: input.as_of, user_id: input.user_id, listing_id: input.listing_ids?.[issuer_id] ?? input.listing_ids?.[issuer_id.toLowerCase()] ?? null }, input, shared && { ...shared, index }),
+  ));
+  // The one chart drew every company: each read already holds its part.
+  if (shared && (await shared.chart) !== null) return reads;
+  return combineYtdCharts(reader, reads, input);
+}
+
+type SharedChart = Readonly<{ block: Record<string, unknown>; first: number; members: ReadonlySet<number> }>;
+type SharedYtd = Readonly<{ listed: (index: number, listing: Listing | null) => void; chart: Promise<SharedChart | null> }>;
+
+// A turn naming two or more companies draws their year-to-date returns as one
+// chart, read once every company's listing is known. Null when it draws no
+// chart: each company then reads its own, and combineYtdCharts joins those it can.
+function sharedYtdChart(db: QueryExecutor, turn: TurnDossierInput, issuerIds: ReadonlyArray<string>): SharedYtd {
+  const listings = new Array<Listing | null | undefined>(issuerIds.length);
+  let waiting = issuerIds.length;
+  let allListed!: () => void;
+  const ready = new Promise<void>((resolve) => { allListed = resolve; });
+  const chart = ready.then(async (): Promise<SharedChart | null> => {
+    const seen = new Set<string>();
+    const charted = listings.flatMap((listing, index) => (listing && !seen.has(listing.id) && seen.add(listing.id) ? [{ index, listing }] : []));
+    if (charted.length < 2) return null;
+    const block = await loadPricePerformance(db, {
+      listings: charted.map((entry) => entry.listing),
+      snapshotId: turn.snapshot_id,
+      asOf: turn.as_of,
+      userId: turn.user_id,
+      period: "ytd",
+      scope: `dossier:multi:${charted.map((entry) => issuerIds[entry.index]).join(",")}:`,
+      ...(turn.frozen_prices ? { frozenPrices: true } : {}),
+    });
+    return block.kind === "perf_comparison" ? { block, first: charted[0]!.index, members: new Set(charted.map((entry) => entry.index)) } : null;
+    // A failed read draws no shared chart; each company's own read reports its failure.
+  }).catch(() => null);
+  return {
+    listed: (index, listing) => {
+      if (listings[index] !== undefined) return;
+      listings[index] = listing;
+      if (--waiting === 0) allListed();
+    },
+    chart,
+  };
 }
 
 // When two or more companies have YTD charts in the same turn, replace their separate single-line
@@ -139,7 +186,7 @@ async function combineYtdCharts(db: QueryExecutor, reads: ReadonlyArray<CompanyR
     const profile = read.profile.status === "ok" ? read.profile.data : null;
     if (!profile?.listing_id || seenListings.has(profile.listing_id) || read.perf.status !== "ok" || read.perf.data.chart_blocks.length === 0) return [];
     seenListings.add(profile.listing_id);
-    return [{ index, listing: { id: profile.listing_id, label: read.company } }];
+    return [{ index, listing: { id: profile.listing_id, label: read.company, ...(profile.listing_timezone ? { timezone: profile.listing_timezone } : {}) } }];
   });
   if (charted.length < 2) return [...reads];
   const combined = await loadPricePerformance(db, {
@@ -171,40 +218,47 @@ async function combineYtdCharts(db: QueryExecutor, reads: ReadonlyArray<CompanyR
   });
 }
 
-async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDossierInput, parallel: boolean): Promise<CompanyRead> {
-  const runAll = async <T extends ReadonlyArray<() => Promise<unknown>>>(tasks: T): Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }> => {
-    if (parallel) return Promise.all(tasks.map((task) => task())) as Promise<{ [K in keyof T]: Awaited<ReturnType<T[K]>> }>;
-    const results: unknown[] = [];
-    for (const task of tasks) results.push(await task());
-    return results as { [K in keyof T]: Awaited<ReturnType<T[K]>> };
-  };
-  const [profile, facts, balance_presence, segments, guidance, non_gaap, insiders, holders, events, consensus] = await runAll([
-    () => section(() => loadIssuerProfile(db, read)),
-    () => section(async () => listed(await loadIssuerFacts(db, read))),
-    () => section(async (): Promise<SectionStatus<BalanceComponentPresence>> => ({ status: "ok", data: await loadBalanceComponentPresence(db, read) })),
-    () => section(async () => listed(await loadIssuerSegments(db, read))),
-    () => section(() => loadIssuerGuidance(db, read)),
-    () => section(async (): Promise<SectionStatus<NonGaapHistory>> => {
+// Each read starts once what it needs is known: splits, price and performance
+// once the profile names the listing, the quarters' explanations once the facts
+// name the quarters, and the rest at once.
+async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDossierInput, shared: (SharedYtd & { index: number }) | null): Promise<CompanyRead> {
+  const profileRead = section(() => loadIssuerProfile(db, read));
+  const factsRead = section(async () => listed(await loadIssuerFacts(db, read)));
+  const listingRead = profileRead.then((profile): { company: string; listing: Listing | null } => {
+    const known = profile.status === "ok" ? profile.data : null;
+    const company = known?.ticker ?? known?.legal_name ?? `issuer:${read.issuer_id.slice(0, 8)}`;
+    return { company, listing: known?.listing_id && known.listing_timezone ? { id: known.listing_id, label: company, timezone: known.listing_timezone } : null };
+  });
+  if (shared) listingRead.then(({ listing }) => shared.listed(shared.index, listing), () => shared.listed(shared.index, null));
+  const splitsRead = listingRead.then(({ listing }) => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => {
+    const splitSubject = read.listing_id && listing?.id === read.listing_id
+      ? { kind: "listing" as const, id: listing.id }
+      : { kind: "issuer" as const, id: read.issuer_id };
+    return { status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) };
+  }));
+  const [{ company, listing }, profile, facts, splits, price, perf, filing_claims, balance_presence, segments, guidance, non_gaap, insiders, holders, events, consensus] = await Promise.all([
+    listingRead,
+    profileRead,
+    factsRead,
+    splitsRead,
+    Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
+      ? { status: "not_on_file" } as const
+      : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined)))),
+    listingRead.then(({ listing }) => (listing === null
+      ? { status: "not_on_file" } as const
+      : section(() => loadPerformance(db, read, listing, turn, shared && shared.chart.then((chart) => ({ chart, index: shared.index })))))),
+    section(async () => listed(await loadFilingClaims(db, read, factsRead.then((read) => (read.status === "ok" ? latestQuarterEnds(read.data) : []))))),
+    section(async (): Promise<SectionStatus<BalanceComponentPresence>> => ({ status: "ok", data: await loadBalanceComponentPresence(db, read) })),
+    section(async () => listed(await loadIssuerSegments(db, read))),
+    section(() => loadIssuerGuidance(db, read)),
+    section(async (): Promise<SectionStatus<NonGaapHistory>> => {
       const history = await loadNonGaapHistory(db, read);
       return history.quarters.length === 0 ? { status: "not_on_file" } : { status: "ok", data: history };
     }),
-    () => section(async () => listed(await loadIssuerInsiders(db, read))),
-    () => section(async () => listed(await loadIssuerHolders(db, read))),
-    () => section(async () => listed(await loadIssuerEvents(db, read))),
-    () => section(async () => listed(await loadIssuerConsensus(db, read))),
-  ] as const);
-  const known = profile.status === "ok" ? profile.data : null;
-  const company = known?.ticker ?? known?.legal_name ?? `issuer:${read.issuer_id.slice(0, 8)}`;
-  const listing = known?.listing_id && known.listing_timezone ? { id: known.listing_id, label: company, timezone: known.listing_timezone } : null;
-  const splitSubject = read.listing_id && listing?.id === read.listing_id
-    ? { kind: "listing" as const, id: listing.id }
-    : { kind: "issuer" as const, id: read.issuer_id };
-  const quarterEnds = facts.status === "ok" ? latestQuarterEnds(facts.data) : [];
-  const [splits, price, perf, filing_claims] = await runAll([
-    () => section(async (): Promise<SectionStatus<SubjectSplitHistory>> => ({ status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) })),
-    () => (listing === null ? Promise.resolve<PriceSectionStatus>({ status: "not_on_file" }) : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false))),
-    () => (listing === null ? Promise.resolve<SectionStatus<PerfRead>>({ status: "not_on_file" }) : section(() => loadPerformance(db, read, listing, turn))),
-    () => section(async () => listed(await loadFilingClaims(db, read, quarterEnds))),
+    section(async () => listed(await loadIssuerInsiders(db, read))),
+    section(async () => listed(await loadIssuerHolders(db, read))),
+    section(async () => listed(await loadIssuerEvents(db, read))),
+    section(async () => listed(await loadIssuerConsensus(db, read))),
   ] as const);
   return {
     issuer_id: read.issuer_id,
@@ -471,7 +525,8 @@ function factRow({
  * known by the cutoff, so balance sums never treat an unverified missing component as zero (#792, #602).
  */
 export async function loadBalanceComponentPresence(db: QueryExecutor, read: IssuerRead): Promise<BalanceComponentPresence> {
-  const { rows } = await db.query<DisclosureLink & {
+  const reader = concurrentReads(db);
+  const factsRead = reader.query<DisclosureLink & {
     metric_key: string;
     period_end: string;
     has_value: boolean;
@@ -523,6 +578,22 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
         and (s.user_id is null or s.user_id = $3::uuid)`,
     [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.user_id, read.as_of],
   );
+  // A 10-K filed and read by the cutoff whose balance sheet has no line for the component (#807).
+  const absencesRead = reader.query<{ metric_key: string; period_end: string; source_id: string; statement_role: string; evidence_ref: string; evidence_hash: string; reported_at: Date; observed_at: Date }>(
+    `select m.metric_key, a.period_end::text as period_end, a.source_id::text as source_id,
+            a.statement_role, a.evidence_ref, a.evidence_hash, a.reported_at, a.observed_at
+       from balance_line_absences a
+       join metrics m on m.metric_id = a.metric_id
+       join sources s on s.source_id = a.source_id
+      where a.issuer_id = any(issuer_family_ids($1::uuid))
+        and m.metric_key = any($2::text[])
+        and a.reported_at <= $3::timestamptz
+        and a.observed_at <= $3::timestamptz
+        and (s.user_id is null or s.user_id = $4::uuid)
+      order by a.period_end, a.reported_at desc, a.observed_at desc, a.source_id, a.issuer_id`,
+    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of, read.user_id],
+  );
+  const [{ rows }, { rows: absences }] = await Promise.all([factsRead, absencesRead]);
   const ancestry = new Map(rows.map((row) => [row.fact_id, row]));
   const byMetric = new Map<string, { earliest_end: string | null; ineligible: Set<string> }>();
   for (const row of rows) {
@@ -548,21 +619,6 @@ export async function loadBalanceComponentPresence(db: QueryExecutor, read: Issu
     }
     byMetric.set(row.metric_key, entry);
   }
-  // A 10-K filed and read by the cutoff whose balance sheet has no line for the component (#807).
-  const { rows: absences } = await db.query<{ metric_key: string; period_end: string; source_id: string; statement_role: string; evidence_ref: string; evidence_hash: string; reported_at: Date; observed_at: Date }>(
-    `select m.metric_key, a.period_end::text as period_end, a.source_id::text as source_id,
-            a.statement_role, a.evidence_ref, a.evidence_hash, a.reported_at, a.observed_at
-       from balance_line_absences a
-       join metrics m on m.metric_id = a.metric_id
-       join sources s on s.source_id = a.source_id
-      where a.issuer_id = any(issuer_family_ids($1::uuid))
-        and m.metric_key = any($2::text[])
-        and a.reported_at <= $3::timestamptz
-        and a.observed_at <= $3::timestamptz
-        and (s.user_id is null or s.user_id = $4::uuid)
-      order by a.period_end, a.reported_at desc, a.observed_at desc, a.source_id, a.issuer_id`,
-    [read.issuer_id, OPTIONAL_BALANCE_METRICS, read.as_of, read.user_id],
-  );
   const out: Record<string, BalanceComponentPresence[string]> = {};
   for (const metric of new Set([...byMetric.keys(), ...absences.map((row) => row.metric_key)])) {
     const entry = byMetric.get(metric);
@@ -712,25 +768,18 @@ const PRICE_DECLINE_TEXT: Readonly<Record<string, string>> = {
  * precision, unknown publication time, stale split history) are preserved
  * rather than overridden by cached bars.
  */
-export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing, frozenPrices = false): Promise<PriceSectionStatus> {
+export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listing: Listing, frozenPrices = false, splits?: SubjectSplitHistory): Promise<PriceSectionStatus> {
   const splitSubject = read.listing_id && listing.id === read.listing_id
     ? { kind: "listing" as const, id: listing.id }
     : { kind: "issuer" as const, id: read.issuer_id };
-  const readSplits = async () => {
-    const history = await loadSubjectSplitHistory(db, splitSubject, read.as_of);
-    return history.status === "ok"
-      ? { ...history, splits: history.splits.map(({ execution_date, split_from, split_to }) => ({ execution_date, split_from, split_to })) }
-      : history;
-  };
-  const [history, page] = canParallelize(db)
-    ? await Promise.all([
-      readSplits(),
-      readPriceObservations(db, { listing_id: listing.id, as_of: read.as_of }),
-    ])
-    : [
-      await readSplits(),
-      await readPriceObservations(db, { listing_id: listing.id, as_of: read.as_of }),
-    ];
+  const reader = concurrentReads(db);
+  const [stored, page] = await Promise.all([
+    splits ?? loadSubjectSplitHistory(reader, splitSubject, read.as_of),
+    readPriceObservations(reader, { listing_id: listing.id, as_of: read.as_of }),
+  ]);
+  const history = stored.status === "ok"
+    ? { ...stored, splits: stored.splits.map(({ execution_date, split_from, split_to }) => ({ execution_date, split_from, split_to })) }
+    : stored;
   if (page.status === "error") {
     return { status: "read_failed", reason: "the price-observation read failed" };
   }
@@ -819,9 +868,10 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
   };
 }
 
-async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Listing, turn: TurnDossierInput): Promise<SectionStatus<PerfRead>> {
-  const chart = await loadPricePerformance(db, {
-    listings: [{ id: listing.id, label: listing.label }],
+// shared: the turn's one chart of every company (sharedYtdChart); a company it does not draw reads its own.
+async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Listing, turn: TurnDossierInput, shared: Promise<{ chart: SharedChart | null; index: number }> | null): Promise<SectionStatus<PerfRead>> {
+  const ownChart = () => loadPricePerformance(db, {
+    listings: [listing],
     snapshotId: turn.snapshot_id,
     asOf: read.as_of,
     userId: read.user_id,
@@ -829,7 +879,21 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
     scope: `dossier:${read.issuer_id}:`,
     ...(turn.frozen_prices ? { frozenPrices: true } : {}),
   });
-  const oneYear = await loadOneYearCloses(db, listing.id, read.as_of, read.user_id);
+  const [drawn, oneYear] = await Promise.all([
+    (async () => {
+      const turnChart = await shared;
+      const chart = turnChart?.chart;
+      return chart?.members.has(turnChart!.index)
+        ? { shared: chart, first: chart.first === turnChart!.index, own: null }
+        : { shared: null, first: false, own: await ownChart() };
+    })(),
+    loadOneYearCloses(db, listing.id, read.as_of, read.user_id),
+  ]);
+  if (drawn.shared) {
+    const figures = priceFigures(drawn.shared.block, "ytd").filter((figure) => figure.company === listing.label);
+    return { status: "ok", data: { chart_blocks: drawn.first ? [drawn.shared.block] : [], figures, gap: null, one_year: oneYear } };
+  }
+  const chart = drawn.own!;
   if (chart.kind !== "perf_comparison") {
     const segments = Array.isArray(chart.segments) ? chart.segments as Array<{ text?: unknown }> : [];
     const gap = segments.map((segment) => (typeof segment.text === "string" ? segment.text : "")).join("") || "No year-to-date chart could be drawn.";
@@ -886,14 +950,14 @@ export async function loadIssuerGuidance(db: QueryExecutor, read: IssuerRead): P
         and coalesce(d.published_at, d.created_at) <= $2::timestamptz
         and (ds.user_id is null or ds.user_id = $4::uuid)`;
   const params = [read.issuer_id, read.as_of, utcDate(read.as_of), read.user_id];
-  const { rows: releases } = await db.query<StoredRelease>(
+  const reader = concurrentReads(db);
+  const releasesRead = reader.query<StoredRelease>(
     `select q.document_id::text as document_id, q.quarter_end::text as quarter_end, q.filed_on::text as filed_on,
             d.title as form, d.provider_doc_id as accession, null::text as url
        ${visibleRelease}`,
     params,
   );
-  if (releases.length === 0) return { status: "not_on_file" };
-  const { rows: figures } = await db.query<StoredFigure>(
+  const figuresRead = reader.query<StoredFigure>(
     `select f.document_id::text as document_id, f.claim_id::text as claim_id, f.kind, f.metric, f.basis,
             f.low::float8 as low, f.high::float8 as high, f.quote
        from earnings_release_figures f
@@ -905,7 +969,7 @@ export async function loadIssuerGuidance(db: QueryExecutor, read: IssuerRead): P
     params,
   );
   // The split history as known at the cutoff: checked through no later than it.
-  const { rows: [splits] } = await db.query<{ checked_through: string | null; splits: string[] }>(
+  const splitsRead = reader.query<{ checked_through: string | null; splits: string[] }>(
     `with listing as (
        select l.listing_id from listings l join instruments i on i.instrument_id = l.instrument_id
         where i.asset_type = 'common_stock' and i.issuer_id = any(issuer_family_ids($1::uuid)))
@@ -916,6 +980,8 @@ export async function loadIssuerGuidance(db: QueryExecutor, read: IssuerRead): P
                    where s.execution_date <= $2::date order by 1) as splits`,
     [read.issuer_id, utcDate(read.as_of)],
   );
+  const [{ rows: releases }, { rows: figures }, { rows: [splits] }] = await Promise.all([releasesRead, figuresRead, splitsRead]);
+  if (releases.length === 0) return { status: "not_on_file" };
   const record = guidanceRecord(releases, figures, { checked_through: splits!.checked_through, splits: splits!.splits });
   if (record.rows.length === 0) return { status: "not_on_file" };
   const guideClaims = [...new Set(record.rows.flatMap((row) => (row.guided.source.claim_id ? [row.guided.source.claim_id] : [])))];
@@ -1014,8 +1080,14 @@ export async function loadIssuerEvents(db: QueryExecutor, read: IssuerRead): Pro
 }
 
 // The latest 10-K's business, competition and risk claims, and management's explanations of the latest quarters.
-async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarterEnds: ReadonlyArray<string>): Promise<ClaimRow[]> {
-  const tenK = await loadLatestFilingClaims(db, { issuer_ids: [read.issuer_id], role: "subject", predicates: TEN_K_PREDICATES, as_of: read.as_of, user_id: read.user_id, limit: 12 });
+async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarters: Promise<ReadonlyArray<string>>): Promise<ClaimRow[]> {
+  const [tenK, byQuarter] = await Promise.all([
+    loadLatestFilingClaims(db, { issuer_ids: [read.issuer_id], role: "subject", predicates: TEN_K_PREDICATES, as_of: read.as_of, user_id: read.user_id, limit: 12 }),
+    quarters.then(async (ends) => [ends, await loadMultiPeriodClaimEvidence(db, {
+      issuer_id: read.issuer_id, period_kind: "fiscal_q", period_ends: ends, predicate_prefixes: ["management.explanation."],
+      user_id: read.user_id, as_of: read.as_of, limit: EXPLANATIONS_PER_QUARTER,
+    })] as const),
+  ]);
   const tenKDocSources = new Map(tenK.reads.map((item) => [item.filing.document_id, item.filing.source_id]));
   const filed = tenK.claims.map((claim) => ({
     claim_id: claim.claim_id, source_id: claim.source_id,
@@ -1024,11 +1096,9 @@ async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarterEnds
     published_at: claim.published_at, period: `10-K filed ${claim.published_at?.slice(0, 10) ?? "undated"}`,
   }));
   const explained: ClaimRow[] = [];
+  const [quarterEnds, evidenceByEnd] = byQuarter;
   for (const end of quarterEnds) {
-    const evidence = await loadPeriodClaimEvidence(db, {
-      issuer_id: read.issuer_id, period: { kind: "fiscal_q", end }, predicate_prefixes: ["management.explanation."],
-      user_id: read.user_id, as_of: read.as_of, limit: EXPLANATIONS_PER_QUARTER,
-    });
+    const evidence = evidenceByEnd.get(end)!;
     const docSources = new Map(evidence.verifier_documents.map((doc) => [doc.document_id, doc.source_id]));
     explained.push(...evidence.claims.map((claim) => ({
       claim_id: claim.claim_id, source_id: claim.source_id,
