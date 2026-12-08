@@ -450,6 +450,60 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(seen?.reasoning, "medium");
     assert.equal(seen?.maxTokens, 8192);
   });
+
+  await t.test("get_company_dossier hydrates an added company on the fly and advances as_of", async () => {
+    const LATER_AS_OF = "2026-09-01T00:00:05.000Z";
+    let now = GOLDEN_AS_OF;
+    const hydrated: Array<{ ids: string[]; turnId: string }> = [];
+    const router = scripted([
+      () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
+      (request) => {
+        const amd = tagged(toolResult(request, "get_company_dossier"), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+        return { text: `AMD's latest quarterly revenue was ${amd.value} [${amd.tag}].` };
+      },
+    ]);
+    const turnId = randomUUID();
+    const events: Array<Record<string, unknown>> = [];
+    const context: ChatTurnRunContext = {
+      threadId: randomUUID(), runId: randomUUID(), turnId, userId: USER_ID, userIntent: "Compare NVDA with its peer", subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: (type, payload) => {
+        events.push({ type, ...payload });
+        return { type } as never;
+      },
+    };
+    const result = await agentOf(router, {
+      asOf: () => now,
+      hydrate: async (companies, turn) => {
+        hydrated.push({ ids: companies.map((company) => company.issuer_id), turnId: turn.turnId });
+        if (companies.some((company) => company.issuer_id === AMD)) now = LATER_AS_OF;
+        return new Set<string>();
+      },
+    })(context);
+    assert.ok(result !== null && typeof result === "object");
+    assert.deepEqual(hydrated, [
+      { ids: [NVDA], turnId },
+      { ids: [AMD], turnId: `${turnId}-${AMD.slice(0, 8)}` },
+    ], "pre-turn hydrates NVDA and get_company_dossier hydrates AMD with its own step turnId");
+    assert.equal(result.blocks[0]!.as_of, LATER_AS_OF, "block as_of advances to cover rows stored during mid-turn hydration");
+  });
+
+  await t.test("get_company_dossier surfaces a still-loading note when mid-turn hydration exceeds its budget", async () => {
+    const router = scripted([
+      () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
+      () => ({ text: "NVDA is on file; AMD is still loading." }),
+    ]);
+    const context: ChatTurnRunContext = {
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "Compare NVDA with its peer", subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" }) as never,
+    };
+    const result = await agentOf(router, {
+      hydrate: async (companies) => new Set(companies.filter((company) => company.issuer_id === AMD).map((company) => company.issuer_id.toLowerCase())),
+    })(context);
+    assert.ok(result !== null && typeof result === "object");
+    assert.match(toolResult(router.sent[1]!, "get_company_dossier"), /Filings for AMD are still loading; ask again in a minute\./u);
+    const prose = segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "text").map((segment) => segment.text).join("");
+    assert.match(prose, /Filings for AMD are still loading; ask again in a minute\./u);
+  });
 });
 
 test("resolveAnalystReasoning defaults to low, accepts valid levels, and rejects unknown values", () => {

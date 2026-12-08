@@ -189,7 +189,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   ]));
 
   checkSignal(signal);
-  const turn = turnTools(deps, db, { dossier: initial, read, notes }, signal);
+  const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "low";
@@ -227,13 +227,19 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   checkSignal(signal);
   const dossier = turn.live();
   const toolCalls = logged();
+  const allLoading = [...new Set([...stillLoading, ...turn.stillLoading()])];
+  const finalNotes = [
+    ...(companies.notFound.length === 0 ? [] : [`No company matched ${labelList(companies.notFound)}.`]),
+    ...(allLoading.length === 0 ? [] : [`Filings for ${labelList(allLoading)} are still loading; ask again in a minute.`]),
+  ];
+  const finalAsOf = turn.asOf();
   // A loop stopped at its step cap last asked for tools, so its text is no answer.
   const written = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
-  const markdown = [written || UNFINISHED, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...notes.map((note) => `_${note}_`)].join("\n\n");
+  const markdown = [written || UNFINISHED, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
   const charts = shippedCharts(dossier, turn.charts(), markdown, question);
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   const blocksOf = (dropped?: DroppedClaims) => [
-    buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: asOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: chartSeriesRefs(charts), tool_call_ids: readCalls }).block,
+    buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: chartSeriesRefs(charts), tool_call_ids: readCalls }).block,
     ...charts,
     ...perfDisclosureBlocks(...charts),
   ];
@@ -442,7 +448,13 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
 ];
 
-type TurnState = Readonly<{ dossier: TurnDossier; read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>; notes: ReadonlyArray<string> }>;
+type TurnState = Readonly<{
+  dossier: TurnDossier;
+  read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>;
+  notes: ReadonlyArray<string>;
+  emit: ChatTurnEmit;
+  turnId: string;
+}>;
 
 const json = (status: string, body: JsonObject = {}): ToolAnswer => ({ status, content: JSON.stringify({ status, ...body }) });
 const invalid = (reason: string) => json("invalid_arguments", { reason });
@@ -464,9 +476,15 @@ const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entr
 // reads, onto the dossier as it is then, so calls running side by side never number an id twice.
 function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState, signal: AbortSignal) {
   let live = state.dossier;
+  let currentAsOf = state.read.as_of;
   const charts: Block[] = [];
   const adding = new Map<string, Promise<ToolAnswer>>();
-  const issuerRead = (issuer_id: string): IssuerRead => ({ issuer_id, as_of: state.read.as_of, user_id: state.read.user_id });
+  const lateLoading = new Set<string>();
+  const advanceAsOf = () => {
+    const next = deps.asOf();
+    if (Date.parse(next) > Date.parse(currentAsOf)) currentAsOf = next;
+  };
+  const issuerRead = (issuer_id: string): IssuerRead => ({ issuer_id, as_of: currentAsOf, user_id: state.read.user_id });
   const section = (dossier: TurnDossier, entry: CompanyDossier) => renderDossierMarkdown({ ...dossier, companies: [entry] });
 
   // A company the dossier holds, else one the resolver finds by ticker or name.
@@ -499,19 +517,39 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   };
 
   const addCompany = async (found: Named): Promise<ToolAnswer> => {
+    let stillLoading = false;
+    if (deps.hydrate) {
+      // Pull missing SEC filings, 8-Ks, segments, prices and splits for a company
+      // added mid-turn (e.g. a peer from get_peer_set) before reading Postgres, then
+      // advance the turn cutoff so freshly stored rows are visible and seal cleanly.
+      const loading = await raceSignal(
+        signal,
+        deps.hydrate([found], { emit: state.emit, turnId: `${state.turnId}-${found.issuer_id.slice(0, 8)}` }),
+      ).catch((reason: unknown) => {
+        if (reason instanceof TurnDeadline || signal.aborted) throw reason;
+        console.warn("[chat] fetching a company's filings failed; the analyst answers from what is on file", reason);
+        return new Set<string>();
+      });
+      stillLoading = loading.has(found.issuer_id.toLowerCase());
+      if (stillLoading) lateLoading.add(found.label);
+      advanceAsOf();
+    }
+    checkSignal(signal);
     const reads = await loadCompanyReads(db, {
       issuer_ids: [found.issuer_id],
       ...(found.listing_id ? { listing_ids: { [found.issuer_id]: found.listing_id } } : {}),
       ...state.read,
+      as_of: currentAsOf,
     });
     checkSignal(signal);
     const held = companyIn(live, found.issuer_id);
     if (held) return { status: "ok", content: section(live, held) };
     if (live.companies.length >= MAX_DOSSIER_COMPANIES) return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
-    live = extendTurnDossier(live, { companies: reads }).dossier;
+    live = extendTurnDossier({ ...live, as_of: currentAsOf }, { companies: reads }).dossier;
     const added = section(live, live.companies.at(-1)!);
     const compared = renderComparisonMarkdown(live);
-    return { status: "ok", content: compared ? `${added}\n${compared}` : added };
+    const loadingNote = stillLoading ? `\nNote: Filings for ${found.label} are still loading; ask again in a minute.` : "";
+    return { status: "ok", content: `${compared ? `${added}\n${compared}` : added}${loadingNote}` };
   };
 
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
@@ -522,9 +560,11 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     get_company_dossier: forCompany(async (found) => {
       const held = companyIn(live, found.issuer_id);
       if (held) return { status: "ok", content: section(live, held) };
-      if (live.companies.length >= MAX_DOSSIER_COMPANIES) return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
       let pending = adding.get(found.issuer_id);
       if (!pending) {
+        if (live.companies.length + adding.size >= MAX_DOSSIER_COMPANIES) {
+          return json("limit", { reason: `the dossier holds its ${MAX_DOSSIER_COMPANIES} companies` });
+        }
         pending = addCompany(found).finally(() => {
           adding.delete(found.issuer_id);
         });
@@ -560,7 +600,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       const { lookback_days: lookbackDays, limit } = args;
       if (!isOptionalInteger(lookbackDays) || !isOptionalInteger(limit)) return invalid("lookback_days and limit are whole numbers when given");
       const recent = await loadRecentCatalysts(db, { ...issuerRead(found.issuer_id), lookback_days: lookbackDays, limit });
-      const header = { company: found.label, lookback_days: recent.lookback_days, as_of: state.read.as_of };
+      const header = { company: found.label, lookback_days: recent.lookback_days, as_of: currentAsOf };
       if (recent.claims.length + recent.events.length + recent.documents.length === 0) return json("not_on_file", header);
       const claims = [...new Map([...recent.claims, ...recent.events.flatMap((event) => event.claims)].map((row) => [row.claim_id, row])).values()];
       const quoted = quotable(found, claims, (predicate) => predicate);
@@ -580,7 +620,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     search_filings: forCompany(async (found, args) => {
       const [documents, tenK] = await Promise.all([
         searchIssuerDocuments(db, { ...issuerRead(found.issuer_id), ...(typeof args.query === "string" ? { query: args.query } : {}), ...(typeof args.limit === "number" ? { limit: args.limit } : {}) }),
-        loadLatestFilingClaims(db, { issuer_ids: [found.issuer_id], role: "subject", predicates: CLAIM_PREDICATES, as_of: state.read.as_of, user_id: state.read.user_id, limit: 12 }),
+        loadLatestFilingClaims(db, { issuer_ids: [found.issuer_id], role: "subject", predicates: CLAIM_PREDICATES, as_of: currentAsOf, user_id: state.read.user_id, limit: 12 }),
       ]);
       const docSources = new Map(tenK.reads.map((item) => [item.filing.document_id, item.filing.source_id]));
       const claims = quotable(found, tenK.claims.map((claim) => ({
@@ -609,7 +649,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
         return true;
       });
       const chart = await loadPricePerformance(db, {
-        listings, snapshotId: state.read.snapshot_id, asOf: state.read.as_of, userId: state.read.user_id, period,
+        listings, snapshotId: state.read.snapshot_id, asOf: currentAsOf, userId: state.read.user_id, period,
         scope: `tool:${period}:${listings.map((listing) => listing.issuer_id).join(",")}:`,
         ...(deps.frozenPrices ? { frozenPrices: true } : {}),
       });
@@ -639,6 +679,8 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
 
   return {
     live: () => live,
+    asOf: () => currentAsOf,
+    stillLoading: (): ReadonlyArray<string> => [...lateLoading],
     charts: (): ReadonlyArray<Block> => charts,
     run: async (call: LlmToolCall): Promise<ToolAnswer> => {
       const handler = Object.hasOwn(handlers, call.name) ? handlers[call.name] : undefined;
