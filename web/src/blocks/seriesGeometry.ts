@@ -100,10 +100,11 @@ export function computeSeriesGeometry(
   const unit = units.size === 1 ? paths[0].unit : undefined
   const zeroY = lo <= 0 && hi >= 0 ? projectY(0) : null
 
-  const yTicks = niceTicks(lo, hi).map(({ value, decimals }) => ({
+  const tickSet = niceTicks(lo, hi)
+  const yTicks = tickSet.ticks.map((value) => ({
     value,
     y: projectY(value),
-    label: withUnit(formatNumber(value, { minimumFractionDigits: decimals, maximumFractionDigits: decimals }), unit),
+    label: withUnit(formatTickNumber(value, tickSet.decimals, tickSet.compactDecimals), unit),
   }))
 
   const longest = paths.reduce((a, b) => (b.points.length > a.points.length ? b : a)).points
@@ -126,18 +127,62 @@ export function computeSeriesGeometry(
   return { paths, yDomain, width, height, yTicks, zeroY, xTicks, endLabels }
 }
 
+const COMPACT_TIERS = [
+  { threshold: 1e12, power: 12, suffix: 'T' },
+  { threshold: 1e9, power: 9, suffix: 'B' },
+  { threshold: 1e6, power: 6, suffix: 'M' },
+] as const
+
 // The readout for one value: a return (a % series whose domain reaches 0) carries its sign.
+// Keep exact digits below 1M so high-priced symbols (Dow, Nikkei, BRK.A) and volume counts
+// never lose precision; compact only from 1M up (revenues, market caps).
 export function formatSeriesValue(value: number, unit: string | undefined, signed: boolean): string {
-  if (unit === '%') return `${signed && value > 0 ? '+' : ''}${formatNumber(value, { minimumFractionDigits: 1, maximumFractionDigits: 1 })}%`
-  if (unit === 'USD' || unit === '$') return withUnit(formatNumber(value, { minimumFractionDigits: 2, maximumFractionDigits: 2 }), unit)
-  const text = formatNumber(value, { maximumFractionDigits: Math.abs(value) >= 1000 ? 0 : 2 })
+  if (unit === '%') {
+    const clean = Math.abs(value) < 0.05 ? 0 : value
+    const text =
+      formatCompact(clean, { maximumFractionDigits: 2 }) ??
+      clean.toLocaleString('en-US', { minimumFractionDigits: 1, maximumFractionDigits: 1 })
+    return `${signed && clean > 0 ? '+' : ''}${text}%`
+  }
+  if (unit === 'USD' || unit === '$') {
+    const clean = Math.abs(value) < 0.005 ? 0 : value
+    const text =
+      formatCompact(clean, { maximumFractionDigits: 2 }) ??
+      clean.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    return withUnit(text, unit)
+  }
+  const clean = Math.abs(value) < 0.005 ? 0 : value
+  const text =
+    formatCompact(clean, { maximumFractionDigits: 2 }) ??
+    clean.toLocaleString('en-US', { maximumFractionDigits: Math.abs(clean) >= 1000 ? 0 : 2 })
   return unit ? `${text} ${unit}` : text
 }
 
-function formatNumber(value: number, digits: Intl.NumberFormatOptions): string {
-  return Math.abs(value) >= 10_000
-    ? value.toLocaleString('en-US', { notation: 'compact', maximumFractionDigits: 1 })
-    : value.toLocaleString('en-US', digits)
+function formatCompact(value: number, digits: Intl.NumberFormatOptions): string | null {
+  const abs = Math.abs(value)
+  for (const tier of COMPACT_TIERS) {
+    if (abs >= tier.threshold) {
+      return `${(value / tier.threshold).toLocaleString('en-US', digits)}${tier.suffix}`
+    }
+  }
+  return null
+}
+
+function formatTickNumber(value: number, decimals: number, compactDecimals: (power: number) => number): string {
+  const abs = Math.abs(value)
+  for (const tier of COMPACT_TIERS) {
+    if (abs >= tier.threshold) {
+      const cd = compactDecimals(tier.power)
+      if (cd <= 3) {
+        return `${(value / tier.threshold).toLocaleString('en-US', {
+          minimumFractionDigits: cd,
+          maximumFractionDigits: cd,
+        })}${tier.suffix}`
+      }
+      break
+    }
+  }
+  return value.toLocaleString('en-US', { minimumFractionDigits: decimals, maximumFractionDigits: decimals })
 }
 
 function withUnit(text: string, unit: string | undefined): string {
@@ -146,10 +191,23 @@ function withUnit(text: string, unit: string | undefined): string {
   return text
 }
 
+type NiceTickSet = {
+  ticks: ReadonlyArray<number>
+  decimals: number
+  // Fraction digits needed to distinguish adjacent ticks after dividing by 10^power.
+  compactDecimals: (power: number) => number
+}
+
 // Round-number ticks inside [lo, hi]: the largest 1/2/2.5/5 step that still
 // gives three. That is three or four ticks for most domains and five at most.
-function niceTicks(lo: number, hi: number): ReadonlyArray<{ value: number; decimals: number }> {
-  if (hi === lo) return [{ value: lo, decimals: 2 }]
+function niceTicks(lo: number, hi: number): NiceTickSet {
+  if (hi === lo) {
+    return {
+      ticks: [lo === 0 ? 0 : lo],
+      decimals: 2,
+      compactDecimals: () => 2,
+    }
+  }
   const exponent = Math.floor(Math.log10(hi - lo))
   for (const e of [exponent, exponent - 1]) {
     for (const mantissa of [5, 2.5, 2, 1]) {
@@ -157,11 +215,20 @@ function niceTicks(lo: number, hi: number): ReadonlyArray<{ value: number; decim
       const first = Math.ceil(lo / step - 1e-9)
       const count = Math.floor(hi / step + 1e-9) - first + 1
       if (count < 3) continue
-      const decimals = Math.max(0, -e + (mantissa === 2.5 ? 1 : 0))
-      return Array.from({ length: count }, (_, k) => ({ value: Number(((first + k) * step).toFixed(decimals)), decimals }))
+      const half = mantissa === 2.5 ? 1 : 0
+      const decimals = Math.max(0, -e + half)
+      const ticks = Array.from({ length: count }, (_, k) => {
+        const rounded = Number(((first + k) * step).toFixed(decimals))
+        return rounded === 0 ? 0 : rounded
+      })
+      return {
+        ticks,
+        decimals,
+        compactDecimals: (power: number) => Math.max(0, power - e + half),
+      }
     }
   }
-  return []
+  return { ticks: [], decimals: 0, compactDecimals: () => 0 }
 }
 
 // Pushes sorted positions apart to at least `gap`, kept inside [min, max]:

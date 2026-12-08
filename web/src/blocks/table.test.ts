@@ -45,10 +45,10 @@ test('parseFigure leaves text, half-open parentheses and placeholders unread', (
 })
 
 test('a column of formatted figures is numeric, even with gaps; text or an all-gap column is not', () => {
-  assert.equal(isNumericColumn(['$85.8B', '+14.2%', '-0.8%', '40.1x', '—', 12]), true)
+  assert.equal(isNumericColumn(['$85.8B', '+14.2%', '-0.8%', '40.1x', '—', '-', 12]), true)
   assert.equal(isNumericColumn([123.45, 10]), true)
   assert.equal(isNumericColumn(['$85.8B', 'n/a']), false)
-  assert.equal(isNumericColumn(['—', '—']), false)
+  assert.equal(isNumericColumn(['—', '-']), false)
   assert.equal(isNumericColumn([]), false)
   assert.equal(isNumericColumn([{ note: 'x' }, 1]), false)
 })

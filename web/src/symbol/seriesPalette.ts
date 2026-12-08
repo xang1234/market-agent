@@ -1,14 +1,14 @@
-// Hex mirror of SeriesChart's Tailwind-500 series palette, for SVG fills that
-// need a concrete color value (e.g. donut arcs) rather than a stroke class.
-// Keep the order in sync with SeriesChart's SERIES_PALETTE so a subject's
-// segment colors match wherever it's charted.
+// Series palette tokens shared with SeriesChart (defined in web/src/index.css),
+// for SVG attributes and inline styles that need a concrete CSS color value
+// rather than a Tailwind stroke class. Keep the order in sync with SeriesChart's
+// SERIES_PALETTE so a subject's segment colors match wherever it's charted.
 export const SERIES_HEX: ReadonlyArray<string> = [
-  '#3b82f6', // blue-500
-  '#10b981', // emerald-500
-  '#f59e0b', // amber-500
-  '#f43f5e', // rose-500
-  '#8b5cf6', // violet-500
-  '#14b8a6', // teal-500
+  'var(--color-chart-1)',
+  'var(--color-chart-2)',
+  'var(--color-chart-3)',
+  'var(--color-chart-4)',
+  'var(--color-chart-5)',
+  'var(--color-chart-6)',
 ]
 
 export function seriesHexAt(index: number): string {

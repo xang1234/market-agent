@@ -123,9 +123,17 @@ test('y ticks are three to five round values inside the domain, labelled in the 
   }
 })
 
-test('large tick values print compactly and dollar series carry their sign', () => {
+test('large tick values print compactly without collapsing narrow ranges into duplicate labels', () => {
   const revenue = computeSeriesGeometry([{ name: 'AAPL', unit: 'USD', points: [{ x: 1, y: 85.8e9 }, { x: 2, y: 119.6e9 }] }])!
   assert.deepEqual(revenue.yTicks.map((tick) => tick.label), ['$90B', '$100B', '$110B'])
+
+  const narrowBillions = computeSeriesGeometry([{ name: 'REV', unit: 'USD', points: [{ x: 1, y: 85.8e9 }, { x: 2, y: 86.2e9 }] }])!
+  assert.deepEqual(narrowBillions.yTicks.map((tick) => tick.label), ['$85.8B', '$86.0B', '$86.2B'])
+
+  for (const [lo, hi] of [[40010, 40180], [712350, 712520], [10_000_000, 10_000_170], [1.0e9, 2.0e9]]) {
+    const labels = computeSeriesGeometry([{ name: 'IDX', unit: 'USD', points: [{ x: 1, y: lo }, { x: 2, y: hi }] }])!.yTicks.map((tick) => tick.label)
+    assert.equal(new Set(labels).size, labels.length, `${lo}..${hi} produced duplicate ticks: ${labels.join(', ')}`)
+  }
 })
 
 test('the zero baseline sits exactly where a 0 value is plotted, and only when the domain reaches 0', () => {
@@ -172,11 +180,18 @@ test('a hidden series leaves the plot and the y-domain, and the rest keep their 
   assert.deepEqual(geometry.yDomain, [0, 5])
 })
 
-test('formatSeriesValue signs returns, prints dollars to the cent, and leaves a level unsigned', () => {
+test('formatSeriesValue signs returns, keeps full precision below 1M, and suppresses signed zero', () => {
   assert.equal(formatSeriesValue(18.44, '%', true), '+18.4%')
   assert.equal(formatSeriesValue(-3, '%', true), '-3.0%')
+  assert.equal(formatSeriesValue(-0.01, '%', true), '0.0%')
+  assert.equal(formatSeriesValue(0.01, '%', true), '0.0%')
   assert.equal(formatSeriesValue(70.8, '%', false), '70.8%')
   assert.equal(formatSeriesValue(412.5, 'USD', false), '$412.50')
   assert.equal(formatSeriesValue(-2.5, 'USD', false), '-$2.50')
+  assert.equal(formatSeriesValue(-0.001, 'USD', false), '$0.00')
+  assert.equal(formatSeriesValue(44123.4, 'USD', false), '$44,123.40')
+  assert.equal(formatSeriesValue(712415.5, 'USD', false), '$712,415.50')
+  assert.equal(formatSeriesValue(85.84e9, 'USD', false), '$85.84B')
+  assert.equal(formatSeriesValue(44123.4, undefined, false), '44,123')
   assert.equal(formatSeriesValue(1234.6, undefined, false), '1,235')
 })

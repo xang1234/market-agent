@@ -15,7 +15,7 @@ export function formatTableCell(value: TableCellValue): string {
 const FIGURE = /^(\()?([+\-−])?([$€£¥])?(\d[\d,]*(?:\.\d+)?|\.\d+)\s*([KMBT])?\s*(%|x|×|pp|bps)?(\))?$/i
 const SCALE: Readonly<Record<string, number>> = { k: 1e3, m: 1e6, b: 1e9, t: 1e12 }
 // What a table prints for a missing figure.
-const PLACEHOLDERS = new Set(['', '—', '–'])
+const PLACEHOLDERS = new Set(['', '-', '—', '–'])
 
 // The figure a formatted cell shows ("$275.2B", "40.1x", "-0.8%"), or null for any other text.
 export function parseFigure(text: string): number | null {
