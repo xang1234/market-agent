@@ -227,10 +227,11 @@ function edgarFilingUrl(cik: number, accession_number: string): string {
 // both `RevenueFromContractWithCustomerExcludingAssessedTax` and
 // `Revenues` are present — pick the modern tag.
 export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
-  // Revenue (modern → legacy)
+  // Revenue (modern → legacy; IncludingAssessedTax last so it only fills gaps like CRWD without overriding Revenues)
   RevenueFromContractWithCustomerExcludingAssessedTax: "revenue",
   SalesRevenueNet: "revenue",
   Revenues: "revenue",
+  RevenueFromContractWithCustomerIncludingAssessedTax: "revenue",
 
   // Costs and gross profit
   CostOfGoodsAndServicesSold: "cost_of_revenue",
@@ -286,9 +287,13 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   MarketableSecuritiesCurrent: "marketable_securities_current",
   MarketableSecuritiesNoncurrent: "marketable_securities_noncurrent",
   DebtSecuritiesCurrent: "debt_securities_current",
+  AvailableForSaleSecuritiesDebtSecuritiesCurrent: "available_for_sale_debt_securities_current",
+  AvailableForSaleSecuritiesDebtSecuritiesNoncurrent: "available_for_sale_debt_securities_noncurrent",
   ShortTermInvestments: "short_term_investments",
   LongTermDebtCurrent: "long_term_debt_current",
   LongTermDebtNoncurrent: "long_term_debt_noncurrent",
+  ConvertibleDebtCurrent: "convertible_debt_current",
+  ConvertibleDebtNoncurrent: "convertible_debt_noncurrent",
   CommercialPaper: "commercial_paper",
   ShortTermBorrowings: "short_term_borrowings",
   MarketableSecurities: "marketable_securities",
@@ -653,6 +658,7 @@ const ANNUAL_CONTEXT_CONCEPTS = [
   "RevenueFromContractWithCustomerExcludingAssessedTax",
   "SalesRevenueNet",
   "Revenues",
+  "RevenueFromContractWithCustomerIncludingAssessedTax",
   "CostOfGoodsAndServicesSold",
   "CostOfRevenue",
   "GrossProfit",
@@ -887,9 +893,13 @@ const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "marketable_securities_current",
   "marketable_securities_noncurrent",
   "debt_securities_current",
+  "available_for_sale_debt_securities_current",
+  "available_for_sale_debt_securities_noncurrent",
   "short_term_investments",
   "long_term_debt_current",
   "long_term_debt_noncurrent",
+  "convertible_debt_current",
+  "convertible_debt_noncurrent",
   "commercial_paper",
   "short_term_borrowings",
   "marketable_securities",

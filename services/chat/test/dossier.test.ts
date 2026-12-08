@@ -460,6 +460,49 @@ test("an absence proof explains only its own line on its own date, and never a l
   assert.equal(yearOf(shapeRead(SHAPES.COST, { other_short_term_borrowings: [FY] }, { other_short_term_borrowings: [FY] })).total_debt, undefined, "a row stored on the date contradicts the proof");
 });
 
+test("convertible debt and AFS debt securities certify net cash and reverse DCF without double-counting nested or overlapping lines", () => {
+  const readValues = (lines: Readonly<Record<string, string>>) => {
+    const dossier = shapeRead({ lines, dropped: {}, debt: "0", net_cash: "0" }, {});
+    const annual = dossier.companies[0]!.annual_financials;
+    assert.equal(annual.status, "ok");
+    const values = annual.data[0]!.values;
+    const val = (id: string | undefined) => (id === undefined ? undefined : entry(dossier, id).numeric_value);
+    const revKind = dossier.companies[0]!.valuation.status === "ok" ? dossier.companies[0]!.valuation.data.reverse_dcf.kind : null;
+    return { cash: val(values.cash), debt: val(values.total_debt), net_cash: val(values.net_cash), revKind };
+  };
+
+  // PANW pattern: convertible_debt_noncurrent alone on debt side.
+  assert.deepEqual(readValues({
+    cash_and_equivalents: "2514000000",
+    short_term_investments: "557000000",
+    convertible_debt_noncurrent: "1774000000",
+  }), { cash: "3071000000", debt: "1774000000", net_cash: "1297000000", revKind: "value" });
+
+  // NET pattern: AFS debt securities current + current & noncurrent convertible debt.
+  assert.deepEqual(readValues({
+    cash_and_equivalents: "943536000",
+    available_for_sale_debt_securities_current: "3157715000",
+    convertible_debt_current: "1291281000",
+    convertible_debt_noncurrent: "1974120000",
+  }), { cash: "4101251000", debt: "3265401000", net_cash: "835850000", revKind: "value" });
+
+  // SentinelOne containment pattern: AFS current reported beside ShortTermInvestments is counted inside it, never twice.
+  assert.deepEqual(readValues({
+    cash_and_equivalents: "169627000",
+    short_term_investments: "459041000",
+    available_for_sale_debt_securities_current: "459041000",
+    available_for_sale_debt_securities_noncurrent: "104692000",
+    convertible_debt_noncurrent: "100000000",
+  }), { cash: "733360000", debt: "100000000", net_cash: "633360000", revKind: "value" });
+
+  // Overlap refusal: convertible_debt_noncurrent beside long_term_debt_noncurrent fails closed rather than double-counting.
+  assert.deepEqual(readValues({
+    cash_and_equivalents: "1000000000",
+    long_term_debt_noncurrent: "500000000",
+    convertible_debt_noncurrent: "200000000",
+  }), { cash: "1000000000", debt: undefined, net_cash: undefined, revKind: "declined" });
+});
+
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
   // With noncontrolling interest ($125B consolidated vs $100B parent), $80B FCF converts at 64.00%, not 80.00%.
   const withNci = [...QUARTERS, ...YEARS].map((row) =>

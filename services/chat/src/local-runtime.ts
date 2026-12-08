@@ -85,14 +85,28 @@ const hydrateTurn = createTurnHydrator({
   fetchBars: (origin, listings, cutoff) => hydrateYtdBars({ origin, listings, now: cutoff }),
   // Polygon's splits, recorded as `npm run sync:splits` records them and with the
   // golden issuers skipped as there; the hydrator asks only with POLYGON_API_KEY
-  // set. The coverage row it stamps is stored even when Polygon lists no split.
+  // set. One shared paced fetcher prevents multi-company turns from bursting 429s.
+  // The coverage row it stamps is stored even when Polygon lists no split.
   fetchSplits: async (listing) => {
     if (FROZEN_ISSUER_IDS.has(listing.issuer_id)) return { status: "empty", reason: "frozen_issuer" };
-    const fetcher = createPolygonHttpFetcher({ apiKey: process.env.POLYGON_API_KEY ?? "", baseUrl: process.env.POLYGON_API_BASE_URL });
-    const splits = await syncListingSplits(pool(), fetcher, listing);
+    const splits = await syncListingSplits(pool(), polygonSplitsFetcher(), listing);
     return { status: "stored", rows: [{ listing_id: listing.listing_id, splits }] };
   },
 });
+
+let cachedSplitsFetcher: { key: string; fetcher: ReturnType<typeof createPolygonHttpFetcher> } | null = null;
+function polygonSplitsFetcher() {
+  const apiKey = process.env.POLYGON_API_KEY ?? "";
+  const baseUrl = process.env.POLYGON_API_BASE_URL ?? "";
+  const key = `${apiKey}\0${baseUrl}`;
+  if (cachedSplitsFetcher?.key !== key) {
+    cachedSplitsFetcher = {
+      key,
+      fetcher: createPolygonHttpFetcher({ apiKey, baseUrl: baseUrl || undefined, minIntervalMs: 200 }),
+    };
+  }
+  return cachedSplitsFetcher.fetcher;
+}
 
 const CONVERSATION_MESSAGES = 6;
 

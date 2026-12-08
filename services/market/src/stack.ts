@@ -52,6 +52,7 @@ export function createMarketStackFromEnv(env: NodeJS.ProcessEnv): MarketStack {
         fetcher: createPolygonHttpFetcher({
           apiKey: polygonApiKey,
           baseUrl: env.POLYGON_API_BASE_URL,
+          minIntervalMs: 150,
         }),
         resolveListing: listingResolverFromRepository(listings),
       })

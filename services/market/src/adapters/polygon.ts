@@ -27,6 +27,14 @@ export type PolygonHttpFetcherOptions = {
   apiKey: string;
   baseUrl?: string;
   fetchImpl?: typeof fetch;
+  /** Retries on HTTP 429 before throwing PolygonFetchError (default 3). */
+  maxRetries429?: number;
+  /** Base backoff in ms when a 429 response has no Retry-After header (default 400). */
+  retryDelayMs?: number;
+  /** Minimum spacing in ms between outbound requests on this fetcher (default 0). */
+  minIntervalMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export type PolygonAdapterDeps = {
@@ -121,21 +129,70 @@ export function createPolygonCaptureFetcher(options: PolygonHttpFetcherOptions &
   };
 }
 
+const DEFAULT_MAX_RETRIES_429 = 3;
+const DEFAULT_RETRY_DELAY_MS = 400;
+const MAX_RETRY_DELAY_MS = 10_000;
+
+function parseRetryAfterMs(header: string | null, fallbackMs: number, nowMs: number): number {
+  if (!header) return fallbackMs;
+  const trimmed = header.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(Math.max(Math.round(seconds * 1000), fallbackMs), MAX_RETRY_DELAY_MS);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs) && dateMs > nowMs) {
+    return Math.min(Math.max(dateMs - nowMs, fallbackMs), MAX_RETRY_DELAY_MS);
+  }
+  return fallbackMs;
+}
+
 function polygonRequester(options: PolygonHttpFetcherOptions): (path: string) => Promise<Response> {
   const apiKey = options.apiKey.trim();
   const baseUrl = options.baseUrl ?? DEFAULT_POLYGON_BASE_URL;
   const fetchImpl = options.fetchImpl ?? fetch;
+  const maxRetries429 = Math.max(0, options.maxRetries429 ?? DEFAULT_MAX_RETRIES_429);
+  const retryDelayMs = Math.max(0, options.retryDelayMs ?? DEFAULT_RETRY_DELAY_MS);
+  const minIntervalMs = Math.max(0, options.minIntervalMs ?? 0);
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+
+  let gate: Promise<void> = Promise.resolve();
+  let lastRequestAt = -Infinity;
+  const acquirePace = async (): Promise<void> => {
+    if (minIntervalMs <= 0) return;
+    let release!: () => void;
+    const next = new Promise<void>((resolve) => { release = resolve; });
+    const prev = gate;
+    gate = next;
+    await prev;
+    try {
+      const waitMs = lastRequestAt + minIntervalMs - now();
+      if (waitMs > 0) await sleep(waitMs);
+      lastRequestAt = now();
+    } finally {
+      release();
+    }
+  };
 
   return async (path: string): Promise<Response> => {
     const url = new URL(path, baseUrl);
     if (!url.searchParams.has("apiKey")) {
       url.searchParams.set("apiKey", apiKey);
     }
-    const response = await fetchImpl(url);
-    if (!response.ok) {
+    for (let attempt = 0; ; attempt += 1) {
+      await acquirePace();
+      const response = await fetchImpl(url);
+      if (response.ok) return response;
+      if (response.status === 429 && attempt < maxRetries429) {
+        void response.body?.cancel();
+        const backoff = Math.min(retryDelayMs * (2 ** attempt), MAX_RETRY_DELAY_MS);
+        const delayMs = parseRetryAfterMs(response.headers.get("retry-after"), backoff, now());
+        await sleep(delayMs);
+        continue;
+      }
       throw new PolygonFetchError(response.status, `polygon: HTTP ${response.status}`);
     }
-    return response;
   };
 }
 

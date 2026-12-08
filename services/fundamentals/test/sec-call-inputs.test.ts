@@ -44,11 +44,15 @@ const CALL_INPUT_KEYS = [
   "stock_based_compensation",
   "long_term_debt_current",
   "long_term_debt_noncurrent",
+  "convertible_debt_current",
+  "convertible_debt_noncurrent",
   "commercial_paper",
   "short_term_borrowings",
   "marketable_securities_current",
   "marketable_securities_noncurrent",
   "debt_securities_current",
+  "available_for_sale_debt_securities_current",
+  "available_for_sale_debt_securities_noncurrent",
   "short_term_investments",
   "marketable_securities",
   "other_short_term_investments",
@@ -232,9 +236,13 @@ test("every metric key SEC ingestion maps to is listed here, so a new key is add
     "marketable_securities_current",
     "marketable_securities_noncurrent",
     "debt_securities_current",
+    "available_for_sale_debt_securities_current",
+    "available_for_sale_debt_securities_noncurrent",
     "short_term_investments",
     "long_term_debt_current",
     "long_term_debt_noncurrent",
+    "convertible_debt_current",
+    "convertible_debt_noncurrent",
     "commercial_paper",
     "short_term_borrowings",
     "marketable_securities",
@@ -255,8 +263,10 @@ test("figures that are not the same economic figure keep their own keys", () => 
   assert.equal(US_GAAP_TO_METRIC_KEY.MarketableSecuritiesCurrent, "marketable_securities_current");
   assert.equal(US_GAAP_TO_METRIC_KEY.DebtSecuritiesCurrent, "debt_securities_current");
   assert.equal(US_GAAP_TO_METRIC_KEY.ShortTermInvestments, "short_term_investments");
-  assert.equal(US_GAAP_TO_METRIC_KEY.AvailableForSaleSecuritiesDebtSecuritiesCurrent, undefined);
-  assert.equal(US_GAAP_TO_METRIC_KEY.AvailableForSaleSecuritiesDebtSecuritiesNoncurrent, undefined);
+  assert.equal(US_GAAP_TO_METRIC_KEY.AvailableForSaleSecuritiesDebtSecuritiesCurrent, "available_for_sale_debt_securities_current");
+  assert.equal(US_GAAP_TO_METRIC_KEY.AvailableForSaleSecuritiesDebtSecuritiesNoncurrent, "available_for_sale_debt_securities_noncurrent");
+  assert.equal(US_GAAP_TO_METRIC_KEY.ConvertibleDebtCurrent, "convertible_debt_current");
+  assert.equal(US_GAAP_TO_METRIC_KEY.ConvertibleDebtNoncurrent, "convertible_debt_noncurrent");
 });
 
 test("every metric SEC ingestion stores is seeded in the metrics registry", () => {
