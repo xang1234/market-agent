@@ -20,6 +20,7 @@ import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.
 import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
+import { US_EQUITY_MICS } from "../../shared/src/identifiers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
 import { CONSENSUS_DAYS } from "./dossier-loaders.ts";
@@ -423,19 +424,29 @@ async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerId
 
 // The companies with no analyst consensus captured in the window the dossier
 // reads (loadIssuerConsensus): on a UTC day from CONSENSUS_DAYS before the
-// cutoff to the cutoff's, retrieved by it. Frozen golden issuers are skipped, as above.
+// cutoff to the cutoff's, retrieved by it. Frozen golden issuers and dual-class
+// issuers with multiple active US listings (which hydrateIssuerConsensus never
+// captures) are skipped so turns do not emit misleading "No analyst consensus
+// found" steps for them.
 async function issuersWithoutConsensus(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
   const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
   if (live.length === 0) return new Set();
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
-      where not exists (select 1 from consensus_captures c join sources s on s.source_id = c.source_id
+      where (select count(*)
+               from listings l
+               join instruments ins on ins.instrument_id = l.instrument_id
+              where ins.issuer_id = any(issuer_family_ids(issuer.id))
+                and l.mic = any($4::text[])
+                and l.active_to is null
+                and ins.asset_type in ('common_stock', 'adr')) <= 1
+        and not exists (select 1 from consensus_captures c join sources s on s.source_id = c.source_id
                          where c.issuer_id = any(issuer_family_ids(issuer.id)) and s.user_id is null
                            and c.captured_on <= ($2::timestamptz at time zone 'UTC')::date
                            and c.captured_on >= ($2::timestamptz at time zone 'UTC')::date - $3::int
                            and c.retrieved_at <= $2::timestamptz)`,
-    [live, cutoff, CONSENSUS_DAYS],
+    [live, cutoff, CONSENSUS_DAYS, US_EQUITY_MICS],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }

@@ -165,17 +165,17 @@ test("a turn's consensus fetch captures its one issuer's listing for the day, an
   const db = await connectedPool(t, databaseUrl);
   await db.query(await readFile(new URL("../../../db/seed/sources.sql", import.meta.url), "utf8"));
   const issuer = (n: number) => `37000000-0000-4000-8000-00000000000${n}`;
-  const list = async (n: number, owner: number, ticker: string) => {
+  const list = async (n: number, owner: number, ticker: string, mic = "XNAS") => {
     await db.query(`insert into instruments (instrument_id, issuer_id, asset_type) values ($1, $2, 'common_stock')`, [`37000000-0000-4000-8000-00000000010${n}`, issuer(owner)]);
     await db.query(
-      `insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, 'XNAS', $3, 'USD', 'America/New_York')`,
-      [`37000000-0000-4000-8000-00000000020${n}`, `37000000-0000-4000-8000-00000000010${n}`, ticker],
+      `insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, $3, $4, 'USD', 'America/New_York')`,
+      [`37000000-0000-4000-8000-00000000020${n}`, `37000000-0000-4000-8000-00000000010${n}`, mic, ticker],
     );
   };
   for (const n of [1, 2, 3, 4, 5]) await db.query(`insert into issuers (issuer_id, legal_name) values ($1, $2)`, [issuer(n), `Issuer ${n}`]);
   await list(1, 1, "ZVIA");
-  await list(2, 2, "DUP");
-  await list(3, 3, "DUP");
+  await list(2, 2, "DUP", "XNAS");
+  await list(3, 3, "DUP", "XNYS");
   await list(4, 4, "TWOA");
   await list(5, 4, "TWOB");
   // Issuer 5 has no listing.

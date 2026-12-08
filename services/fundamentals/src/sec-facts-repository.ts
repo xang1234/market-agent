@@ -577,12 +577,6 @@ type DownloadState = {
   inferencesChecked: boolean;
 };
 
-// Stores one download's filings (all of one issuer), each in its own
-// transaction. The last one also retires the golden facts they replace and
-// walks the issuer's restatements (issuerWideRecords), once for them all: the
-// walk reads every filing on file. When the last stores nothing, a transaction
-// of its own does it. `unavailable` takes SEC's failure of one filing's data,
-// which costs only that filing; without it, that failure throws.
 // ponytail: the newest stored 10-K only, the balance net cash and EV read;
 // an older year's dropped line stays unproven until its own 10-K is read.
 async function recordNewestBalanceAbsences(
@@ -610,6 +604,12 @@ async function recordNewestBalanceAbsences(
   });
 }
 
+// Stores one download's filings (all of one issuer), each in its own
+// transaction. The last one also retires the golden facts they replace and
+// walks the issuer's restatements (issuerWideRecords), once for them all: the
+// walk reads every filing on file. When the last stores nothing, a transaction
+// of its own does it. `unavailable` takes SEC's failure of one filing's data,
+// which costs only that filing; without it, that failure throws.
 async function storeFilings(
   db: FundamentalsTransactionalQueryExecutor,
   filings: ReadonlyArray<ExtractedFiling>,
