@@ -111,3 +111,25 @@ test("a block without a sealed snapshot (legacy) claims nothing", () => {
   assert.deepEqual(deriveBlockProof(narrative, null), UNPROVEN);
   assert.deepEqual(deriveBlockProof(table, null), UNPROVEN);
 });
+
+test("comparison bars and KPI cells are source-linked only when every value cites a sealed fact or a point-checked series", () => {
+  const [FACT, OTHER_FACT] = SNAPSHOT.fact_refs;
+  const [SERIES] = SNAPSHOT.series_refs;
+  const bars = (...values: Array<{ value_ref?: string; ref_kind?: string }>) => ({
+    kind: "comparison_bars",
+    data_ref: { kind: "comparison_bars", id: "b" },
+    groups: [{ label: "Revenue", bars: values.map((value) => ({ label: "X", value: 1, format: "1", ...value })) }],
+  });
+  const kpis = (...values: Array<{ value_ref?: string; ref_kind?: string }>) => ({
+    kind: "metric_row",
+    data_ref: { kind: "metric_row", id: "k" },
+    items: values.map((value) => ({ label: "X", format: "1", ...value })),
+  });
+  for (const block of [bars, kpis]) {
+    assert.equal(deriveBlockProof(block({ value_ref: FACT }, { value_ref: SERIES, ref_kind: "series" }), SNAPSHOT).evidence, "linked", block.name);
+    assert.equal(deriveBlockProof(block({ value_ref: FACT }, { value_ref: "00000000-0000-4000-8000-0000000000f9" }), SNAPSHOT).evidence, "unknown", `${block.name}: an unsealed fact`);
+    assert.equal(deriveBlockProof(block({ value_ref: SERIES, ref_kind: "series" }), { ...SNAPSHOT, checked_series_refs: [] }).evidence, "unknown", `${block.name}: a series sealed without the point check`);
+    assert.equal(deriveBlockProof(block({ value_ref: OTHER_FACT }, {}), SNAPSHOT).evidence, "unknown", `${block.name}: a value citing nothing`);
+    assert.equal(deriveBlockProof(block({ value_ref: FACT, ref_kind: "derived" }), SNAPSHOT).evidence, "unknown", `${block.name}: a ref kind the seal cannot check`);
+  }
+});

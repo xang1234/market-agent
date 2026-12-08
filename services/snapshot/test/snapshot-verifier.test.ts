@@ -2261,3 +2261,28 @@ test("verifySnapshotSeal checks fact chips against metrics_comparison cell and r
     formatMismatch("$61.0B", ["$62,100M"]),
   );
 });
+
+const comparisonBarsShowing = (bar: JsonObject) =>
+  shownFactBlock("comparison_bars", "peer-bars", { title: "Peers", groups: [{ label: "Revenue", bars: [{ label: "NVDA", value: 62.1, ...bar }] }] });
+
+test("verifySnapshotSeal seals comparison bars whose every bar cites a bound fact, and checks prose chips against what the bars show", async () => {
+  const bars = comparisonBarsShowing({ format: "$62.1B", value_ref: factId });
+  assert.deepEqual(await sealShowing(bars, chipShowing("$62.1B")), { ok: true, failures: [] });
+  assert.deepEqual(await sealShowing(bars, chipShowing("$61.0B")), formatMismatch("$61.0B", ["$62.1B"]));
+});
+
+test("verifySnapshotSeal fails a comparison bar citing a fact the snapshot did not seal", async () => {
+  const result = await sealShowing(comparisonBarsShowing({ format: "$62.1B", value_ref: missingId }));
+  assert.equal(result.ok, false);
+  assert.ok(result.failures.some((failure) => failure.reason_code === "missing_fact_ref" && failure.details.fact_id === missingId));
+});
+
+test("verifySnapshotSeal fails closed on a shown value with no ref or a ref kind it cannot check", async () => {
+  for (const bar of [{ format: "$62.1B" }, { format: "24.3%", value_ref: factId, ref_kind: "derived" }] as JsonObject[]) {
+    const result = await sealShowing(comparisonBarsShowing(bar));
+    assert.equal(result.ok, false);
+    assert.deepEqual(result.failures.map((failure) => failure.reason_code), ["invalid_verifier_input"]);
+  }
+  const derivedCell = shownFactBlock("metric_row", "metric-revenue", { items: [{ label: "Margin", value_ref: factId, ref_kind: "derived", format: "24.3%" }] });
+  assert.deepEqual((await sealShowing(derivedCell)).failures.map((failure) => failure.reason_code), ["invalid_verifier_input"]);
+});
