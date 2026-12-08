@@ -19,7 +19,7 @@ import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { loadIssuerEvents, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { renderDossierMarkdown } from "../src/dossier.ts";
-import { createTurnHydrator, type SplitListing } from "../src/turn-hydration.ts";
+import { createTurnHydrator, issuersWithoutFilings, type SplitListing } from "../src/turn-hydration.ts";
 import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -880,4 +880,73 @@ test("a cold company's latest 8-Ks and segment revenue reach its dossier on the 
   const later = recorder();
   await hydrator()([{ issuer_id: META, label: "META" }], later.turn);
   assert.deepEqual([requests.length, later.events.map((event) => event.tool_name)], [fetched, ["fetch_filings", "fetch_filings"]], "only the faked filings fetch, which stored nothing, runs again");
+});
+
+test("issuersWithoutFilings flags issuers with stale share counts for SEC refresh, respecting cooldown and frozen issuers", async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for turn hydration coverage");
+    return;
+  }
+  const { db, pool } = await hydrationDatabase(t, "turn-hydration-stale-sec");
+  const sharesMetric = randomUUID();
+  const staleIssuer = randomUUID();
+  const freshIssuer = randomUUID();
+  const recentlyFetchedIssuer = randomUUID();
+  await db.query(
+    `insert into metrics (metric_id, metric_key, display_name, unit_class, aggregation, interpretation, canonical_source_class)
+      values ($1::uuid, 'shares_outstanding', 'Shares outstanding', 'shares', 'point', 'neutral', 'gaap')`,
+    [sharesMetric],
+  );
+  await db.query(
+    `insert into issuers (issuer_id, legal_name) values
+      ($1::uuid, 'Stale Shares Co'),
+      ($2::uuid, 'Fresh Shares Co'),
+      ($3::uuid, 'Recently Refreshed Co')`,
+    [staleIssuer, freshIssuer, recentlyFetchedIssuer],
+  );
+
+  const seed = async (issuerId: string, sharesPeriodEnd: string, sharesAsOf: string) => {
+    await db.query(
+      `insert into facts
+       select (jsonb_populate_record(null::facts, to_jsonb(f) || jsonb_build_object('fact_id', gen_random_uuid(), 'subject_id', $1::uuid))).*
+         from facts f where f.fact_id = $2`,
+      [issuerId, IDS.grossProfit2023],
+    );
+    await db.query(
+      `insert into facts (fact_id, subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period,
+                          value_num, unit, currency, scale, as_of, reported_at, observed_at, source_id, method, verification_status,
+                          freshness_class, coverage_level, confidence)
+       values (gen_random_uuid(), 'issuer', $1::uuid, $2::uuid, 'point', $3::date, $3::date, 2026, 'FY',
+               1000000000, 'shares', null, 1, $4::timestamptz, $4::timestamptz, $4::timestamptz, $5::uuid,
+               'reported', 'authoritative', 'filing_time', 'full', 1)`,
+      [issuerId, sharesMetric, sharesPeriodEnd, sharesAsOf, IDS.sourceV1],
+    );
+  };
+
+  const cutoff = "2026-12-08T05:10:00.000Z";
+  await seed(staleIssuer, "2026-02-18", "2026-11-11T00:00:00.000Z");
+  await seed(freshIssuer, "2026-10-30", "2026-11-11T00:00:00.000Z");
+  await seed(recentlyFetchedIssuer, "2026-02-18", "2026-12-08T03:00:00.000Z");
+
+  const due = await issuersWithoutFilings(pool, [IDS.issuerA, staleIssuer, freshIssuer, recentlyFetchedIssuer], cutoff);
+  assert.deepEqual([...due], [staleIssuer], "only the issuer whose shares_outstanding is >130 days old and not recently fetched is queued");
+
+  // If a stale-share SEC refresh finishes without inserting a newer share count, it cools down for 6 hours instead of retrying every 60s.
+  let clock = 50_000_000;
+  let calls = 0;
+  const hydrate = createTurnHydrator({
+    db: pool,
+    env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+    fetchFilings: async () => { calls += 1; return STORED; },
+    fetchBars: async () => new Map(),
+    now: () => clock,
+  });
+  await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
+  assert.equal(calls, 1);
+  clock += 120_000;
+  await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
+  assert.equal(calls, 1, "a completed no-op refresh holds off for six hours");
+  clock += 6 * 60 * 60_000;
+  await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
+  assert.equal(calls, 2);
 });

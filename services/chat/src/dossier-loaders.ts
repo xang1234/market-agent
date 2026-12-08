@@ -22,7 +22,7 @@ import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.
 import { readPriceObservations } from "../../market/src/price-observations.ts";
 import { selectPrice } from "../../market/src/select-price.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { completedSessionsEnd, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
@@ -829,21 +829,24 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
   const completedEnd = completedSessionsEnd(read.as_of, listing.timezone);
   const { rows } = await db.query<{ close: string; ts: Date | string; range_as_of: Date | string; fetched_at: Date | string; source_id: string; currency: string }>(
     `with latest_per_range as (
-       select distinct on (r.bar_range_id)
-              b.close::text as close, b.ts, r.as_of as range_as_of, r.fetched_at,
-              r.source_id::text as source_id, r.currency, r.adjustment_basis, r.bar_range_id
-         from market_bar_ranges r
-         join market_bars b on b.bar_range_id = r.bar_range_id
-         join sources s on s.source_id = r.source_id
-        where r.listing_id = $1::uuid
-          and r.interval = '1d'
-          and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
-          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
-          and r.as_of <= $2::timestamptz
-          and b.ts <= $2::timestamptz
-          and b.ts < $4::timestamptz
-          and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-        order by r.bar_range_id, b.ts desc
+       select close, ts, range_as_of, fetched_at, source_id, currency, adjustment_basis, bar_range_id
+         from (
+           select b.close::text as close, b.ts, r.as_of as range_as_of, r.fetched_at,
+                  r.source_id::text as source_id, r.currency, r.adjustment_basis, r.bar_range_id,
+                  row_number() over (partition by r.bar_range_id order by b.ts desc) as rn
+             from market_bar_ranges r
+             join market_bars b on b.bar_range_id = r.bar_range_id
+             join sources s on s.source_id = r.source_id
+            where r.listing_id = $1::uuid
+              and r.interval = '1d'
+              and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
+              and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+              and r.as_of <= $2::timestamptz
+              and b.ts <= $2::timestamptz
+              and b.ts < $4::timestamptz
+              and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
+         ) ranked
+        where rn <= 2
      )
      select close, ts, range_as_of, fetched_at, source_id, currency
        from latest_per_range
@@ -855,13 +858,25 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
   // (never earlier than the bar or r.as_of) and must not postdate the cutoff's reference date.
   const referenceDate = splitReferenceDate(read.as_of, listing.timezone);
   const picked = rows
-    .map((row) => ({
-      row,
-      basisDate: localDateOf(Math.max(Date.parse(iso(row.ts)), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
-    }))
-    .find((entry) => entry.basisDate <= referenceDate);
+    .map((row) => {
+      const barIso = iso(row.ts);
+      const tradeDate = dailyBarSessionDate(barIso, listing.timezone);
+      const overnightStamped = sessionDate(barIso, listing.timezone) !== tradeDate;
+      return {
+        row,
+        barIso,
+        tradeDate,
+        overnightStamped,
+        basisDate: localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
+      };
+    })
+    .find((entry) =>
+      entry.basisDate <= referenceDate
+      && isCompletedSession(entry.barIso, read.as_of, listing.timezone)
+      && (!entry.overnightStamped || isCompletedSession(entry.barIso, iso(entry.row.fetched_at), listing.timezone)),
+    );
   if (picked === undefined) return noUsableBar();
-  const tradeDate = localDateOf(Date.parse(iso(picked.row.ts)), listing.timezone);
+  const tradeDate = picked.tradeDate;
   if (!frozenPrices && tradeDate < lastRegularSessionDate(read.as_of, listing.timezone)) {
     return noUsableBar();
   }

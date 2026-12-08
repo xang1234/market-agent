@@ -21,7 +21,7 @@ import { createPolygonCaptureFetcher, PolygonFetchError, type PolygonCaptureFetc
 import type { ListingQueryExecutor } from "./listings.ts";
 import { recordPriceObservations, type CapturedPrice } from "./price-observations.ts";
 import { POLYGON_MARKET_SOURCE_ID } from "./provider-sources.ts";
-import { isCompletedSession, sessionDate, windowClosedAt } from "./ytd-window.ts";
+import { dailyBarSessionDate, isCompletedSession, sessionDate, windowClosedAt } from "./ytd-window.ts";
 
 export type CaptureListing = Readonly<{ listing_id: string; ticker: string; timezone: string; currency: string; issuer_id: string }>;
 
@@ -84,7 +84,7 @@ export function sessionCloses(listing: CaptureListing, evidence: PriceEvidence):
     const start = new Date(boundedInteger(bar.t, `${listing.ticker} daily bar ${index} t`, { min: 0, max: 8_640_000_000_000_000 })).toISOString();
     // A bar for a session still open is forming; its close is not yet a close.
     if (!isCompletedSession(start, evidence.completed_at, listing.timezone)) return [];
-    const observedAt = windowClosedAt(sessionDate(start, listing.timezone), [listing.timezone]);
+    const observedAt = windowClosedAt(dailyBarSessionDate(start, listing.timezone), [listing.timezone]);
     return [observation(listing, evidence, "session_close", priceToken(bar.c, `${listing.ticker} daily bar ${index} c`), observedAt, evidence.completed_at)];
   });
 }

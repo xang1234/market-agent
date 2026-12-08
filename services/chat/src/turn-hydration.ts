@@ -12,10 +12,9 @@
 // with a Polygon key.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
-import { localDateOf } from "../../financial-core/src/public-time.ts";
-import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { SHARE_COUNT_MAX_AGE_DAYS, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
-import { completedSessionsEnd, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
@@ -109,12 +108,13 @@ export function createTurnHydrator(deps: {
   };
   // A one-subject fetch is started when `due` or its last fetch failed (it may
   // have stored only part), and one that is running is waited on. One that
-  // stored nothing is not started again for EMPTY_COOLDOWN_MS (#688).
+  // already settled without satisfying `due` (empty, or a stale-filings refresh
+  // with no newer filing on SEC) is not started again for EMPTY_COOLDOWN_MS (#688).
   const single = (key: string, subject: string, due: boolean, fetch: () => Promise<Outcome<unknown>>): Fetch | undefined => {
     const entry = current(key);
     if (entry) return entry;
     const last = fetches.get(key);
-    if (last?.outcomes?.get(subject) === "empty" && now() - last.at < EMPTY_COOLDOWN_MS) return undefined;
+    if (last !== undefined && state(last) === "done" && now() - last.at < EMPTY_COOLDOWN_MS) return undefined;
     return due || (last !== undefined && state(last) === "failed")
       ? start([key], [subject], async () => new Map([[subject, await fetch()]]))
       : undefined;
@@ -258,31 +258,48 @@ async function listingsToPrice(
   const zones = unzoned.length === 0 ? new Map<string, string>() : await listingTimeZones(db, unzoned);
   const withZones = listed.map(({ timezone, ...listing }) => ({ ...listing, timeZone: timezone ?? zones.get(listing.id) ?? "UTC" }));
   if (!staleOnly) return withZones;
-  const { rows } = await db.query<{ listing_id: string; latest_ts: Date | string }>(
-    `select listing.id::text as listing_id, max(b.ts) as latest_ts
-       from unnest($1::uuid[], $2::timestamptz[]) as listing(id, completed_end)
-       join market_bar_ranges r on r.listing_id = listing.id
-       join market_bars b on b.bar_range_id = r.bar_range_id
-       join sources s on s.source_id = r.source_id
-      where r.interval = '1d'
-        and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
-        and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
-        and r.as_of <= $3::timestamptz
-        and b.ts <= $3::timestamptz
-        and b.ts < listing.completed_end
-        and s.user_id is null
-      group by listing.id`,
+  const { rows } = await db.query<{ listing_id: string; ts: Date | string; fetched_at: Date | string }>(
+    `select listing_id, ts, fetched_at
+       from (
+         select listing.id::text as listing_id, b.ts, r.fetched_at,
+                row_number() over (partition by listing.id, r.bar_range_id order by b.ts desc) as rn
+           from unnest($1::uuid[], $2::timestamptz[]) as listing(id, completed_end)
+           join market_bar_ranges r on r.listing_id = listing.id
+           join market_bars b on b.bar_range_id = r.bar_range_id
+           join sources s on s.source_id = r.source_id
+          where r.interval = '1d'
+            and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
+            and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+            and r.as_of <= $3::timestamptz
+            and b.ts <= $3::timestamptz
+            and b.ts < listing.completed_end
+            and s.user_id is null
+       ) ranked
+      where rn <= 2`,
     [
       withZones.map((listing) => listing.id),
       withZones.map((listing) => completedSessionsEnd(cutoff, listing.timeZone)),
       cutoff,
     ],
   );
-  const latestByListing = new Map(rows.map((row) => [row.listing_id, row.latest_ts instanceof Date ? row.latest_ts.toISOString() : String(row.latest_ts)]));
+  const zoneByListing = new Map(withZones.map((listing) => [listing.id, listing.timeZone]));
+  const latestDateByListing = new Map<string, string>();
+  for (const row of rows) {
+    const timeZone = zoneByListing.get(row.listing_id);
+    if (timeZone === undefined) continue;
+    const barIso = row.ts instanceof Date ? row.ts.toISOString() : String(row.ts);
+    const fetchedIso = row.fetched_at instanceof Date ? row.fetched_at.toISOString() : String(row.fetched_at);
+    const tradeDate = dailyBarSessionDate(barIso, timeZone);
+    const overnightStamped = sessionDate(barIso, timeZone) !== tradeDate;
+    if (!isCompletedSession(barIso, cutoff, timeZone)) continue;
+    if (overnightStamped && !isCompletedSession(barIso, fetchedIso, timeZone)) continue;
+    const prev = latestDateByListing.get(row.listing_id);
+    if (prev === undefined || tradeDate > prev) latestDateByListing.set(row.listing_id, tradeDate);
+  }
   return withZones.filter((listing) => {
-    const latest = latestByListing.get(listing.id);
+    const latest = latestDateByListing.get(listing.id);
     if (latest === undefined) return true;
-    return localDateOf(Date.parse(latest), listing.timeZone) < lastRegularSessionDate(cutoff, listing.timeZone);
+    return latest < lastRegularSessionDate(cutoff, listing.timeZone);
   });
 }
 
@@ -313,14 +330,42 @@ async function listingsWithoutSplits(
     .map(({ listing_id, ticker, issuer_id }) => ({ listing_id, ticker, issuer_id }));
 }
 
-export async function issuersWithoutFilings(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>): Promise<Set<string>> {
+const SEC_REFRESH_COOLDOWN_HOURS = 6;
+
+export async function issuersWithoutFilings(
+  db: Pick<QueryExecutor, "query">,
+  issuerIds: ReadonlyArray<string>,
+  cutoff: string,
+): Promise<Set<string>> {
   if (issuerIds.length === 0) return new Set();
+  const staleCutoffDate = new Date(Date.parse(cutoff) - SHARE_COUNT_MAX_AGE_DAYS * 86_400_000).toISOString().slice(0, 10);
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
-      where not exists (select 1 from facts f join sources s on s.source_id = f.source_id
-                         where f.subject_kind = 'issuer' and f.subject_id = issuer.id and f.fiscal_year is not null and ${PUBLIC_SOURCE_SQL})`,
-    [issuerIds],
+      where not exists (
+              select 1 from facts f join sources s on s.source_id = f.source_id
+               where f.subject_kind = 'issuer'
+                 and f.subject_id = any(issuer_family_ids(issuer.id))
+                 and f.fiscal_year is not null
+                 and ${PUBLIC_SOURCE_SQL}
+            )
+         or (
+              not (lower(issuer.id::text) = any($4::text[]))
+              and exists (
+                select 1
+                  from facts f
+                  join metrics m on m.metric_id = f.metric_id
+                  join sources s on s.source_id = f.source_id
+                 where f.subject_kind = 'issuer'
+                   and f.subject_id = any(issuer_family_ids(issuer.id))
+                   and m.metric_key = 'shares_outstanding'
+                   and f.period_end is not null
+                   and ${PUBLIC_SOURCE_SQL}
+                having max(f.period_end) < $3::date
+                   and max(f.as_of) <= $2::timestamptz - interval '${SEC_REFRESH_COOLDOWN_HOURS} hours'
+              )
+            )`,
+    [issuerIds, cutoff, staleCutoffDate, [...FROZEN_ISSUER_IDS]],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }

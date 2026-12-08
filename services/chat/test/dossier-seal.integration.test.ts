@@ -1034,6 +1034,48 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const staleSplitRead = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: staleSplitListing }, { id: staleSplitListing, label: "NVDS", timezone: "America/New_York" }, false);
     assert.equal(staleSplitRead.status, "declined");
     assert.equal(staleSplitRead.reason_code, "split_history_stale");
+
+    // 4. Cached Monday daily bar stamped at Sunday 21:00 EST (02:00Z Monday) resolves to Monday 2026-12-07,
+    //    while a forming Tuesday 02:00Z bar is ignored before Tuesday's close.
+    const overnightInstrument = randomUUID();
+    const overnightListing = randomUUID();
+    await client.query(`insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_g')`, [overnightInstrument, NVDA]);
+    await client.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1::uuid, $2::uuid, 'XNAS', 'NVDO', 'USD', 'America/New_York')`, [overnightListing, overnightInstrument]);
+    await client.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, '2026-12-08T05:05:00Z'::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`, [overnightListing]);
+    const overnightRange = (await client.query<{ id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'polygon', '1d', 'split_adjusted',
+               '2026-12-01T05:00:00Z', '2026-12-08T05:00:00Z', '2026-12-07T02:00:00Z', 'eod', 'USD',
+               '2026-12-08T05:05:00Z', '2126-12-08T05:05:00Z')
+       returning bar_range_id::text as id`,
+      [overnightListing],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1::uuid, '2026-12-07T02:00:00Z', 95.8, 96.5, 95.5, 96.34, 1000),
+              ($1::uuid, '2026-12-08T02:00:00Z', 96.4, 97.0, 96.0, 96.90, 500)`,
+      [overnightRange],
+    );
+    const overnightRead = await loadLatestPrice(
+      client,
+      { issuer_id: NVDA, as_of: "2026-12-08T05:10:40.000Z", user_id: USER_ID, listing_id: overnightListing },
+      { id: overnightListing, label: "NVDO", timezone: "America/New_York" },
+      false,
+    );
+    assert.equal(overnightRead.status, "ok");
+    assert.equal(overnightRead.data.trade_date, "2026-12-07");
+    assert.equal(overnightRead.data.value, "96.34");
+
+    // An overnight-stamped Monday bar fetched intraday BEFORE Monday closed must never pass as Monday's close.
+    await client.query(`update market_bar_ranges set fetched_at = '2026-12-07T16:00:00Z'::timestamptz where bar_range_id = $1::uuid`, [overnightRange]);
+    const intradayOvernightRead = await loadLatestPrice(
+      client,
+      { issuer_id: NVDA, as_of: "2026-12-08T05:10:40.000Z", user_id: USER_ID, listing_id: overnightListing },
+      { id: overnightListing, label: "NVDO", timezone: "America/New_York" },
+      false,
+    );
+    assert.equal(intradayOvernightRead.status, "not_on_file");
   });
 
   await t.test("extraction_correction resolves through its correction chain and its superseded or not-yet-public ancestors", async () => {

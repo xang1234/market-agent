@@ -70,6 +70,14 @@ test("a market holiday is not a regular session, so the close before it stays th
   assert.equal(lastRegularSessionDate("2026-12-27T15:00:00.000Z", "America/New_York"), "2026-12-24");
 });
 
+test("sessionCloses dates an overnight-stamped Monday bar to Monday's close, not Sunday's", () => {
+  const body = barsBody([{ start: "2026-12-07T02:00:00.000Z", c: "96.34" }]);
+  const captured = sessionCloses(LISTING, evidence(body, "2026-12-08T05:10:00.000Z"));
+  assert.equal(captured.length, 1);
+  assert.equal(captured[0]!.observed_at, "2026-12-07T21:00:00.000Z");
+  assert.equal(captured[0]!.price_text, "96.34");
+});
+
 test("price capture records exact tokens once and reads the latest known by a cutoff", { timeout: 180_000 }, async (t) => {
   if (!dockerAvailable()) {
     t.skip("Docker is required for price observation coverage");
