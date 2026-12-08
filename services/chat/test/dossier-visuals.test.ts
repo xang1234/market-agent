@@ -140,6 +140,24 @@ test("near-equal (<1.05x) and extreme (>100x) multiples fall back to a plain lea
   ]);
 });
 
+test("a continuing-operations diluted EPS fact labels its KPI tile with its scope (#875)", () => {
+  const rows = year("2026-01-25", 2026, ACME).map((row) => ({
+    ...row,
+    fact_id: stableUuid(`MNST:${row.fact_id}`),
+    ...(row.metric_key === "eps_diluted" ? { concept_scopes: ["continuing_operations_eps" as const] } : {}),
+  }));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { issuer_id: stableUuid("visuals-test:MNST"), company: "MNST" })] });
+  const [strip] = visuals(dossier);
+  const items = strip!.items as Array<{ label: string; format: string }>;
+  assert.deepEqual(items.find((item) => item.format === "$4.00"), {
+    label: "Diluted EPS (continuing ops)",
+    value_ref: factOf(dossier, "EPS (diluted, continuing operations, excludes discontinued operations)").fact_id,
+    format: "$4.00",
+    tag: "FY2026",
+    tone: "neutral",
+  });
+});
+
 test("nothing is drawn without a figure to show: no filed figures, or one company with a single one", () => {
   assert.deepEqual(visuals(buildTurnDossier({ as_of: AS_OF, companies: [companyRead([])] })), []);
   assert.deepEqual(visuals(buildTurnDossier({ as_of: AS_OF, companies: [filer("ACME", "2026-01-25", { revenue: "1000000000" })] })), []);

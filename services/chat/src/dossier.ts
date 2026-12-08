@@ -1060,12 +1060,12 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       const restatedEps = restateFact(eps, "per_share");
       if (restatedEps.status === "ok" && rationalSign(restatedEps.value) > 0) {
         values.pe = plain(`P/E on ${latest!.label} ${epsLabel}`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+        if (epsScopes.length > 0) notes.push(`Note: ${latest!.label} ${epsLabel}.`);
       } else if (restatedEps.status === "incompatible_basis") {
         notes.push("P/E is not shown: diluted EPS does not have a verifiable as-filed split basis.");
       } else if (restatedEps.status === "split_history_unverified" && shareDecline?.reason !== "split_history_unverified") {
         notes.push("P/E is not shown: the split history is not verified through the cutoff.");
       }
-      if (epsScopes.length > 0) notes.push(`Note: ${latest!.label} ${epsLabel}.`);
     } else {
       notes.push(`P/E is not shown: price is in ${priceCurrency} while diluted EPS is not in ${priceCurrency}.`);
     }

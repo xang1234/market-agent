@@ -101,8 +101,12 @@ function kpiStrip(input: DossierVisualInput, company: CompanyDossier, shown: Ret
     const note = subtitle ? input.dossier.entries.get(subtitle.pick(company) ?? "") : undefined;
     const derived = note?.kind === "derived" ? note : undefined;
     const sign = tone === "subtitle" ? signOf(derived) : signOf(value.entry);
+    const tileLabel =
+      value.entry.kind === "fact" && value.entry.metric_key === "eps_diluted" && value.entry.label.includes("continuing operations")
+        ? "Diluted EPS (continuing ops)"
+        : label;
     const item = {
-      label,
+      label: tileLabel,
       value_ref: value.value_ref,
       format: value.format,
       ...(value.ref_kind === "series" ? { ref_kind: "series", tag: "YTD" } : { tag: value.entry.period }),
