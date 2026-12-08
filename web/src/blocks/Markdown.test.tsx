@@ -105,3 +105,35 @@ test('an analyst inference as chat renders it is one quote with one bold label, 
   assert.doesNotMatch(html, /<(a|code|em|del|b)[\s>]/)
   assert.match(html, /Demand looks durable\. &gt; \*\*Analyst inference:\*\* _now_ see \[this\]\(ours\) ~~not~~, `code`, &lt;b&gt;bold&lt;\/b&gt; and a \\ slash\./)
 })
+
+test('a GFM table sits in a card with dividers between rows only, a pinned first column, and right-aligned figures', async () => {
+  const html = await renderHtml(<Markdown text={GFM_TABLE} />)
+  assert.match(html, /<div class="[^"]*\brounded-xl\b[^"]*\bborder\b[^"]*">/)
+  assert.match(html, /<div class="[^"]*\bscroll-edge\b[^"]*\boverflow-x-auto\b[^"]*">\s*<table/)
+  assert.doesNotMatch(html, /<t[hd] class="[^"]*\bborder\b(?!-)/, 'no full-box cell borders')
+  assert.match(html, /<td class="[^"]*\bborder-t\b[^"]*\bfirst:sticky\b[^"]*">Revenue<\/td>/)
+  assert.match(html, /<th class="[^"]*\buppercase\b[^"]*\btracking-wider\b[^"]*\btext-right\b[^"]*">FY25<\/th>/)
+})
+
+test('Copy table copies the cells as shown, tab separated, without screen-reader-only words', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  const copied: string[] = []
+  Object.defineProperty(globalThis.navigator, 'clipboard', {
+    value: { writeText: async (text: string) => void copied.push(text) },
+    configurable: true,
+  })
+  const chip = <button type="button">$12.59B<span className="sr-only"> (opens its source)</span></button>
+  try {
+    const root = createRoot(dom.window.document.getElementById('root')!)
+    await act(async () => root.render(<Markdown text={['| Metric | FY25 |\n| --- | --- |\n| Revenue | ', chip, ' |\n| Growth | -0.8% |']} />))
+    const copy = dom.window.document.querySelector<HTMLButtonElement>('button[aria-label="Copy this table for a spreadsheet"]')!
+    await act(async () => copy.click())
+    // A leading sign is escaped so a spreadsheet keeps it as text, not a formula.
+    assert.deepEqual(copied, ["Metric\tFY25\r\nRevenue\t$12.59B\r\nGrowth\t'-0.8%"])
+    await act(async () => root.unmount())
+  } finally {
+    delete (globalThis.navigator as { clipboard?: unknown }).clipboard
+    restoreGlobals()
+  }
+})

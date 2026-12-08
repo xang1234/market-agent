@@ -11,7 +11,7 @@ import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from '..
 import { MetricsComparison } from './MetricsComparison.tsx'
 import { boundMetricsComparisonFixture, metricsComparisonFixture } from './fixtures.ts'
 import { validateBlock } from './BlockValidator.ts'
-import type { MetricsComparisonBlock } from './types.ts'
+import type { MetricsComparisonBlock, SubjectRef } from './types.ts'
 
 test('MetricsComparison renders formatted cell values, tones, and the primary-subject row', () => {
   const html = renderToStaticMarkup(<MetricsComparison block={metricsComparisonFixture} />)
@@ -25,9 +25,8 @@ test('MetricsComparison renders formatted cell values, tones, and the primary-su
   assert.match(html, /text-positive/)
   assert.match(html, /text-negative/)
 
-  // The primary subject's row is flagged + highlighted.
-  assert.match(html, /data-primary="true"/)
-  assert.match(html, /bg-accent-soft/)
+  // The primary subject's row is flagged and tinted, its pinned cell included.
+  assert.match(html, /data-primary="true"><th scope="row" class="[^"]*\bsticky\b[^"]*var\(--color-accent-soft\)/)
 })
 
 test('MetricsComparison wires present cells to their backing fact via InspectableRef', () => {
@@ -150,6 +149,57 @@ test('clicking a cell opens its fact with the text the cell shows', async () => 
       ref: { kind: 'fact', id: '22222222-2222-4222-9222-000000000002' },
       shownAs: '30.0×',
     }])
+    await act(async () => root.unmount())
+  } finally {
+    restoreGlobals()
+  }
+})
+
+test('clicking a metric sorts rows by its figures, highest then lowest first, gaps last, then back to the block order', async () => {
+  const subject = (n: number): SubjectRef => ({ kind: 'issuer', id: `99999999-9999-4999-9999-99999999999${n}` })
+  const cell = (format: string) => ({ value_ref: '22222222-2222-4222-9222-000000000001', format })
+  const block: MetricsComparisonBlock = {
+    id: 'mc-sort',
+    kind: 'metrics_comparison',
+    snapshot_id: '11111111-1111-4111-9111-111111111111',
+    data_ref: { kind: 'metrics_comparison', id: 'mc-sort' },
+    source_refs: [],
+    as_of: '2024-09-30T00:00:00.000Z',
+    subjects: [subject(1), subject(2), subject(3), subject(4), subject(5)],
+    subject_labels: ['AAPL', 'MSFT', 'AMD', 'NVDA', 'INTC'],
+    metrics: ['Revenue', 'Growth'],
+    cells: [
+      [cell('$275.2B'), cell('+9.8%')],
+      [null, cell('-0.8%')],
+      [cell('$900M'), cell('+14.2%')],
+      [cell('$1.2T'), null],
+      [cell('n/a'), cell('+2.0%')],
+    ],
+  }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  try {
+    const root = createRoot(dom.window.document.getElementById('root')!)
+    await act(async () => root.render(<MetricsComparison block={block} />))
+    const doc = dom.window.document
+    const rows = () => [...doc.querySelectorAll('tbody tr th')].map((th) => th.textContent)
+    const header = (name: string) => [...doc.querySelectorAll<HTMLButtonElement>('thead button')].find((b) => b.textContent === name)!
+    const ariaSort = (name: string) => header(name).closest('th')!.getAttribute('aria-sort')
+
+    await act(async () => header('Revenue').click())
+    assert.deepEqual(rows(), ['NVDA', 'AAPL', 'AMD', 'MSFT', 'INTC'])
+    assert.equal(ariaSort('Revenue'), 'descending')
+
+    await act(async () => header('Revenue').click())
+    assert.deepEqual(rows(), ['AMD', 'AAPL', 'NVDA', 'MSFT', 'INTC'])
+    assert.equal(ariaSort('Revenue'), 'ascending')
+
+    await act(async () => header('Revenue').click())
+    assert.deepEqual(rows(), ['AAPL', 'MSFT', 'AMD', 'NVDA', 'INTC'])
+    assert.equal(ariaSort('Revenue'), null)
+
+    await act(async () => header('Growth').click())
+    assert.deepEqual(rows(), ['AMD', 'AAPL', 'INTC', 'MSFT', 'NVDA'])
     await act(async () => root.unmount())
   } finally {
     restoreGlobals()
