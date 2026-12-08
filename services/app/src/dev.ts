@@ -33,6 +33,7 @@ function requestHandlerOf(name: string, server: Server): Handler {
 }
 
 let services: Partial<Record<DevService, { server: Server; close: () => Promise<void> }>> = {};
+let closeShared = async () => {};
 let api: Handler;
 if (uiMode) {
   const replayFile = process.env.DEV_REPLAY_FILE || DEFAULT_REPLAY_FILE;
@@ -40,20 +41,26 @@ if (uiMode) {
   console.log(`UI mode: replaying ${replayFile} (no services, database or network)`);
 } else {
   // Imported here, not at the top: UI mode needs none of these (or their packages).
-  const { buildChatDevServer } = await import("../../chat/src/dev-server.ts");
+  const { buildChatDevServer, createSharedDevPool } = await import("../../chat/src/dev-server.ts");
   const { buildDevApiDevServer } = await import("../../dev-api/src/dev-server.ts");
   const { buildFundamentalsDevServer } = await import("../../fundamentals/src/dev-server.ts");
   const { buildMarketDevServer } = await import("../../market/src/dev-server.ts");
   const { buildResolverDevServer } = await import("../../resolver/src/dev-server.ts");
   const { buildWatchlistsDevServer } = await import("../../watchlists/src/dev-server.ts");
-  services = {
-    chat: await buildChatDevServer(process.env),
-    resolver: await buildResolverDevServer(process.env),
-    "dev-api": await buildDevApiDevServer(process.env),
-    watchlists: await buildWatchlistsDevServer(process.env),
-    market: await buildMarketDevServer(process.env),
-    fundamentals: await buildFundamentalsDevServer(process.env),
-  };
+  // Chat (with its analyst's reads), the resolver and watchlists share one pool
+  // when they read one database; market and fundamentals keep their own.
+  const databaseUrl = process.env.DATABASE_URL;
+  const shared = databaseUrl && (process.env.CHAT_DATABASE_URL ?? databaseUrl) === databaseUrl ? createSharedDevPool(databaseUrl) : undefined;
+  if (shared) closeShared = () => shared.end();
+  const [chat, resolver, devApi, watchlists, market, fundamentals] = await Promise.all([
+    buildChatDevServer(process.env, shared),
+    buildResolverDevServer(process.env, shared),
+    buildDevApiDevServer(process.env),
+    buildWatchlistsDevServer(process.env, shared),
+    buildMarketDevServer(process.env),
+    buildFundamentalsDevServer(process.env),
+  ]);
+  services = { chat, resolver, "dev-api": devApi, watchlists, market, fundamentals };
   const handlers = Object.fromEntries(
     Object.entries(services).map(([name, built]) => [name, requestHandlerOf(name, built!.server)]),
   ) as Record<DevService, Handler>;
@@ -105,8 +112,8 @@ httpServer.listen(port, host, () => {
 for (const signal of ["SIGINT", "SIGTERM"] as const) {
   process.on(signal, () => {
     httpServer.close();
-    void Promise.allSettled([vite.close(), ...Object.values(services).map((s) => s!.close())]).finally(() =>
-      process.exit(0),
-    );
+    void Promise.allSettled([vite.close(), ...Object.values(services).map((s) => s!.close())])
+      .then(() => closeShared())
+      .finally(() => process.exit(0));
   });
 }

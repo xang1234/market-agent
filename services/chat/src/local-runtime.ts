@@ -429,6 +429,11 @@ function maxBlockAsOf(blocks: ReadonlyArray<Record<string, unknown>>): string | 
   return values.at(-1) ?? null;
 }
 
+// The dev app's shared pool (services/app), in place of one of its own.
+export function useLocalRuntimePool(shared: Pool): void {
+  localPool = shared;
+}
+
 function pool(): Pool {
   if (localPool) return localPool;
   const databaseUrl = process.env.CHAT_DATABASE_URL ?? process.env.DATABASE_URL;
