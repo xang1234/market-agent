@@ -1,15 +1,20 @@
-import { createContext, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react'
+import { createContext, lazy, Suspense, useContext, useEffect, useMemo, useReducer, useRef, type ReactNode } from 'react'
 
 import { HttpJsonError } from '../http/authFetch.ts'
 import { useAuth } from '../shell/useAuth.ts'
 import { EvidenceInspectorContext, type EvidenceInspectorContextValue } from './evidenceInspectorContext.ts'
-import { EvidenceInspectorPanel } from './EvidenceInspectorPanel.tsx'
 import { fetchEvidenceInspection } from './inspectionClient.ts'
-import type { EvidenceInspectionRef } from './inspectionTypes.ts'
+import type { EvidenceInspection, EvidenceInspectionRef } from './inspectionTypes.ts'
 import { CLOSED, inspectorStackReducer, type InspectorPage, type InspectorStack } from './inspectorStack.ts'
 
 const EVIDENCE_INSPECTION_UNAVAILABLE_MESSAGE = 'Evidence is not available for this artifact.'
 const INSPECTING_ATTRIBUTE = 'data-inspecting'
+// A sealed snapshot never changes, so neither does what it shows for a ref.
+const MAX_CACHED_INSPECTIONS = 100
+
+// The panel loads with the first inspection, not with every page.
+const loadPanel = () => import('./EvidenceInspectorPanel.tsx')
+const EvidenceInspectorPanel = lazy(() => loadPanel().then((module) => ({ default: module.EvidenceInspectorPanel })))
 
 type Navigation = 'open' | 'push'
 
@@ -30,6 +35,18 @@ export function EvidenceInspectorProvider({ children }: { children: ReactNode })
   const requestSeqRef = useRef(0)
   const originRef = useRef<HTMLElement | null>(null)
   const lastClickedRef = useRef<HTMLElement | null>(null)
+  // Loads by request, aborted once no page in the stack waits for them.
+  const inflightRef = useRef(new Map<number, AbortController>())
+  // Inspections by user, snapshot and ref; insertion order is recency.
+  const cacheRef = useRef(new Map<string, EvidenceInspection>())
+
+  useEffect(() => {
+    for (const [request, controller] of inflightRef.current) {
+      if (stack.some((page) => 'request' in page && page.request === request)) continue
+      controller.abort()
+      inflightRef.current.delete(request)
+    }
+  }, [stack])
 
   // The control under the current click is the opener. document.activeElement
   // is only the fallback: Safari and Firefox on macOS do not focus a clicked
@@ -52,6 +69,7 @@ export function EvidenceInspectorProvider({ children }: { children: ReactNode })
     dispatch({ type: 'close' })
     originRef.current?.removeAttribute(INSPECTING_ATTRIBUTE)
     originRef.current = null
+    cacheRef.current.clear()
   }, [userId])
 
   const controls = useMemo<InspectorControls>(() => {
@@ -63,6 +81,8 @@ export function EvidenceInspectorProvider({ children }: { children: ReactNode })
     }
 
     function show(navigation: Navigation, page: InspectorPage) {
+      // Starts the panel's chunk with the click, alongside the inspection's request.
+      void loadPanel()
       if (navigation === 'open') {
         releaseOrigin()
         const origin = lastClickedRef.current ?? openerElement()
@@ -90,18 +110,36 @@ export function EvidenceInspectorProvider({ children }: { children: ReactNode })
         show(navigation, { kind: 'evidence', request, snapshotId, ref, shownAs, load: { kind: 'error', message: 'Sign in to inspect evidence.' } })
         return
       }
+      const key = `${session.userId}:${snapshotId}:${ref.kind}:${ref.id}`
+      const cache = cacheRef.current
+      const cached = cache.get(key)
+      if (cached !== undefined) {
+        cache.delete(key)
+        cache.set(key, cached)
+        show(navigation, { kind: 'evidence', request, snapshotId, ref, shownAs, load: { kind: 'ready', inspection: cached } })
+        return
+      }
+      const controller = new AbortController()
+      inflightRef.current.set(request, controller)
       show(navigation, { kind: 'evidence', request, snapshotId, ref, shownAs, load: { kind: 'loading' } })
-      fetchEvidenceInspection({ userId: session.userId, snapshotId, ref })
+      fetchEvidenceInspection({ userId: session.userId, snapshotId, ref, signal: controller.signal })
         .then((inspection) => {
+          cache.set(key, inspection)
+          for (const oldest of cache.keys()) {
+            if (cache.size <= MAX_CACHED_INSPECTIONS) break
+            cache.delete(oldest)
+          }
           dispatch({ type: 'settled', request, settlement: { kind: 'evidence', load: { kind: 'ready', inspection } } })
         })
         .catch((error) => {
+          if (controller.signal.aborted) return
           dispatch({
             type: 'settled',
             request,
             settlement: { kind: 'evidence', load: { kind: 'error', message: inspectionErrorMessage(error) } },
           })
         })
+        .finally(() => inflightRef.current.delete(request))
     }
 
     return {
@@ -139,12 +177,14 @@ export function EvidenceInspectorDock({ fallback = null }: { fallback?: ReactNod
   if (dock === null || dock.stack.length === 0) return fallback
   const { stack, controls } = dock
   return (
-    <EvidenceInspectorPanel
-      stack={stack}
-      inspector={controls.inside}
-      onBack={controls.back}
-      onClose={controls.close}
-    />
+    <Suspense fallback={fallback}>
+      <EvidenceInspectorPanel
+        stack={stack}
+        inspector={controls.inside}
+        onBack={controls.back}
+        onClose={controls.close}
+      />
+    </Suspense>
   )
 }
 
