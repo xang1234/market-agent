@@ -13,7 +13,7 @@ import { createSource } from "../../evidence/src/source-repo.ts";
 import type { QueryExecutor } from "../../evidence/src/types.ts";
 import { FINVIZ_DEV_CONSENSUS_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
 import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
-import { zonedDateStartUtcIso } from "../../market/src/range-canonicalization.ts";
+import { canonicalizeProviderBarRange, zonedDateStartUtcIso } from "../../market/src/range-canonicalization.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -298,7 +298,7 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(new Date().toISOString(), "America/New_York"), "America/New_York");
     const { rows: [range] } = await db.query<{ bar_range_id: string }>(
       `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
-       values ($1, $2, 'polygon', '1d', 'split_adjusted', '2025-12-20', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
+       values ($1, $2, 'polygon', '1d', 'split_adjusted', $3::timestamptz - interval '1 year 14 days', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
        returning bar_range_id::text as bar_range_id`,
       [LISTING, IDS.sourceV1, lastSession],
     );
@@ -350,6 +350,101 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
       ]);
     } finally {
       await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
+    }
+  });
+
+  await t.test("current bars stored over a YTD range are fetched once for a year of them; a year range holding a recent listing's few months is not fetched again, and reads no one-year return", async () => {
+    const NY = "America/New_York";
+    const now = new Date().toISOString();
+    const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(now, NY), NY);
+    for (const [since, fetched] of [["3 months", true], ["1 year 14 days", false]] as const) {
+      const { rows: [range] } = await db.query<{ bar_range_id: string }>(
+        `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+         values ($1, $2, 'polygon', '1d', 'split_adjusted', $3::timestamptz - $4::interval, $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
+         returning bar_range_id::text as bar_range_id`,
+        [LISTING, IDS.sourceV1, lastSession, since],
+      );
+      await db.query(
+        `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+         values ($1, $2::timestamptz - interval '2 months', 90, 90, 90, 90, 1000), ($1, $2::timestamptz, 100, 105, 99, 104, 1000)`,
+        [range!.bar_range_id, lastSession],
+      );
+      try {
+        const calls: Array<ReadonlyArray<HydrationListing>> = [];
+        const hydrate = createTurnHydrator({ db: pool, env: { MARKET_ORIGIN: "http://market.test" }, fetchFilings: async () => EMPTY, fetchBars: async (_origin, listings) => { calls.push(listings); return barsOutcomes(listings); } });
+        await hydrate([{ issuer_id: ZETA, label: "ZETA" }], recorder().turn);
+        assert.deepEqual(calls, fetched ? [[{ id: LISTING, timeZone: NY }]] : [], `a range from ${since} back`);
+        if (!fetched) {
+          const performance = (await loadTurnDossier(pool, { issuer_ids: [ZETA], as_of: now, user_id: null, snapshot_id: randomUUID() })).companies[0]!.price_performance;
+          assert.ok(performance.status === "not_on_file" || (performance.status === "ok" && performance.data.one_year_return === null), "no close from a year back");
+        }
+      } finally {
+        await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
+      }
+    }
+  });
+
+  await t.test("a hydrated listing reads a one-year return from exchange-local sessions, never a forming bar, and outside the frozen modes only a current one", async () => {
+    const NY = "America/New_York";
+    const TOKYO = "Asia/Tokyo";
+    const tokyo = randomUUID();
+    await db.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1, $2, 'XTKS', 'ZETT', 'JPY', $3)`, [tokyo, ZETA, TOKYO]);
+    const zoneOf = (listingId: string) => (listingId === tokyo ? TOKYO : NY);
+    // The listing's closes, each stamped at the start of its exchange-local session, and in New York an
+    // overnight-stamped bar (21:00 on Dec 7) for the Dec 8 session. Dec 9, 2025 is after the year-ago date.
+    const closes = (timeZone: string) => [
+      ...([["2025-12-04", 100], ["2025-12-05", 120], ["2025-12-09", 999], ["2026-12-07", 140], ["2026-12-08", 150]] as const)
+        .map(([date, close]) => ({ ts: zonedDateStartUtcIso(date, timeZone), close })),
+      ...(timeZone === NY ? [{ ts: "2026-12-08T02:00:00.000Z", close: 888 }] : []),
+    ].sort((a, b) => a.ts.localeCompare(b.ts));
+    // A market that stores each split-adjusted range it is asked for with the bars inside it, as the cached adapter does.
+    const fetchImpl = (async (_url: URL | string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { basis: string; range: { start: string; end: string }; subject_refs: Array<{ id: string }> };
+      const results = [];
+      for (const { id } of body.subject_refs) {
+        if (body.basis !== "split_adjusted") {
+          results.push({ listing: { id }, outcome: { outcome: "unavailable", reason: "missing_coverage" } });
+          continue;
+        }
+        const range = canonicalizeProviderBarRange(body.range, "1d", zoneOf(id));
+        const bars = closes(zoneOf(id)).filter((bar) => bar.ts >= range.start && bar.ts < range.end);
+        const { rows: [stored] } = await db.query<{ bar_range_id: string }>(
+          `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+           values ($1, $2, 'polygon', '1d', 'split_adjusted', $3, $4, $5, 'eod', 'USD', $4, '2126-02-01')
+           returning bar_range_id::text as bar_range_id`,
+          [id, IDS.sourceV1, range.start, range.end, bars.at(-1)!.ts],
+        );
+        for (const bar of bars) {
+          await db.query(`insert into market_bars (bar_range_id, ts, open, high, low, close, volume) values ($1, $2, $3, $3, $3, $3, 1000)`, [stored!.bar_range_id, bar.ts, bar.close]);
+        }
+        results.push({ listing: { id }, outcome: { outcome: "available", data: { bars } } });
+      }
+      return new Response(JSON.stringify({ results }), { status: 200 });
+    }) as typeof fetch;
+    try {
+      // Tuesday Dec 8, 2026, after New York's close: 07:00 on Dec 9 in Tokyo, before its close.
+      const cutoff = "2026-12-08T22:00:00.000Z";
+      const hydrate = createTurnHydrator({ db: pool, env: { MARKET_ORIGIN: "http://market.test" }, fetchFilings: async () => EMPTY, fetchBars: (origin, listings, now) => hydrateYtdBars({ origin, listings, now, fetchImpl }) });
+      const oneYear = async (listingId: string, asOf: string, frozen = false) => {
+        const dossier = await loadTurnDossier(pool, { issuer_ids: [ZETA], listing_ids: { [ZETA]: listingId }, as_of: asOf, user_id: null, snapshot_id: randomUUID(), frozen_prices: frozen });
+        const performance = dossier.companies[0]!.price_performance;
+        const id = performance.status === "ok" ? performance.data.one_year_return : null;
+        const entry = id === null ? undefined : dossier.entries.get(id);
+        return entry?.kind === "derived" ? [entry.value_text, entry.period] : null;
+      };
+      for (const listing of [LISTING, tokyo]) {
+        await hydrate([{ issuer_id: ZETA, label: "ZETA", listing_id: listing }], { ...recorder().turn, ytdCutoff: cutoff });
+        // Each date is the exchange's session, not the UTC date of Tokyo's midnight stamp (Dec 7 15:00Z).
+        assert.deepEqual(await oneYear(listing, cutoff), ["25.00%", "2025-12-05 close to 2026-12-08 close"], zoneOf(listing));
+      }
+      // Before New York's close, neither Dec 8's bar nor the overnight-stamped one is a close yet.
+      assert.deepEqual(await oneYear(LISTING, "2026-12-08T15:00:00.000Z"), ["16.67%", "2025-12-05 close to 2026-12-07 close"]);
+      // Weeks on, a live read shows no year that stopped in December; a frozen one still does.
+      assert.equal(await oneYear(LISTING, "2027-02-01T22:00:00.000Z"), null);
+      assert.deepEqual(await oneYear(LISTING, "2027-02-01T22:00:00.000Z", true), ["25.00%", "2025-12-05 close to 2026-12-08 close"]);
+    } finally {
+      await db.query(`delete from market_bar_ranges where listing_id = any($1::uuid[])`, [[LISTING, tokyo]]);
+      await db.query(`delete from listings where listing_id = $1`, [tokyo]);
     }
   });
 

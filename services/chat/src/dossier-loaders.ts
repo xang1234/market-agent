@@ -22,7 +22,7 @@ import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.
 import { readPriceObservations } from "../../market/src/price-observations.ts";
 import { selectPrice } from "../../market/src/select-price.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, isCurrentEnd, lastRegularSessionDate, sessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
@@ -913,7 +913,7 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
         ? { shared: chart, first: chart.first === turnChart!.index, own: null }
         : { shared: null, first: false, own: await ownChart() };
     })(),
-    loadOneYearCloses(db, listing.id, read.as_of, read.user_id),
+    loadOneYearCloses(db, listing, read.as_of, read.user_id, turn.frozen_prices === true),
   ]);
   if (drawn.shared) {
     const figures = priceFigures(drawn.shared.block, "ytd").filter((figure) => figure.company === listing.label);
@@ -928,33 +928,52 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
   return { status: "ok", data: { chart_blocks: [chart], figures: priceFigures(chart, "ytd"), gap: null, one_year: oneYear } };
 }
 
-// The latest split-adjusted close by the cutoff and the latest a year before it, from one stored range, so both share a basis.
-async function loadOneYearCloses(db: QueryExecutor, listingId: string, asOf: string, userId: string | null): Promise<PerfRead["one_year"]> {
-  const { rows } = await db.query<{ start_ts: Date; start_close: string; end_ts: Date; end_close: string; source_id: string }>(
+// How far before the cutoff a stored range must start to hold a one-year
+// return's start close: a year, and the week that close may fall in. Turn
+// hydration asks for no less (ytdRequestRange), and asks again for a listing
+// with no range this long (turn-hydration.ts listingsToPrice).
+export const ONE_YEAR_LOOKBACK = "1 year 7 days";
+
+// The latest completed split-adjusted close by the cutoff and the latest on or
+// before its session date a year earlier, within a week, from one stored range
+// so both share a basis, each dated by its exchange-local session as the
+// latest price is (loadLatestPrice). Outside the frozen modes the end close
+// must be current, as the YTD chart's is (isCurrentEnd).
+async function loadOneYearCloses(db: QueryExecutor, listing: Listing, asOf: string, userId: string | null, frozenPrices: boolean): Promise<PerfRead["one_year"]> {
+  const { rows } = await db.query<{ ts: Date | string; close: string; source_id: string; fetched_at: Date | string }>(
     `with picked as (
-       select r.bar_range_id, r.source_id
+       select r.bar_range_id, r.source_id, r.fetched_at
          from market_bar_ranges r join sources s on s.source_id = r.source_id
         where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
           and r.as_of <= $2::timestamptz and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-        order by r.range_start <= $2::timestamptz - interval '1 year' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
+        order by r.range_start <= $2::timestamptz - interval '${ONE_YEAR_LOOKBACK}' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
         limit 1
      ),
-     ended as (
-       select b.ts, b.close from market_bars b join picked p using (bar_range_id)
-        where b.ts <= $2::timestamptz order by b.ts desc limit 1
-     ),
-     started as (
-       select b.ts, b.close from market_bars b join picked p using (bar_range_id), ended e
-        where b.ts <= e.ts - interval '1 year' and b.ts > e.ts - interval '1 year' - interval '7 days'
-        order by b.ts desc limit 1
+     bars as (
+       select b.ts, b.close from market_bars b join picked using (bar_range_id)
+        where b.ts <= $2::timestamptz and b.ts < $4::timestamptz
      )
-     select s.ts as start_ts, s.close::text as start_close, e.ts as end_ts, e.close::text as end_close, (select source_id::text from picked) as source_id
-       from started s, ended e`,
-    [listingId, asOf, userId],
+     select b.ts, b.close::text as close, p.source_id::text as source_id, p.fetched_at
+       from bars b, picked p
+      where b.ts > (select max(ts) from bars) - interval '1 year 14 days'
+      order by b.ts desc`,
+    [listing.id, asOf, userId, completedSessionsEnd(asOf, listing.timezone)],
   );
-  const row = rows[0];
-  return row === undefined ? null : { start_date: utcDate(iso(row.start_ts)), start_close: row.start_close, end_date: utcDate(iso(row.end_ts)), end_close: row.end_close, source_id: row.source_id };
+  const closes = rows.flatMap((row) => {
+    const barIso = iso(row.ts);
+    const date = dailyBarSessionDate(barIso, listing.timezone);
+    const overnightStamped = sessionDate(barIso, listing.timezone) !== date;
+    const completed = isCompletedSession(barIso, asOf, listing.timezone)
+      && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), listing.timezone));
+    return completed ? [{ date, close: row.close, source_id: row.source_id }] : [];
+  });
+  const end = closes[0];
+  if (end === undefined || (!frozenPrices && !isCurrentEnd(end.date, asOf, listing.timezone))) return null;
+  // The same month and day a year earlier; a string compare reads Feb 29 of a non-leap year as after Feb 28.
+  const yearBefore = (date: string) => `${Number(date.slice(0, 4)) - 1}${date.slice(4)}`;
+  const start = closes.find((close) => close.date <= yearBefore(end.date) && close.date > yearBefore(shiftDate(end.date, -7)));
+  return start === undefined ? null : { start_date: start.date, start_close: start.close, end_date: end.date, end_close: end.close, source_id: end.source_id };
 }
 
 // ---------------------------------------------------------------------------

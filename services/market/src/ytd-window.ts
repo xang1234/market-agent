@@ -195,7 +195,7 @@ export function ytdReturns(bars: ReadonlyArray<DailyClose>): number[] {
   return bars.map((bar) => ((bar.close - base) / base) * 100);
 }
 
-function shiftDate(date: string, days: number): string {
+export function shiftDate(date: string, days: number): string {
   const day = new Date(`${date}T00:00:00.000Z`);
   day.setUTCDate(day.getUTCDate() + days);
   return day.toISOString().slice(0, 10);
