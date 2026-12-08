@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react'
+import { memo, useCallback, useMemo, useRef, useState } from 'react'
 import { SeverityBadge } from '../blocks/SeverityBadge.tsx'
 import { isStaleItem, severityForItem, tallySeverities, type ReviewSeverity } from './severity.ts'
 import { confidenceDistribution, type ConfidenceDistribution } from './queueStats.ts'
@@ -45,47 +45,34 @@ export type FactReviewQueueProps = {
   onApproveAllLow?: () => void | Promise<void>
 }
 
-type DecoratedItem = {
-  item: FactReviewQueueItem
-  severity: ReviewSeverity
-  isStale: boolean
-}
-
-function decorateItem(item: FactReviewQueueItem): DecoratedItem {
-  return { item, isStale: isStaleItem(item), severity: severityForItem(item) }
-}
-
 type DraftState = {
   candidateJson: string
   notes: string
 }
 
-type DraftRefs = {
-  candidate: HTMLTextAreaElement | null
-  notes: HTMLTextAreaElement | null
-}
-
 type PendingReviewIds = Record<string, true>
 
-export function FactReviewQueue({ items, onApprove, onEdit, onReject, onApproveAllLow }: FactReviewQueueProps) {
-  const queueKey = items.map((item) => `${item.review_id}:${JSON.stringify(item.candidate)}`).join('|')
-  return (
-    <FactReviewQueueContent
-      key={queueKey}
-      items={items}
-      onApprove={onApprove}
-      onEdit={onEdit}
-      onReject={onReject}
-      onApproveAllLow={onApproveAllLow}
-    />
-  )
-}
+type RowAction = 'edit' | 'approve' | 'reject'
 
-function FactReviewQueueContent({ items, onApprove, onEdit, onReject, onApproveAllLow }: FactReviewQueueProps) {
-  const draftRefs = useRef<Record<string, DraftRefs>>({})
+// Rows keep their own drafts: an approval elsewhere in the queue leaves every
+// other row's edits and notes as typed. A row's candidate text resets only when
+// the server sends that row a different candidate.
+export function FactReviewQueue({ items, onApprove, onEdit, onReject, onApproveAllLow }: FactReviewQueueProps) {
   const [validationErrors, setValidationErrors] = useState<Record<string, string | null>>({})
   const [actionErrors, setActionErrors] = useState<Record<string, string | null>>({})
   const [pendingReviewIds, setPendingReviewIds] = useState<PendingReviewIds>({})
+
+  const onAction = useCallback((action: RowAction, reviewId: string, draft: DraftState) => {
+    if (action === 'reject') {
+      void submitRejectAction(reviewId, draft, onReject, { setActionErrors, setPendingReviewIds })
+      return
+    }
+    void submitCandidateAction(reviewId, draft, action === 'edit' ? onEdit : onApprove, {
+      setValidationErrors,
+      setActionErrors,
+      setPendingReviewIds,
+    })
+  }, [onApprove, onEdit, onReject])
 
   if (items.length === 0) {
     return (
@@ -96,124 +83,127 @@ function FactReviewQueueContent({ items, onApprove, onEdit, onReject, onApproveA
     )
   }
 
-  const decorated = items.map(decorateItem)
-
   return (
     <section className="flex flex-col gap-3">
       <QueueSummary items={items} onApproveAllLow={onApproveAllLow} />
       <ul className="flex flex-col gap-3">
-        {decorated.map(({ item, severity, isStale }) => {
-          const draft = draftFromItem(item)
-          const validationError = validationErrors[item.review_id] ?? null
-          const actionError = actionErrors[item.review_id] ?? null
-          const isPending = pendingReviewIds[item.review_id] === true
-          return (
-            <li
-              key={item.review_id}
-              className={PAGE_PANEL_CLASS}
-            >
-              <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <div className="flex items-center gap-2">
-                    <SeverityBadge severity={severity} />
-                    <span className="text-sm font-medium text-fg">
-                      {item.reason.replaceAll('_', ' ')}
-                    </span>
-                  </div>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
-                    <ConfidenceChip label="Confidence" value={item.confidence} />
-                    <ConfidenceChip label="Threshold" value={item.threshold} />
-                    {isStale ? (
-                      <span className="rounded bg-warning-soft px-1.5 py-0.5 font-medium text-warning">
-                        Stale {formatDuration(item.age_seconds!)}
-                      </span>
-                    ) : null}
-                    <Timestamp value={item.created_at} />
-                  </div>
-                </div>
-                <div className="flex shrink-0 gap-2">
-                  <button
-                    type="button"
-                    disabled={isPending}
-                    className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-60"
-                    onClick={() =>
-                      void submitCandidateAction(item.review_id, readDraft(item.review_id, draftRefs.current), onEdit, {
-                        setValidationErrors,
-                        setActionErrors,
-                        setPendingReviewIds,
-                      })
-                    }
-                  >
-                    Save edit
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isPending}
-                    className="rounded-md border border-positive bg-positive px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
-                    onClick={() =>
-                      void submitCandidateAction(item.review_id, readDraft(item.review_id, draftRefs.current), onApprove, {
-                        setValidationErrors,
-                        setActionErrors,
-                        setPendingReviewIds,
-                      })
-                    }
-                  >
-                    Approve
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isPending}
-                    className="rounded-md border border-negative px-3 py-1.5 text-xs font-medium text-negative hover:bg-negative-soft disabled:cursor-not-allowed disabled:opacity-60"
-                    onClick={() =>
-                      void submitRejectAction(item.review_id, readDraft(item.review_id, draftRefs.current), onReject, {
-                        setActionErrors,
-                        setPendingReviewIds,
-                      })
-                    }
-                  >
-                    Reject
-                  </button>
-                </div>
-              </div>
-              <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(220px,320px)]">
-                <label className="flex min-w-0 flex-col gap-1 text-xs font-medium text-fg-soft">
-                  Candidate
-                  <textarea
-                    data-role="candidate"
-                    className="min-h-40 resize-y rounded-md border border-line-strong bg-surface p-2 font-mono text-xs text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent-soft"
-                    defaultValue={draft.candidateJson}
-                    ref={(node) => {
-                      setDraftCandidateRef(draftRefs.current, item.review_id, node)
-                    }}
-                  />
-                </label>
-                <div className="flex min-w-0 flex-col gap-3">
-                  <label className="flex flex-col gap-1 text-xs font-medium text-fg-soft">
-                    Notes
-                    <textarea
-                      data-role="notes"
-                      className="min-h-24 resize-y rounded-md border border-line-strong bg-surface p-2 text-sm text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent-soft"
-                      defaultValue={draft.notes}
-                      ref={(node) => {
-                        setDraftNotesRef(draftRefs.current, item.review_id, node)
-                      }}
-                    />
-                  </label>
-                  <dl className="grid gap-1 text-xs text-muted">
-                    <MetaRow label="Source" value={item.source_id ?? 'none'} />
-                    <MetaRow label="Metric" value={item.metric_id ?? 'none'} />
-                  </dl>
-                  {validationError ? <p className="text-xs text-negative">{validationError}</p> : null}
-                  {actionError ? <p className="text-xs text-negative">{actionError}</p> : null}
-                </div>
-              </div>
-            </li>
-          )
-        })}
+        {items.map((item) => (
+          <ReviewRow
+            key={item.review_id}
+            item={item}
+            validationError={validationErrors[item.review_id] ?? null}
+            actionError={actionErrors[item.review_id] ?? null}
+            isPending={pendingReviewIds[item.review_id] === true}
+            onAction={onAction}
+          />
+        ))}
       </ul>
     </section>
   )
 }
+
+const ReviewRow = memo(function ReviewRow({
+  item,
+  validationError,
+  actionError,
+  isPending,
+  onAction,
+}: {
+  item: FactReviewQueueItem
+  validationError: string | null
+  actionError: string | null
+  isPending: boolean
+  onAction: (action: RowAction, reviewId: string, draft: DraftState) => void
+}) {
+  const candidateRef = useRef<HTMLTextAreaElement>(null)
+  const notesRef = useRef<HTMLTextAreaElement>(null)
+  const candidateJson = useMemo(() => JSON.stringify(item.candidate, null, 2), [item.candidate])
+  const severity = severityForItem(item)
+  const isStale = isStaleItem(item)
+  const act = (action: RowAction) => onAction(action, item.review_id, {
+    candidateJson: candidateRef.current?.value ?? '',
+    notes: notesRef.current?.value ?? '',
+  })
+  return (
+    <li className={PAGE_PANEL_CLASS}>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <SeverityBadge severity={severity} />
+            <span className="text-sm font-medium text-fg">
+              {item.reason.replaceAll('_', ' ')}
+            </span>
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted">
+            <ConfidenceChip label="Confidence" value={item.confidence} />
+            <ConfidenceChip label="Threshold" value={item.threshold} />
+            {isStale ? (
+              <span className="rounded bg-warning-soft px-1.5 py-0.5 font-medium text-warning">
+                Stale {formatDuration(item.age_seconds!)}
+              </span>
+            ) : null}
+            <Timestamp value={item.created_at} />
+          </div>
+        </div>
+        <div className="flex shrink-0 gap-2">
+          <button
+            type="button"
+            disabled={isPending}
+            className="rounded-md border border-line-strong px-3 py-1.5 text-xs font-medium text-fg hover:bg-surface-2 disabled:cursor-not-allowed disabled:opacity-60"
+            onClick={() => act('edit')}
+          >
+            Save edit
+          </button>
+          <button
+            type="button"
+            disabled={isPending}
+            className="rounded-md border border-positive bg-positive px-3 py-1.5 text-xs font-medium text-white hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+            onClick={() => act('approve')}
+          >
+            Approve
+          </button>
+          <button
+            type="button"
+            disabled={isPending}
+            className="rounded-md border border-negative px-3 py-1.5 text-xs font-medium text-negative hover:bg-negative-soft disabled:cursor-not-allowed disabled:opacity-60"
+            onClick={() => act('reject')}
+          >
+            Reject
+          </button>
+        </div>
+      </div>
+      <div className="mt-3 grid gap-3 lg:grid-cols-[minmax(0,1fr)_minmax(220px,320px)]">
+        <label className="flex min-w-0 flex-col gap-1 text-xs font-medium text-fg-soft">
+          Candidate
+          <textarea
+            key={candidateJson}
+            data-role="candidate"
+            className="min-h-40 resize-y rounded-md border border-line-strong bg-surface p-2 font-mono text-xs text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent-soft"
+            defaultValue={candidateJson}
+            ref={candidateRef}
+          />
+        </label>
+        <div className="flex min-w-0 flex-col gap-3">
+          <label className="flex flex-col gap-1 text-xs font-medium text-fg-soft">
+            Notes
+            <textarea
+              data-role="notes"
+              className="min-h-24 resize-y rounded-md border border-line-strong bg-surface p-2 text-sm text-fg outline-none focus:border-accent focus:ring-2 focus:ring-accent-soft"
+              defaultValue=""
+              ref={notesRef}
+            />
+          </label>
+          <dl className="grid gap-1 text-xs text-muted">
+            <MetaRow label="Source" value={item.source_id ?? 'none'} />
+            <MetaRow label="Metric" value={item.metric_id ?? 'none'} />
+          </dl>
+          {validationError ? <p className="text-xs text-negative">{validationError}</p> : null}
+          {actionError ? <p className="text-xs text-negative">{actionError}</p> : null}
+        </div>
+      </div>
+    </li>
+  )
+})
 
 // Charts-first queue header: the backlog's shape at a glance — a severity
 // stacked bar and a confidence-vs-threshold distribution — replacing a row of
@@ -335,42 +325,6 @@ function ConfidenceChip({ label, value }: { label: string; value: number }) {
       {label} <span className="num text-fg-soft">{formatPercent(value)}</span>
     </span>
   )
-}
-
-function draftFromItem(item: FactReviewQueueItem): DraftState {
-  return {
-    candidateJson: JSON.stringify(item.candidate, null, 2),
-    notes: '',
-  }
-}
-
-function refsForReview(refs: Record<string, DraftRefs>, reviewId: string): DraftRefs {
-  refs[reviewId] ??= { candidate: null, notes: null }
-  return refs[reviewId]
-}
-
-function setDraftCandidateRef(
-  refs: Record<string, DraftRefs>,
-  reviewId: string,
-  node: HTMLTextAreaElement | null,
-): void {
-  refsForReview(refs, reviewId).candidate = node
-}
-
-function setDraftNotesRef(
-  refs: Record<string, DraftRefs>,
-  reviewId: string,
-  node: HTMLTextAreaElement | null,
-): void {
-  refsForReview(refs, reviewId).notes = node
-}
-
-function readDraft(reviewId: string, refs: Record<string, DraftRefs>): DraftState {
-  const rowRefs = refs[reviewId]
-  return {
-    candidateJson: rowRefs?.candidate?.value ?? '',
-    notes: rowRefs?.notes?.value ?? '',
-  }
 }
 
 async function submitCandidateAction(

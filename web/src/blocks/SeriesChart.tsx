@@ -1,4 +1,4 @@
-import { useId, useState, type PointerEvent, type ReactElement } from 'react'
+import { memo, useEffect, useId, useMemo, useRef, useState, type PointerEvent, type ReactElement } from 'react'
 import type { Series } from './types.ts'
 import { computeSeriesGeometry, type SeriesGeometry } from './seriesGeometry.ts'
 
@@ -28,10 +28,17 @@ export function SeriesChart({
   width,
   height,
 }: SeriesChartProps): ReactElement | null {
-  const geometry = computeSeriesGeometry(series, { width, height })
+  const geometry = useMemo(() => computeSeriesGeometry(series, { width, height }), [series, width, height])
   // useId() contains colons (":r0:") which break url(#…) gradient references.
   const gradientId = `series-fill-${useId().replace(/:/g, '')}`
   const [hoverIndex, setHoverIndex] = useState<number | null>(null)
+  // The wrapper's box, read once per hover rather than on every move.
+  const rectRef = useRef<DOMRect | null>(null)
+  useEffect(() => {
+    const forget = () => { rectRef.current = null }
+    window.addEventListener('resize', forget)
+    return () => window.removeEventListener('resize', forget)
+  }, [])
   if (geometry === null) return null
 
   // Crosshair index from pointer position: points are evenly spaced on x, so
@@ -41,55 +48,25 @@ export function SeriesChart({
 
   function onPointerMove(event: PointerEvent<HTMLDivElement>) {
     if (maxPoints < 2) return
-    const rect = event.currentTarget.getBoundingClientRect()
+    const rect = (rectRef.current ??= event.currentTarget.getBoundingClientRect())
     if (rect.width === 0) return
     const rel = (event.clientX - rect.left) / rect.width
     setHoverIndex(Math.max(0, Math.min(maxPoints - 1, Math.round(rel * (maxPoints - 1)))))
   }
 
-  // A gradient area fill only reads cleanly under a single line; with multiple
-  // overlapping series the translucent fills muddy each other, so the fill is
-  // reserved for the single-series (price-style) case. currentColor lets one
-  // text-color class drive both the stops and the line.
-  const single = geometry.paths.length === 1
-  const fillColorClass = single ? paletteAt(0).text : ''
-
+  // Hovering re-renders only the crosshair: the plot, labels and legend are memoized on geometry.
   return (
     <div data-testid={testId} className="flex flex-col gap-2">
       <div
         className="relative"
+        onPointerEnter={(event) => { rectRef.current = event.currentTarget.getBoundingClientRect() }}
         onPointerMove={onPointerMove}
-        onPointerLeave={() => setHoverIndex(null)}
+        onPointerLeave={() => {
+          rectRef.current = null
+          setHoverIndex(null)
+        }}
       >
-        <svg
-          role="img"
-          aria-label={ariaLabel}
-          viewBox={`0 0 ${geometry.width} ${geometry.height}`}
-          className={`h-40 w-full ${fillColorClass}`}
-          preserveAspectRatio="none"
-        >
-          {single ? (
-            <>
-              <defs>
-                <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="currentColor" stopOpacity={0.22} />
-                  <stop offset="100%" stopColor="currentColor" stopOpacity={0} />
-                </linearGradient>
-              </defs>
-              <path d={geometry.paths[0].areaPath} fill={`url(#${gradientId})`} stroke="none" />
-            </>
-          ) : null}
-          {geometry.paths.map((path, index) => (
-            <path
-              key={`${testId}-path-${index}`}
-              d={path.d}
-              fill="none"
-              strokeWidth={1.5}
-              className={paletteAt(index).stroke}
-            />
-          ))}
-        </svg>
-        <SeriesEndLabels testId={testId} geometry={geometry} />
+        <SeriesPlot testId={testId} ariaLabel={ariaLabel} geometry={geometry} gradientId={gradientId} />
         {hoverIndex !== null ? (
           <SeriesCrosshair testId={testId} geometry={geometry} index={hoverIndex} />
         ) : null}
@@ -98,6 +75,58 @@ export function SeriesChart({
     </div>
   )
 }
+
+const SeriesPlot = memo(function SeriesPlot({
+  testId,
+  ariaLabel,
+  geometry,
+  gradientId,
+}: {
+  testId: string
+  ariaLabel: string
+  geometry: SeriesGeometry
+  gradientId: string
+}): ReactElement {
+  // A gradient area fill only reads cleanly under a single line; with multiple
+  // overlapping series the translucent fills muddy each other, so the fill is
+  // reserved for the single-series (price-style) case. currentColor lets one
+  // text-color class drive both the stops and the line.
+  const single = geometry.paths.length === 1
+  const fillColorClass = single ? paletteAt(0).text : ''
+  return (
+    <>
+      <svg
+        role="img"
+        aria-label={ariaLabel}
+        viewBox={`0 0 ${geometry.width} ${geometry.height}`}
+        className={`h-40 w-full ${fillColorClass}`}
+        preserveAspectRatio="none"
+      >
+        {single ? (
+          <>
+            <defs>
+              <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stopColor="currentColor" stopOpacity={0.22} />
+                <stop offset="100%" stopColor="currentColor" stopOpacity={0} />
+              </linearGradient>
+            </defs>
+            <path d={geometry.paths[0].areaPath} fill={`url(#${gradientId})`} stroke="none" />
+          </>
+        ) : null}
+        {geometry.paths.map((path, index) => (
+          <path
+            key={`${testId}-path-${index}`}
+            d={path.d}
+            fill="none"
+            strokeWidth={1.5}
+            className={paletteAt(index).stroke}
+          />
+        ))}
+      </svg>
+      <SeriesEndLabels testId={testId} geometry={geometry} />
+    </>
+  )
+})
 
 // Vertical rule + per-series value readout at the hovered point index,
 // rendered as an HTML overlay (same reasoning as SeriesEndLabels: SVG text
@@ -182,7 +211,7 @@ type SeriesLegendProps = {
   series: ReadonlyArray<{ name: string; unit: string | undefined }>
 }
 
-function SeriesLegend({ testId, series }: SeriesLegendProps): ReactElement | null {
+const SeriesLegend = memo(function SeriesLegend({ testId, series }: SeriesLegendProps): ReactElement | null {
   if (series.length === 0) return null
   return (
     <ul data-testid={`${testId}-legend`} className="flex flex-wrap gap-3 text-xs text-muted">
@@ -197,4 +226,4 @@ function SeriesLegend({ testId, series }: SeriesLegendProps): ReactElement | nul
       ))}
     </ul>
   )
-}
+})

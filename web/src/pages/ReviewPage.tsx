@@ -11,6 +11,10 @@ import { severityForItem } from '../review/severity.ts'
 import { useAuth } from '../shell/useAuth.ts'
 import { PageHeader } from '../ui/PageHeader.tsx'
 import { PAGE_CLASS, PAGE_PANEL_CLASS, PANEL_TITLE_CLASS } from '../ui/pageStyles.ts'
+import { runLimited } from '../review/runLimited.ts'
+
+// Approvals in flight at once during Approve all low.
+const BULK_APPROVE_CONCURRENCY = 4
 
 type ReviewLoadState =
   | { kind: 'loading' }
@@ -96,10 +100,9 @@ export function ReviewPage() {
     [refresh, reviewerId],
   )
 
-  // Bulk-approve every low-severity candidate as-is, then refresh once. Done in
-  // the page (not the queue component, which remounts on every approval) so the
-  // loop survives to completion against a stable owner. A failure stops the
-  // batch and surfaces a notice; the finally-refresh reconciles with the server
+  // Bulk-approve every low-severity candidate as-is, a few at a time, then
+  // refresh once. Done in the page so the batch survives to completion against
+  // a stable owner. A failure starts no more approvals and surfaces a notice; the finally-refresh reconciles with the server
   // so the queue reflects whatever did get approved rather than a stale view.
   const approveAllLow = useCallback(async () => {
     if (reviewerId === null || state.kind !== 'ready') return
@@ -107,13 +110,11 @@ export function ReviewPage() {
     bulkInFlightRef.current = true
     const lows = state.items.filter((item) => severityForItem(item) === 'low')
     try {
-      for (const item of lows) {
-        await approveFactReview(reviewerId, {
-          review_id: item.review_id,
-          candidate: item.candidate,
-          notes: null,
-        })
-      }
+      await runLimited(lows, BULK_APPROVE_CONCURRENCY, (item) => approveFactReview(reviewerId, {
+        review_id: item.review_id,
+        candidate: item.candidate,
+        notes: null,
+      }))
       setNotice(null)
     } catch (error) {
       setNotice(`Bulk approve stopped: ${error instanceof Error ? error.message : String(error)}`)
