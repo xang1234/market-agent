@@ -1066,6 +1066,16 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(overnightRead.status, "ok");
     assert.equal(overnightRead.data.trade_date, "2026-12-07");
     assert.equal(overnightRead.data.value, "96.34");
+
+    // An overnight-stamped Monday bar fetched intraday BEFORE Monday closed must never pass as Monday's close.
+    await client.query(`update market_bar_ranges set fetched_at = '2026-12-07T16:00:00Z'::timestamptz where bar_range_id = $1::uuid`, [overnightRange]);
+    const intradayOvernightRead = await loadLatestPrice(
+      client,
+      { issuer_id: NVDA, as_of: "2026-12-08T05:10:40.000Z", user_id: USER_ID, listing_id: overnightListing },
+      { id: overnightListing, label: "NVDO", timezone: "America/New_York" },
+      false,
+    );
+    assert.equal(intradayOvernightRead.status, "not_on_file");
   });
 
   await t.test("extraction_correction resolves through its correction chain and its superseded or not-yet-public ancestors", async () => {

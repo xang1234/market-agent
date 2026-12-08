@@ -930,4 +930,23 @@ test("issuersWithoutFilings flags issuers with stale share counts for SEC refres
 
   const due = await issuersWithoutFilings(pool, [IDS.issuerA, staleIssuer, freshIssuer, recentlyFetchedIssuer], cutoff);
   assert.deepEqual([...due], [staleIssuer], "only the issuer whose shares_outstanding is >130 days old and not recently fetched is queued");
+
+  // If a stale-share SEC refresh finishes without inserting a newer share count, it cools down for 6 hours instead of retrying every 60s.
+  let clock = 50_000_000;
+  let calls = 0;
+  const hydrate = createTurnHydrator({
+    db: pool,
+    env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+    fetchFilings: async () => { calls += 1; return STORED; },
+    fetchBars: async () => new Map(),
+    now: () => clock,
+  });
+  await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
+  assert.equal(calls, 1);
+  clock += 120_000;
+  await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
+  assert.equal(calls, 1, "a completed no-op refresh holds off for six hours");
+  clock += 6 * 60 * 60_000;
+  await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
+  assert.equal(calls, 2);
 });

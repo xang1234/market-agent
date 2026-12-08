@@ -22,7 +22,7 @@ import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.
 import { readPriceObservations } from "../../market/src/price-observations.ts";
 import { selectPrice } from "../../market/src/select-price.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
@@ -858,12 +858,23 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
   // (never earlier than the bar or r.as_of) and must not postdate the cutoff's reference date.
   const referenceDate = splitReferenceDate(read.as_of, listing.timezone);
   const picked = rows
-    .map((row) => ({
-      row,
-      tradeDate: dailyBarSessionDate(iso(row.ts), listing.timezone),
-      basisDate: localDateOf(Math.max(Date.parse(iso(row.ts)), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
-    }))
-    .find((entry) => entry.basisDate <= referenceDate && isCompletedSession(iso(entry.row.ts), read.as_of, listing.timezone));
+    .map((row) => {
+      const barIso = iso(row.ts);
+      const tradeDate = dailyBarSessionDate(barIso, listing.timezone);
+      const overnightStamped = sessionDate(barIso, listing.timezone) !== tradeDate;
+      return {
+        row,
+        barIso,
+        tradeDate,
+        overnightStamped,
+        basisDate: localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
+      };
+    })
+    .find((entry) =>
+      entry.basisDate <= referenceDate
+      && isCompletedSession(entry.barIso, read.as_of, listing.timezone)
+      && (!entry.overnightStamped || isCompletedSession(entry.barIso, iso(entry.row.fetched_at), listing.timezone)),
+    );
   if (picked === undefined) return noUsableBar();
   const tradeDate = picked.tradeDate;
   if (!frozenPrices && tradeDate < lastRegularSessionDate(read.as_of, listing.timezone)) {

@@ -8,8 +8,10 @@
 // instead of a shortened window called YTD. Prices are never invented; a
 // session that not every company traded is skipped and counted.
 //
-// Daily bars are stamped at the start of their exchange-local session date
-// (every adapter does this), so a bar's session date is its local date.
+// Daily bars are normally stamped at the start of their exchange-local session
+// date, though Polygon occasionally stamps an overnight-session open (20:00-23:59
+// exchange-local) that belongs to the following session; dailyBarSessionDate
+// normalizes both to the exchange-local session date.
 //
 // ponytail: a session counts as completed from 16:00 exchange-local time (US
 // regular close); add per-exchange close times when non-US listings chart.
@@ -204,6 +206,7 @@ function shiftDate(date: string, days: number): string {
 // aggregate at the overnight-session open (20:00-23:59 exchange-local, e.g. 02:00Z
 // Monday = 21:00 EST Sunday), which belongs to the next exchange-local calendar day.
 const OVERNIGHT_SESSION_OPEN_MINUTES = 20 * 60;
+const UTC_ZONES = new Set(["UTC", "Etc/UTC", "GMT", "Etc/GMT"]);
 
 export function sessionDate(ts: string, timeZone: string): string {
   return localParts(ts, timeZone).date;
@@ -211,7 +214,7 @@ export function sessionDate(ts: string, timeZone: string): string {
 
 export function dailyBarSessionDate(ts: string, timeZone: string): string {
   const local = localParts(ts, timeZone);
-  if (timeZone !== "UTC" && local.minutes >= OVERNIGHT_SESSION_OPEN_MINUTES) {
+  if (!UTC_ZONES.has(timeZone) && local.minutes >= OVERNIGHT_SESSION_OPEN_MINUTES) {
     return shiftDate(local.date, 1);
   }
   return local.date;
