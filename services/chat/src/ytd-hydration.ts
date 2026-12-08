@@ -128,9 +128,8 @@ async function fetchWindows(
     const key = `${range.start}/${range.end}`;
     byRange.set(key, { range, group: [...(byRange.get(key)?.group ?? []), listing] });
   }
-  const bars = new Map<string, DailyClose[]>();
-  const failed = new Map<string, string>();
-  for (const { range, group } of byRange.values()) {
+  // Each range's request runs at once; their answers apply in range order.
+  const answers = await Promise.all([...byRange.values()].map(async ({ range, group }) => {
     const response = await fetchImpl(new URL("/v1/market/series", origin), {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -145,13 +144,18 @@ async function fetchWindows(
     });
     if (!response.ok) {
       void response.body?.cancel();
-      for (const listing of group) failed.set(listing.id, `answered ${response.status}`);
-      continue;
+      return { group, status: response.status, results: [] };
     }
     const body = (await response.json()) as {
       results?: Array<{ listing?: { id?: string }; outcome?: { outcome?: string; reason?: string; data?: { bars?: DailyClose[] } } }>;
     };
-    for (const result of body.results ?? []) {
+    return { group, status: null, results: body.results ?? [] };
+  }));
+  const bars = new Map<string, DailyClose[]>();
+  const failed = new Map<string, string>();
+  for (const { group, status, results } of answers) {
+    if (status !== null) for (const listing of group) failed.set(listing.id, `answered ${status}`);
+    for (const result of results) {
       if (!result.listing?.id) continue;
       if (result.outcome?.outcome === "available") bars.set(result.listing.id, result.outcome.data?.bars ?? []);
       else if (result.outcome?.reason !== "missing_coverage") failed.set(result.listing.id, result.outcome?.reason ?? "unavailable");

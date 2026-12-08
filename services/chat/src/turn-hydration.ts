@@ -251,10 +251,12 @@ async function listingsToPrice(
   const ids = companies.map((company) => company.issuer_id);
   const named = new Map(companies.flatMap((company) => (company.listing_id ? [[company.issuer_id, { listing_id: company.listing_id.toLowerCase(), label: company.label ?? company.listing_id }] as const] : [])));
   const listed = [...listingsForComparison(ids, named, await companyListings(db, ids, cutoff))]
-    .flatMap(([issuer_id, listing]) => (listing.listing_id ? [{ issuer_id, id: listing.listing_id, label: listing.label }] : []));
+    .flatMap(([issuer_id, listing]) => (listing.listing_id ? [{ issuer_id, id: listing.listing_id, label: listing.label, timezone: listing.timezone }] : []));
   if (listed.length === 0) return [];
-  const zones = await listingTimeZones(db, listed);
-  const withZones = listed.map((listing) => ({ ...listing, timeZone: zones.get(listing.id) ?? "UTC" }));
+  // An active listing came with its time zone; only a named one is read for it.
+  const unzoned = listed.filter((listing) => listing.timezone === undefined);
+  const zones = unzoned.length === 0 ? new Map<string, string>() : await listingTimeZones(db, unzoned);
+  const withZones = listed.map(({ timezone, ...listing }) => ({ ...listing, timeZone: timezone ?? zones.get(listing.id) ?? "UTC" }));
   if (!staleOnly) return withZones;
   const { rows } = await db.query<{ listing_id: string; latest_ts: Date | string }>(
     `select listing.id::text as listing_id, max(b.ts) as latest_ts
