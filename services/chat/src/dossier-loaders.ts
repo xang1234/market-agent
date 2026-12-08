@@ -166,8 +166,12 @@ function sharedYtdChart(db: QueryExecutor, turn: TurnDossierInput, issuerIds: Re
       ...(turn.frozen_prices ? { frozenPrices: true } : {}),
     });
     return block.kind === "perf_comparison" ? { block, first: charted[0]!.index, members: new Set(charted.map((entry) => entry.index)) } : null;
-    // A failed read draws no shared chart; each company's own read reports its failure.
-  }).catch(() => null);
+  }).catch((error: unknown) => {
+    // A failed read draws no shared chart: each company reads its own, and reports its own failure.
+    if (!isDatabaseError(error) || isConnectionLoss(error)) throw error;
+    console.warn("[chat] the turn's shared YTD chart could not be read; each company reads its own", error);
+    return null;
+  });
   return {
     listed: (index, listing) => {
       if (listings[index] !== undefined) return;
