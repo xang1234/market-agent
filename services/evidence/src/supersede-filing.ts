@@ -17,7 +17,8 @@ export type SupersededArtifactCounts = { claims: number; events: number; documen
 //     keeping the row lets rehydration-by-id still find it (no verifier missing_claim_ref),
 //     while fresh subject->claims selection filters `superseded_at is null`.
 //   - HARD-delete the per-filing events (event_subjects cascade); source_ids is a jsonb
-//     array of source UUIDs, so match events referencing any superseded source.
+//     array of source UUIDs, so match events referencing any superseded source (`?|`
+//     tests an array's string elements, and a GIN index on source_ids can serve it).
 //   - Mark the document(s) superseded (bytes/source retained) so a now-claimless document
 //     is explained rather than mislabeled 'parsed'.
 // Call inside the filing's ingest transaction so the supersede + re-insert are atomic.
@@ -41,9 +42,7 @@ export async function supersedeFilingArtifacts(
   const events = await db.query(
     `delete from events
       where event_type = $2
-        and exists (
-          select 1 from jsonb_array_elements_text(source_ids) sid where sid = any($1::text[])
-        )`,
+        and source_ids ?| $1::text[]`,
     [sourceIds, spec.eventType],
   );
   const documents = await db.query(

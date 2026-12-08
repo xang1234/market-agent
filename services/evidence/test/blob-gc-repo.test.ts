@@ -30,6 +30,8 @@ class FakeDb implements QueryExecutor {
   readonly referenced = new Set<string>();
   readonly deferred = new Set<string>();
   readonly deletedQueueRows = new Set<string>();
+  // Queue rows another worker's transaction holds.
+  readonly lockedElsewhere = new Set<string>();
   readonly releaseArgs: boolean[] = [];
   released = false;
 
@@ -49,7 +51,8 @@ class FakeDb implements QueryExecutor {
     if (/delete from users/i.test(text)) {
       return { rows: fakeRows<R>([{ user_id: values?.[0] }]), rowCount: 1 } as never;
     }
-    if (/from object_blob_gc_queue/i.test(text) && /for update skip locked/i.test(text)) {
+    // The batch's candidates, then each one's claim.
+    if (/from object_blob_gc_queue/i.test(text) && /limit \$1/i.test(text)) {
       const limit = values?.[0] as number;
       return {
         rows: fakeRows<R>(Array.from(this.queued)
@@ -58,6 +61,15 @@ class FakeDb implements QueryExecutor {
           .map((raw_blob_id) => ({ raw_blob_id }))),
         rowCount: this.queued.size,
       } as never;
+    }
+    if (/from object_blob_gc_queue/i.test(text) && /for update skip locked/i.test(text)) {
+      const raw_blob_id = values?.[0] as string;
+      const claimable = this.queued.has(raw_blob_id) && !this.deferred.has(raw_blob_id) && !this.lockedElsewhere.has(raw_blob_id);
+      return { rows: fakeRows<R>(claimable ? [{ raw_blob_id }] : []), rowCount: claimable ? 1 : 0 } as never;
+    }
+    if (/select distinct raw_blob_id from documents/i.test(text)) {
+      const ids = values?.[0] as string[];
+      return { rows: fakeRows<R>(ids.filter((id) => this.referenced.has(id)).map((raw_blob_id) => ({ raw_blob_id }))), rowCount: 0 } as never;
     }
     if (/pg_advisory_xact_lock/i.test(text)) {
       return { rows: [], rowCount: 1 } as never;
@@ -173,6 +185,21 @@ test("runObjectBlobGcBatch deletes only unreferenced queued blobs and leaves sha
   assert.equal(db.queued.has(SHARED_BLOB_ID), true);
   assert.equal(db.deferred.has(SHARED_BLOB_ID), true);
   assert.equal(db.queries.filter((query) => /pg_advisory_xact_lock/i.test(query.text)).length, 2);
+});
+
+test("runObjectBlobGcBatch holds each blob's lock in its own transaction and leaves a blob another worker holds", async () => {
+  const db = new FakeDb();
+  db.queued.add(STORED_BLOB_ID);
+  db.queued.add(SHARED_BLOB_ID);
+  db.lockedElsewhere.add(SHARED_BLOB_ID);
+  const objectStore = new RecordingDeleteObjectStore();
+
+  const result = await runObjectBlobGcBatch(objectBlobGcTransactionClient(db), objectStore, { limit: 10 });
+
+  assert.deepEqual(result, { deleted_raw_blob_ids: [STORED_BLOB_ID], skipped_referenced_raw_blob_ids: [], failed_raw_blob_ids: [] });
+  assert.deepEqual(objectStore.deleted, [STORED_BLOB_ID]);
+  const flow = db.queries.map((query) => (/^(begin|commit|rollback)$/i.test(query.text) ? query.text : /pg_advisory_xact_lock/i.test(query.text) ? "lock" : null)).filter(Boolean);
+  assert.deepEqual(flow, ["begin", "lock", "commit", "begin", "commit"], "one short transaction a blob; a blob held elsewhere is not locked");
 });
 
 test("blob GC helpers reject invalid input before querying", async () => {
