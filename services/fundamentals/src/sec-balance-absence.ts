@@ -18,7 +18,7 @@ export type SecBalanceSheetFace = Readonly<{
   role: string;
   /** Each monetary line with its balance: a us-gaap line by its name, any other as prefix:name (kdp:StructuredPayablesCurrent). */
   concepts: ReadonlyMap<string, "debit" | "credit">;
-  /** Whether the statement presents an axis or member, so a line may hold a dimensional fact companyfacts lacks. */
+  /** Whether the statement presents an axis, member, or table, so a line may hold a dimensional fact companyfacts lacks. */
   dimensional: boolean;
 }>;
 
@@ -70,7 +70,7 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
   return {
     role,
     concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
-    dimensional: onRole.some(([, tag]) => tag.xbrltype === "domainItemType" || (typeof tag.localname === "string" && tag.localname.endsWith("Axis"))),
+    dimensional: onRole.some(([, tag]) => tag.xbrltype === "domainItemType" || (typeof tag.localname === "string" && (tag.localname.endsWith("Axis") || tag.localname.endsWith("Table")))),
   };
 }
 
@@ -130,7 +130,8 @@ const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
   "AssetsOfDisposalGroupIncludingDiscontinuedOperation",
 ]);
 // Lines one issuer's reviewed 10-K presents that hold no cash or debt component
-// there, by CIK, each with the balance it was reviewed with. The same line on
+// there, by CIK, each with the balance it was reviewed with. Applies across
+// future 10-Ks of that issuer (like HOLDS_NO_COMPONENT). The same line on
 // another issuer's balance sheet, or with another balance, reads as any other
 // line does: a company line proves nothing. Reviewed (MetaLinks.json, companyfacts
 // and the XBRL instance of each filing):
@@ -166,10 +167,11 @@ const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
  * no component, or a mapped component the stored statement lacks (such as a
  * dimensional line companyfacts cannot read). A company line not reviewed for
  * this issuer (NVDA's, JPM's) may be any line, so both sides are unread, as
- * they are when the balance sheet index cannot be read. A line whose cell for
- * the balance date the 10-K leaves empty holds nothing: on a statement with no
- * axis every cell is a fact companyfacts holds, so MNST's long-term debt, stated
- * for the prior year alone, is no unread line.
+ * they are when the balance sheet index cannot be read. A us-gaap line whose
+ * cell for the balance date the 10-K leaves empty holds nothing: on a statement
+ * with no axis, member, or table every us-gaap cell is a fact companyfacts
+ * holds, so MNST's long-term debt, stated for the prior year alone, is no
+ * unread line.
  */
 export function unreadBalanceSides(
   face: SecBalanceSheetFace | null,

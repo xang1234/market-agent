@@ -459,6 +459,12 @@ test("a line the 10-K leaves empty on its balance date holds nothing, only where
   assert.deepEqual(sides("MNST", { metaLinks: dimensional }), ["cash", "debt"], "on a statement with an axis a cell may be a dimensional fact companyfacts lacks");
   const member = withLine(REVIEWED.MNST, "us-gaap_RelatedPartyMember", { localname: "RelatedPartyMember", xbrltype: "domainItemType" });
   assert.deepEqual(sides("MNST", { metaLinks: member }), ["cash", "debt"]);
+  const table = withLine(REVIEWED.MNST, "us-gaap_StatementTable", { localname: "StatementTable", xbrltype: "stringItemType" });
+  assert.equal(secBalanceSheetFace(table)?.dimensional, true);
+  assert.deepEqual(sides("MNST", { metaLinks: table }), ["cash", "debt"], "a presented hypercube table marks the statement dimensional");
+  const otherFiling = multiFactsOf({ Assets: [{ ...Q1, end: "2025-12-31", val_token: "1" }] });
+  assert.deepEqual([...secStatedConcepts(otherFiling, K25.accn, "2025-12-31")], [], "another filing's Assets for the same date never satisfies the 10-K's column");
+  assert.deepEqual(sides("MNST", { stated: secStatedConcepts(otherFiling, K25.accn, "2025-12-31") }), ["cash", "debt"]);
   // An empty unmapped line holds nothing either; one with a balance-date value is read as before.
   const notes = withLine(REVIEWED.MNST, "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" });
   assert.deepEqual(sides("MNST", { metaLinks: notes }), ["cash"]);
