@@ -441,6 +441,9 @@ function installDomGlobals(domWindow: Window): () => void {
     observe() {
       return undefined
     }
+    unobserve() {
+      return undefined
+    }
     disconnect() {
       return undefined
     }

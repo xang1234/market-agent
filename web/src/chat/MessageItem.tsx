@@ -14,23 +14,24 @@ import { formatElapsed, parseWorkSummary, workSteps } from './workSummary.ts'
 type MessageItemProps = {
   message: ChatMessage
   onMeasure: (messageId: string, height: number) => void
+  // The list's shared observer, which reports this item's later resizes by its data-message-id.
+  resizeObserver?: ResizeObserver | null
 }
 
-function MessageItemInner({ message, onMeasure }: MessageItemProps): ReactElement {
+function MessageItemInner({ message, onMeasure, resizeObserver = null }: MessageItemProps): ReactElement {
   const ref = useRef<HTMLDivElement>(null)
 
   useLayoutEffect(() => {
     const el = ref.current
     if (el === null) return
     // The whole box, padding included: the virtual window stacks these heights.
-    const measure = () => onMeasure(message.message_id, el.getBoundingClientRect().height)
     // Now, in the commit that mounts it: a list that windows on its estimate
     // instead can move the view, unmount it unmeasured, and never settle.
-    measure()
-    const observer = new ResizeObserver(measure)
-    observer.observe(el)
-    return () => observer.disconnect()
-  }, [message.message_id, onMeasure])
+    onMeasure(message.message_id, el.getBoundingClientRect().height)
+    if (resizeObserver === null) return
+    resizeObserver.observe(el)
+    return () => resizeObserver.unobserve(el)
+  }, [message.message_id, onMeasure, resizeObserver])
 
   const isUser = message.role === 'user'
   return (
@@ -136,5 +137,5 @@ function proofFor(proofs: Readonly<Record<string, BlockProof>> | undefined, bloc
 
 export const MessageItem = memo(
   MessageItemInner,
-  (prev, next) => prev.message === next.message && prev.onMeasure === next.onMeasure,
+  (prev, next) => prev.message === next.message && prev.onMeasure === next.onMeasure && prev.resizeObserver === next.resizeObserver,
 )

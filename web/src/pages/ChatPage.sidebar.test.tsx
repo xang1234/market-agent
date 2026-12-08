@@ -31,6 +31,7 @@ function installDomGlobals(domWindow: Window): () => void {
   const previousResizeObserver = globals.ResizeObserver
   globals.ResizeObserver = class {
     observe() {}
+    unobserve() {}
     disconnect() {}
   } as unknown as typeof ResizeObserver
   const hadActEnv = Object.prototype.hasOwnProperty.call(globals, 'IS_REACT_ACT_ENVIRONMENT')
