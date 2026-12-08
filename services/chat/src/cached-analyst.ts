@@ -193,7 +193,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "low";
-  const maxTokens = reasoning === "medium" || reasoning === "high" ? 8192 : 4096;
+  const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
@@ -235,7 +235,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const finalAsOf = turn.asOf();
   // A loop stopped at its step cap last asked for tools, so its text is no answer.
   const written = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
-  const markdown = [written || UNFINISHED, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
+  const fallback = loop.stop === "truncated" ? TRUNCATED_EMPTY : UNFINISHED;
+  const markdown = [written || fallback, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
   const charts = shippedCharts(dossier, turn.charts(), markdown, question);
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   const blocksOf = (dropped?: DroppedClaims) => [
@@ -374,6 +375,7 @@ function systemPrompt(dossier: TurnDossier): string {
 }
 
 const UNFINISHED = "The answer could not be finished within the turn's steps. Ask again, more narrowly, in a moment.";
+const TRUNCATED_EMPTY = "The answer hit its length limit before any text could be written. Ask again, more narrowly, or for fewer companies.";
 const CUT_OFF = "_The answer was cut off at its length limit._";
 
 // ---------------------------------------------------------------------------
