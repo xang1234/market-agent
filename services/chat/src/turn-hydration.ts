@@ -12,10 +12,9 @@
 // with a Polygon key.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
-import { localDateOf } from "../../financial-core/src/public-time.ts";
-import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { SHARE_COUNT_MAX_AGE_DAYS, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
-import { completedSessionsEnd, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
@@ -282,7 +281,7 @@ async function listingsToPrice(
   return withZones.filter((listing) => {
     const latest = latestByListing.get(listing.id);
     if (latest === undefined) return true;
-    return localDateOf(Date.parse(latest), listing.timeZone) < lastRegularSessionDate(cutoff, listing.timeZone);
+    return dailyBarSessionDate(latest, listing.timeZone) < lastRegularSessionDate(cutoff, listing.timeZone);
   });
 }
 
@@ -313,14 +312,45 @@ async function listingsWithoutSplits(
     .map(({ listing_id, ticker, issuer_id }) => ({ listing_id, ticker, issuer_id }));
 }
 
-export async function issuersWithoutFilings(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>): Promise<Set<string>> {
+const SEC_REFRESH_COOLDOWN_HOURS = 6;
+
+export async function issuersWithoutFilings(
+  db: Pick<QueryExecutor, "query">,
+  issuerIds: ReadonlyArray<string>,
+  cutoff?: string,
+): Promise<Set<string>> {
   if (issuerIds.length === 0) return new Set();
+  const staleCutoffDate = cutoff
+    ? new Date(Date.parse(cutoff) - SHARE_COUNT_MAX_AGE_DAYS * 86_400_000).toISOString().slice(0, 10)
+    : null;
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
-      where not exists (select 1 from facts f join sources s on s.source_id = f.source_id
-                         where f.subject_kind = 'issuer' and f.subject_id = issuer.id and f.fiscal_year is not null and ${PUBLIC_SOURCE_SQL})`,
-    [issuerIds],
+      where not exists (
+              select 1 from facts f join sources s on s.source_id = f.source_id
+               where f.subject_kind = 'issuer'
+                 and f.subject_id = any(issuer_family_ids(issuer.id))
+                 and f.fiscal_year is not null
+                 and ${PUBLIC_SOURCE_SQL}
+            )
+         or (
+              $2::timestamptz is not null
+              and not (lower(issuer.id::text) = any($4::text[]))
+              and exists (
+                select 1
+                  from facts f
+                  join metrics m on m.metric_id = f.metric_id
+                  join sources s on s.source_id = f.source_id
+                 where f.subject_kind = 'issuer'
+                   and f.subject_id = any(issuer_family_ids(issuer.id))
+                   and m.metric_key = 'shares_outstanding'
+                   and f.period_end is not null
+                   and ${PUBLIC_SOURCE_SQL}
+                having max(f.period_end) < $3::date
+                   and max(f.as_of) <= $2::timestamptz - interval '${SEC_REFRESH_COOLDOWN_HOURS} hours'
+              )
+            )`,
+    [issuerIds, cutoff ?? null, staleCutoffDate, [...FROZEN_ISSUER_IDS]],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }

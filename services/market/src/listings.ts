@@ -75,6 +75,7 @@ export function listingResolverFromRepository(
   ticker: string;
   mic: string;
   currency: string;
+  timezone: string;
 }> {
   return async (listing) => {
     const record = await repo.find(listing.id);
@@ -83,6 +84,7 @@ export function listingResolverFromRepository(
       ticker: record.ticker,
       mic: record.mic,
       currency: record.trading_currency,
+      timezone: record.timezone,
     };
   };
 }

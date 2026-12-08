@@ -10,15 +10,18 @@ import type {
 import { available, unavailable, type AvailabilityReason } from "../availability.ts";
 import { assertBarRange, normalizedBars, type AdjustmentBasis, type BarInterval } from "../bar.ts";
 import { DELAY_CLASSES, normalizedQuote, type DelayClass, type SessionState } from "../quote.ts";
+import { zonedDateStartUtcIso } from "../range-canonicalization.ts";
 import type { ListingSplit } from "../split-repository.ts";
 import { assertListingRef, type ListingSubjectRef, type UUID } from "../subject-ref.ts";
 import { assertFinitePositive, assertOneOf } from "../validators.ts";
+import { dailyBarSessionDate } from "../ytd-window.ts";
 import { errorMessageOr } from "../../../shared/src/http.ts";
 
 export type PolygonListingContext = {
   ticker: string;
   mic: string;
   currency: string;
+  timezone?: string;
 };
 
 export type PolygonFetcher = (path: string) => Promise<unknown>;
@@ -271,7 +274,7 @@ export function createPolygonAdapter(deps: PolygonAdapterDeps): MarketDataAdapte
         const pages = await fetchPages<PolygonAggsPayload>(deps.fetcher, path);
 
         const rawBars = pages.flatMap((page) => page.results ?? []);
-        const bars: NormalizedBar[] = rawBars
+        const mappedBars: NormalizedBar[] = rawBars
           .map((row, i) => {
             const { t, o, h, l, c, v } = row;
             if (
@@ -284,8 +287,13 @@ export function createPolygonAdapter(deps: PolygonAdapterDeps): MarketDataAdapte
             ) {
               throw new MalformedPayloadError(`aggs row ${i} missing OHLCV field`);
             }
+            const rawTs = new Date(t).toISOString();
+            const ts =
+              request.interval === "1d" && ctx.timezone
+                ? zonedDateStartUtcIso(dailyBarSessionDate(rawTs, ctx.timezone), ctx.timezone)
+                : rawTs;
             return {
-              ts: new Date(t).toISOString(),
+              ts,
               open: o,
               high: h,
               low: l,
@@ -297,6 +305,15 @@ export function createPolygonAdapter(deps: PolygonAdapterDeps): MarketDataAdapte
             const barMs = Date.parse(bar.ts);
             return barMs >= startMs && barMs < endMs;
           });
+        // Keep the latest row if two provider aggregates normalize to the same daily session start.
+        const bars: NormalizedBar[] = [];
+        for (const bar of mappedBars) {
+          if (bars.length > 0 && bars[bars.length - 1]!.ts === bar.ts) {
+            bars[bars.length - 1] = bar;
+          } else {
+            bars.push(bar);
+          }
+        }
 
         const adjustment_basis = aggregateAdjustmentBasis(pages);
         const asOf = bars.length > 0 ? bars[bars.length - 1].ts : request.range.end;

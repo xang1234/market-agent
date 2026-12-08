@@ -142,7 +142,7 @@ export function selectWindow(series: ReadonlyArray<YtdSeriesInput>, cutoff: stri
   const dated = series.map((item) => {
     const byDate = new Map<string, DailyClose>();
     for (const bar of item.bars) {
-      if (isCompletedSession(bar.ts, cutoff, item.timeZone)) byDate.set(sessionDate(bar.ts, item.timeZone), bar);
+      if (isCompletedSession(bar.ts, cutoff, item.timeZone)) byDate.set(dailyBarSessionDate(bar.ts, item.timeZone), bar);
     }
     return byDate;
   });
@@ -199,14 +199,28 @@ function shiftDate(date: string, days: number): string {
   return day.toISOString().slice(0, 10);
 }
 
+// Daily bars are normally stamped at 00:00 exchange-local (04:00Z EDT / 05:00Z EST)
+// or at regular close (16:00-17:00). Polygon occasionally stamps a session's daily
+// aggregate at the overnight-session open (20:00-23:59 exchange-local, e.g. 02:00Z
+// Monday = 21:00 EST Sunday), which belongs to the next exchange-local calendar day.
+const OVERNIGHT_SESSION_OPEN_MINUTES = 20 * 60;
+
 export function sessionDate(ts: string, timeZone: string): string {
   return localParts(ts, timeZone).date;
+}
+
+export function dailyBarSessionDate(ts: string, timeZone: string): string {
+  const local = localParts(ts, timeZone);
+  if (timeZone !== "UTC" && local.minutes >= OVERNIGHT_SESSION_OPEN_MINUTES) {
+    return shiftDate(local.date, 1);
+  }
+  return local.date;
 }
 
 // A session's bar is final once the exchange has closed that day; a bar for
 // today before the close is still forming.
 export function isCompletedSession(ts: string, cutoff: string, timeZone: string): boolean {
-  const session = sessionDate(ts, timeZone);
+  const session = dailyBarSessionDate(ts, timeZone);
   const now = localParts(cutoff, timeZone);
   return session < now.date || (session === now.date && now.minutes >= SESSION_CLOSE_MINUTES);
 }

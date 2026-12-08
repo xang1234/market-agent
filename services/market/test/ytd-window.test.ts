@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { completedSessionsEnd, isCompletedSession, isCurrentEnd, periodStart, selectWindow, selectYtdWindow, sessionDate, windowClosedAt, ytdReturns, type DailyClose } from "../src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, isCurrentEnd, periodStart, selectWindow, selectYtdWindow, sessionDate, windowClosedAt, ytdReturns, type DailyClose } from "../src/ytd-window.ts";
 
 const NY = "America/New_York";
 // Bars are stamped at the start of their New York session date: 05:00Z in
@@ -174,4 +174,16 @@ test("a week to date runs from the prior week's last close to the latest close, 
   assert.equal(gap([bar("2026-10-30", 90), bar("2026-11-16", 103)]), "AAPL has no close in the week before 2026-11-16");
   // Monday morning in New York: no session of the week has closed.
   assert.equal(gap([bar("2026-11-13", 100)], "2026-11-16T15:00:00.000Z"), "no session since 2026-11-16 has closed yet");
+});
+
+test("dailyBarSessionDate maps overnight-open Polygon daily timestamps to the following session date", () => {
+  // 2026-12-07T02:00:00Z is Sunday 21:00 EST -> belongs to Monday 2026-12-07, not Sunday 2026-12-06.
+  assert.equal(dailyBarSessionDate("2026-12-07T02:00:00.000Z", NY), "2026-12-07");
+  assert.equal(dailyBarSessionDate("2026-12-07T05:00:00.000Z", NY), "2026-12-07");
+  assert.equal(dailyBarSessionDate("2026-07-15T04:00:00.000Z", NY), "2026-07-15");
+  assert.equal(dailyBarSessionDate("2026-12-07T20:00:00.000Z", "UTC"), "2026-12-07");
+  // At Tuesday 00:10 EST (05:10Z), Monday's 02:00Z bar is completed, while Tuesday's forming 02:00Z bar is not.
+  const tuesdayEarly = "2026-12-08T05:10:40.000Z";
+  assert.equal(isCompletedSession("2026-12-07T02:00:00.000Z", tuesdayEarly, NY), true);
+  assert.equal(isCompletedSession("2026-12-08T02:00:00.000Z", tuesdayEarly, NY), false);
 });

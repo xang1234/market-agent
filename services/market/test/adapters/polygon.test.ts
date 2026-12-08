@@ -878,3 +878,43 @@ test("polygon splits reject a malformed page or row instead of skipping it", asy
     await assert.rejects(() => fetchPolygonSplits(fetcher, "NVDA"), message);
   }
 });
+
+test("polygon adapter normalizes overnight-open 1d bar timestamps to exchange-local session start and drops forming bars", async () => {
+  const start = "2026-12-04T05:00:00.000Z";
+  const end = "2026-12-08T05:00:00.000Z";
+  const startMs = Date.parse(start);
+  const endMs = Date.parse(end);
+  const adapter = createPolygonAdapter({
+    sourceId: POLYGON_SOURCE_ID,
+    delayClass: POLYGON_DELAY_CLASS,
+    fetcher: makeRouteFetcher({
+      [`/v2/aggs/ticker/AAPL/range/1/day/${startMs}/${endMs}?adjusted=true&sort=asc&limit=50000`]: {
+        adjusted: true,
+        results: [
+          { t: Date.parse("2026-12-04T05:00:00.000Z"), o: 95, h: 96, l: 94, c: 95.72, v: 1000 },
+          // Monday bar stamped at Sunday 21:00 EST (02:00 UTC Monday)
+          { t: Date.parse("2026-12-07T02:00:00.000Z"), o: 95.8, h: 96.5, l: 95.5, c: 96.34, v: 1100 },
+          // Forming Tuesday bar stamped at Monday 21:00 EST (02:00 UTC Tuesday) — must be excluded by end = Tuesday 00:00 EST
+          { t: Date.parse("2026-12-08T02:00:00.000Z"), o: 96.4, h: 97, l: 96, c: 96.9, v: 500 },
+        ],
+      },
+    }),
+    resolveListing: async () => ({ ...aaplCtx, timezone: "America/New_York" }),
+  });
+
+  const outcome = await adapter.getBars({
+    adjustment_basis: "split_adjusted",
+    listing: aaplListing,
+    interval: "1d",
+    range: { start, end },
+  });
+  assert.equal(isAvailable(outcome), true);
+  if (!isAvailable(outcome)) return;
+  assert.deepEqual(
+    outcome.data.bars.map((bar) => [bar.ts, bar.close]),
+    [
+      ["2026-12-04T05:00:00.000Z", 95.72],
+      ["2026-12-07T05:00:00.000Z", 96.34],
+    ],
+  );
+});
