@@ -38,6 +38,7 @@ const emptyWatchlist: ManualWatchlistState = {
   addSubject: async () => undefined,
   removeSubject: async () => undefined,
   reload: () => undefined,
+  demand: () => undefined,
 }
 
 async function mount(children: ReactNode) {

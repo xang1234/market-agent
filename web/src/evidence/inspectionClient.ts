@@ -6,6 +6,7 @@ export async function fetchEvidenceInspection(input: {
   snapshotId: string
   ref: EvidenceInspectionRef
   fetchImpl?: FetchImpl
+  signal?: AbortSignal
 }): Promise<EvidenceInspection> {
   return authenticatedJson<EvidenceInspection>('/v1/evidence/inspect', {
     method: 'POST',
@@ -16,5 +17,6 @@ export async function fetchEvidenceInspection(input: {
       ref: input.ref,
     }),
     fetchImpl: input.fetchImpl,
+    signal: input.signal,
   })
 }

@@ -64,6 +64,16 @@ function holdAnchor(el: HTMLElement, anchor: Anchor | null): void {
   if (Math.abs(moved) > 0.5) el.scrollTop += moved
 }
 
+// Each list's resize handler, by its observer, which the browser passes to the callback.
+const resizeHandlers = new WeakMap<ResizeObserver, (entries: ReadonlyArray<ResizeObserverEntry>) => void>()
+
+function withHeights(prev: ReadonlyMap<string, number>, heights: ReadonlyArray<[string, number]>): ReadonlyMap<string, number> {
+  if (heights.every(([id, height]) => prev.get(id) === height)) return prev
+  const next = new Map(prev)
+  for (const [id, height] of heights) next.set(id, height)
+  return next
+}
+
 export type VirtualizedMessageListProps = {
   messages: ReadonlyArray<ChatMessage>
   estimatedItemHeight?: number
@@ -108,6 +118,10 @@ export function VirtualizedMessageList({
     () => new Map(),
   )
   const [showJumpButton, setShowJumpButton] = useState(false)
+  // The spacer's height as last written, so an unchanged one is not written again.
+  const spacerHeightRef = useRef('')
+  // The newest question on screen, found once per change to what the list renders.
+  const questionRef = useRef<HTMLElement | null>(null)
 
   const itemHeights = useMemo(
     () => messages.map((m) => measuredHeights.get(m.message_id) ?? estimatedItemHeight),
@@ -126,18 +140,28 @@ export function VirtualizedMessageList({
     if (el === null || spacer === null) return
     // A move the reader made before this pass is theirs to keep.
     letGoIfReaderMoved(el, pinRef, placedTopRef)
+    const writeSpacer = (height: string) => {
+      if (spacerHeightRef.current === height) return
+      spacerHeightRef.current = height
+      spacer.style.height = height
+    }
     if (!questionRoomRef.current) {
-      if (spacer.style.height !== '0px') spacer.style.height = '0px'
+      writeSpacer('0px')
     } else {
-      const questions = el.querySelectorAll<HTMLElement>(QUESTION_SELECTOR)
-      const question = questions[questions.length - 1]
-      if (question !== undefined) {
+      if (!questionRef.current?.isConnected) {
+        const questions = el.querySelectorAll<HTMLElement>(QUESTION_SELECTOR)
+        questionRef.current = questions[questions.length - 1] ?? null
+      }
+      const question = questionRef.current
+      if (question !== null) {
+        // Every read before any write, so the pass lays the page out once.
         const viewTop = el.getBoundingClientRect().top - el.scrollTop
         const questionTop = question.getBoundingClientRect().top - viewTop
         // Where the thread really ends: scrollHeight never drops below the
         // viewport, so it overstates a thread shorter than the view.
         const contentHeight = spacer.getBoundingClientRect().top - viewTop
-        spacer.style.height = `${Math.max(0, el.clientHeight - ANCHOR_MARGIN - (contentHeight - questionTop))}px`
+        const viewHeight = el.clientHeight
+        writeSpacer(`${Math.max(0, viewHeight - ANCHOR_MARGIN - (contentHeight - questionTop))}px`)
         if (pinRef.current === 'question') el.scrollTop = Math.max(0, questionTop - ANCHOR_MARGIN)
       }
     }
@@ -165,26 +189,42 @@ export function VirtualizedMessageList({
     holdPin()
   }, [holdPin])
 
+  // One observer for the view, the thread, the streaming tail and every
+  // rendered message: the browser reports all of a frame's resizes in one
+  // callback, before paint, so the heights land in one update and the pin is
+  // re-applied once. Created in render because each message registers in its
+  // own layout effect, which runs before this list's.
+  const [observer] = useState(() => typeof ResizeObserver === 'function'
+    ? new ResizeObserver((entries, self) => resizeHandlers.get(self)?.(entries))
+    : null)
   useLayoutEffect(() => {
-    const el = containerRef.current
-    if (el === null) return
-    const observer = new ResizeObserver(() => {
-      setViewportHeight(el.clientHeight)
+    if (observer === null) return
+    resizeHandlers.set(observer, (entries) => {
+      const el = containerRef.current
+      const heights: Array<[string, number]> = []
+      for (const entry of entries) {
+        const target = entry.target as HTMLElement
+        if (target === el) setViewportHeight(target.clientHeight)
+        const id = target.dataset.messageId
+        if (id !== undefined && target.isConnected) {
+          heights.push([id, entry.borderBoxSize?.[0]?.blockSize ?? target.getBoundingClientRect().height])
+        }
+      }
+      if (heights.length > 0) setMeasuredHeights((prev) => withHeights(prev, heights))
       holdPin()
     })
-    observer.observe(el)
-    setViewportHeight(el.clientHeight)
-    return () => observer.disconnect()
-  }, [holdPin])
+  }, [observer, holdPin])
 
-  // Measured heights replace estimates and answers stream in; each change
-  // re-applies the pin.
   useLayoutEffect(() => {
-    const observer = new ResizeObserver(() => holdPin())
-    for (const el of [contentRef.current, tailRef.current]) if (el !== null) observer.observe(el)
+    const el = containerRef.current
+    if (el !== null) setViewportHeight(el.clientHeight)
+    if (observer === null) return
+    for (const target of [el, contentRef.current, tailRef.current]) if (target !== null) observer.observe(target)
     return () => observer.disconnect()
-  }, [holdPin])
+  }, [observer])
 
+  // What the list renders changed: a question asked, a message added, the
+  // window moved. Streaming text only grows the tail, which the observer sees.
   useLayoutEffect(() => {
     if (askedRun !== null && askedRun !== pinnedRunRef.current) {
       pinnedRunRef.current = askedRun
@@ -192,8 +232,9 @@ export function VirtualizedMessageList({
       placedTopRef.current = null
       questionRoomRef.current = true
     }
+    questionRef.current = null
     holdPin()
-  })
+  }, [askedRun, messages, view, holdPin])
 
   useEffect(() => {
     return () => {
@@ -205,16 +246,18 @@ export function VirtualizedMessageList({
 
   const handleScroll = useCallback(() => {
     // Now, not on the next frame: a streaming render in between would put the
-    // view back and erase the reader's move.
+    // view back and erase the reader's move. The anchor taken before the move
+    // is dropped with it, and read again on the frame.
     if (containerRef.current !== null) {
       letGoIfReaderMoved(containerRef.current, pinRef, placedTopRef)
-      anchorRef.current = pinRef.current === null ? readAnchor(containerRef.current) : null
+      anchorRef.current = null
     }
     if (scrollRafRef.current !== null) return
     scrollRafRef.current = requestAnimationFrame(() => {
       scrollRafRef.current = null
       const el = containerRef.current
       if (el === null) return
+      if (pinRef.current === null) anchorRef.current = readAnchor(el)
       setScrollTop(el.scrollTop)
       const atBottom = isAtBottom({
         scrollTop: el.scrollTop,
@@ -234,12 +277,7 @@ export function VirtualizedMessageList({
   }, [holdPin])
 
   const handleItemMeasure = useCallback((messageId: string, height: number) => {
-    setMeasuredHeights((prev) => {
-      if (prev.get(messageId) === height) return prev
-      const next = new Map(prev)
-      next.set(messageId, height)
-      return next
-    })
+    setMeasuredHeights((prev) => withHeights(prev, [[messageId, height]]))
   }, [])
 
   const visibleMessages = messages.slice(view.startIndex, view.endIndex + 1)
@@ -263,6 +301,7 @@ export function VirtualizedMessageList({
               key={message.message_id}
               message={message}
               onMeasure={handleItemMeasure}
+              resizeObserver={observer}
             />
           ))}
         </div>

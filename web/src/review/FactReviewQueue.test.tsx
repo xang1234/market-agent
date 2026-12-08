@@ -313,3 +313,35 @@ function setTextareaValue(textarea: HTMLTextAreaElement, value: string): void {
   textarea.dispatchEvent(new EventCtor('input', { bubbles: true }))
   textarea.dispatchEvent(new EventCtor('change', { bubbles: true }))
 }
+
+test('FactReviewQueue keeps other rows as typed when one leaves the queue, and resets a row only when its candidate changes', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  const second: FactReviewQueueItem = { ...ITEM, review_id: '77777777-7777-4777-8777-777777777777', candidate: { ...ITEM.candidate, value_num: 1 } }
+  try {
+    const container = dom.window.document.getElementById('root')!
+    const root = createRoot(container)
+    const show = (items: FactReviewQueueItem[]) => act(async () => {
+      root.render(<FactReviewQueue items={items} onApprove={() => undefined} onEdit={() => undefined} onReject={() => undefined} />)
+    })
+    const row = (index: number) => container.querySelectorAll('li')[index]!
+    const field = (index: number, role: string) => row(index).querySelector<HTMLTextAreaElement>(`textarea[data-role="${role}"]`)!
+
+    await show([ITEM, second])
+    await act(async () => {
+      setTextareaValue(field(1, 'candidate'), '{"value_num": 2}')
+      setTextareaValue(field(1, 'notes'), 'checked the 10-K')
+    })
+
+    await show([second])
+    assert.equal(field(0, 'candidate').value, '{"value_num": 2}', 'an approval elsewhere keeps this edit')
+    assert.equal(field(0, 'notes').value, 'checked the 10-K')
+
+    await show([{ ...second, candidate: { ...second.candidate, value_num: 3 } }])
+    assert.equal(field(0, 'candidate').value, JSON.stringify({ ...second.candidate, value_num: 3 }, null, 2), 'a new candidate from the server replaces the draft')
+    assert.equal(field(0, 'notes').value, 'checked the 10-K')
+    await act(async () => root.unmount())
+  } finally {
+    restoreGlobals()
+  }
+})

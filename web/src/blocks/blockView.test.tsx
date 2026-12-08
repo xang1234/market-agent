@@ -10,6 +10,9 @@ import { AuthContext } from "../shell/authTypes.ts";
 import { BlockRegistryProvider, BlockView, createDefaultBlockRegistry } from "./index.ts";
 import type { RichTextBlock } from "./types.ts";
 
+// The dock loads its panel lazily; loaded here, the first open renders it within act.
+await import('../evidence/EvidenceInspectorPanel.tsx')
+
 const USER_ID = "00000000-0000-4000-8000-000000000001";
 const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
 const SOURCE_ID = "22222222-2222-4222-8222-222222222222";

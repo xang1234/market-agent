@@ -15,10 +15,10 @@ export function WatchlistProvider({
   userId: string | null
   children: ReactNode
 }) {
-  const { members, load, editError, addSubject, removeSubject, reload } = useManualWatchlist(userId)
+  const { members, load, editError, addSubject, removeSubject, reload, demand } = useManualWatchlist(userId)
   const value = useMemo<ManualWatchlistState>(
-    () => ({ members, load, editError, addSubject, removeSubject, reload }),
-    [members, load, editError, addSubject, removeSubject, reload],
+    () => ({ members, load, editError, addSubject, removeSubject, reload, demand }),
+    [members, load, editError, addSubject, removeSubject, reload, demand],
   )
   return <WatchlistContext.Provider value={value}>{children}</WatchlistContext.Provider>
 }

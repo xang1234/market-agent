@@ -22,6 +22,8 @@ export type ManualWatchlistState = {
   addSubject: (subjectRef: SubjectRef) => Promise<void>
   removeSubject: (subjectRef: SubjectRef) => Promise<void>
   reload: () => void
+  // Asks for the members: nothing loads until a surface that shows them mounts.
+  demand: () => void
 }
 
 // Single owner of membership state for the default manual watchlist
@@ -35,9 +37,13 @@ export function useManualWatchlist(userId: string | null): ManualWatchlistState 
   )
   const [editError, setEditError] = useState<string | null>(null)
   const [loadAttempt, setLoadAttempt] = useState(0)
+  // Latched by the first surface that shows members. The Chat page hides the
+  // watchlist, so opening it there costs no request.
+  const [wanted, setWanted] = useState(false)
+  const demand = useCallback(() => setWanted(true), [])
 
   useEffect(() => {
-    if (!userId) return
+    if (!userId || !wanted) return
     const controller = new AbortController()
     listManualWatchlistMembers({ userId, signal: controller.signal })
       .then((next) => {
@@ -50,7 +56,7 @@ export function useManualWatchlist(userId: string | null): ManualWatchlistState 
         setLoad({ status: 'error', reason: error instanceof Error ? error.message : 'Failed to load watchlist' })
       })
     return () => controller.abort()
-  }, [userId, loadAttempt])
+  }, [userId, loadAttempt, wanted])
 
   const reload = useCallback(() => {
     setLoad((current) => current.status === 'idle' ? current : { status: 'loading' })
@@ -90,5 +96,5 @@ export function useManualWatchlist(userId: string | null): ManualWatchlistState 
     [userId],
   )
 
-  return { members, load, editError, addSubject, removeSubject, reload }
+  return { members, load, editError, addSubject, removeSubject, reload, demand }
 }

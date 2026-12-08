@@ -6,7 +6,6 @@ import {
   Route,
   RouterProvider,
 } from 'react-router-dom'
-import { BlockRegistryProvider, createDefaultBlockRegistry } from './blocks'
 import { AuthProvider } from './shell/AuthContext'
 import { DEFAULT_MOCK_SESSION } from './shell/authTypes'
 import { webDevFlags } from './devFlags'
@@ -79,20 +78,15 @@ const router = createBrowserRouter(
 )
 activeRouter = router
 
-// Module scope: stable registry identity across <App /> re-renders.
-const blockRegistry = createDefaultBlockRegistry()
-
 // ThemeProvider stays at the layout level so the `dark` class toggle on <html>
 // stays coherent across route changes and auth transitions.
 export function App() {
   return (
-    <BlockRegistryProvider registry={blockRegistry}>
-      <ThemeProvider>
-        <AuthProvider initialSession={webDevFlags.devAutoLogin ? DEFAULT_MOCK_SESSION : null}>
-          <RouterProvider router={router} />
-          <Announcer />
-        </AuthProvider>
-      </ThemeProvider>
-    </BlockRegistryProvider>
+    <ThemeProvider>
+      <AuthProvider initialSession={webDevFlags.devAutoLogin ? DEFAULT_MOCK_SESSION : null}>
+        <RouterProvider router={router} />
+        <Announcer />
+      </AuthProvider>
+    </ThemeProvider>
   )
 }

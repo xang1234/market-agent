@@ -1,7 +1,7 @@
-import { useImperativeHandle, useState, type FormEvent, type ReactElement, type Ref } from 'react'
+import { memo, useEffect, useImperativeHandle, useState, type FormEvent, type ReactElement, type Ref } from 'react'
 
 import { handleComposerKeyDownEvent } from './composer.ts'
-import { readDraft, writeDraft } from './composerDrafts.ts'
+import { flushDrafts, readDraft, writeDraftSoon } from './composerDrafts.ts'
 import { ThreadColumn } from './turnLayout.tsx'
 
 export type ChatComposerHandle = {
@@ -25,7 +25,8 @@ type ChatComposerProps = {
   onRemoveQueued: () => void
 }
 
-export function ChatComposer({ ref, draftScope, canAsk, onAsk, stop, onStop, queued, onSendQueued, onRemoveQueued }: ChatComposerProps): ReactElement {
+// Memoized: every prop holds still while an answer streams.
+export const ChatComposer = memo(function ChatComposer({ ref, draftScope, canAsk, onAsk, stop, onStop, queued, onSendQueued, onRemoveQueued }: ChatComposerProps): ReactElement {
   const [prompt, setPromptState] = useState(() => readDraft(draftScope))
   // Stays mounted across threads, so focus survives; each thread brings its own draft.
   const [shownScope, setShownScope] = useState(draftScope)
@@ -38,8 +39,10 @@ export function ChatComposer({ ref, draftScope, canAsk, onAsk, stop, onStop, que
   }
   const setPrompt = (text: string) => {
     setPromptState(text)
-    writeDraft(draftScope, text)
+    writeDraftSoon(draftScope, text)
   }
+  // A thread switch or unmount saves the draft now.
+  useEffect(() => flushDrafts, [draftScope])
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -106,4 +109,4 @@ export function ChatComposer({ ref, draftScope, canAsk, onAsk, stop, onStop, que
       </ThreadColumn>
     </form>
   )
-}
+})

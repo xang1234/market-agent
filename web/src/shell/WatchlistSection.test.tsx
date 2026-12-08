@@ -307,3 +307,47 @@ test('an unquoted row with a flat session draws a muted line, not a rising one',
     await rail.cleanup()
   }
 })
+
+test('the watchlist loads only once a surface that shows it mounts, as the sidebar does off the Chat page', async () => {
+  ;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
+  const originalFetch = globalThis.fetch
+  const gets: string[] = []
+  globalThis.fetch = async (input) => {
+    gets.push(String(input))
+    return new Response(JSON.stringify({ members: [] }), { status: 200 })
+  }
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 0)))
+  const render = (showWatchlist: boolean) => act(async () => {
+    root.render(
+      <AuthContext.Provider value={{ session: DEFAULT_MOCK_SESSION, signIn: () => undefined, signOut: () => undefined }}>
+        <MemoryRouter>
+          <WatchlistProvider userId={DEFAULT_MOCK_SESSION.userId}>
+            {showWatchlist ? <WatchlistSection /> : null}
+          </WatchlistProvider>
+        </MemoryRouter>
+      </AuthContext.Provider>,
+    )
+  })
+  try {
+    await render(false)
+    await settle()
+    assert.deepEqual(gets, [])
+
+    await render(true)
+    await settle()
+    assert.deepEqual(gets, [MEMBERS_PATH])
+
+    // Hidden and shown again, it keeps what it loaded.
+    await render(false)
+    await render(true)
+    await settle()
+    assert.deepEqual(gets, [MEMBERS_PATH])
+  } finally {
+    await act(async () => root.unmount())
+    container.remove()
+    globalThis.fetch = originalFetch
+  }
+})

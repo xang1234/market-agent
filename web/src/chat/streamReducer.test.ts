@@ -113,6 +113,31 @@ test('block.delta for rich_text appends a text segment and bumps status to strea
   assert.deepEqual(block.segments, [{ type: 'text', text: 'Hello' }])
 })
 
+test('block.delta joins a text token to the run before it only when their tones match', () => {
+  let state: StreamState = INITIAL_STREAM_STATE
+  state = applyChatStreamEvent(state, event('block.began', 1, { block_id: 'b1', kind: 'rich_text' }))
+  const ref = { type: 'ref', ref_kind: 'fact', ref_id: '22222222-2222-4222-9222-222222222222', format: '$85B' }
+  const segments = [
+    { type: 'text', text: 'Revenue ' },
+    { type: 'text', text: 'was ' },
+    ref,
+    { type: 'text', text: ', ' },
+    { type: 'text', text: 'up 12%', tone: 'positive' },
+    { type: 'text', text: ' YoY', tone: 'positive' },
+    { type: 'text', text: '.' },
+  ]
+  segments.forEach((segment, index) => {
+    state = applyChatStreamEvent(state, event('block.delta', index + 2, { block_id: 'b1', delta: { segment } }))
+  })
+  assert.deepEqual((state.blocks_by_id.get('b1') as StreamingRichTextBlock).segments, [
+    { type: 'text', text: 'Revenue was ' },
+    ref,
+    { type: 'text', text: ', ' },
+    { type: 'text', text: 'up 12% YoY', tone: 'positive' },
+    { type: 'text', text: '.' },
+  ])
+})
+
 test('block.delta accepts a ref segment with ref_kind/ref_id', () => {
   let state: StreamState = INITIAL_STREAM_STATE
   state = applyChatStreamEvent(state, event('block.began', 1, { block_id: 'b1', kind: 'rich_text' }))
@@ -561,10 +586,8 @@ test('multi-block sequence preserves block_order and per-block segments through 
   assert.deepEqual(state.block_order, ['b1', 'b2'])
   const b1 = state.blocks_by_id.get('b1') as StreamingRichTextBlock
   assert.equal(b1.status, 'completed')
-  assert.deepEqual(b1.segments, [
-    { type: 'text', text: 'first' },
-    { type: 'text', text: ' second' },
-  ])
+  // Same-tone text deltas coalesce into one run.
+  assert.deepEqual(b1.segments, [{ type: 'text', text: 'first second' }])
   const b2 = state.blocks_by_id.get('b2')
   assert.equal(b2?.status, 'completed')
   assert.equal(state.turn_status, 'started')

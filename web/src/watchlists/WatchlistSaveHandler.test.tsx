@@ -26,6 +26,7 @@ test('a save-to-watchlist action is added without the sidebar watchlist mounted'
     },
     removeSubject: async () => undefined,
     reload: () => undefined,
+    demand: () => undefined,
   }
   const ref: SubjectRef = { kind: 'listing', id: '11111111-1111-4111-a111-111111111111' }
   const container = document.body.appendChild(document.createElement('div'))

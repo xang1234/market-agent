@@ -5,8 +5,8 @@ import { QuoteSnapshot } from '../symbol/QuoteSnapshot'
 import { useResource } from '../fetch/resource.ts'
 import { candidateName, listingIdForQuote, listingQuote, subjectDisplayName, UNNAMED_SYMBOL } from '../symbol/quote'
 import { PANEL_CLASS } from '../symbol/surfaceStyles.ts'
+import { DEFAULT_PRICE_WINDOW, liveDailySeries } from '../symbol/series.ts'
 import {
-  fetchSubjectHydration,
   isCanonicalResolvedSubject,
   isSymbolDetailTab,
   planSymbolResolution,
@@ -14,6 +14,7 @@ import {
   subjectNeedsHydration,
   subjectFromRouteParam,
   subjectFromRouterState,
+  subjectHydration,
   symbolDetailPathForSubject,
   type ResolvedSubject,
   type SymbolDetailTab,
@@ -70,10 +71,6 @@ type LegacyRouteResolutionState =
   | { status: 'not_found'; ticker: string; message: string }
   | { status: 'error'; ticker: string; message: string }
 
-type HydrationState =
-  | { status: 'idle' }
-  | { status: 'error'; key: string; message: string }
-
 export function SubjectDetailShell() {
   const { subjectRef } = useParams<{ subjectRef: string }>()
   const location = useLocation()
@@ -93,27 +90,26 @@ export function SubjectDetailShell() {
   const [legacyResolution, setLegacyResolution] = useState<LegacyRouteResolutionState>({
     status: 'idle',
   })
-  // Keyed by the subject asked for: an issuer merged away hydrates as the one it merged into (#705).
-  const [hydrated, setHydrated] = useState<{ key: string; subject: ResolvedSubject } | null>(null)
-  const [hydrationState, setHydrationState] = useState<HydrationState>({ status: 'idle' })
   const [loadAttempt, setLoadAttempt] = useState(0)
   const canonicalBaseSubject = isCanonicalResolvedSubject(baseSubject) ? baseSubject : null
-  const canonicalBaseSubjectKey =
-    canonicalBaseSubject === null ? null : subjectKey(canonicalBaseSubject)
   const needsHydration = canonicalBaseSubject !== null && subjectNeedsHydration(canonicalBaseSubject)
+  // Keyed by the subject asked for: an issuer merged away hydrates as the one
+  // it merged into (#705). Cached for an hour, so a revisit renders at once.
+  const hydration = useResource(subjectHydration, needsHydration ? canonicalBaseSubject.subject_ref : null)
   const { session } = useAuth()
   const userId = session?.userId ?? null
-  const hydratedSubjectMatchesBase = hydrated !== null && hydrated.key === canonicalBaseSubjectKey
-  const subject = needsHydration && hydratedSubjectMatchesBase ? hydrated.subject : baseSubject
+  const hydratedSubjectMatchesBase = hydration.status === 'ready'
+  const subject = needsHydration && hydration.status === 'ready' ? hydration.data : baseSubject
   const canonicalSubject = isCanonicalResolvedSubject(subject) ? subject : null
   const issuerId = issuerIdFromSubject(subject)
   const quoteState = useResource(listingQuote, listingIdForQuote(subject))
   const quote = quoteState.status === 'ready' ? quoteState.data : null
   const shouldBlockForHydration = needsHydration && !hydratedSubjectMatchesBase
-  const hydrationError =
-    hydrationState.status === 'error' && hydrationState.key === canonicalBaseSubjectKey
-      ? hydrationState.message
-      : null
+  const hydrationError = hydration.status === 'unavailable' ? hydration.reason : null
+  // A listing's price bars need no hydration: the Overview's opening chart
+  // loads alongside it instead of after it.
+  const waitingListingId = shouldBlockForHydration && currentTab === 'overview' ? listingIdForQuote(baseSubject) : null
+  useResource(liveDailySeries, waitingListingId === null ? null : { listingId: waitingListingId, window: DEFAULT_PRICE_WINDOW })
   const title =
     subjectDisplayName(subject) ?? (shouldBlockForHydration && hydrationError === null ? null : UNNAMED_SYMBOL)
   const visibleLegacyResolution =
@@ -177,37 +173,9 @@ export function SubjectDetailShell() {
     return () => controller.abort()
   }, [currentTab, legacyTicker, navigate, loadAttempt])
 
-  useEffect(() => {
-    if (!needsHydration || canonicalBaseSubject === null || canonicalBaseSubjectKey === null) {
-      return
-    }
-
-    const controller = new AbortController()
-    fetchSubjectHydration({
-      subject_ref: canonicalBaseSubject.subject_ref,
-      signal: controller.signal,
-    })
-      .then((resolved) => {
-        if (controller.signal.aborted) return
-        setHydrated({ key: canonicalBaseSubjectKey, subject: resolved })
-        setHydrationState({ status: 'idle' })
-      })
-      .catch((error: unknown) => {
-        if (error instanceof Error && error.name === 'AbortError') return
-        setHydrated(null)
-        setHydrationState({
-          status: 'error',
-          key: canonicalBaseSubjectKey,
-          message: errorMessage(error, 'Subject hydration failed.'),
-        })
-      })
-
-    return () => controller.abort()
-  }, [canonicalBaseSubject, canonicalBaseSubjectKey, needsHydration, loadAttempt])
-
   const retryLoad = () => {
     setLegacyResolution({ status: 'idle' })
-    setHydrationState({ status: 'idle' })
+    if (hydration.status === 'unavailable') hydration.retry()
     setLoadAttempt((attempt) => attempt + 1)
   }
 
@@ -366,10 +334,6 @@ function SubjectLoadFailure({ detail, onRetry }: { detail: string; onRetry: () =
 function tabFromPathname(pathname: string): SymbolDetailTab {
   const maybeTab = pathname.split('/').filter(Boolean).at(-1)
   return isSymbolDetailTab(maybeTab) ? maybeTab : 'overview'
-}
-
-function subjectKey(subject: ResolvedSubject): string {
-  return `${subject.subject_ref.kind}:${subject.subject_ref.id}`
 }
 
 function errorMessage(error: unknown, fallback: string): string {

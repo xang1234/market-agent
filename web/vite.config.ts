@@ -6,6 +6,18 @@ import tailwindcss from '@tailwindcss/vite'
 export default defineConfig(({ mode }) => ({
   base: mode === 'demo' ? '/market-agent/' : '/',
   plugins: [react(), tailwindcss()],
+  build: {
+    rolldownOptions: {
+      output: {
+        // React and the router change only with a dependency bump, so they
+        // stay cached in their own chunk across app releases.
+        // (Rolldown's successor to Rollup's manualChunks.)
+        codeSplitting: {
+          groups: [{ name: 'react-vendor', test: /[\\/]node_modules[\\/](react|react-dom|react-router|react-router-dom|scheduler)[\\/]/ }],
+        },
+      },
+    },
+  },
   server: {
     proxy: {
       '/v1/subjects': {

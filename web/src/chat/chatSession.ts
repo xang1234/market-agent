@@ -78,6 +78,12 @@ export type HistoryState = {
   // Messages the server returned outside a history load (the POSTed question,
   // the sealed answer from turn.completed) that no load has returned yet.
   local: ReadonlyArray<ChatMessage>
+  // loaded came from the client's cache of this thread: shown at once, while
+  // the thread's first load revalidates it.
+  cached?: true
+  // Set when revalidating a cached thread failed transiently: cached messages
+  // stay visible, and the UI shows that they may be stale.
+  refreshError?: string
 }
 
 export type ChatSessionState = {
@@ -101,7 +107,8 @@ export type ChatSessionState = {
 }
 
 export type ChatSessionAction =
-  | { type: 'thread.opened'; threadId: string | null }
+  // cached: the thread's messages as last seen, shown until its load lands.
+  | { type: 'thread.opened'; threadId: string | null; cached?: ReadonlyArray<ChatMessage> }
   | { type: 'ask.started'; turn: TurnIds }
   // Replaces the question queued on this thread.
   | { type: 'question.queued'; turn: TurnIds }
@@ -123,7 +130,7 @@ export type ChatSessionAction =
   | { type: 'link.reconnected' }
   | { type: 'history.requested' }
   | { type: 'history.loaded'; threadId: string; gen: number; messages: ReadonlyArray<ChatMessage>; activeRun: RunRef | null; runs: ReadonlyArray<RunStatus> }
-  | { type: 'history.failed'; threadId: string; gen: number; message: string }
+  | { type: 'history.failed'; threadId: string; gen: number; message: string; status?: number }
 
 export const NOT_SEALED = "Couldn't show the saved copy of this answer."
 export const NOT_IN_THREAD = "The saved copy of this answer isn't in the thread yet."
@@ -150,11 +157,19 @@ export const INITIAL_CHAT_SESSION: ChatSessionState = {
   opens: 0,
 }
 
-function openedSession(threadId: string | null, opens: number, released: ReadonlyArray<ReleasedRun>, queued: ChatSessionState['queued']): ChatSessionState {
+function openedSession(
+  threadId: string | null,
+  opens: number,
+  released: ReadonlyArray<ReleasedRun>,
+  queued: ChatSessionState['queued'],
+  cached: ReadonlyArray<ChatMessage> | undefined,
+): ChatSessionState {
   if (threadId === null) return { ...INITIAL_CHAT_SESSION, released, queued, opens }
   return {
     threadId,
-    history: { requested: 1, settled: 0, loaded: { kind: 'loading' }, local: [] },
+    history: cached
+      ? { requested: 1, settled: 0, loaded: { kind: 'ready', messages: cached }, local: [], cached: true }
+      : { requested: 1, settled: 0, loaded: { kind: 'loading' }, local: [] },
     turn: IDLE,
     sealedTurns: 0,
     endedRuns: [],
@@ -179,10 +194,14 @@ const reachedHere = (s: ChatSessionState) => s.released.some((r) => r.threadId =
 const waiting = (s: ChatSessionState) => reachedHere(s) || s.inFlight.some((run) => !s.endedRuns.includes(run.runId))
 const loadPending = (s: ChatSessionState) => s.history.requested > s.history.settled
 
-// Until the thread's first load lands, the server may have a run going on it;
-// while a load is due to reconcile a released run, that run may be in flight.
+// Until the thread's first load lands, the server may have a run going on it,
+// cached messages shown or not; while a load is due to reconcile a released
+// run, that run may be in flight.
 function askable(s: ChatSessionState): boolean {
-  return ASKABLE_PHASES.has(s.turn.phase) && s.history.loaded.kind !== 'loading' && !(waiting(s) && loadPending(s))
+  return ASKABLE_PHASES.has(s.turn.phase)
+    && s.history.loaded.kind !== 'loading'
+    && !(s.history.cached && loadPending(s))
+    && !(waiting(s) && loadPending(s))
 }
 
 // Nothing follows a stream on this thread: follow the next run the session knows
@@ -244,7 +263,7 @@ function unqueued(s: ChatSessionState): ChatSessionState['queued'] {
 function reduceTurn(s: ChatSessionState, a: ChatSessionAction): ChatSessionState {
   switch (a.type) {
     case 'thread.opened':
-      return a.threadId === s.threadId ? s : openedSession(a.threadId, s.opens + 1, releasedOnLeave(s), s.queued)
+      return a.threadId === s.threadId ? s : openedSession(a.threadId, s.opens + 1, releasedOnLeave(s), s.queued, a.cached)
 
     case 'ask.started':
       return askable(s) ? asked(s, a.turn) : s
@@ -372,8 +391,22 @@ function reduceTurn(s: ChatSessionState, a: ChatSessionAction): ChatSessionState
 
     case 'history.failed': {
       if (a.threadId !== s.threadId || a.gen !== s.history.requested) return s
-      const loaded: LoadedHistory = s.history.loaded.kind === 'ready' ? s.history.loaded : { kind: 'error', message: a.message }
-      return followUp({ ...s, history: { ...s.history, settled: a.gen, loaded }, turn: failedLoad(s.turn) })
+      const unconfirmed = s.history.cached === true || s.history.refreshError !== undefined
+      const gone = unconfirmed && (a.status === 404 || a.status === 403)
+      const loaded: LoadedHistory = !gone && s.history.loaded.kind === 'ready'
+        ? s.history.loaded
+        : { kind: 'error', message: a.message }
+      // A 403/404 drops cached messages so a deleted or forbidden thread shows the
+      // load error. A transient failure keeps them visible with a stale-refresh notice.
+      const refreshError = !gone && unconfirmed ? a.message : undefined
+      const history: HistoryState = {
+        requested: s.history.requested,
+        settled: a.gen,
+        loaded,
+        local: s.history.local,
+        ...(refreshError !== undefined ? { refreshError } : {}),
+      }
+      return followUp({ ...s, history, turn: failedLoad(s.turn) })
     }
   }
 }
@@ -590,6 +623,7 @@ export type ThreadView = {
   threadId: string | null
   history: 'loading' | 'error' | 'ready'
   historyError: string | null
+  historyRefreshError: string | null
   messages: ReadonlyArray<ChatMessage>
   // The session, not the route, picks the canvas: ask-first streams and hands
   // off before react-router commits /chat/<id> on a slow CPU.
@@ -630,6 +664,7 @@ export function selectThreadView(s: ChatSessionState): ThreadView {
     threadId: s.threadId,
     history: history.loaded.kind,
     historyError: history.loaded.kind === 'error' ? history.loaded.message : null,
+    historyRefreshError: history.loaded.kind === 'ready' ? (history.refreshError ?? null) : null,
     messages,
     canvas: s.threadId !== null || turn.phase !== 'idle' ? 'thread' : 'empty',
     listKey: s.opens,

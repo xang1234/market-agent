@@ -10,6 +10,7 @@ import { createMemoryRouter, createRoutesFromElements, Outlet, Route, RouterProv
 
 import { BlockRegistryProvider, createDefaultBlockRegistry } from '../blocks/index.ts'
 import { forgetThreadDeletes } from '../chat/threadDeletes.ts'
+import { forgetThreadHistories } from '../chat/threadHistoryCache.ts'
 import { Announcer } from '../ui/Announcer.tsx'
 import { resetAnnouncerForTests } from '../ui/announcer.ts'
 import type { ChatMessage } from '../chat/messageTypes.ts'
@@ -263,6 +264,7 @@ export async function renderChat(initialPath: string, server: FakeServer, option
   globals.window = dom.window
   globals.ResizeObserver = class {
     observe() {}
+    unobserve() {}
     disconnect() {}
   }
   FakeEventSource.instances = []
@@ -374,6 +376,7 @@ export async function renderChat(initialPath: string, server: FakeServer, option
     cleanup: async () => {
       await unmount()
       forgetThreadDeletes()
+      forgetThreadHistories()
       resetAnnouncerForTests()
       for (const [key, value] of Object.entries(saved)) {
         if (value === undefined) delete globals[key]

@@ -10,6 +10,9 @@ import { EvidenceInspectorDock, EvidenceInspectorProvider } from "./EvidenceInsp
 import { useEvidenceInspector } from "./useEvidenceInspector.ts";
 import type { FigureSegment } from "../blocks/types.ts";
 
+// The dock loads its panel lazily; loaded here, the first open renders it within act.
+await import("./EvidenceInspectorPanel.tsx");
+
 const USER_ID = "00000000-0000-4000-8000-000000000001";
 const SNAPSHOT_ID = "11111111-1111-4111-8111-111111111111";
 const NEXT_SNAPSHOT_ID = "33333333-3333-4333-8333-333333333333";
@@ -526,14 +529,62 @@ test("a computed figure opens a page of its sources, and following one pushes it
   }
 });
 
+test("a sealed snapshot's inspection is fetched once: opening it again shows it at once", async () => {
+  const app = await mountDockedInspector(async (ref) => jsonResponse(ref.kind === "fact" ? FACT_INSPECTION : SOURCE_INSPECTION));
+  try {
+    await app.click(app.opener("Revenue"));
+    assert.equal(app.heading(), "42 %");
+    await app.click(app.opener("Filing"));
+    await app.click(app.opener("Revenue"));
+    assert.equal(app.heading(), "42 %");
+    assert.deepEqual(app.fetchedKinds, ["fact", "source"]);
+  } finally {
+    await app.unmount();
+  }
+});
+
+test("signing out forgets cached inspections", async () => {
+  const app = await mountDockedInspector(async (ref) => jsonResponse(ref.kind === "fact" ? FACT_INSPECTION : SOURCE_INSPECTION));
+  try {
+    await app.click(app.opener("Revenue"));
+    await app.signOut();
+    await app.signIn();
+    await app.click(app.opener("Revenue"));
+    assert.deepEqual(app.fetchedKinds, ["fact", "fact"]);
+  } finally {
+    await app.unmount();
+  }
+});
+
+test("a load no page waits for any more is aborted: one replaced by a new open, or one the reader went back from", async () => {
+  const pending = createDeferred<Response>();
+  const app = await mountDockedInspector(async (ref) => ref.kind === "fact" ? jsonResponse(FACT_INSPECTION) : pending.promise);
+  try {
+    await app.click(app.opener("Filing"));
+    await app.click(app.opener("Revenue"));
+    assert.equal(app.signals[0]?.aborted, true, "the replaced open is aborted");
+    assert.equal(app.signals[1]?.aborted, false);
+
+    await app.click(app.relatedRef("sec"));
+    assert.equal(app.signals[2]?.aborted, false, "a pushed page keeps the page below it loaded");
+    await app.click(app.button("Back"));
+    assert.equal(app.signals[2]?.aborted, true, "the page left by Back is aborted");
+    assert.equal(app.heading(), "42 %");
+  } finally {
+    await app.unmount();
+  }
+});
+
 async function mountDockedInspector(respond: (ref: { kind: string; id: string }) => Promise<Response>) {
   const dom = new JSDOM("<!doctype html><html><body><div id=\"root\"></div></body></html>");
   const restoreGlobals = installDomGlobals(dom.window as unknown as Window);
   const originalFetch = globalThis.fetch;
   const fetchedKinds: string[] = [];
+  const signals: Array<AbortSignal | null | undefined> = [];
   globalThis.fetch = async (_input, init) => {
     const { ref } = JSON.parse(String(init?.body));
     fetchedKinds.push(ref.kind);
+    signals.push(init?.signal);
     return respond(ref);
   };
 
@@ -607,6 +658,7 @@ async function mountDockedInspector(respond: (ref: { kind: string; id: string })
     window: dom.window,
     document,
     fetchedKinds,
+    signals,
     panel,
     opener: (text: string) => buttonIn(document.querySelector("main")!, text),
     button: (text: string) => buttonIn(panel()!, text),
@@ -633,6 +685,7 @@ async function mountDockedInspector(respond: (ref: { kind: string; id: string })
       await act(async () => undefined);
     },
     signOut: () => render(null),
+    signIn: () => render({ userId: USER_ID, displayName: "Mock User" }),
     async unmount() {
       await act(async () => root.unmount());
       globalThis.fetch = originalFetch;

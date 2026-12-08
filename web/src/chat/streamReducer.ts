@@ -213,7 +213,17 @@ function applyBlockDelta(state: StreamState, event: ChatSseEvent): StreamState {
   if (delta.reset === true) return withBlock(state, { ...existing, status: 'pending', segments: [] })
   const segment = readSegment(delta.segment)
   if (segment === null) return state
-  return withBlock(state, { ...existing, status: 'streaming', segments: [...existing.segments, segment] })
+  return withBlock(state, { ...existing, status: 'streaming', segments: appendSegment(existing.segments, segment) })
+}
+
+// A text token joins the plain run before it when their tones match, so a
+// streamed paragraph is one segment, not one per token. Markdown concatenates
+// text runs verbatim, so the rendered text is the same either way.
+function appendSegment(segments: ReadonlyArray<RichTextSegment>, segment: RichTextSegment): ReadonlyArray<RichTextSegment> {
+  const last = segments.at(-1)
+  if (segment.type !== 'text' || last?.type !== 'text' || last.tone !== segment.tone) return [...segments, segment]
+  const merged: RichTextSegment = { type: 'text', text: last.text + segment.text, ...(last.tone === undefined ? {} : { tone: last.tone }) }
+  return [...segments.slice(0, -1), merged]
 }
 
 export function withoutDrafts(state: StreamState): StreamState {

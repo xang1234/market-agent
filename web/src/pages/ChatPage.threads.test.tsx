@@ -5,9 +5,10 @@ import test from 'node:test'
 
 import { act } from 'react'
 
+import { DRAFT_SAVE_DELAY_MS } from '../chat/composerDrafts.ts'
 import { DELETE_REQUEST_TIMEOUT_MS, forgetThreadDeletes } from '../chat/threadDeletes.ts'
 import { ANNOUNCE_CLEAR_MS, ANNOUNCE_DELAY_MS } from '../ui/announcer.ts'
-import { FakeServer, deferred, renderChat, TWO_THREADS, USER_ID, type Harness } from './chatPageHarness.tsx'
+import { FakeServer, chatMessage, deferred, renderChat, TWO_THREADS, USER_ID, type Harness } from './chatPageHarness.tsx'
 
 const announced = (h: Harness, role: 'status' | 'alert') => h.query(`[data-testid="announcer"] [role="${role}"]`)?.textContent
 
@@ -726,6 +727,7 @@ test('a deleted chat takes its unsent draft with it', async (t) => {
   const { h } = await chatsWithTwoThreads('/chat/T2')
   try {
     await h.type('Draft for a chat about to go')
+    await tick(h, t, DRAFT_SAVE_DELAY_MS)
     assert.equal(h.dom.window.localStorage.getItem(`chat-draft:${USER_ID}:T2`), 'Draft for a chat about to go')
 
     await act(async () => h.button('Delete Rates').click())
@@ -765,6 +767,83 @@ test('a confirmed rename gives way when the server goes back to the old name', a
     await editTitle(h, 'Rates outlook', 'Enter')
 
     assert.deepEqual(chatNames(h), ['Chips', 'Rates outlook'])
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('coming back to a thread shows its last messages at once, holds Send until its load revalidates them, then shows the load', async () => {
+  const server = new FakeServer()
+  server.threads = [...TWO_THREADS]
+  const revalidated = deferred<{ body: unknown }>()
+  let t1Reads = 0
+  server.history = (threadId) => {
+    if (threadId === 'T2') return { body: { messages: [chatMessage('T2', 't2-q', 'user', 'What did the Fed do?')] } }
+    t1Reads += 1
+    return t1Reads === 1 ? { body: { messages: [chatMessage('T1', 't1-q', 'user', 'How are chips?')] } } : revalidated.promise
+  }
+  const h = await renderChat('/chat/T1', server)
+  try {
+    assert.match(h.text(), /How are chips\?/)
+    await h.navigate('/chat/T2')
+    assert.match(h.text(), /What did the Fed do\?/)
+    assert.doesNotMatch(h.text(), /How are chips\?/)
+
+    await h.navigate('/chat/T1')
+    assert.ok(![...h.container.querySelectorAll('[role="status"]')].some((node) => node.textContent === 'Loading message history'), 'no history skeleton')
+    assert.match(h.text(), /How are chips\?/)
+    assert.doesNotMatch(h.text(), /What did the Fed do\?/)
+    assert.equal(h.sendable(), false, 'Send waits for the revalidating load')
+    assert.equal(server.gets('/v1/chat/threads/T1/messages'), 2)
+
+    await act(async () => revalidated.resolve({ body: { messages: [
+      chatMessage('T1', 't1-q', 'user', 'How are chips?'),
+      chatMessage('T1', 't1-a', 'assistant', 'Chips are up.'),
+    ] } }))
+    await h.flush()
+    assert.match(h.text(), /Chips are up\./)
+    assert.equal(h.sendable(), true)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('a failed revalidation keeps the cached messages with a refresh notice and lets the reader retry or ask', async () => {
+  const server = new FakeServer()
+  server.threads = [...TWO_THREADS]
+  let t1Reads = 0
+  server.history = (threadId) => {
+    if (threadId === 'T2') return { body: { messages: [] } }
+    t1Reads += 1
+    return t1Reads === 1 ? { body: { messages: [chatMessage('T1', 't1-q', 'user', 'How are chips?')] } } : { status: 502, body: {} }
+  }
+  const h = await renderChat('/chat/T1', server)
+  try {
+    await h.navigate('/chat/T2')
+    await h.navigate('/chat/T1')
+    assert.match(h.text(), /How are chips\?/)
+    assert.match(h.text(), /Couldn't refresh this chat\. Showing last saved messages\./)
+    assert.equal(h.sendable(), true)
+  } finally {
+    await h.cleanup()
+  }
+})
+
+test('a 404 revalidation drops cached messages and shows the load error', async () => {
+  const server = new FakeServer()
+  server.threads = [...TWO_THREADS]
+  let t1Reads = 0
+  server.history = (threadId) => {
+    if (threadId === 'T2') return { body: { messages: [] } }
+    t1Reads += 1
+    return t1Reads === 1 ? { body: { messages: [chatMessage('T1', 't1-q', 'user', 'How are chips?')] } } : { status: 404, body: {} }
+  }
+  const h = await renderChat('/chat/T1', server)
+  try {
+    await h.navigate('/chat/T2')
+    await h.navigate('/chat/T1')
+    assert.doesNotMatch(h.text(), /How are chips\?/)
+    assert.match(h.text(), /Couldn't load this chat\./)
   } finally {
     await h.cleanup()
   }
