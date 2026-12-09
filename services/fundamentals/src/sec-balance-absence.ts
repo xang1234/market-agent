@@ -212,11 +212,23 @@ export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
 //   capital (owner's Option A, ADR 0006). Equity-method investments, 1.660B, are
 //   its named investees (Nutrabolt 1.168B, Chobani 359M, Athletic Brewing 53M,
 //   Tractor 52M, others 28M); restricted cash is 18M, current.
+// - PLTR FY2025 10-K (0001321655-26-000011, #887): customer deposits, 357.066M current
+//   and 18K noncurrent, are amounts billed or paid ahead of a term the customer may
+//   cancel for a pro-rata refund. Note 3 counts them with deferred revenue as its
+//   812.3M of contract liabilities. Note 6: no debt outstanding, 500M revolver undrawn.
+// - ABT FY2025 10-K (0001628280-26-010185, #887): post-employment obligations and other
+//   long-term liabilities, 7.550B, are pensions 2.125B, unrecognized tax benefits
+//   1.397B, deferred taxes 559M, operating leases 931M and all other 2.538B (its
+//   calculation children, OtherLiabilitiesNoncurrent for the last). Note 10's 12.929B
+//   of debt is its two face debt lines; finance leases are not significant.
 const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string; crdr: "debit" | "credit" }>> = [
   { cik: 865752, name: "mnst:AccruedPromotionalAllowancesLiabilitiesCurrent", crdr: "credit" },
   { cik: 1418135, name: "kdp:StructuredPayablesCurrent", crdr: "credit" },
   { cik: 1418135, name: "EquityMethodInvestments", crdr: "debit" },
   { cik: 1418135, name: "RestrictedCashAndCashEquivalentsAtCarryingValue", crdr: "debit" },
+  { cik: 1321655, name: "pltr:CustomerDepositCurrent", crdr: "credit" },
+  { cik: 1321655, name: "pltr:CustomerDepositNoncurrent", crdr: "credit" },
+  { cik: 1800, name: "abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities", crdr: "credit" },
 ];
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
