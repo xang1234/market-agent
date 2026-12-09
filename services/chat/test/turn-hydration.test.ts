@@ -1193,6 +1193,21 @@ test("an SEC outage that kept the newest 10-K's balance sheet unread is fetched 
   assert.deepEqual([outageRead.total_debt, outageRead.enterprise_value], [null, null]);
   assert.match(outageRead.withheld ?? "", /the balance sheet of the 10-K filed 2026-07-29 was not read for lines that may hold debt, since its index could not be fetched \(sec_edgar: HTTP 503\)/u);
 
+  // A private user's newer face read never masks a public SEC outage from retrying.
+  const otherUser = "88600000-0000-4000-8000-000000000099";
+  await pool.query(`insert into users (user_id, email) values ($1::uuid, 'private-face@chat.example.test')`, [otherUser]);
+  const privateNewer = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
+     values ('sec_edgar', 'filing', 'https://example.test/private-newer-face', 'primary', 'private', '2026-12-07T12:00:00Z', $1::uuid)
+     returning source_id::text as id`,
+    [otherUser],
+  )).rows[0]!.id;
+  await pool.query(
+    `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, reported_at, observed_at)
+     values ($1::uuid, '2027-06-30', $2::uuid, 'https://example.test/private-newer-face', $3, 'balance-sheet-role', '{}', '2027-07-29T00:00:00Z', '2026-12-07T12:05:00Z')`,
+    [MSFT, privateNewer, "a".repeat(64)],
+  );
+
   outage = false;
   assert.equal(await turnAt("2026-12-07T17:59:00.000Z"), 0, "within six hours of the failure, nothing is fetched again");
   assert.equal(await turnAt("2026-12-07T18:30:00.000Z"), 1, "after them, the filings are fetched again with the index");
@@ -1201,4 +1216,35 @@ test("an SEC outage that kept the newest 10-K's balance sheet unread is fetched 
   assert.deepEqual(after, { total_debt: "40294000000", enterprise_value: "3528024384960", withheld: null });
   assert.deepEqual(await valuedAt("2026-12-07T13:00:00.000Z"), outageRead, "a cutoff before the retry reads the outage");
   assert.equal(await turnAt("2026-12-08T06:00:00.000Z"), 0, "an index read is never fetched again");
+
+  // Neither an older failed source_id for the same period_end, nor a private or non-SEC failed source, triggers a retry loop.
+  const olderFailedSource = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+     values ('sec_edgar', 'filing', 'https://example.test/older-failed-10k', 'primary', 'public', '2026-12-07T00:00:00Z')
+     returning source_id::text as id`,
+  )).rows[0]!.id;
+  await pool.query(
+    `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, failure, reported_at, observed_at)
+     values ($1::uuid, '2026-06-30', $2::uuid, 'https://example.test/older-failed-10k', 'its index could not be fetched (sec_edgar: HTTP 503)', '2026-07-28T00:00:00Z', '2026-12-07T00:00:00Z')`,
+    [MSFT, olderFailedSource],
+  );
+  const privateFailed = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
+     values ('sec_edgar', 'filing', 'https://example.test/private-failed-face', 'primary', 'private', '2026-12-07T00:00:00Z', $1::uuid)
+     returning source_id::text as id`,
+    [otherUser],
+  )).rows[0]!.id;
+  const nonSecFailed = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+     values ('custom', 'filing', 'https://example.test/non-sec-failed-face', 'primary', 'public', '2026-12-07T00:00:00Z')
+     returning source_id::text as id`,
+  )).rows[0]!.id;
+  for (const [src, ref] of [[privateFailed, "https://example.test/private-failed-face"], [nonSecFailed, "https://example.test/non-sec-failed-face"]] as const) {
+    await pool.query(
+      `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, failure, reported_at, observed_at)
+       values ($1::uuid, '2027-06-30', $2::uuid, $3, 'its index could not be fetched (HTTP 503)', '2027-07-30T00:00:00Z', '2026-12-07T00:00:00Z')`,
+      [MSFT, src, ref],
+    );
+  }
+  assert.equal(await turnAt("2026-12-09T06:00:00.000Z"), 0, "stale source_id, private sources, and non-SEC sources never trigger public SEC retries");
 });

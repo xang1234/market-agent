@@ -596,11 +596,24 @@ const SEC_FACE_RETRY_HOURS = 6;
  */
 export function secFaceRetryDueSql(issuer: string, at: string): string {
   return `exists (
-    select 1 from balance_sheet_face_reads r
-     where r.issuer_id = any(issuer_family_ids(${issuer}))
-       and r.period_end = (select max(n.period_end) from balance_sheet_face_reads n where n.issuer_id = any(issuer_family_ids(${issuer})))
-     group by r.source_id
-    having bool_and(r.evidence_hash is null) and max(r.observed_at) <= ${at} - interval '${SEC_FACE_RETRY_HOURS} hours')`;
+    select 1
+      from (
+        select n.period_end, n.source_id
+          from balance_sheet_face_reads n
+          join sources ns on ns.source_id = n.source_id
+         where n.issuer_id = any(issuer_family_ids(${issuer}))
+           and ns.user_id is null
+           and ns.provider = 'sec_edgar'
+         order by n.period_end desc, n.reported_at desc, (n.evidence_hash is null) asc, n.source_id asc
+         limit 1
+      ) newest
+      join balance_sheet_face_reads r
+        on r.issuer_id = any(issuer_family_ids(${issuer}))
+       and r.period_end = newest.period_end
+       and r.source_id = newest.source_id
+     group by newest.period_end, newest.source_id
+    having bool_and(r.evidence_hash is null)
+       and max(r.observed_at) <= ${at} - interval '${SEC_FACE_RETRY_HOURS} hours')`;
 }
 
 // An issuer merge running after storeFiling committed can remove the issuer;

@@ -977,7 +977,7 @@ class FakeFundamentalsDb {
     if (sql.includes("join fact_financial_contexts c on c.fact_id = f.fact_id")) return rows([]);
     if (sql.includes("current_fact_precision_attestations a")) return rows([]);
     // No balance sheet read is on file, so none is due to be read again (#886).
-    if (sql.includes("from balance_sheet_face_reads r")) return rows([{ due: false }]);
+    if (sql.includes("balance_sheet_face_reads")) return rows([{ due: false }]);
     if (sql.includes("select max(f.fiscal_year)")) {
       const fiscalYears = this.facts
         .filter((fact) => metricKeyFor(this.metrics, fact.metric_id) === "revenue")
