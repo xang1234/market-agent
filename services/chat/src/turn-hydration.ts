@@ -15,6 +15,7 @@
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers.ts";
+import { secFaceRetryDueSql } from "../../fundamentals/src/sec-balance-absence.ts";
 import { SHARE_COUNT_MAX_AGE_DAYS, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
@@ -386,7 +387,9 @@ export async function issuersWithoutFilings(
                 having max(f.period_end) < $3::date
                    and max(f.as_of) <= $2::timestamptz - interval '${SEC_REFRESH_COOLDOWN_HOURS} hours'
               )
-            )`,
+            )
+         -- An outage kept the newest 10-K's balance sheet unread, so its total debt is withheld (#886).
+         or (not (lower(issuer.id::text) = any($4::text[])) and ${secFaceRetryDueSql("issuer.id", "$2::timestamptz")})`,
     [issuerIds, cutoff, staleCutoffDate, [...FROZEN_ISSUER_IDS]],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
