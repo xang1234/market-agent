@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
-import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides } from "../src/sec-balance-absence.ts";
+import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -560,16 +560,19 @@ test("a 10-K balance sheet with no debt line proves every debt component absent 
 // 2026-12-09), each MetaLinks.json cut to its balance-sheet role, beside the face concepts its companyfacts
 // column states for the balance date. DOCU's FY2026 10-K joined them with the AFS debt securities excluding
 // accrued interest, which it presents current and noncurrent.
-const SURVEYED = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-2026-survey.json", import.meta.url), "utf8")) as
-  Record<string, { cik: number; stated: string[]; metaLinks: unknown }>;
-const surveyedSides = (ticker: string) => {
-  const filing = SURVEYED[ticker]!;
-  const face = secBalanceSheetFace(filing.metaLinks);
+type CutFiling = Readonly<{ cik: number; accn: string; date: string; stated: ReadonlyArray<string>; metaLinks: unknown }>;
+const SURVEYED = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-2026-survey.json", import.meta.url), "utf8")) as Record<string, CutFiling>;
+// The stored statement: each mapped face line the 10-K states for the date.
+const storedOf = (face: SecBalanceSheetFace, stated: ReadonlySet<string>) =>
+  new Set([...face.concepts.keys()].flatMap((concept) => stated.has(concept) && US_GAAP_TO_METRIC_KEY[concept] ? [US_GAAP_TO_METRIC_KEY[concept]!] : []));
+// A cut filing's unread lines by side, under its own CIK and index unless another is given.
+const unreadOf = (filing: CutFiling, options: Readonly<{ cik?: number; metaLinks?: unknown }> = {}) => {
+  const face = secBalanceSheetFace(options.metaLinks ?? filing.metaLinks)!;
   const stated = new Set(filing.stated);
-  // The stored statement: each mapped face line the 10-K states for the date.
-  const lines = new Set([...face?.concepts.keys() ?? []].flatMap((concept) => stated.has(concept) && US_GAAP_TO_METRIC_KEY[concept] ? [US_GAAP_TO_METRIC_KEY[concept]!] : []));
-  return [...unreadBalanceSides(face, { cik: filing.cik, lines, stated })].sort();
+  const { cash, debt } = unreadBalanceLines(face, { cik: options.cik ?? filing.cik, lines: storedOf(face, stated), stated });
+  return { cash: [...cash].sort(), debt: [...debt].sort() };
 };
+const surveyedSides = (ticker: string) => Object.entries(unreadOf(SURVEYED[ticker]!)).flatMap(([side, lines]) => lines.length > 0 ? [side] : []);
 
 test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borrowings, finance leases and bank lines still prove nothing", () => {
   for (const ticker of ["HD", "MRK", "TXN", "TJX", "NKE", "DOCU"]) assert.deepEqual(surveyedSides(ticker), [], `${ticker}: every line is listed or mapped`);
@@ -613,13 +616,7 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
 });
 
 // The debt-side lines each surveyed 10-K presents that nothing reads (#886): what total debt would leave out.
-const surveyedDebtLines = (ticker: string) => {
-  const filing = SURVEYED[ticker]!;
-  const face = secBalanceSheetFace(filing.metaLinks)!;
-  const stated = new Set(filing.stated);
-  const lines = new Set([...face.concepts.keys()].flatMap((concept) => stated.has(concept) && US_GAAP_TO_METRIC_KEY[concept] ? [US_GAAP_TO_METRIC_KEY[concept]!] : []));
-  return [...unreadBalanceLines(face, { cik: filing.cik, lines, stated }).debt].sort();
-};
+const surveyedDebtLines = (ticker: string) => unreadOf(SURVEYED[ticker]!).debt;
 
 test("a debit line the balance sheet's calculation adds into Assets may hold cash-side securities, never debt (#886)", () => {
   const nvda = secBalanceSheetFace(METALINKS.NVDA)!;
@@ -729,4 +726,68 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   const merged = await record({ query: async () => { throw Object.assign(new Error("insert or update violates fk"), { code: "23503" }); } });
   assert.equal(merged.warnings.length, 1, "a concurrent issuer merge skips the read");
   await assert.rejects(record({ query: async () => { throw new Error("connection reset"); } }), /connection reset/, "any other write failure throws");
+});
+
+// The FY2025 10-Ks of PLTR, ISRG, ABT and PM (#887), cut as the survey's are, beside the face concepts each states.
+const REVIEWED_887 = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-887.json", import.meta.url), "utf8")) as Record<"PLTR" | "ISRG" | "ABT" | "PM", CutFiling>;
+const tagOf = (filing: CutFiling, id: string) => Object.values((filing.metaLinks as MetaLinksTags).instance)[0]!.tag[id]!;
+
+test("PLTR's customer deposits and ABT's long-term liabilities line read for their issuer and balance alone; ISRG's and PM's company lines are assets (#887)", () => {
+  assert.deepEqual(unreadOf(REVIEWED_887.PLTR), { cash: [], debt: [] }, "PLTR: refundable customer advances, a contract liability");
+  assert.deepEqual(unreadOf(REVIEWED_887.ABT), { cash: ["LongTermInvestments", "abt:PrepaidExpenseAndOtherReceivables"], debt: [] },
+    "ABT: pensions, tax, operating leases and other; its debt is its two debt lines");
+  // Neither is reviewed: each adds into Assets, so each leaves the cash side alone unread.
+  assert.deepEqual(unreadOf(REVIEWED_887.ISRG), { cash: ["isrg:IntangibleAndOtherAssets"], debt: [] });
+  assert.deepEqual(unreadOf(REVIEWED_887.PM), { cash: ["LongTermInvestments", "pm:InventoryLeafTobacco"], debt: [] });
+  const isrgLine = tagOf(REVIEWED_887.ISRG, "isrg_IntangibleAndOtherAssets");
+  assert.deepEqual(unreadOf(REVIEWED_887.ISRG, { metaLinks: withLine(REVIEWED_887.ISRG.metaLinks, "isrg_IntangibleAndOtherAssets", { ...isrgLine, calculation: undefined }) }).debt,
+    ["isrg:IntangibleAndOtherAssets"], "without its calculation ISRG's line may be any line");
+
+  const pltrDeposits = ["pltr:CustomerDepositCurrent", "pltr:CustomerDepositNoncurrent"];
+  assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { cik: REVIEWED_887.ABT.cik }), { cash: pltrDeposits, debt: pltrDeposits }, "PLTR's lines on another CIK");
+  assert.deepEqual(unreadOf(REVIEWED_887.ABT, { cik: REVIEWED_887.PLTR.cik }).debt, ["abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities"], "ABT's line on another CIK");
+  const flipped = withLine(REVIEWED_887.PLTR.metaLinks, "pltr_CustomerDepositCurrent", { ...tagOf(REVIEWED_887.PLTR, "pltr_CustomerDepositCurrent"), crdr: "debit" });
+  assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { metaLinks: flipped }), { cash: ["pltr:CustomerDepositCurrent"], debt: ["pltr:CustomerDepositCurrent"] }, "a reviewed line with another balance");
+  const abtLine = "abt_PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities";
+  const abtFlipped = withLine(REVIEWED_887.ABT.metaLinks, abtLine, { ...tagOf(REVIEWED_887.ABT, abtLine), crdr: "debit" });
+  assert.deepEqual(unreadOf(REVIEWED_887.ABT, { metaLinks: abtFlipped }).debt, ["abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities"]);
+  for (const [ticker, id] of [["PLTR", "pltr_CustomerFinancing"], ["ABT", "abt_OtherBorrowings"]] as const) {
+    const filing = REVIEWED_887[ticker];
+    const added = withLine(filing.metaLinks, id, { nsuri: `http://www.${ticker.toLowerCase()}.com/20251231`, localname: id.split("_")[1], crdr: "credit" });
+    assert.deepEqual(unreadOf(filing, { metaLinks: added }).debt, [id.replace("_", ":")], `an unreviewed line of ${ticker}`);
+  }
+});
+
+test("each #887 10-K proves what its read sides allow: PLTR and ISRG debt-free, PLTR's 2021 marketable securities, ABT's and PM's dropped borrowings; another CIK proves nothing", async () => {
+  const filed = { PLTR: "2026-02-17", ISRG: "2026-02-03", ABT: "2026-02-20", PM: "2026-02-06" } as const;
+  // Each face concept the 10-K states for the date, beside the earlier 10-K value its download holds.
+  const record = async (ticker: keyof typeof REVIEWED_887, earlier: readonly [string, SecConceptValue], cik = REVIEWED_887[ticker].cik) => {
+    const filing = REVIEWED_887[ticker];
+    const usGaap = new Map<string, SecConceptValue[]>(filing.stated.map((concept) => [concept, [{ end: filing.date, val: 1, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed: filed[ticker] }]]));
+    usGaap.set(earlier[0], [...usGaap.get(earlier[0]) ?? [], earlier[1]]);
+    const facts = { cik, entityName: ticker, facts: { "us-gaap": Object.fromEntries([...usGaap].map(([concept, USD]) => [concept, { label: "", description: "", units: { USD } }])) } } as SecCompanyFacts;
+    const queries: unknown[][] = [];
+    await recordSecBalanceAbsences(
+      { query: async (_text: string, values: unknown[] = []) => { queries.push(values); return { rows: [] }; } },
+      async (path) => secFetched(filing.metaLinks, { url: path, completed_at: "2026-12-10T10:00:00.000Z" }),
+      {
+        issuerId: "44444444-4444-4444-8444-444444444444", cik, accessionNumber: filing.accn, sourceId: sourceIdForAccession(filing.accn), balanceDate: filing.date,
+        filed: filed[ticker], lines: storedOf(secBalanceSheetFace(filing.metaLinks)!, new Set(filing.stated)), facts, logger: { warn: () => {} },
+      },
+    );
+    return queries.map((values) => values[1]);
+  };
+  // The newest earlier 10-K value of a component each balance sheet no longer presents.
+  const earlier = {
+    PLTR: ["MarketableSecurities", { end: "2021-12-31", val: 234_153_000, accn: "0001193125-22-050913", fy: 2021, fp: "FY", form: "10-K", filed: "2022-02-24" }],
+    ISRG: ["OtherShortTermInvestments", { end: "2009-12-31", val: 7_600_000, accn: "0001193125-11-020229", fy: 2010, fp: "FY", form: "10-K", filed: "2011-02-01" }],
+    ABT: ["ShortTermBorrowings", { end: "2021-12-31", val: 0, accn: "0001104659-22-025141", fy: 2021, fp: "FY", form: "10-K", filed: "2022-02-18" }],
+    PM: ["CommercialPaper", { end: "2019-12-31", val: 0, accn: "0001413329-20-000007", fy: 2019, fp: "FY", form: "10-K", filed: "2020-02-07" }],
+  } as const;
+  assert.deepEqual(await record("PLTR", earlier.PLTR), [["marketable_securities", ...DEBT_COMPONENTS]]);
+  assert.deepEqual(await record("ISRG", earlier.ISRG), [DEBT_COMPONENTS], "ISRG's debt side reads by the asset rule; its cash side stays unread");
+  assert.deepEqual(await record("ABT", earlier.ABT), [["short_term_borrowings"]], "its cash side stays unread: long-term investments");
+  assert.deepEqual(await record("PM", earlier.PM), [["commercial_paper"]]);
+  assert.deepEqual(await record("PLTR", earlier.PLTR, REVIEWED_887.ABT.cik), []);
+  assert.deepEqual(await record("ABT", earlier.ABT, REVIEWED_887.PLTR.cik), []);
 });
