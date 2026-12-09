@@ -887,15 +887,16 @@ function balanceSum(
 }
 
 /**
- * The read of the newest 10-K known for a balance date: its newest read of the
- * index, and a read over a failure to read it again, since a filing's index
- * never changes once filed.
+ * The read of the newest 10-K known for a balance date: a read of its index
+ * over a failure to fetch it, since a filing's index never changes once filed,
+ * and of those the newest, so a later reading of the same index (a line
+ * reviewed since, or a parser that now rejects it) supersedes an earlier one.
  */
 function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): BalanceFaceRead | undefined {
   return faces
     .filter((face) => face.period_end === end)
     .sort((a, b) => b.reported_at.localeCompare(a.reported_at)
-      || Number(a.failure !== null) - Number(b.failure !== null)
+      || Number(a.evidence_hash === null) - Number(b.evidence_hash === null)
       || b.observed_at.localeCompare(a.observed_at)
       || a.source_id.localeCompare(b.source_id))[0];
 }
@@ -903,9 +904,10 @@ function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): Ba
 /** Why total debt at a balance date is withheld: the face lines nothing reads, or why the face was not read (#886). */
 function faceUnreadText(face: BalanceFaceRead): string {
   const filing = `the 10-K filed ${face.reported_at.slice(0, 10)}`;
-  if (face.failure !== null) return `total debt at ${face.period_end} is withheld: the balance sheet of ${filing} was not read for lines that may hold debt, since ${face.failure}, per ${face.evidence_ref}`;
+  const index = face.evidence_hash === null ? face.evidence_ref : `${face.evidence_ref} (sha256 ${face.evidence_hash})`;
+  if (face.failure !== null) return `total debt at ${face.period_end} is withheld: the balance sheet of ${filing} was not read for lines that may hold debt, since ${face.failure}, per ${index}`;
   const lines = (face.unread_debt_lines ?? []).map((line) => (line.includes(":") ? line : `us-gaap:${line}`));
-  return `total debt at ${face.period_end} is withheld: the balance sheet (${face.statement_role}) of ${filing} presents ${lines.join(", ")}, which no reviewed list reads and which may hold debt the mapped debt lines leave out, per ${face.evidence_ref} (sha256 ${face.evidence_hash})`;
+  return `total debt at ${face.period_end} is withheld: the balance sheet (${face.statement_role}) of ${filing} presents ${lines.join(", ")}, which may hold debt the stored debt lines do not account for, per ${index}`;
 }
 
 /**
