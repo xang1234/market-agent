@@ -65,6 +65,8 @@ export const ISSUER_KEYED_ROWS: ReadonlyArray<{
   { table: "consensus_captures", id: "issuer_id", unique: ["source_id", "captured_on", "field_key"], appendOnly: true },
   // A 10-K's proof that a balance line is absent (#807) proves it for the issuer that filed it, whichever id it was read under.
   { table: "balance_line_absences", id: "issuer_id", unique: ["metric_id", "period_end", "source_id"], appendOnly: true },
+  // So is its read of what the balance sheet presents that may hold debt (#886).
+  { table: "balance_sheet_face_reads", id: "issuer_id", unique: ["period_end", "source_id", "observed_at"], appendOnly: true },
   // One row per release (its document), so the merged issuer's rows move as they are (#733).
   { table: "earnings_release_quarters", id: "issuer_id" },
   { table: "facts", id: "subject_id", kind: "subject_kind" },

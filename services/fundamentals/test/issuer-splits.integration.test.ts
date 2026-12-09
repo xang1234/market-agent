@@ -340,6 +340,13 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
       where metric_key = 'commercial_paper'`,
     [id(1), id(2), vendor],
   );
+  // So are its face reads (#886): one 10-K read under both ids, at the same instant and at another.
+  await db.query(
+    `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, reported_at, observed_at)
+     select issuer, '2025-12-31', $3::uuid, 'https://www.sec.gov/metalinks', repeat('a', 64), 'role', array[]::text[], '2026-02-01', observed
+       from (values ($1::uuid, '2026-12-09T00:00:00Z'::timestamptz), ($2::uuid, '2026-12-09T00:00:00Z'::timestamptz), ($2::uuid, '2026-12-10T00:00:00Z'::timestamptz)) as read(issuer, observed)`,
+    [id(1), id(2), vendor],
+  );
 
   await repairIssuerSplits(db, new Map([["GOOGL", "1652044"], ["GOOG", "1652044"]]), quiet);
 
@@ -372,6 +379,8 @@ test("a merge moves every row keyed by the merged issuer, the kept issuer's own 
   assert.deepEqual(members, [{ name: "Both", subject_id: id(1) }, { name: "GOOG only", subject_id: id(1) }]);
   const { rows: absences } = await db.query(`select issuer_id::text as issuer_id, period_end::text as period_end from balance_line_absences order by period_end`);
   assert.deepEqual(absences, [{ issuer_id: id(1), period_end: "2024-12-31" }, { issuer_id: id(1), period_end: "2025-12-31" }]);
+  const { rows: faces } = await db.query(`select issuer_id::text as issuer_id, observed_at::date::text as observed from balance_sheet_face_reads order by observed_at`);
+  assert.deepEqual(faces, [{ issuer_id: id(1), observed: "2026-12-09" }, { issuer_id: id(1), observed: "2026-12-10" }]);
   const { rows: captures } = await db.query(`select issuer_id::text as issuer_id, captured_on::text as captured_on, raw_value from consensus_captures order by captured_on`);
   assert.deepEqual(captures, [
     { issuer_id: id(1), captured_on: "2026-11-09", raw_value: "GOOGL" },

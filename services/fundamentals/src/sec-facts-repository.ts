@@ -53,7 +53,7 @@ import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
 import { secDerivedLine } from "./sec-derivation-proof.ts";
 import { recordSecFilingAcceptances, type SecFilingRef } from "./sec-acceptance.ts";
-import { recordSecBalanceAbsences, resolveSecLaterBalanceLines } from "./sec-balance-absence.ts";
+import { recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines } from "./sec-balance-absence.ts";
 import { factActiveSql, factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { FundamentalsDataUnavailableError } from "./availability.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -317,7 +317,7 @@ async function hydrateSecPeriods(
     secFailure ??= { error, fiscal_year: filing.target.fiscal_year, fiscal_period: filing.target.fiscal_period };
   });
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings: stored.flatMap((entry) => (entry.filing ? [entry.filing] : [])), logger });
-  await recordNewestBalanceAbsences(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, logger });
+  await readNewestBalanceSheet(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, clock, logger });
   if (secFailure !== null) {
     const { error, ...period } = secFailure;
     logger.warn("sec_edgar fundamentals ingestion failed", {
@@ -396,12 +396,13 @@ export async function backfillSecCompanionStatements(
       logger: input.logger ?? console,
     }));
   }
-  const stored = await storeFilings(db, extracted, input.clock ?? (() => new Date()));
+  const clock = input.clock ?? (() => new Date());
+  const stored = await storeFilings(db, extracted, clock);
   const filings = stored.flatMap((entry) => (entry.filing ? [entry.filing] : []));
   const onFile = stored.flatMap((entry) => (entry.stored ? [{ fiscal_year: entry.extracted.target.fiscal_year, fiscal_period: entry.extracted.target.fiscal_period }] : []));
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings, logger: input.logger ?? console });
   // A turn reads proven periods from facts without downloading again, so this is how an issuer on file gains its proof (#876).
-  await recordNewestBalanceAbsences(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, logger: input.logger ?? console });
+  await readNewestBalanceSheet(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, clock, logger: input.logger ?? console });
   return isNonEmpty(onFile) ? { status: "stored", rows: onFile } : { status: "empty", reason: "missing_coverage" };
 }
 
@@ -577,12 +578,17 @@ type DownloadState = {
   inferencesChecked: boolean;
 };
 
-// ponytail: the newest stored 10-K only, the balance net cash and EV read;
-// an older year's dropped line stays unproven until its own 10-K is read.
-async function recordNewestBalanceAbsences(
+// The newest stored 10-K's balance sheet: the lines it proves absent, and the
+// lines on its face that may hold debt that nothing reads (#886). The memoized
+// fetcher shares its index with the recovery read, one request in all.
+// ponytail: the newest stored 10-K only, the balance net cash and EV read; an
+// older year's dropped line stays unproven, and an older year's face unread,
+// until its own 10-K is read. Reading each stored 10-K would cost a turn's
+// cold fetch ten indexes per company.
+async function readNewestBalanceSheet(
   db: FundamentalsQueryExecutor,
   fetcher: SecEdgarFetcher,
-  input: { issuerId: UUID; cik: number; stored: ReadonlyArray<StoredFiling>; logger: Pick<Console, "warn"> },
+  input: { issuerId: UUID; cik: number; stored: ReadonlyArray<StoredFiling>; clock: () => Date; logger: Pick<Console, "warn"> },
 ): Promise<void> {
   const annual = input.stored
     .filter((entry) => entry.stored && entry.extracted.target.fiscal_period === "FY")
@@ -590,7 +596,7 @@ async function recordNewestBalanceAbsences(
   const balance = annual?.companions.find((entry) => entry.statement.family === "balance");
   const filed = balance && [...balance.tokens.values()][0]?.filed;
   if (!annual?.accessionNumber || !balance || !filed) return;
-  await recordSecBalanceAbsences(db, fetcher, {
+  const tenK = {
     issuerId: input.issuerId,
     cik: input.cik,
     accessionNumber: annual.accessionNumber,
@@ -598,10 +604,11 @@ async function recordNewestBalanceAbsences(
     balanceDate: balance.statement.period_end,
     filed,
     lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
-    recoveredLines: new Set(annual.laterBalance.map((entry) => entry.line.metric_key)),
     facts: annual.input.fetched.facts,
     logger: input.logger,
-  });
+  };
+  await recordSecBalanceAbsences(db, fetcher, { ...tenK, recoveredLines: new Set(annual.laterBalance.map((entry) => entry.line.metric_key)) });
+  await recordSecBalanceFaceRead(db, fetcher, { ...tenK, attemptedAt: input.clock().toISOString() });
 }
 
 // Stores one download's filings (all of one issuer), each in its own

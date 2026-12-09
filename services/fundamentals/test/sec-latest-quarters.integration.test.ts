@@ -77,7 +77,8 @@ test("a cold hydrate stores the latest quarters, the newest cover count, and the
   });
 
   await t.test("the FY2026 10-K's balance sheet, all us-gaap lines, proves the commercial paper FY2024 and FY2025 reported absent", async () => {
-    assert.deepEqual(requests.filter((path) => path.endsWith("/MetaLinks.json")), ["https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/MetaLinks.json"]);
+    assert.deepEqual(requests.filter((path) => path.endsWith("/MetaLinks.json")), ["https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/MetaLinks.json"],
+      "one request reads the newest 10-K's balance sheet for its absences and its face");
     const absences = (await db.query(
       `select m.metric_key, a.period_end::text as period_end, a.source_id::text as source_id, a.statement_role, a.evidence_ref,
               to_char(a.reported_at at time zone 'UTC', 'YYYY-MM-DD') as filed
@@ -92,6 +93,26 @@ test("a cold hydrate stores the latest quarters, the newest cover count, and the
       statement_role: "http://www.microsoft.com/20260630/taxonomy/role/Role_StatementBALANCESHEETS",
       evidence_ref: "https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/MetaLinks.json",
       filed: "2026-07-29",
+    }]);
+  });
+
+  await t.test("the newest 10-K's balance sheet is read for lines that may hold debt on its own date: MSFT's debt side reads in full (#886)", async () => {
+    const faces = (await db.query(
+      `select period_end::text as period_end, source_id::text as source_id, evidence_ref, evidence_hash is not null as hashed, statement_role,
+              unread_debt_lines, failure, to_char(reported_at at time zone 'UTC', 'YYYY-MM-DD') as filed, observed_at
+         from balance_sheet_face_reads where issuer_id = $1`,
+      [ISSUER],
+    )).rows;
+    assert.deepEqual(faces, [{
+      period_end: "2026-06-30",
+      source_id: sourceIdForAccession(K26),
+      evidence_ref: "https://www.sec.gov/Archives/edgar/data/789019/000119312526323660/MetaLinks.json",
+      hashed: true,
+      statement_role: "http://www.microsoft.com/20260630/taxonomy/role/Role_StatementBALANCESHEETS",
+      unread_debt_lines: [],
+      failure: null,
+      filed: "2026-07-29",
+      observed_at: new Date("2026-12-07T10:00:00.000Z"),
     }]);
   });
 
