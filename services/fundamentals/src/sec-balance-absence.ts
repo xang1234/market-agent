@@ -101,33 +101,80 @@ export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: strin
 //   unmapped lines that hold borrowings. NotesAndLoansPayable stays unmapped: by its
 //   definition it may total current and noncurrent notes, as Weyerhaeuser's does.
 // - KDP and MNST FY2025 10-Ks: their company lines are in REVIEWED_ISSUER_LINES.
+// - The 2025-2026 10-Ks of 116 non-financial large caps (2026-12-09, ADR 0006): each
+//   line added then has no debt, cash or securities calculation child in any role
+//   of the 129 surveyed (13 financials too) other than a face line of its own
+//   (LiabilitiesNoncurrent, AssetsNoncurrent); and in every newly read filing the
+//   off-face debt totals the 10-K states match its debt lines to within 0.4%. CRM's
+//   AccountsPayableAndOtherAccruedLiabilitiesCurrent holds its 275M current finance
+//   lease, folded as SHW, GD, VRTX and LIN fold theirs into OtherLiabilities*.
+//   OtherLiabilities (unclassified) is left out: AXP's holds 4.054B of bank overdrafts.
 // ponytail: grows by reviewed 10-K; an issuer with an unreviewed line proves nothing.
-const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
-  // Debit: assets that are not standalone cash or investments, and treasury stock.
-  "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "AccountsNotesAndLoansReceivableNetCurrent", "InventoryNet", "OtherAssetsCurrent",
-  "PrepaidExpenseAndOtherAssetsCurrent", "PrepaidTaxes", "AssetsCurrent", "PropertyPlantAndEquipmentNet", "OperatingLeaseRightOfUseAsset", "Goodwill",
-  "FiniteLivedIntangibleAssetsNet", "IntangibleAssetsNetExcludingGoodwill", "IndefiniteLivedIntangibleAssetsExcludingGoodwill", "IndefiniteLivedTrademarks",
-  "DeferredIncomeTaxAssetsNet", "OtherAssetsNoncurrent", "TreasuryStockValue", "TreasuryStockCommonValue",
-  // Credit: liabilities that are not standalone borrowings, contra-assets, and equity.
-  "AccountsPayableCurrent", "AccountsPayableAndAccruedLiabilitiesCurrent", "AccruedLiabilitiesCurrent", "EmployeeRelatedLiabilitiesCurrent",
-  "AccruedIncomeTaxesCurrent", "ContractWithCustomerLiabilityCurrent", "DeferredRevenueCurrent", "OperatingLeaseLiabilityCurrent", "OtherLiabilitiesCurrent",
-  "LiabilitiesCurrent", "AllowanceForDoubtfulAccountsReceivableCurrent", "AccruedIncomeTaxesNoncurrent", "ContractWithCustomerLiabilityNoncurrent",
-  "DeferredIncomeTaxLiabilitiesNet", "OperatingLeaseLiabilityNoncurrent", "OtherLiabilitiesNoncurrent", "CommitmentsAndContingencies", "PreferredStockValue",
-  "CommonStockValue", "CommonStockValueOutstanding", "AdditionalPaidInCapital", "AdditionalPaidInCapitalCommonStock", "CommonStocksIncludingAdditionalPaidInCapital",
-  "RetainedEarningsAccumulatedDeficit", "AccumulatedOtherComprehensiveIncomeLossNetOfTax", "MinorityInterest",
+export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
+  // Debit: receivables, inventory, prepaid and deferred costs (none a loan book).
+  "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "AccountsNotesAndLoansReceivableNetCurrent", "AccountsAndNotesReceivableNet",
+  "AccountsAndOtherReceivablesNetCurrent", "OtherReceivables", "OtherReceivablesNetCurrent", "IncomeTaxesReceivable", "UnbilledReceivablesCurrent",
+  "ContractWithCustomerAssetNetCurrent", "ContractWithCustomerAssetNetNoncurrent", "InventoryNet", "InventoryFinishedGoodsNetOfReserves",
+  "InventoryWorkInProcessNetOfReserves", "InventoryRawMaterialsAndSuppliesNetOfReserves", "InventoryRawMaterialsNetOfReserves",
+  "InventoryNetOfAllowancesCustomerAdvancesAndProgressBillings", "PrepaidExpenseCurrent", "PrepaidTaxes", "CapitalizedContractCostNetCurrent",
+  "CapitalizedContractCostNetNoncurrent", "DeferredIncomeTaxAssetsNet", "DeferredIncomeTaxesAndOtherAssetsNoncurrent",
+  "DefinedBenefitPlanAssetsForPlanBenefitsNoncurrent",
+  // Debit: property, leased and intangible assets.
+  "PropertyPlantAndEquipmentNet", "PropertyPlantAndEquipmentGross", "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetAfterAccumulatedDepreciationAndAmortization",
+  "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetBeforeAccumulatedDepreciationAndAmortization", "Land", "LandAndLandImprovements",
+  "BuildingsAndImprovementsGross", "MachineryAndEquipmentGross", "ConstructionInProgressGross", "CapitalizedComputerSoftwareNet",
+  "OperatingLeaseRightOfUseAsset", "FinanceLeaseRightOfUseAsset", "Goodwill", "IntangibleAssetsNetIncludingGoodwill", "FiniteLivedIntangibleAssetsNet",
+  "IntangibleAssetsNetExcludingGoodwill", "OtherIntangibleAssetsNet", "IndefiniteLivedIntangibleAssetsExcludingGoodwill", "IndefiniteLivedTrademarks",
+  "IndefiniteLivedLicenseAgreements", "IndefiniteLivedFranchiseRights",
+  // Debit: Reg S-X 5-02 catch-alls and subtotals whose parts are face lines of their own, and treasury stock.
+  "OtherAssetsCurrent", "PrepaidExpenseAndOtherAssetsCurrent", "OtherAssetsNoncurrent", "AssetsCurrent", "AssetsNoncurrent",
+  "AssetsNoncurrentOtherThanNoncurrentInvestmentsAndPropertyPlantAndEquipment", "TreasuryStockValue", "TreasuryStockCommonValue",
+  // Credit: contra-assets.
+  "AllowanceForDoubtfulAccountsReceivableCurrent", "AccumulatedDepreciationDepletionAndAmortizationPropertyPlantAndEquipment",
+  "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetAccumulatedDepreciationAndAmortization",
+  // Credit: payables, accruals, taxes, derivatives and reserves (none a borrowing).
+  "AccountsPayableCurrent", "AccountsPayableTradeCurrent", "AccountsPayableAndAccruedLiabilitiesCurrent", "AccountsPayableAndOtherAccruedLiabilitiesCurrent",
+  "AccruedLiabilitiesCurrent", "OtherAccruedLiabilitiesCurrent", "AccruedLiabilitiesAndOtherLiabilities", "EmployeeRelatedLiabilitiesCurrent",
+  "DeferredCompensationLiabilityCurrent", "AccruedMarketingCostsCurrent", "AccruedIncomeTaxesCurrent", "TaxesPayableCurrent",
+  "AccrualForTaxesOtherThanIncomeTaxesCurrent", "SalesAndExciseTaxPayableCurrent", "InterestPayableCurrent", "DividendsPayableCurrent",
+  "DividendsPayableCurrentAndNoncurrent", "DerivativeLiabilitiesCurrent", "LitigationReserveCurrent", "LitigationReserveNoncurrent",
+  "ContractWithCustomerLiabilityCurrent", "ContractWithCustomerLiabilityNoncurrent", "DeferredRevenueCurrent", "DeferredRevenueNoncurrent",
+  "GovernmentAssistanceLiabilityNoncurrent", "OperatingLeaseLiabilityCurrent", "OperatingLeaseLiabilityNoncurrent", "AccruedIncomeTaxesNoncurrent",
+  "LiabilityForUncertainTaxPositionsNoncurrent", "DeferredIncomeTaxLiabilitiesNet", "PensionAndOtherPostretirementDefinedBenefitPlansLiabilitiesNoncurrent",
+  "DefinedBenefitPensionPlanLiabilitiesNoncurrent", "OtherPostretirementDefinedBenefitPlanLiabilitiesNoncurrent",
+  "PensionAndOtherPostretirementAndPostemploymentBenefitPlansLiabilitiesNoncurrent", "PostemploymentBenefitsLiabilityNoncurrent",
+  // Credit: catch-alls and subtotals whose parts are face lines of their own.
+  "OtherLiabilitiesCurrent", "OtherLiabilitiesNoncurrent", "DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent", "DeferredTaxAndOtherLiabilitiesNoncurrent",
+  "DeferredCreditsAndOtherLiabilities", "DeferredCreditsAndOtherLiabilitiesNoncurrent", "LiabilitiesOtherThanLongtermDebtNoncurrent", "LiabilitiesCurrent",
+  "LiabilitiesNoncurrent", "CommitmentsAndContingencies",
+  // Credit: equity, temporary equity and noncontrolling interests.
+  "PreferredStockValue", "PreferredStockValueOutstanding", "CommonStockValue", "CommonStockValueOutstanding", "AdditionalPaidInCapital",
+  "AdditionalPaidInCapitalCommonStock", "CommonStocksIncludingAdditionalPaidInCapital", "OtherAdditionalCapital", "RetainedEarningsAccumulatedDeficit",
+  "AccumulatedOtherComprehensiveIncomeLossNetOfTax", "StockholdersEquityBeforeTreasuryStock", "MinorityInterest", "NoncontrollingInterestInVariableInterestEntity",
+  "RedeemableNoncontrollingInterestEquityCarryingAmount", "RedeemableNoncontrollingInterestEquityCommonCarryingAmount",
+  "TemporaryEquityCarryingAmountAttributableToParent", "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
   "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "LiabilitiesAndStockholdersEquity",
 ]);
 // Known asset-side unmapped concepts that may hold cash/investments without
 // holding debt. Any other unmapped concept fails closed on BOTH sides, because
 // XBRL crdr reflects debit/credit balance rather than asset/liability section
-// (e.g. a contra-liability debt discount has crdr="debit").
-const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
-  "LongTermInvestments",
-  "CashCashEquivalentsAndShortTermInvestments",
-  "EquityMethodInvestments",
-  "OtherInvestments",
-  "RestrictedCashAndCashEquivalentsAtCarryingValue",
-  "AssetsOfDisposalGroupIncludingDiscontinuedOperation",
+// (e.g. a contra-liability debt discount has crdr="debit"). Unclassified
+// "other assets" lines are here, never in HOLDS_NO_COMPONENT: DE's OtherAssets
+// holds equity-method investments and restricted cash. Finance leases, finance-arm
+// receivables, a disposal group's liabilities, unmapped borrowings and insurance,
+// bank or customer-fund lines stay unlisted (ADR 0006).
+export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
+  // Cash and restricted cash.
+  "CashCashEquivalentsAndShortTermInvestments", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
+  "RestrictedCashAndCashEquivalentsAtCarryingValue", "RestrictedCash", "RestrictedCashNoncurrent",
+  // Investments and securities.
+  "LongTermInvestments", "OtherLongTermInvestments", "Investments", "LongTermInvestmentsAndReceivablesNet", "EquityMethodInvestments", "OtherInvestments",
+  "InvestmentsInAffiliatesSubsidiariesAssociatesAndJointVentures", "InvestmentsInAffiliatesSubsidiariesAssociatesAndJointVenturesFairValueDisclosure",
+  "EquitySecuritiesFvNi", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+  // Assets held for sale and unclassified catch-alls.
+  "AssetsOfDisposalGroupIncludingDiscontinuedOperation", "AssetsOfDisposalGroupIncludingDiscontinuedOperationCurrent",
+  "DisposalGroupIncludingDiscontinuedOperationAssetsNoncurrent", "AssetsHeldForSaleNotPartOfDisposalGroupCurrent", "OtherAssets",
+  "PrepaidExpenseAndOtherAssets",
 ]);
 // Lines one issuer's reviewed 10-K presents that hold no cash or debt component
 // there, by CIK, each with the balance it was reviewed with. Applies across
