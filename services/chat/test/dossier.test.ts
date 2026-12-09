@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceLineAbsence, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
@@ -1065,4 +1065,67 @@ test("a comparison names continuing-operations EPS in its P/E cell, and spreads 
   assert.ok(samePe, "one EPS definition on both sides still spreads");
   assert.deepEqual(samePe.concept_scopes, ["continuing_operations_eps"]);
   assert.match(renderDossierMarkdown(same), /- P\/E spread .* \(EPS \(diluted, continuing operations, excludes discontinued operations\)\): /u);
+});
+
+// A 10-K's balance sheet read for lines that may hold debt on its own date (#886), by default COST's FY2026 one, which reads in full.
+const faceAt = (overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
+  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], failure: null,
+  reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
+});
+
+test("total debt, net cash, EV, its multiples and the reverse DCF are withheld while the 10-K's balance sheet presents a line nothing reads that may hold debt (#886)", () => {
+  const { lines } = SHAPES.COST;
+  const rows = [
+    ...QUARTERS,
+    ...YEARS.filter((row) => !(row.period_kind === "point" && row.period_end === FY && row.metric_key !== "shares_outstanding")),
+    ...Object.entries(lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" })),
+  ];
+  const read = (faces?: CompanyRead["balance_faces"]) =>
+    buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), ...(faces === undefined ? {} : { balance_faces: faces }) })] });
+  const yearOf = (dossier: TurnDossier) => (dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {});
+  const certified = (why: string, faces?: CompanyRead["balance_faces"]) => {
+    const dossier = read(faces);
+    assert.equal(derived(dossier, yearOf(dossier).total_debt).numeric_value, SHAPES.COST.debt, why);
+    assert.equal(derived(dossier, yearOf(dossier).net_cash).numeric_value, SHAPES.COST.net_cash, why);
+    const valuation = dossier.companies[0]!.valuation;
+    assert.ok(valuation.status === "ok" && valuation.data.values.enterprise_value !== undefined && valuation.data.reverse_dcf.kind === "value", why);
+  };
+  const withheld = (why: string, faces: CompanyRead["balance_faces"], text?: string) => {
+    const dossier = read(faces);
+    const year = yearOf(dossier);
+    assert.deepEqual([year.total_debt, year.net_cash], [undefined, undefined], why);
+    assert.ok(year.cash !== undefined, `${why}: the cash side is not gated`);
+    const valuation = dossier.companies[0]!.valuation;
+    assert.equal(valuation.status, "ok");
+    assert.deepEqual([valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.values.ev_to_ebit, valuation.data.inputs], [undefined, undefined, undefined, null], why);
+    for (const metric of ["price", "shares", "market_cap", "pe"] as const) assert.ok(valuation.data.values[metric] !== undefined, `${why}: ${metric} does not rest on debt`);
+    if (text === undefined) return;
+    assert.deepEqual(valuation.data.reverse_dcf, { kind: "declined", reason_code: "absence_unverified", text: `The reverse DCF is not computed: ${text}.` }, why);
+    assert.ok(valuation.data.notes.includes(`Enterprise value is not shown: ${text}.`), why);
+    assert.ok(renderDossierMarkdown(dossier).includes(`Enterprise value is not shown: ${text}.`), why);
+  };
+
+  certified("no read on file (a golden or older store) changes nothing");
+  certified("a balance sheet whose debt side reads in full", ok([faceAt()]));
+  certified("a read of another balance date", ok([faceAt({ period_end: "2025-01-26", unread_debt_lines: ["LongTermNotesAndLoans"] })]));
+  withheld("an unmapped us-gaap borrowing and a company line", ok([faceAt({ unread_debt_lines: ["LongTermNotesAndLoans", "orcl:NotesPayable"] })]),
+    `total debt at ${FY} is withheld: the balance sheet (${ROLE}) of the 10-K filed 2026-03-01 presents us-gaap:LongTermNotesAndLoans, orcl:NotesPayable, which may hold debt the stored debt lines do not account for, per ${INDEX} (sha256 ${"c".repeat(64)})`);
+  withheld("an index that could not be fetched", ok([faceAt({ evidence_hash: null, statement_role: null, unread_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" })]),
+    `total debt at ${FY} is withheld: the balance sheet of the 10-K filed 2026-03-01 was not read for lines that may hold debt, since its index could not be fetched (sec_edgar: HTTP 503), per ${INDEX}`);
+  withheld("an unread face read", { status: "read_failed", reason: "the read failed" });
+
+  // The newest 10-K's read for the date: a read of its index over a failure to fetch it, and of those the newest.
+  const unread = faceAt({ unread_debt_lines: ["LongTermDebt"] });
+  const failure = { evidence_hash: null, statement_role: null, unread_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" };
+  const rejected = { statement_role: null, unread_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
+  const later = { observed_at: "2026-03-05T00:00:00.000Z" };
+  certified("a later read once the line is reviewed", ok([unread, faceAt(later)]));
+  withheld("a read newer than the one that read in full", ok([faceAt(), faceAt({ unread_debt_lines: ["LongTermDebt"], ...later })]));
+  certified("a later failure to fetch the same index", ok([faceAt(), faceAt({ ...failure, ...later })]));
+  certified("a later read of an index an outage kept unread", ok([faceAt({ ...failure, observed_at: "2026-03-01T12:00:00.000Z" }), faceAt(later)]));
+  withheld("a later reading of the same index that rejects it", ok([faceAt(), faceAt({ ...rejected, ...later })]),
+    `total debt at ${FY} is withheld: the balance sheet of the 10-K filed 2026-03-01 was not read for lines that may hold debt, since ${rejected.failure}, per ${INDEX} (sha256 ${"c".repeat(64)})`);
+  withheld("a rejected index over a later failure to fetch it", ok([faceAt(rejected), faceAt({ ...failure, ...later })]),
+    `total debt at ${FY} is withheld: the balance sheet of the 10-K filed 2026-03-01 was not read for lines that may hold debt, since ${rejected.failure}, per ${INDEX} (sha256 ${"c".repeat(64)})`);
+  withheld("a newer filing's read for the date", ok([faceAt(), faceAt({ ...failure, source_id: stableUuid("dossier-test:10-K/A"), reported_at: "2026-04-01T00:00:00.000Z" })]));
 });

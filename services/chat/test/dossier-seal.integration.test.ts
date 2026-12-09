@@ -22,7 +22,7 @@ import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-reso
 import { buildDossierVisualBlocks } from "../src/dossier-visuals.ts";
 import { listChatMessagesForThread } from "../src/messages.ts";
 import { buildTurnDossier, renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
-import { loadBalanceComponentPresence, loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadCompanyReads, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
+import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerEvents, loadIssuerFacts, loadIssuerHolders, loadIssuerInsiders, loadIssuerSegments, loadCompanyReads, loadLatestPrice, loadTurnDossier, searchIssuerDocuments } from "../src/dossier-loaders.ts";
 import { computeValuation } from "../src/valuation-tool.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -1256,6 +1256,37 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
       period_end: "2020-01-26", source_id: indexSource, statement_role: "balance-sheet-role", evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index",
       evidence_hash: "b".repeat(64), reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
     }]);
+
+    // So is its read of what the balance sheet presents that may hold debt (#886), a failure included.
+    for (const [end, filed, observed, failure] of [["2020-01-26", "2020-02-20", "2021-03-01", null], ["2020-01-26", "2020-02-20", "2021-03-02", "its index could not be fetched (sec_edgar: HTTP 503)"],
+      ["2021-01-31", "2021-02-26", "2099-01-01", null], ["2022-01-30", "2099-01-01", "2021-03-01", null]] as const) {
+      await client.query(
+        `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at)
+         values ($1::uuid, $2::date, $3::uuid, 'https://www.sec.gov/nvda-balance-sheet-index', $4, $5, $6::text[], $7, $8::timestamptz, $9::timestamptz)`,
+        [NVDA, end, indexSource, failure === null ? "b".repeat(64) : null, failure === null ? "balance-sheet-role" : null, failure === null ? ["nvda:Borrowings"] : null, failure, `${filed}T00:00:00Z`, `${observed}T00:00:00Z`],
+      );
+    }
+    assert.deepEqual(await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read }), [{
+      period_end: "2020-01-26", source_id: indexSource, evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index", evidence_hash: "b".repeat(64), statement_role: "balance-sheet-role",
+      unread_debt_lines: ["nvda:Borrowings"], failure: null, reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
+    }, {
+      period_end: "2020-01-26", source_id: indexSource, evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index", evidence_hash: null, statement_role: null,
+      unread_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)", reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-02T00:00:00.000Z",
+    }], "only a 10-K filed and read by the cutoff");
+    // A read on another user's private source is that user's alone.
+    const privateIndex = (await client.query<{ id: string }>(
+      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
+       values ('custom', 'filing', 'https://example.test/private-balance-sheet-index', 'primary', 'private', '2021-03-01T00:00:00Z', $1::uuid)
+       returning source_id::text as id`,
+      [OTHER_USER],
+    )).rows[0]!.id;
+    await client.query(
+      `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, reported_at, observed_at)
+       values ($1::uuid, '2020-01-26', $2::uuid, 'https://example.test/private-balance-sheet-index', $3, 'balance-sheet-role', '{}', '2020-02-21T00:00:00Z', '2021-03-03T00:00:00Z')`,
+      [NVDA, privateIndex, "d".repeat(64)],
+    );
+    assert.ok(!(await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read })).some((face) => face.source_id === privateIndex), "another user's read never reaches this one");
+    assert.ok((await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read, user_id: OTHER_USER })).some((face) => face.source_id === privateIndex), "its owner reads it");
 
     const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
     const segQ1 = segments.find((row) => row.segment_name === "Ancestry Gaming" && row.period_end === "2022-05-01");

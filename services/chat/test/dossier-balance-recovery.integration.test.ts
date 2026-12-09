@@ -11,11 +11,11 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
-import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
-import type { SecCompanyFacts } from "../../fundamentals/src/sec-edgar.ts";
+import { backfillSecCompanionStatements, hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
+import type { SecCompanyFacts, SecEdgarFetcher } from "../../fundamentals/src/sec-edgar.ts";
 import { amendedFacts, balanceRecoveryFetcher, filedBy, fullyReadTotalFacts, MSFT_METALINKS, NVDA_FACTS, recastFacts } from "../../fundamentals/test/sec-balance-recovery-fixture.ts";
 import { buildTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
-import { loadBalanceComponentPresence, loadIssuerFacts } from "../src/dossier-loaders.ts";
+import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerFacts } from "../src/dossier-loaders.ts";
 import { companyRead, ok } from "./dossier-fixtures.ts";
 
 const NVDA = "80700000-0000-4000-8000-0000000000c1";
@@ -23,6 +23,7 @@ const AMENDED = "80700000-0000-4000-8000-0000000000c2";
 const QUARTER_ONLY = "80700000-0000-4000-8000-0000000000c3";
 const RECAST = "80700000-0000-4000-8000-0000000000c4";
 const TOTAL_OVERLAP = "80700000-0000-4000-8000-0000000000c5";
+const OUTAGE = "80700000-0000-4000-8000-0000000000c6";
 const FALLBACK_SOURCE_ID = "80700000-0000-4000-8000-0000000000c9";
 
 test("a fiscal year's net cash reads a later filing's balance line only from the cutoff that filing is read by", { timeout: 300_000 }, async (t) => {
@@ -36,14 +37,14 @@ test("a fiscal year's net cash reads a later filing's balance line only from the
   await db.query(
     `insert into issuers (issuer_id, legal_name, cik)
      values ($1, 'NVIDIA CORP', '1045810'), ($2, 'Amended Corp', '807001'), ($3, 'Quarter Only Corp', '807002'),
-            ($4, 'Recast Corp', '807003'), ($5, 'Total Overlap Corp', '807004')`,
-    [NVDA, AMENDED, QUARTER_ONLY, RECAST, TOTAL_OVERLAP],
+            ($4, 'Recast Corp', '807003'), ($5, 'Total Overlap Corp', '807004'), ($6, 'Outage Corp', '807005')`,
+    [NVDA, AMENDED, QUARTER_ONLY, RECAST, TOTAL_OVERLAP, OUTAGE],
   );
-  const hydrate = async (issuerId: string, facts: SecCompanyFacts, completedAt: string, metaLinks?: unknown) => assert.equal((await hydrateSecIssuerLatestYears(db, {
+  const hydrate = async (issuerId: string, facts: SecCompanyFacts, completedAt: string, metaLinks?: unknown, fetcher = balanceRecoveryFetcher(facts, completedAt, metaLinks)) => assert.equal((await hydrateSecIssuerLatestYears(db, {
     issuerId,
     reads: new Map([["revenue", 2]]),
     quarters: 4,
-    fetcher: balanceRecoveryFetcher(facts, completedAt, metaLinks),
+    fetcher,
     sourceId: FALLBACK_SOURCE_ID,
     clock: () => new Date(completedAt),
     logger: { warn: () => {} },
@@ -53,7 +54,8 @@ test("a fiscal year's net cash reads a later filing's balance line only from the
     const read = { issuer_id: issuerId, as_of: asOf, user_id: null };
     const facts = await loadIssuerFacts(db, read);
     const presence = await loadBalanceComponentPresence(db, read);
-    const dossier = buildTurnDossier({ as_of: asOf, companies: [companyRead(facts, { issuer_id: issuerId, balance_presence: ok(presence) })] });
+    const faces = await loadBalanceFaceReads(db, read);
+    const dossier = buildTurnDossier({ as_of: asOf, companies: [companyRead(facts, { issuer_id: issuerId, balance_presence: ok(presence), balance_faces: ok(faces) })] });
     const years = dossier.companies[0]!.annual_financials;
     assert.equal(years.status, "ok");
     const year = years.data.find((row) => row.period_end === end);
@@ -78,8 +80,10 @@ test("a fiscal year's net cash reads a later filing's balance line only from the
   await t.test("a balance a 10-K/A first reports counts from the cutoff its download is read by", async () => {
     await hydrate(AMENDED, filedBy(amendedFacts(807001, { amendment: true }), "2026-03-01"), "2026-03-01T15:00:00.000Z");
     await hydrate(AMENDED, amendedFacts(807001, { amendment: true }), "2026-05-01T15:00:00.000Z");
-    assert.deepEqual(await yearAt(AMENDED, "2026-04-20T00:00:00.000Z", "2025-12-31"), { cash: "120", total_debt: null, net_cash: null },
-      "FY2024 reported commercial paper, and nothing read by then states FY2025's");
+    // The FY2025 10-K's balance sheet (NVDA's, whose company securities line adds into its assets, #886) reads its debt side
+    // in full, so it proves absent the commercial paper FY2024 reported, until the 10-K/A states FY2025's.
+    assert.deepEqual(await yearAt(AMENDED, "2026-04-20T00:00:00.000Z", "2025-12-31"), { cash: "120", total_debt: "180", net_cash: "-60" },
+      "the 10-K's own sum, before the amendment is read");
     assert.deepEqual(await yearAt(AMENDED, "2026-05-02T00:00:00.000Z", "2025-12-31"), { cash: "120", total_debt: "205", net_cash: "-85" });
   });
 
@@ -108,6 +112,28 @@ test("a fiscal year's net cash reads a later filing's balance line only from the
       total_debt: "7582000000",
       net_cash: "-5219000000",
     });
+  });
+
+  await t.test("a balance sheet an outage kept unread withholds total debt until a later run reads it, from that run's cutoff (#886)", async () => {
+    const facts = amendedFacts(807005, { amendment: false });
+    const served = balanceRecoveryFetcher(facts, "2026-05-01T15:00:00.000Z");
+    const outage: SecEdgarFetcher = async (path) => {
+      if (path.endsWith("/MetaLinks.json")) throw new Error("sec_edgar: HTTP 503");
+      return served(path);
+    };
+    await hydrate(OUTAGE, facts, "2026-05-01T15:00:00.000Z", undefined, outage);
+    const withheld = { cash: "120", total_debt: null, net_cash: null };
+    assert.deepEqual(await yearAt(OUTAGE, "2026-05-02T00:00:00.000Z", "2025-12-31"), withheld);
+    const backfilled = await backfillSecCompanionStatements(db, {
+      issuerId: OUTAGE,
+      fetcher: balanceRecoveryFetcher(facts, "2026-06-01T15:00:00.000Z"),
+      sourceId: FALLBACK_SOURCE_ID,
+      clock: () => new Date("2026-06-01T15:00:00.000Z"),
+      logger: { warn: () => {} },
+    });
+    assert.equal(backfilled.status, "stored");
+    assert.deepEqual(await yearAt(OUTAGE, "2026-05-15T00:00:00.000Z", "2025-12-31"), withheld, "a cutoff before the backfill reads the outage");
+    assert.deepEqual(await yearAt(OUTAGE, "2026-06-02T00:00:00.000Z", "2025-12-31"), { cash: "120", total_debt: "180", net_cash: "-60" });
   });
 });
 

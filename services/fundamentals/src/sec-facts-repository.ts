@@ -53,7 +53,7 @@ import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
 import { secDerivedLine } from "./sec-derivation-proof.ts";
 import { recordSecFilingAcceptances, type SecFilingRef } from "./sec-acceptance.ts";
-import { recordSecBalanceAbsences, resolveSecLaterBalanceLines } from "./sec-balance-absence.ts";
+import { readSecBalanceFace, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secFaceRetryDueSql, storeSecBalanceFaceRead, type SecBalanceFaceRead, type SecBalanceSheetFiling } from "./sec-balance-absence.ts";
 import { factActiveSql, factKnownAtSql } from "../../evidence/src/fact-activity.ts";
 import { FundamentalsDataUnavailableError } from "./availability.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
@@ -229,6 +229,8 @@ function latestFiscalQuarters(facts: SecCompanyFacts, latestAnnualYear: number |
 // 10-K is due, so the issuer is fetched again. With quarters, neither does a
 // latest proven quarter, of any metric, whose next filing is due: 45 days
 // after the next quarter ends for a 10-Q, 90 for the 10-K after a third quarter.
+// Nor does a newest 10-K whose balance sheet index an outage kept unread, once
+// its retry is due (secFaceRetryDueSql, #886).
 async function storedProvenReads(
   db: FundamentalsQueryExecutor,
   issuerId: UUID,
@@ -236,6 +238,8 @@ async function storedProvenReads(
   quarters: boolean,
   now: Date,
 ): Promise<ReadonlyArray<{ metric_key: string; fiscal_year: number; period_end: string }>> {
+  const { rows: [retry] } = await db.query<{ due: boolean }>(`select ${secFaceRetryDueSql("$1::uuid", "$2::timestamptz")} as due`, [issuerId, now.toISOString()]);
+  if (retry?.due) return [];
   const { rows: found } = await db.query<{ metric_key: string; fiscal_year: number; fiscal_period: FiscalPeriod; period_end: string }>(
     `select distinct m.metric_key, f.fiscal_year, f.fiscal_period::text as fiscal_period, f.period_end::text as period_end
        from facts f
@@ -313,11 +317,12 @@ async function hydrateSecPeriods(
   } catch (error) {
     secFailure = { error };
   }
-  const stored = await storeFilings(db, filings, clock, (filing, error) => {
+  const face = await readNewestFace(metaLinksFetcher, { issuerId: input.issuerId, cik, filings, clock, logger });
+  const stored = await storeFilings(db, filings, clock, face, (filing, error) => {
     secFailure ??= { error, fiscal_year: filing.target.fiscal_year, fiscal_period: filing.target.fiscal_period };
   });
   await recordSecFilingAcceptances(db, input.fetcher, { cik, filings: stored.flatMap((entry) => (entry.filing ? [entry.filing] : [])), logger });
-  await recordNewestBalanceAbsences(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, logger });
+  await readNewestBalanceSheet(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, face, clock, logger });
   if (secFailure !== null) {
     const { error, ...period } = secFailure;
     logger.warn("sec_edgar fundamentals ingestion failed", {
@@ -396,12 +401,15 @@ export async function backfillSecCompanionStatements(
       logger: input.logger ?? console,
     }));
   }
-  const stored = await storeFilings(db, extracted, input.clock ?? (() => new Date()));
+  const clock = input.clock ?? (() => new Date());
+  const logger = input.logger ?? console;
+  const face = await readNewestFace(metaLinksFetcher, { issuerId: input.issuerId, cik, filings: extracted, clock, logger });
+  const stored = await storeFilings(db, extracted, clock, face);
   const filings = stored.flatMap((entry) => (entry.filing ? [entry.filing] : []));
   const onFile = stored.flatMap((entry) => (entry.stored ? [{ fiscal_year: entry.extracted.target.fiscal_year, fiscal_period: entry.extracted.target.fiscal_period }] : []));
-  await recordSecFilingAcceptances(db, input.fetcher, { cik, filings, logger: input.logger ?? console });
+  await recordSecFilingAcceptances(db, input.fetcher, { cik, filings, logger });
   // A turn reads proven periods from facts without downloading again, so this is how an issuer on file gains its proof (#876).
-  await recordNewestBalanceAbsences(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, logger: input.logger ?? console });
+  await readNewestBalanceSheet(db, metaLinksFetcher, { issuerId: input.issuerId, cik, stored, face, clock, logger });
   return isNonEmpty(onFile) ? { status: "stored", rows: onFile } : { status: "empty", reason: "missing_coverage" };
 }
 
@@ -577,31 +585,59 @@ type DownloadState = {
   inferencesChecked: boolean;
 };
 
-// ponytail: the newest stored 10-K only, the balance net cash and EV read;
-// an older year's dropped line stays unproven until its own 10-K is read.
-async function recordNewestBalanceAbsences(
+/** The newest 10-K's face read, stored in the transaction that stores its facts (storeFiling, #886). */
+type NewestFace = Readonly<{ filing: ExtractedFiling; tenK: SecBalanceSheetFiling; read: SecBalanceFaceRead }>;
+
+// The newest 10-K among a download's filings, with its balance statement.
+function newestTenK(filings: ReadonlyArray<ExtractedFiling>, issuerId: UUID, cik: number, logger: Pick<Console, "warn">): Omit<NewestFace, "read"> | null {
+  const filing = filings
+    .filter((entry) => entry.target.fiscal_period === "FY")
+    .sort((left, right) => right.target.fiscal_year - left.target.fiscal_year)[0];
+  const balance = filing?.companions.find((entry) => entry.statement.family === "balance");
+  const filed = balance && [...balance.tokens.values()][0]?.filed;
+  if (!filing?.accessionNumber || !balance || !filed) return null;
+  return {
+    filing,
+    tenK: {
+      issuerId,
+      cik,
+      accessionNumber: filing.accessionNumber,
+      sourceId: filing.sourceId,
+      balanceDate: balance.statement.period_end,
+      filed,
+      lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
+      facts: filing.input.fetched.facts,
+      logger,
+    },
+  };
+}
+
+// The newest 10-K's balance sheet, read before anything is stored, so no
+// request runs inside a transaction and its facts never commit without it.
+async function readNewestFace(
+  fetcher: SecEdgarFetcher,
+  input: { issuerId: UUID; cik: number; filings: ReadonlyArray<ExtractedFiling>; clock: () => Date; logger: Pick<Console, "warn"> },
+): Promise<NewestFace | null> {
+  const newest = newestTenK(input.filings, input.issuerId, input.cik, input.logger);
+  return newest && { ...newest, read: await readSecBalanceFace(fetcher, { ...newest.tenK, attemptedAt: input.clock().toISOString() }) };
+}
+
+// The newest stored 10-K's balance sheet: the lines it proves absent, and, when
+// the newest 10-K read before the store did not store, its face (#886). The
+// memoized fetcher shares one index among the recovery, the face and the proof.
+// ponytail: the newest stored 10-K only, the balance net cash and EV read; an
+// older year's dropped line stays unproven, and an older year's face unread,
+// until its own 10-K is read. Reading each stored 10-K would cost a turn's
+// cold fetch ten indexes per company.
+async function readNewestBalanceSheet(
   db: FundamentalsQueryExecutor,
   fetcher: SecEdgarFetcher,
-  input: { issuerId: UUID; cik: number; stored: ReadonlyArray<StoredFiling>; logger: Pick<Console, "warn"> },
+  input: { issuerId: UUID; cik: number; stored: ReadonlyArray<StoredFiling>; face: NewestFace | null; clock: () => Date; logger: Pick<Console, "warn"> },
 ): Promise<void> {
-  const annual = input.stored
-    .filter((entry) => entry.stored && entry.extracted.target.fiscal_period === "FY")
-    .sort((left, right) => right.extracted.target.fiscal_year - left.extracted.target.fiscal_year)[0]?.extracted;
-  const balance = annual?.companions.find((entry) => entry.statement.family === "balance");
-  const filed = balance && [...balance.tokens.values()][0]?.filed;
-  if (!annual?.accessionNumber || !balance || !filed) return;
-  await recordSecBalanceAbsences(db, fetcher, {
-    issuerId: input.issuerId,
-    cik: input.cik,
-    accessionNumber: annual.accessionNumber,
-    sourceId: annual.sourceId,
-    balanceDate: balance.statement.period_end,
-    filed,
-    lines: new Set(balance.statement.lines.map((line) => line.metric_key)),
-    recoveredLines: new Set(annual.laterBalance.map((entry) => entry.line.metric_key)),
-    facts: annual.input.fetched.facts,
-    logger: input.logger,
-  });
+  const newest = newestTenK(input.stored.flatMap((entry) => (entry.stored ? [entry.extracted] : [])), input.issuerId, input.cik, input.logger);
+  if (newest === null) return;
+  await recordSecBalanceAbsences(db, fetcher, { ...newest.tenK, recoveredLines: new Set(newest.filing.laterBalance.map((entry) => entry.line.metric_key)) });
+  if (newest.filing !== input.face?.filing) await recordSecBalanceFaceRead(db, fetcher, { ...newest.tenK, attemptedAt: input.clock().toISOString() });
 }
 
 // Stores one download's filings (all of one issuer), each in its own
@@ -614,6 +650,7 @@ async function storeFilings(
   db: FundamentalsTransactionalQueryExecutor,
   filings: ReadonlyArray<ExtractedFiling>,
   clock: () => Date,
+  face: NewestFace | null,
   unavailable?: (filing: ExtractedFiling, error: FundamentalsDataUnavailableError) => void,
 ): Promise<StoredFiling[]> {
   const [first] = filings;
@@ -631,7 +668,7 @@ async function storeFilings(
   try {
     for (const [index, filing] of filings.entries()) {
       try {
-        const outcome = await storeFiling(db, filing, download, clock, index === filings.length - 1);
+        const outcome = await storeFiling(db, filing, download, clock, index === filings.length - 1, face?.filing === filing ? face : null);
         walked = outcome.walked;
         stored.push({ statement: outcome.statement, filing: outcome.filing, stored: outcome.stored, extracted: filing });
       } catch (error) {
@@ -700,6 +737,8 @@ async function storeFiling(
   clock: () => Date,
   // Whether this filing's transaction runs issuerWideRecords for the download.
   walk: boolean,
+  // The filing's face read, when it is the download's newest 10-K.
+  face: NewestFace | null,
 ): Promise<Omit<StoredFiling, "extracted"> & { walked: boolean }> {
   const asOf = input.fetched.evidence.completed_at;
   const { registry } = download;
@@ -717,6 +756,8 @@ async function storeFiling(
     await lockIssuer(client, input.issuerId);
     if (!(await issuerHoldsCik(client, input.issuerId, input.cik))) return false;
     if (source) await upsertSecFilingSource(client, source);
+    // With the 10-K's facts, so a cutoff that reads them reads what its balance sheet presents (#886).
+    if (face) await storeSecBalanceFaceRead(client, face.tenK, face.read);
     // A download older than one already stored may lack the noncontrolling
     // interest the newer one reported, so it leaves every figure it would
     // infer as it is: none stored, none retired.

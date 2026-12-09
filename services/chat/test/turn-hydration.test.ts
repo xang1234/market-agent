@@ -12,17 +12,21 @@ import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-
 import { createSource } from "../../evidence/src/source-repo.ts";
 import type { QueryExecutor } from "../../evidence/src/types.ts";
 import { FINVIZ_DEV_CONSENSUS_SOURCE_ID } from "../../fundamentals/src/provider-sources.ts";
+import type { SecEdgarFetcher } from "../../fundamentals/src/sec-edgar.ts";
+import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
 import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
+import { secFetched } from "../../fundamentals/test/fakes.ts";
 import { canonicalizeProviderBarRange, zonedDateStartUtcIso } from "../../market/src/range-canonicalization.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
-import { loadIssuerEvents, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
-import { renderDossierMarkdown } from "../src/dossier.ts";
+import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerEvents, loadIssuerFacts, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
+import { buildTurnDossier, renderDossierMarkdown, type DossierEntry } from "../src/dossier.ts";
 import { createTurnHydrator, issuersWithoutFilings, type SplitListing } from "../src/turn-hydration.ts";
 import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
+import { companyRead, LISTING as FIXTURE_LISTING, ok, PRICE_SOURCE } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 const IDS = {
@@ -1122,4 +1126,125 @@ test("issuersWithoutFilings flags issuers with stale share counts for SEC refres
   clock += 6 * 60 * 60_000;
   await hydrate([{ issuer_id: staleIssuer, label: "STALE" }], recorder().turn);
   assert.equal(calls, 2);
+});
+
+test("an SEC outage that kept the newest 10-K's balance sheet unread is fetched again once the cooldown passes, which unlocks total debt and EV (#886)", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for turn hydration coverage");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "turn-hydration-face-retry");
+  const pool = await connectedPool(t, databaseUrl);
+  await pool.query(await readFile(join(workspaceRoot, "db", "seed", "metrics.sql"), "utf8"));
+  const MSFT = "88600000-0000-4000-8000-000000000001";
+  await pool.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'MICROSOFT CORP', '789019')`, [MSFT]);
+  const fixture = async (name: string) => JSON.parse(await readFile(join(workspaceRoot, "services", "fundamentals", "test", name), "utf8")) as Record<string, unknown>;
+  const [facts, metaLinks] = [await fixture("msft-fy2026.companyfacts.json"), (await fixture("sec-balance-sheet-metalinks.json")).MSFT];
+  let at = "";
+  let outage = true;
+  const requests: string[] = [];
+  const fetcher: SecEdgarFetcher = async (path) => {
+    requests.push(path);
+    if (path.endsWith("/MetaLinks.json")) {
+      if (outage) throw new Error("sec_edgar: HTTP 503");
+      return secFetched(metaLinks, { url: path, completed_at: at });
+    }
+    if (path.startsWith("/api/xbrl/companyfacts/")) return secFetched(facts, { url: `https://data.sec.gov${path}`, completed_at: at });
+    return secFetched({ filings: { recent: { accessionNumber: [], acceptanceDateTime: [] } } }, { url: `https://data.sec.gov${path}`, completed_at: at });
+  };
+  // A turn at `now`, each in a new process, so only what is on file decides whether filings are fetched.
+  const turnAt = async (now: string) => {
+    at = now;
+    requests.length = 0;
+    await createTurnHydrator({
+      db: pool,
+      env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+      fetchFilings: (issuerId) => hydrateSecIssuerLatestYears(pool, {
+        issuerId, reads: new Map([["revenue", 2]]), quarters: 4, fetcher, sourceId: "88600000-0000-4000-8000-000000000009", clock: () => new Date(now), logger: { warn: () => {} },
+      }),
+      fetchBars: async () => new Map(),
+    })([{ issuer_id: MSFT, label: "MSFT" }], { ...recorder().turn, ytdCutoff: now });
+    return requests.filter((path) => path.endsWith("/MetaLinks.json")).length;
+  };
+  // FY2026's total debt and the EV on it, as a dossier at the cutoff reads them.
+  const valuedAt = async (asOf: string) => {
+    const read = { issuer_id: MSFT, as_of: asOf, user_id: null };
+    const dossier = buildTurnDossier({ as_of: asOf, companies: [companyRead(await loadIssuerFacts(pool, read), {
+      issuer_id: MSFT,
+      price: ok({ value: "480.00", trade_date: "2026-12-04", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-12-04", currency: "USD" }),
+      splits: { status: "ok", listing_id: FIXTURE_LISTING, timezone: "America/New_York", checked_at: asOf, splits: [] },
+      balance_presence: ok(await loadBalanceComponentPresence(pool, read)),
+      balance_faces: ok(await loadBalanceFaceReads(pool, read)),
+    })] });
+    const company = dossier.companies[0]!;
+    assert.equal(company.annual_financials.status, "ok");
+    assert.equal(company.valuation.status, "ok");
+    const year = company.annual_financials.data.find((row) => row.period_end === "2026-06-30")!;
+    const value = (id: string | undefined) => (id === undefined ? null : ((dossier.entries.get(id) as Exclude<DossierEntry, { kind: "claim" }>).numeric_value ?? null));
+    return {
+      total_debt: value(year.values.total_debt),
+      enterprise_value: value(company.valuation.data.values.enterprise_value),
+      withheld: company.valuation.data.notes.find((note) => note.includes("is withheld")) ?? null,
+    };
+  };
+
+  assert.equal(await turnAt("2026-12-07T12:00:00.000Z"), 1, "a cold company's filings are fetched, and its balance sheet index fails");
+  const outageRead = await valuedAt("2026-12-07T12:30:00.000Z");
+  assert.deepEqual([outageRead.total_debt, outageRead.enterprise_value], [null, null]);
+  assert.match(outageRead.withheld ?? "", /the balance sheet of the 10-K filed 2026-07-29 was not read for lines that may hold debt, since its index could not be fetched \(sec_edgar: HTTP 503\)/u);
+
+  // A private user's newer face read never masks a public SEC outage from retrying.
+  const otherUser = "88600000-0000-4000-8000-000000000099";
+  await pool.query(`insert into users (user_id, email) values ($1::uuid, 'private-face@chat.example.test')`, [otherUser]);
+  const privateNewer = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
+     values ('sec_edgar', 'filing', 'https://example.test/private-newer-face', 'primary', 'private', '2026-12-07T12:00:00Z', $1::uuid)
+     returning source_id::text as id`,
+    [otherUser],
+  )).rows[0]!.id;
+  await pool.query(
+    `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, reported_at, observed_at)
+     values ($1::uuid, '2027-06-30', $2::uuid, 'https://example.test/private-newer-face', $3, 'balance-sheet-role', '{}', '2027-07-29T00:00:00Z', '2026-12-07T12:05:00Z')`,
+    [MSFT, privateNewer, "a".repeat(64)],
+  );
+
+  outage = false;
+  assert.equal(await turnAt("2026-12-07T17:59:00.000Z"), 0, "within six hours of the failure, nothing is fetched again");
+  assert.equal(await turnAt("2026-12-07T18:30:00.000Z"), 1, "after them, the filings are fetched again with the index");
+  const after = await valuedAt("2026-12-07T19:00:00.000Z");
+  // MSFT's 40.294B of long-term debt, and the EV at 480.00 a share over its 7.426B shares.
+  assert.deepEqual(after, { total_debt: "40294000000", enterprise_value: "3528024384960", withheld: null });
+  assert.deepEqual(await valuedAt("2026-12-07T13:00:00.000Z"), outageRead, "a cutoff before the retry reads the outage");
+  assert.equal(await turnAt("2026-12-08T06:00:00.000Z"), 0, "an index read is never fetched again");
+
+  // Neither an older failed source_id for the same period_end, nor a private or non-SEC failed source, triggers a retry loop.
+  const olderFailedSource = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+     values ('sec_edgar', 'filing', 'https://example.test/older-failed-10k', 'primary', 'public', '2026-12-07T00:00:00Z')
+     returning source_id::text as id`,
+  )).rows[0]!.id;
+  await pool.query(
+    `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, failure, reported_at, observed_at)
+     values ($1::uuid, '2026-06-30', $2::uuid, 'https://example.test/older-failed-10k', 'its index could not be fetched (sec_edgar: HTTP 503)', '2026-07-28T00:00:00Z', '2026-12-07T00:00:00Z')`,
+    [MSFT, olderFailedSource],
+  );
+  const privateFailed = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at, user_id)
+     values ('sec_edgar', 'filing', 'https://example.test/private-failed-face', 'primary', 'private', '2026-12-07T00:00:00Z', $1::uuid)
+     returning source_id::text as id`,
+    [otherUser],
+  )).rows[0]!.id;
+  const nonSecFailed = (await pool.query<{ id: string }>(
+    `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+     values ('custom', 'filing', 'https://example.test/non-sec-failed-face', 'primary', 'public', '2026-12-07T00:00:00Z')
+     returning source_id::text as id`,
+  )).rows[0]!.id;
+  for (const [src, ref] of [[privateFailed, "https://example.test/private-failed-face"], [nonSecFailed, "https://example.test/non-sec-failed-face"]] as const) {
+    await pool.query(
+      `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, failure, reported_at, observed_at)
+       values ($1::uuid, '2027-06-30', $2::uuid, $3, 'its index could not be fetched (HTTP 503)', '2027-07-30T00:00:00Z', '2026-12-07T00:00:00Z')`,
+      [MSFT, src, ref],
+    );
+  }
+  assert.equal(await turnAt("2026-12-09T06:00:00.000Z"), 0, "stale source_id, private sources, and non-SEC sources never trigger public SEC retries");
 });
