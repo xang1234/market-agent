@@ -119,9 +119,11 @@ export type BalanceSide = "cash" | "debt";
  * A balance net cash and total debt read (ADR 0006): its side, whether the
  * definition needs it, the keys that may be the same balance-sheet line beside
  * it on one date (`excludes`: both reported is conflicting evidence), and the
- * keys it totals (`contains`: beside it, a part is counted in it, #809).
- * Operating leases, equity investments, restricted cash, pensions and
- * finance-arm receivables are not components.
+ * keys it totals (`contains`: beside it, a part is counted in it, #809), and
+ * the keys it may hold or sit beside (`mayHold`: one stated at its positive
+ * figure on one date is counted in it, and at another figure or zero each is a
+ * line of its own, #884). Operating leases, equity investments, restricted cash,
+ * pensions and finance-arm receivables are not components.
  */
 export type BalanceComponent = Readonly<{
   metric_key: MetricKey;
@@ -129,6 +131,7 @@ export type BalanceComponent = Readonly<{
   required: boolean;
   excludes?: ReadonlyArray<MetricKey>;
   contains?: ReadonlyArray<MetricKey>;
+  mayHold?: ReadonlyArray<MetricKey>;
 }>;
 
 export const BALANCE_COMPONENTS = [
@@ -181,7 +184,13 @@ export const BALANCE_COMPONENTS = [
     excludes: ["long_term_debt_noncurrent", "long_term_debt_and_lease_noncurrent"],
   },
   { metric_key: "commercial_paper", side: "debt", required: false },
-  { metric_key: "short_term_borrowings", side: "debt", required: false, contains: ["other_short_term_borrowings"] },
+  // A short-term debt line may hold commercial paper and current maturities (IBM's does) or sit beside them (Honeywell's
+  // does), and the tags never say which. 10-Ks state one figure under both concepts only for one line (ADR 0006).
+  {
+    metric_key: "short_term_borrowings", side: "debt", required: false,
+    contains: ["other_short_term_borrowings"],
+    mayHold: ["commercial_paper", "long_term_debt_current", "long_term_debt_and_lease_current", "convertible_debt_current"],
+  },
   { metric_key: "other_short_term_borrowings", side: "debt", required: false },
   { metric_key: "long_term_debt_and_lease_current", side: "debt", required: false, contains: ["long_term_debt_current"] },
   { metric_key: "long_term_debt_and_lease_noncurrent", side: "debt", required: false, contains: ["long_term_debt_noncurrent"] },
@@ -220,15 +229,18 @@ export type BalanceSelection<T> =
   | Readonly<{ ok: true; selected: ReadonlyArray<T> }>
   | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
 
+// `mayHold` edges are evaluated non-transitively and must stay acyclic and subordinate to any shared `contains` container.
 export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent }>>(
   reported: ReadonlyArray<T>,
   exceeds: (parts: ReadonlyArray<T>, total: T) => boolean,
+  samePositive: (a: T, b: T) => boolean,
 ): BalanceSelection<T> {
   const keys = new Set(reported.map(({ component }) => component.metric_key));
   if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
     return { ok: false, reason: "overlapping" };
   }
-  const contains = (total: T, part: T) => CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false;
+  const contains = (total: T, part: T) => (CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false)
+    || ((total.component.mayHold?.includes(part.component.metric_key) ?? false) && samePositive(total, part));
   const outermost = (lines: ReadonlyArray<T>) => lines.filter((part) => !lines.some((total) => contains(total, part)));
   if (reported.some((total) => {
     const parts = outermost(reported.filter((part) => contains(total, part)));
@@ -236,7 +248,10 @@ export function selectBalanceComponents<T extends Readonly<{ component: BalanceC
   })) {
     return { ok: false, reason: "part_exceeds_total" };
   }
-  return { ok: true, selected: outermost(reported) };
+  const selected = outermost(reported);
+  // Two lines that each hold one part would count it twice.
+  if (reported.some((part) => selected.filter((total) => contains(total, part)).length > 1)) return { ok: false, reason: "overlapping" };
+  return { ok: true, selected };
 }
 
 export function resolveMetricDefinition(metricKey: MetricKey): MetricDefinition | null {
