@@ -550,6 +550,31 @@ test("convertible debt and AFS debt securities certify net cash and reverse DCF 
     long_term_debt_noncurrent: "500000000",
     convertible_debt_noncurrent: "200000000",
   }), { cash: "1000000000", debt: undefined, net_cash: undefined, revKind: "declined" });
+
+  // NKE FY2026 10-K: its 1.464B of short-term investments are AFS debt securities excluding accrued interest.
+  assert.deepEqual(readValues({
+    cash_and_equivalents: "7563000000",
+    available_for_sale_debt_securities_excluding_accrued_interest_current: "1464000000",
+    long_term_debt_current: "2000000000",
+    long_term_debt_noncurrent: "5942000000",
+  }), { cash: "9027000000", debt: "7942000000", net_cash: "1085000000", revKind: "value" });
+
+  // INTU FY2026 10-K: investments and long-term investments, current and noncurrent.
+  assert.deepEqual(readValues({
+    cash_and_equivalents: "4705000000",
+    available_for_sale_debt_securities_excluding_accrued_interest_current: "2495000000",
+    available_for_sale_debt_securities_excluding_accrued_interest_noncurrent: "248000000",
+    long_term_debt_current: "1249000000",
+    long_term_debt_noncurrent: "6420000000",
+  }), { cash: "7448000000", debt: "7669000000", net_cash: "-221000000", revKind: "value" });
+
+  // Rockwell Medical states its 14.286M of AFS securities at 2025-12-31 under both concepts: one line, counted once.
+  const rockwell = { cash_and_equivalents: "10711000", available_for_sale_debt_securities_current: "14286000", long_term_debt_noncurrent: "8826000" };
+  assert.deepEqual(readValues({ ...rockwell, available_for_sale_debt_securities_excluding_accrued_interest_current: "14286000" }),
+    { cash: "24997000", debt: "8826000", net_cash: "16171000", revKind: "value" });
+  // Without its accrued interest the figure is never larger, so a larger one is conflicting evidence.
+  assert.deepEqual(readValues({ ...rockwell, available_for_sale_debt_securities_excluding_accrued_interest_current: "14300000" }),
+    { cash: undefined, debt: "8826000", net_cash: undefined, revKind: "declined" });
 });
 
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {

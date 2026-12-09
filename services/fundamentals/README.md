@@ -187,8 +187,9 @@ npm test         # contract + AAPL FY2024 income statement verification
   `remaining_performance_obligations`. Some filers tag other standard
   lines (#809): `debt_current`, current and noncurrent
   `long_term_debt_and_lease_*`, `other_short_term_borrowings`,
-  `other_short_term_investments` and unclassified
-  `marketable_securities`, each under its own key. Concepts
+  `other_short_term_investments`, unclassified
+  `marketable_securities`, and current and noncurrent AFS debt securities
+  with and without accrued interest, each under its own key. Concepts
   that are not the same figure keep their own keys, and no key sums tags:
   total and net debt are engine definitions over these keys
   (`total_debt.v2`, `net_cash.v2`, ADR 0006), never stored figures.
