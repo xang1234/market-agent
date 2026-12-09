@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
-import { recordSecBalanceAbsences, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceSides } from "../src/sec-balance-absence.ts";
-import { sourceIdForAccession, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
+import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, recordSecBalanceAbsences, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceSides } from "../src/sec-balance-absence.ts";
+import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
 // The FY2026 10-Ks' MetaLinks.json, cut to their statement roles: MSFT's and
@@ -544,4 +544,55 @@ test("a 10-K balance sheet with no debt line proves every debt component absent 
   assert.deepEqual(indebted.metrics, [["short_term_investments"]], "with a debt line, only components reported before are candidates");
   const nothingDropped = await record({ lines: [...TOTALS, "cash_and_equivalents", "long_term_debt_noncurrent"], facts: { ...facts, facts: { "us-gaap": {} } } });
   assert.deepEqual([nothingDropped.requests, nothingDropped.metrics], [[], []], "nothing dropped and a debt line on file: no request");
+});
+
+// The 2025-2026 10-Ks of the review that widened HOLDS_NO_COMPONENT and CASH_SIDE_ONLY_UNMAPPED (ADR 0006,
+// 2026-12-09), each MetaLinks.json cut to its balance-sheet role, beside the face concepts its companyfacts
+// column states for the balance date.
+const SURVEYED = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-2026-survey.json", import.meta.url), "utf8")) as
+  Record<string, { cik: number; stated: string[]; metaLinks: unknown }>;
+const surveyedSides = (ticker: string) => {
+  const filing = SURVEYED[ticker]!;
+  const face = secBalanceSheetFace(filing.metaLinks);
+  const stated = new Set(filing.stated);
+  // The stored statement: each mapped face line the 10-K states for the date.
+  const lines = new Set([...face?.concepts.keys() ?? []].flatMap((concept) => stated.has(concept) && US_GAAP_TO_METRIC_KEY[concept] ? [US_GAAP_TO_METRIC_KEY[concept]!] : []));
+  return [...unreadBalanceSides(face, { cik: filing.cik, lines, stated })].sort();
+};
+
+test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borrowings, finance leases and bank lines still prove nothing", () => {
+  for (const ticker of ["HD", "MRK", "TXN", "TJX"]) assert.deepEqual(surveyedSides(ticker), [], `${ticker}: every line is listed or mapped`);
+  assert.deepEqual(surveyedSides("ABBV"), ["cash"], "ABBV: long-term investments, and prepaid expenses and other, an unclassified catch-all");
+  assert.deepEqual(surveyedSides("CRM"), ["cash"], "CRM: 7.591B of strategic investments; its payables line holds a finance lease, no borrowing");
+  assert.deepEqual(surveyedSides("AMAT"), ["cash"], "AMAT: long-term investments");
+  assert.deepEqual(surveyedSides("NKE"), ["cash"], "NKE: available-for-sale debt securities under an unmapped concept");
+  assert.deepEqual(surveyedSides("TGT"), ["cash"], "TGT: a cash and short-term investments subtotal");
+  assert.deepEqual(surveyedSides("DHR"), ["cash"], "DHR: its cash line includes restricted cash");
+  assert.deepEqual(surveyedSides("WMT"), ["cash", "debt"], "WMT: finance lease liabilities on lines of their own");
+  assert.deepEqual(surveyedSides("ORCL"), ["cash", "debt"], "ORCL: NotesPayableCurrent and LongTermNotesAndLoans");
+  assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: LongTermDebt, RestrictedCashCurrent, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
+  assert.deepEqual(surveyedSides("ADBE"), ["cash", "debt"], "ADBE: LongTermDebt");
+  assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: deposits, trading lines and company lines");
+});
+
+test("no line sits in two lists, a cash-side line never blocks debt, and the lines left out fail closed on both sides", () => {
+  const mapped = new Set(Object.keys(US_GAAP_TO_METRIC_KEY));
+  for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mapped.has(concept), concept);
+  for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.ok(!mapped.has(concept), concept);
+  const lone = (concept: string, crdr: "debit" | "credit") =>
+    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
+  for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
+  // Pin unclassified "other assets" catch-alls by name so moving either into HOLDS_NO_COMPONENT fails this test.
+  for (const concept of ["PrepaidExpenseAndOtherAssets", "OtherAssets"]) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
+  const leftOut: ReadonlyArray<readonly [string, "debit" | "credit"]> = [
+    ["FinanceLeaseLiabilityCurrent", "credit"], ["FinanceLeaseLiabilityNoncurrent", "credit"],
+    ["NotesAndLoansReceivableNetCurrent", "debit"], ["NotesAndLoansReceivableNetNoncurrent", "debit"],
+    ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation", "credit"], ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent", "credit"],
+    ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationNoncurrent", "credit"], ["LongTermDebt", "credit"], ["NotesPayable", "credit"],
+    ["NotesPayableCurrent", "credit"], ["SecuredDebt", "credit"], ["ShortTermBankLoansAndNotesPayable", "credit"], ["NotesAndLoansPayable", "credit"],
+    ["LongTermNotesPayable", "credit"], ["LongTermNotesAndLoans", "credit"], ["ConvertibleLongTermNotesPayable", "credit"], ["BankOverdrafts", "credit"],
+    ["OtherLiabilities", "credit"], ["LiabilityForClaimsAndClaimsAdjustmentExpense", "credit"], ["UnearnedPremiums", "credit"],
+    ["SeparateAccountsLiability", "credit"], ["DepositLiabilityCurrent", "credit"], ["FundsHeldForClients", "debit"],
+  ];
+  for (const [concept, crdr] of leftOut) assert.deepEqual(lone(concept, crdr), ["cash", "debt"], concept);
 });
