@@ -70,15 +70,17 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
     return usGaap(tag) ? localname : `${id.slice(0, Math.max(0, id.length - localname.length - 1))}:${localname}`;
   };
   // MetaLinks gives each tag one parent per calculation role. A contra-liability such as a debt discount is a debit too, but it adds into a liability.
+  // Each parent on the way must be a debit line the index lists.
   const byId = new Map(tags);
   const addsIntoAssets = (start: string) => {
     for (let id = start, seen = new Set<string>(); !seen.has(id);) {
       seen.add(id);
       const calculation = byId.get(id)?.calculation;
-      const step = isRecord(calculation) ? calculation[role] : undefined;
+      const step = isRecord(calculation) && Object.hasOwn(calculation, role) ? calculation[role] : undefined;
       if (!isRecord(step) || step.weight !== 1 || typeof step.parentTag !== "string") return false;
       const parent = byId.get(step.parentTag);
-      if (parent !== undefined && usGaap(parent) && parent.localname === "Assets") return true;
+      if (parent === undefined || parent.crdr !== "debit") return false;
+      if (usGaap(parent) && parent.localname === "Assets") return true;
       id = step.parentTag;
     }
     return false;
@@ -441,18 +443,7 @@ function preservesReportedSide(
 export async function recordSecBalanceAbsences(
   db: FundamentalsQueryExecutor,
   fetcher: SecEdgarFetcher,
-  input: Readonly<{
-    issuerId: UUID;
-    cik: number;
-    accessionNumber: string;
-    sourceId: UUID;
-    balanceDate: string;
-    filed: string;
-    lines: ReadonlySet<string>;
-    recoveredLines?: ReadonlySet<string>;
-    facts: SecCompanyFacts;
-    logger: Pick<Console, "warn">;
-  }>,
+  input: SecBalanceSheetFiling & Readonly<{ recoveredLines?: ReadonlySet<string> }>,
 ): Promise<void> {
   const present = input.recoveredLines && input.recoveredLines.size > 0
     ? new Set([...input.lines, ...input.recoveredLines])
@@ -483,7 +474,7 @@ export async function recordSecBalanceAbsences(
   });
   const absent = candidates.filter((component) => !unread.has(component.side));
   if (absent.length === 0) return;
-  await insertUnlessIssuerGone(db, input, "balance line absence", `insert into balance_line_absences
+  await unlessIssuerGone(input, "balance line absence", () => db.query(`insert into balance_line_absences
        (issuer_id, metric_id, period_end, source_id, statement_role, evidence_ref, evidence_hash, reported_at, observed_at)
      select $1::uuid, m.metric_id, $3::date, $4::uuid, $5, $6, $7, $8::timestamptz, $9::timestamptz
        from metrics m
@@ -499,86 +490,128 @@ export async function recordSecBalanceAbsences(
     // Midnight UTC, so the stored instant's date is the filing date wherever it is read.
     `${input.filed}T00:00:00.000Z`,
     fetched.completed_at,
-  ]);
+  ]));
 }
 
+/** The 10-K whose balance sheet is read, at its own balance date, with the statement the store holds for it. */
+export type SecBalanceSheetFiling = Readonly<{
+  issuerId: UUID;
+  cik: number;
+  accessionNumber: string;
+  sourceId: UUID;
+  balanceDate: string;
+  filed: string;
+  lines: ReadonlySet<string>;
+  facts: SecCompanyFacts;
+  logger: Pick<Console, "warn">;
+}>;
+
+/** One read of a 10-K's balance sheet for lines that may hold debt (#886), a row of balance_sheet_face_reads. */
+export type SecBalanceFaceRead = Readonly<{
+  evidence_ref: string;
+  evidence_hash: string | null;
+  statement_role: string | null;
+  unread_debt_lines: ReadonlyArray<string> | null;
+  failure: string | null;
+  observed_at: string;
+}>;
+
 /**
- * Records what a 10-K's balance sheet shows on the debt side for its own
- * balance date (#886): the lines that may hold debt that nothing reads
+ * Reads what a 10-K's balance sheet shows on the debt side for its own balance
+ * date (#886): the lines that may hold debt that nothing reads
  * (unreadBalanceLines), none when the side reads in full, or why the face could
  * not be read. Total debt sums the lines the store maps, so such a line may
  * hold debt the sum leaves out, and the dossier withholds total debt while the
- * newest read names one or a failure. A failed fetch is recorded as a failure,
- * dated when it was tried, never as a balance sheet with nothing unread.
+ * newest read names one or a failure. A failed fetch is a failure, dated when
+ * it was tried, never a balance sheet with nothing unread. Only the fetch's
+ * failure is caught: a fault reading a fetched index throws.
  */
-export async function recordSecBalanceFaceRead(
-  db: FundamentalsQueryExecutor,
+export async function readSecBalanceFace(
   fetcher: SecEdgarFetcher,
-  input: Readonly<{
-    issuerId: UUID;
-    cik: number;
-    accessionNumber: string;
-    sourceId: UUID;
-    balanceDate: string;
-    filed: string;
-    lines: ReadonlySet<string>;
-    facts: SecCompanyFacts;
-    attemptedAt: string;
-    logger: Pick<Console, "warn">;
-  }>,
-): Promise<void> {
+  input: SecBalanceSheetFiling & Readonly<{ attemptedAt: string }>,
+): Promise<SecBalanceFaceRead> {
   const url = secMetaLinksUrl(input.cik, input.accessionNumber);
-  let fetched: SecFetchResult | null = null;
-  let fetchFailure = "";
+  let fetched: SecFetchResult;
   try {
     fetched = await fetcher(url);
   } catch (error) {
-    fetchFailure = error instanceof Error ? error.message : String(error);
+    const failure = `its index could not be fetched (${error instanceof Error ? error.message : String(error)})`;
+    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, failure, observed_at: input.attemptedAt };
   }
-  const face = fetched && secBalanceSheetFace(fetched.json);
-  const read = fetched === null
-    ? { evidence_ref: url, evidence_hash: null, statement_role: null, unread: null, failure: `its index could not be fetched (${fetchFailure})`, observed_at: input.attemptedAt }
-    : {
-      evidence_ref: fetched.url,
-      evidence_hash: fetched.body_sha256,
-      observed_at: fetched.completed_at,
-      ...(face === null
-        ? { statement_role: null, unread: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" }
-        : {
-          statement_role: face.role,
-          unread: unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated: secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate) }).debt,
-          failure: null,
-        }),
-    };
-  await insertUnlessIssuerGone(db, input, "balance sheet face read", `insert into balance_sheet_face_reads
+  const read = { evidence_ref: fetched.url, evidence_hash: fetched.body_sha256, observed_at: fetched.completed_at };
+  const face = secBalanceSheetFace(fetched.json);
+  if (face === null) {
+    return { ...read, statement_role: null, unread_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
+  }
+  const { debt } = unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated: secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate) });
+  return { ...read, statement_role: face.role, unread_debt_lines: [...debt].sort((left, right) => left.localeCompare(right)), failure: null };
+}
+
+/** Stores a 10-K's face read; inside the transaction that stores the 10-K's facts, so a cutoff that reads them reads it (#886). */
+export async function storeSecBalanceFaceRead(
+  db: FundamentalsQueryExecutor,
+  filing: Pick<SecBalanceSheetFiling, "issuerId" | "balanceDate" | "sourceId" | "filed">,
+  read: SecBalanceFaceRead,
+): Promise<void> {
+  await db.query(
+    `insert into balance_sheet_face_reads
        (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at)
      values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz)
-     on conflict do nothing`, [
-    input.issuerId,
-    input.balanceDate,
-    input.sourceId,
-    read.evidence_ref,
-    read.evidence_hash,
-    read.statement_role,
-    read.unread,
-    read.failure,
-    // Midnight UTC, so the stored instant's date is the filing date wherever it is read.
-    `${input.filed}T00:00:00.000Z`,
-    read.observed_at,
-  ]);
+     on conflict do nothing`,
+    [
+      filing.issuerId,
+      filing.balanceDate,
+      filing.sourceId,
+      read.evidence_ref,
+      read.evidence_hash,
+      read.statement_role,
+      read.unread_debt_lines,
+      read.failure,
+      // Midnight UTC, so the stored instant's date is the filing date wherever it is read.
+      `${filing.filed}T00:00:00.000Z`,
+      read.observed_at,
+    ],
+  );
+}
+
+/** Reads a 10-K's face and stores it after its facts committed, as a 10-K whose own store failed leaves its predecessor's read (#886). */
+export async function recordSecBalanceFaceRead(
+  db: FundamentalsQueryExecutor,
+  fetcher: SecEdgarFetcher,
+  input: SecBalanceSheetFiling & Readonly<{ attemptedAt: string }>,
+): Promise<void> {
+  const read = await readSecBalanceFace(fetcher, input);
+  await unlessIssuerGone(input, "balance sheet face read", () => storeSecBalanceFaceRead(db, input, read));
+}
+
+// ponytail: a 404 is retried as an outage is, once per cooldown per company named in chat.
+const SEC_FACE_RETRY_HOURS = 6;
+
+/**
+ * Whether an issuer's newest 10-K balance sheet on file was only tried, its
+ * index never fetched, and last tried SEC_FACE_RETRY_HOURS or more before
+ * `at` (#886): an SEC outage while it was read. A turn fetches its filings
+ * again then; a read the index answered, even one it could not parse, is final.
+ * `issuer` and `at` are SQL expressions (a uuid, a timestamptz).
+ */
+export function secFaceRetryDueSql(issuer: string, at: string): string {
+  return `exists (
+    select 1 from balance_sheet_face_reads r
+     where r.issuer_id = any(issuer_family_ids(${issuer}))
+       and r.period_end = (select max(n.period_end) from balance_sheet_face_reads n where n.issuer_id = any(issuer_family_ids(${issuer})))
+     group by r.source_id
+    having bool_and(r.evidence_hash is null) and max(r.observed_at) <= ${at} - interval '${SEC_FACE_RETRY_HOURS} hours')`;
 }
 
 // An issuer merge running after storeFiling committed can remove the issuer;
-// what a 10-K's index shows is optional and must not fail the stored filing.
-async function insertUnlessIssuerGone(
-  db: FundamentalsQueryExecutor,
+// what a 10-K's index shows after the fact must not fail the stored filing.
+async function unlessIssuerGone(
   input: Readonly<{ cik: number; accessionNumber: string; logger: Pick<Console, "warn"> }>,
   what: string,
-  sql: string,
-  values: unknown[],
+  write: () => Promise<unknown>,
 ): Promise<void> {
   try {
-    await db.query(sql, values);
+    await write();
   } catch (error) {
     if (typeof error === "object" && error !== null && "code" in error && (error as { code?: unknown }).code === "23503") {
       input.logger.warn(`sec_edgar ${what} write skipped after concurrent issuer change`, { cik: input.cik, accession: input.accessionNumber });

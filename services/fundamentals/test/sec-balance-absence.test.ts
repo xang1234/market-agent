@@ -642,6 +642,12 @@ test("a debit line the balance sheet's calculation adds into Assets may hold cas
     nsuri: "http://www.nvidia.com/20260125", localname: "MarketableSecuritiesAndEquitySecuritiesFVNI", crdr: "credit", calculation: { [nvdaRole]: { parentTag: "us-gaap_AssetsCurrent", weight: 1 } },
   }))!;
   assert.ok(!credit.assets.has("nvda:MarketableSecuritiesAndEquitySecuritiesFVNI"));
+  // Each parent on the way is a debit line the index lists: a debit subtotal passes the line on, a credit one never does.
+  const through = (crdr: "debit" | "credit") => withLine(withLine(METALINKS.NVDA, line, {
+    nsuri: "http://www.nvidia.com/20260125", localname: "MarketableSecuritiesAndEquitySecuritiesFVNI", crdr: "debit", calculation: { [nvdaRole]: { parentTag: "nvda_Subtotal", weight: 1 } },
+  }), "nvda_Subtotal", { nsuri: "http://www.nvidia.com/20260125", localname: "Subtotal", crdr, calculation: { [nvdaRole]: { parentTag: "us-gaap_AssetsCurrent", weight: 1 } } });
+  assert.ok(secBalanceSheetFace(through("debit"))!.assets.has("nvda:MarketableSecuritiesAndEquitySecuritiesFVNI"));
+  assert.ok(!secBalanceSheetFace(through("credit"))!.assets.has("nvda:MarketableSecuritiesAndEquitySecuritiesFVNI"), "a credit subtotal is no asset, whatever it adds into");
   // A calculation that loops never reaches Assets.
   const looped = withLine(withLine(METALINKS.NVDA, line, { nsuri: "x", localname: "MarketableSecuritiesAndEquitySecuritiesFVNI", crdr: "debit", calculation: { [nvdaRole]: { parentTag: "nvda_Other", weight: 1 } } }),
     "nvda_Other", { nsuri: "x", localname: "Other", crdr: "debit", calculation: { [nvdaRole]: { parentTag: line, weight: 1 } } });
@@ -693,6 +699,11 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   stating.facts["us-gaap"]!.LongTermNotesAndLoans = { label: "", description: "", units: { USD: [{ end: "2026-06-30", val: 1, accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }] } } as never;
   const notes = await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_LongTermNotesAndLoans", { localname: "LongTermNotesAndLoans", crdr: "credit" }), facts: stating });
   assert.deepEqual(notes.queries[0]![6], ["LongTermNotesAndLoans"], "an unmapped borrowing line");
+  const both = structuredClone(stating);
+  both.facts["us-gaap"]!.NotesPayableCurrent = structuredClone(stating.facts["us-gaap"]!.LongTermNotesAndLoans!);
+  const credit = (localname: string) => ({ localname, crdr: "credit" });
+  const listed = await record({ metaLinks: withLine(withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", credit("NotesPayableCurrent")), "us-gaap_LongTermNotesAndLoans", credit("LongTermNotesAndLoans")), facts: both });
+  assert.deepEqual(listed.queries[0]![6], ["LongTermNotesAndLoans", "NotesPayableCurrent"], "by name, whatever order the index lists them in");
   const unstored = await record({ lines: ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_noncurrent"] });
   assert.deepEqual(unstored.queries[0]![6], ["LongTermDebtCurrent"], "a mapped debt line the store lacks");
   const company = await record({ metaLinks: withLine(METALINKS.MSFT, "msft_Borrowings", { nsuri: "http://www.microsoft.com/20260630", localname: "Borrowings", crdr: "credit" }) });
