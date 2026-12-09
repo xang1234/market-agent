@@ -842,14 +842,14 @@ function balanceSum(
       const row = balances.get(component.metric_key)!;
       return { component, row, value: rational(row.value) };
     });
-  if (new Set(reported.map(({ row }) => row.currency ?? "USD")).size > 1) return { status: "unverified", reason: "mixed_currency" };
+  if (new Set(reported.map(({ row }) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
   const selection = selectBalanceComponents(
     reported,
     (parts, total) => {
       const sum = parts.reduce<ExactRational | null>((acc, part) => add(acc, part.value), rational("0"));
       return sum !== null && total.value !== null && compareRationals(sum, total.value) > 0;
     },
-    (a, b) => a.value !== null && b.value !== null && compareRationals(a.value, b.value) === 0,
+    (a, b) => a.value !== null && b.value !== null && rationalSign(a.value) > 0 && compareRationals(a.value, b.value) === 0,
   );
   if (!selection.ok) return { status: "unverified", reason: "conflict" };
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));

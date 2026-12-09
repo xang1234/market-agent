@@ -120,10 +120,10 @@ export type BalanceSide = "cash" | "debt";
  * definition needs it, the keys that may be the same balance-sheet line beside
  * it on one date (`excludes`: both reported is conflicting evidence), and the
  * keys it totals (`contains`: beside it, a part is counted in it, #809), and
- * the keys it may hold or sit beside (`mayHold`: one stated at its figure on
- * one date is counted in it, and at another figure each is a line of its own,
- * #884). Operating leases, equity investments, restricted cash, pensions and
- * finance-arm receivables are not components.
+ * the keys it may hold or sit beside (`mayHold`: one stated at its positive
+ * figure on one date is counted in it, and at another figure or zero each is a
+ * line of its own, #884). Operating leases, equity investments, restricted cash,
+ * pensions and finance-arm receivables are not components.
  */
 export type BalanceComponent = Readonly<{
   metric_key: MetricKey;
@@ -229,17 +229,18 @@ export type BalanceSelection<T> =
   | Readonly<{ ok: true; selected: ReadonlyArray<T> }>
   | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
 
+// `mayHold` edges are evaluated non-transitively and must stay acyclic and subordinate to any shared `contains` container.
 export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent }>>(
   reported: ReadonlyArray<T>,
   exceeds: (parts: ReadonlyArray<T>, total: T) => boolean,
-  equal: (a: T, b: T) => boolean,
+  samePositive: (a: T, b: T) => boolean,
 ): BalanceSelection<T> {
   const keys = new Set(reported.map(({ component }) => component.metric_key));
   if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
     return { ok: false, reason: "overlapping" };
   }
   const contains = (total: T, part: T) => (CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false)
-    || ((total.component.mayHold?.includes(part.component.metric_key) ?? false) && equal(total, part));
+    || ((total.component.mayHold?.includes(part.component.metric_key) ?? false) && samePositive(total, part));
   const outermost = (lines: ReadonlyArray<T>) => lines.filter((part) => !lines.some((total) => contains(total, part)));
   if (reported.some((total) => {
     const parts = outermost(reported.filter((part) => contains(total, part)));

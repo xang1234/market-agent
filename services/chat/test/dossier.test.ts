@@ -629,6 +629,34 @@ test("short-term borrowings at the figure of current maturities or commercial pa
   const koDropped = { short_term_borrowings: [["2022-12-31", "2373000000"]] } as const;
   assert.deepEqual(read(ko, koDropped), { debt: undefined, net_cash: undefined });
   assert.deepEqual(read(ko, koDropped, { short_term_borrowings: [FY] }), { debt: "45492000000", net_cash: "-29686000000" });
+  // Forward direction: present short-term borrowings never explain a dropped commercial paper or current maturities line without a proof.
+  assert.deepEqual(
+    read({ cash_and_equivalents: "1000", short_term_borrowings: "200" }, { commercial_paper: [["2022-12-31", "100"]] }),
+    { debt: undefined, net_cash: undefined },
+  );
+  assert.deepEqual(
+    read({ cash_and_equivalents: "1000", short_term_borrowings: "200" }, { long_term_debt_and_lease_current: [["2022-12-31", "100"]] }),
+    { debt: undefined, net_cash: undefined },
+  );
+  // Convertible current maturities at the same positive figure as short-term borrowings count once.
+  assert.deepEqual(
+    read({ cash_and_equivalents: "1000", short_term_borrowings: "200", convertible_debt_current: "200" }),
+    { debt: "200", net_cash: "800" },
+  );
+  // Zero lines never match `mayHold`, so 0 short-term borrowings beside 0 current maturities inside a nonzero lease total certifies cleanly.
+  assert.deepEqual(
+    read({ cash_and_equivalents: "1000", short_term_borrowings: "0", long_term_debt_current: "0", long_term_debt_and_lease_current: "500" }),
+    { debt: "500", net_cash: "500" },
+  );
+  assert.deepEqual(
+    read({ cash_and_equivalents: "1000", short_term_borrowings: "0", long_term_debt_current: "0" }),
+    { debt: "0", net_cash: "1000" },
+  );
+  // Two distinct mayHold targets both matching short-term borrowings exceed it when summed and fail closed.
+  assert.deepEqual(
+    read({ cash_and_equivalents: "1000", short_term_borrowings: "100", commercial_paper: "100", long_term_debt_current: "100" }),
+    { debt: undefined, net_cash: undefined },
+  );
 });
 
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
