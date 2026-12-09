@@ -577,6 +577,60 @@ test("convertible debt and AFS debt securities certify net cash and reverse DCF 
     { cash: undefined, debt: "8826000", net_cash: undefined, revKind: "declined" });
 });
 
+test("short-term borrowings at the figure of current maturities or commercial paper are one line; at another figure each is its own (#884)", () => {
+  const read = (lines: Readonly<Record<string, string>>, dropped: Shape["dropped"] = {}, absent: Readonly<Record<string, ReadonlyArray<string>>> = {}) => {
+    const dossier = shapeRead({ lines, dropped, debt: "0", net_cash: "0" }, absent);
+    const values = dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {};
+    const val = (id: string | undefined) => (id === undefined ? undefined : entry(dossier, id).numeric_value);
+    return { debt: val(values.total_debt), net_cash: val(values.net_cash) };
+  };
+  // IBM's FY2025 10-K (0000051143-26-000010) presents one 6.424B "Short-term debt" line; its long-term debt note states the same 6.424B as current maturities.
+  const ibm = {
+    cash_and_equivalents: "13587000000",
+    available_for_sale_debt_securities_excluding_accrued_interest_current: "830000000",
+    short_term_borrowings: "6424000000",
+    long_term_debt_and_lease_current: "6424000000",
+    long_term_debt_and_lease_noncurrent: "54836000000",
+    long_term_debt_noncurrent: "54836000000",
+  };
+  assert.deepEqual(read(ibm), { debt: "61260000000", net_cash: "-46843000000" });
+  // ONEOK's FY2025 10-K (0001039684-26-000006) presents short-term borrowings and current maturities as two lines; its 820M of short-term borrowings are commercial paper.
+  assert.deepEqual(read({
+    cash_and_equivalents: "78000000",
+    commercial_paper: "820000000",
+    short_term_borrowings: "820000000",
+    long_term_debt_current: "1241000000",
+    long_term_debt_noncurrent: "30755000000",
+  }), { debt: "32816000000", net_cash: "-32738000000" });
+  // Honeywell's FY2025 10-K (0000773840-26-000013) presents commercial paper and other short-term borrowings beside current maturities of long-term debt.
+  assert.deepEqual(read({
+    cash_and_equivalents: "12487000000",
+    short_term_investments: "443000000",
+    short_term_borrowings: "5893000000",
+    long_term_debt_and_lease_current: "1546000000",
+    long_term_debt_and_lease_noncurrent: "27141000000",
+  }), { debt: "34580000000", net_cash: "-21650000000" });
+  // A current debt total beside both is the filer's own sum, whichever way the two relate.
+  assert.deepEqual(read({ ...ibm, debt_current: "6424000000" }), { debt: "61260000000", net_cash: "-46843000000" });
+  assert.deepEqual(read({ ...ibm, debt_current: "12848000000" }), { debt: "67684000000", net_cash: "-53267000000" });
+  // Short-term borrowings at the figure of current maturities that a stated total of them also holds would count them twice.
+  assert.deepEqual(read({ ...ibm, long_term_debt_current: "6424000000", long_term_debt_and_lease_current: "6500000000" }), { debt: undefined, net_cash: undefined });
+  // Coca-Cola's FY2025 10-K (0001628280-26-010047) states current maturities and no short-term borrowings, last reported at 2022-12-31.
+  // Current maturities sit beside short-term borrowings as often as inside them, so they never explain the missing line.
+  const ko = {
+    cash_and_equivalents: "10270000000",
+    marketable_securities: "1934000000",
+    other_short_term_investments: "3602000000",
+    commercial_paper: "1495000000",
+    other_short_term_borrowings: "56000000",
+    long_term_debt_and_lease_current: "1822000000",
+    long_term_debt_and_lease_noncurrent: "42119000000",
+  };
+  const koDropped = { short_term_borrowings: [["2022-12-31", "2373000000"]] } as const;
+  assert.deepEqual(read(ko, koDropped), { debt: undefined, net_cash: undefined });
+  assert.deepEqual(read(ko, koDropped, { short_term_borrowings: [FY] }), { debt: "45492000000", net_cash: "-29686000000" });
+});
+
 test("FCF conversion divides by consolidated net income, and declines when only parent-attributable net income is on file", () => {
   // With noncontrolling interest ($125B consolidated vs $100B parent), $80B FCF converts at 64.00%, not 80.00%.
   const withNci = [...QUARTERS, ...YEARS].map((row) =>
