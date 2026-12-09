@@ -25,6 +25,8 @@ const BALANCES = [
   "debt_securities_current",
   "available_for_sale_debt_securities_current",
   "available_for_sale_debt_securities_noncurrent",
+  "available_for_sale_debt_securities_excluding_accrued_interest_current",
+  "available_for_sale_debt_securities_excluding_accrued_interest_noncurrent",
   "short_term_investments",
   "marketable_securities",
   "other_short_term_investments",

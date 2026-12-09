@@ -87,6 +87,8 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("debt_securities_current", "Debt securities (current)", "balance", "currency"),
     metric("available_for_sale_debt_securities_current", "Available-for-sale debt securities (current)", "balance", "currency"),
     metric("available_for_sale_debt_securities_noncurrent", "Available-for-sale debt securities (noncurrent)", "balance", "currency"),
+    metric("available_for_sale_debt_securities_excluding_accrued_interest_current", "Available-for-sale debt securities, excluding accrued interest (current)", "balance", "currency"),
+    metric("available_for_sale_debt_securities_excluding_accrued_interest_noncurrent", "Available-for-sale debt securities, excluding accrued interest (noncurrent)", "balance", "currency"),
     metric("short_term_investments", "Short-term investments", "balance", "currency"),
     metric("marketable_securities", "Marketable securities", "balance", "currency"),
     metric("other_short_term_investments", "Other short-term investments", "balance", "currency"),
@@ -149,8 +151,19 @@ export const BALANCE_COMPONENTS = [
     excludes: ["marketable_securities_current"],
     contains: ["available_for_sale_debt_securities_current"],
   },
-  { metric_key: "available_for_sale_debt_securities_current", side: "cash", required: false },
-  { metric_key: "available_for_sale_debt_securities_noncurrent", side: "cash", required: false },
+  // The same securities without their accrued interest, so never more than the
+  // AFS figure and never a line beside it: Rockwell Medical and Quince state
+  // both at one value for 2025-12-31 (NKE, INTU and IBM tag only this one).
+  {
+    metric_key: "available_for_sale_debt_securities_current", side: "cash", required: false,
+    contains: ["available_for_sale_debt_securities_excluding_accrued_interest_current"],
+  },
+  {
+    metric_key: "available_for_sale_debt_securities_noncurrent", side: "cash", required: false,
+    contains: ["available_for_sale_debt_securities_excluding_accrued_interest_noncurrent"],
+  },
+  { metric_key: "available_for_sale_debt_securities_excluding_accrued_interest_current", side: "cash", required: false },
+  { metric_key: "available_for_sale_debt_securities_excluding_accrued_interest_noncurrent", side: "cash", required: false },
   {
     metric_key: "marketable_securities", side: "cash", required: false,
     contains: ["marketable_securities_current", "marketable_securities_noncurrent"],

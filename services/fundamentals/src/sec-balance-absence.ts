@@ -170,7 +170,7 @@ export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
   // Investments and securities.
   "LongTermInvestments", "OtherLongTermInvestments", "Investments", "LongTermInvestmentsAndReceivablesNet", "EquityMethodInvestments", "OtherInvestments",
   "InvestmentsInAffiliatesSubsidiariesAssociatesAndJointVentures", "InvestmentsInAffiliatesSubsidiariesAssociatesAndJointVenturesFairValueDisclosure",
-  "EquitySecuritiesFvNi", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+  "EquitySecuritiesFvNi",
   // Assets held for sale and unclassified catch-alls.
   "AssetsOfDisposalGroupIncludingDiscontinuedOperation", "AssetsOfDisposalGroupIncludingDiscontinuedOperationCurrent",
   "DisposalGroupIncludingDiscontinuedOperationAssetsNoncurrent", "AssetsHeldForSaleNotPartOfDisposalGroupCurrent", "OtherAssets",

@@ -1647,6 +1647,8 @@ const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   debt_securities_current: "DebtSecuritiesCurrent",
   available_for_sale_debt_securities_current: "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
   available_for_sale_debt_securities_noncurrent: "AvailableForSaleSecuritiesDebtSecuritiesNoncurrent",
+  available_for_sale_debt_securities_excluding_accrued_interest_current: "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent",
+  available_for_sale_debt_securities_excluding_accrued_interest_noncurrent: "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent",
   short_term_investments: "ShortTermInvestments",
   marketable_securities: "MarketableSecurities",
   other_short_term_investments: "OtherShortTermInvestments",

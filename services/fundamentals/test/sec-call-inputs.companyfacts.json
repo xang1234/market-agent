@@ -5160,5 +5160,158 @@
     }
    }
   }
+ },
+ "INTU": {
+  "cik": 896878,
+  "entityName": "INTUIT INC.",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-07-31",
+        "val": 3609000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09",
+        "frame": "CY2024Q2I"
+       },
+       {
+        "end": "2025-07-31",
+        "val": 2884000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-31",
+        "val": 4705000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09"
+       }
+      ]
+     }
+    },
+    "DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent": {
+     "label": null,
+     "description": null,
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-31",
+        "val": 1668000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-31",
+        "val": 2495000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09"
+       }
+      ]
+     }
+    },
+    "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent": {
+     "label": null,
+     "description": null,
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-31",
+        "val": 94000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-31",
+        "val": 248000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09"
+       }
+      ]
+     }
+    },
+    "LongTermDebtCurrent": {
+     "label": "Long-term Debt, Current Maturities",
+     "description": "Amount, after unamortized (discount) premium and debt issuance costs, of long-term debt, classified as current. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-31",
+        "val": 0,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-31",
+        "val": 1249000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09"
+       }
+      ]
+     }
+    },
+    "LongTermDebtNoncurrent": {
+     "label": "Long-term Debt, Excluding Current Maturities",
+     "description": "Amount after unamortized (discount) premium and debt issuance costs of long-term debt classified as noncurrent and excluding amounts to be repaid within one year or the normal operating cycle, if longer. Includes, but not limited to, notes payable, bonds payable, debentures, mortgage loans and commercial paper. Excludes capital lease obligations.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-07-31",
+        "val": 5973000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-07-31",
+        "val": 6420000000,
+        "accn": "0000896878-26-000037",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-09-09"
+       }
+      ]
+     }
+    }
+   }
+  }
  }
 }
