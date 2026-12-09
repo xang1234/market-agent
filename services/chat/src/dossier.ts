@@ -189,6 +189,20 @@ export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
   absences: ReadonlyArray<BalanceLineAbsence>;
 }>>>;
 
+// A 10-K's balance sheet read on its own balance date for lines that may hold debt (#886): the lines
+// nothing reads (none when its debt side reads in full), or why it was not read, with the index read.
+export type BalanceFaceRead = Readonly<{
+  period_end: IsoDate;
+  source_id: string;
+  evidence_ref: string;
+  evidence_hash: string | null;
+  statement_role: string | null;
+  unread_debt_lines: ReadonlyArray<string> | null;
+  failure: string | null;
+  reported_at: string;
+  observed_at: string;
+}>;
+
 export type SegmentFactRow = FactRow & Readonly<{ segment_name: string }>;
 
 export type ClaimRow = Readonly<{
@@ -266,6 +280,7 @@ export type CompanyRead = Readonly<{
   profile: SectionStatus<Profile>;
   facts: SectionStatus<ReadonlyArray<FactRow>>;
   balance_presence?: SectionStatus<BalanceComponentPresence>;
+  balance_faces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>;
   segments: SectionStatus<ReadonlyArray<SegmentFactRow>>;
   price: PriceSectionStatus;
   splits: SubjectSplitHistory | null;
@@ -589,7 +604,7 @@ export function extendTurnDossier(
 function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: ReadonlyArray<Record<string, unknown>>): CompanyDossier {
   const company = { issuer_id: read.issuer_id, label: read.company };
   const facts = read.facts;
-  const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence) : null;
+  const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence, read.balance_faces) : null;
   return {
     issuer_id: read.issuer_id,
     company: read.company,
@@ -689,14 +704,15 @@ function periodTables(
   company: Company,
   book: Book,
   balancePresence?: SectionStatus<BalanceComponentPresence>,
+  balanceFaces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>,
 ): { quarters: PeriodRow[]; years: PeriodRow[] } {
   const quarters = periodsOf(rows, "fiscal_q");
   const years = periodsOf(rows, "fiscal_y");
   return {
     quarters: quarters.slice(0, QUARTERS_SHOWN).map((period) =>
-      periodRow(period, company, book, quarters.find((prior) => endsQuartersApart(period.end, prior.end, 4)), null, rows, balancePresence)),
+      periodRow(period, company, book, quarters.find((prior) => endsQuartersApart(period.end, prior.end, 4)), null, rows, balancePresence, balanceFaces)),
     years: years.slice(0, YEARS_SHOWN).map((period) =>
-      periodRow(period, company, book, years.find((prior) => endsStepsApart(period.end, prior.end, 12)), balancesAt(rows, period.end), rows, balancePresence)),
+      periodRow(period, company, book, years.find((prior) => endsStepsApart(period.end, prior.end, 12)), balancesAt(rows, period.end), rows, balancePresence, balanceFaces)),
   };
 }
 
@@ -708,6 +724,7 @@ function periodRow(
   balances: Map<string, FactRow> | null,
   allRows: ReadonlyArray<FactRow>,
   balancePresence?: SectionStatus<BalanceComponentPresence>,
+  balanceFaces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>,
 ): PeriodRow {
   const values: Partial<Record<PeriodMetric, string>> = {};
   const fact = (key: string) => period.facts.get(key);
@@ -761,7 +778,7 @@ function periodRow(
     const debtRow = balances.get("total_debt");
     const debtSum: BalanceSumResult = debtRow
       ? { status: "ok", value: value(debtRow)!, rows: [debtRow], absent: [] }
-      : balanceSum(balances, "debt", allRows, period.end, balancePresence);
+      : balanceSum(balances, "debt", allRows, period.end, balancePresence, balanceFaces);
     const cash = cashSum.status === "ok" ? cashSum : null;
     const debt = debtSum.status === "ok" ? debtSum : null;
     // One line read alone is its fact; a sum, or a line beside another proven absent, is a derivation naming the proof.
@@ -800,6 +817,7 @@ type BalanceSum = Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[]
 type BalanceSumResult =
   | BalanceSum
   | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" | "missing" }>
+  | Readonly<{ status: "unverified"; reason: "face_unread"; face: BalanceFaceRead }>
   | Readonly<{ status: "missing" }>;
 
 function balanceSum(
@@ -808,8 +826,15 @@ function balanceSum(
   allRows: ReadonlyArray<FactRow>,
   end: IsoDate,
   balancePresence?: SectionStatus<BalanceComponentPresence>,
+  balanceFaces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>,
 ): BalanceSumResult {
   if (balancePresence?.status === "read_failed") return { status: "unverified", reason: "missing" };
+  // Total debt sums the lines the store maps, so a face line nothing reads may hold debt it leaves out (#886).
+  if (side === "debt") {
+    if (balanceFaces?.status === "read_failed") return { status: "unverified", reason: "missing" };
+    const face = balanceFaces?.status === "ok" ? newestFaceRead(balanceFaces.data, end) : undefined;
+    if (face !== undefined && (face.failure !== null || (face.unread_debt_lines?.length ?? 0) > 0)) return { status: "unverified", reason: "face_unread", face };
+  }
   const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
   const reported = sideComponents
     .filter((component) => balances.has(component.metric_key))
@@ -859,6 +884,28 @@ function balanceSum(
   const rows = [...present.values()];
   const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
   return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent };
+}
+
+/**
+ * The read of the newest 10-K known for a balance date: its newest read of the
+ * index, and a read over a failure to read it again, since a filing's index
+ * never changes once filed.
+ */
+function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): BalanceFaceRead | undefined {
+  return faces
+    .filter((face) => face.period_end === end)
+    .sort((a, b) => b.reported_at.localeCompare(a.reported_at)
+      || Number(a.failure !== null) - Number(b.failure !== null)
+      || b.observed_at.localeCompare(a.observed_at)
+      || a.source_id.localeCompare(b.source_id))[0];
+}
+
+/** Why total debt at a balance date is withheld: the face lines nothing reads, or why the face was not read (#886). */
+function faceUnreadText(face: BalanceFaceRead): string {
+  const filing = `the 10-K filed ${face.reported_at.slice(0, 10)}`;
+  if (face.failure !== null) return `total debt at ${face.period_end} is withheld: the balance sheet of ${filing} was not read for lines that may hold debt, since ${face.failure}, per ${face.evidence_ref}`;
+  const lines = (face.unread_debt_lines ?? []).map((line) => (line.includes(":") ? line : `us-gaap:${line}`));
+  return `total debt at ${face.period_end} is withheld: the balance sheet (${face.statement_role}) of ${filing} presents ${lines.join(", ")}, which no reviewed list reads and which may hold debt the mapped debt lines leave out, per ${face.evidence_ref} (sha256 ${face.evidence_hash})`;
 }
 
 /**
@@ -996,6 +1043,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   // The price, and any 10-K whose balance sheet proves a dropped line absent: what EV and the reverse DCF rest on beside their facts.
   let evSources: ReadonlyArray<string> = priceSource;
   let netCash: ExactRational | null = null;
+  // A face line nothing reads that may hold debt withholds total debt, and with it net cash, EV and the reverse DCF (#886).
+  let debtFace: BalanceFaceRead | null = null;
   const ocf = facts?.get("operating_cash_flow");
   const capex = facts?.get("capex");
   const fcfScopes = conceptScopesOf([ocf, capex]);
@@ -1012,10 +1061,11 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     const debtSum: BalanceSumResult = debtRow
       ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [] }
       : latest
-        ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence)
+        ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence, read.balance_faces)
         : { status: "missing" };
     cash = cashSum.status === "ok" ? cashSum : null;
     debt = debtSum.status === "ok" ? debtSum : null;
+    if (debtSum.status === "unverified" && debtSum.reason === "face_unread") debtFace = debtSum.face;
     balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
     const balanceCurrencyOk = cash !== null && debt !== null && sameCurrency(balanceRows, priceCurrency);
     netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
@@ -1048,6 +1098,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       }
     } else if (cash && debt) {
       notes.push(`Enterprise value is not shown: price is in ${priceCurrency} while balance-sheet figures are in another currency.`);
+    } else if (debtFace !== null) {
+      notes.push(`Enterprise value is not shown: ${faceUnreadText(debtFace)}.`);
     } else if (cashSum.status === "unverified" || debtSum.status === "unverified") {
       const reasons = [cashSum, debtSum].flatMap((sum) => (sum.status === "unverified" ? [sum.reason] : []));
       if (reasons.includes("mixed_currency")) {
@@ -1107,6 +1159,9 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   if (inputs === null) {
     if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
       return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), notes } };
+    }
+    if (debtFace !== null) {
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${faceUnreadText(debtFace)}.`), notes } };
     }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };

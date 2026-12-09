@@ -29,6 +29,7 @@ import {
   buildTurnDossier,
   rational,
   type BalanceComponentPresence,
+  type BalanceFaceRead,
   type ClaimRow,
   type CompanyRead,
   type ConsensusRow,
@@ -240,7 +241,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
       : { kind: "issuer" as const, id: read.issuer_id };
     return { status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) };
   }));
-  const [{ company, listing }, profile, facts, splits, price, perf, filing_claims, balance_presence, segments, guidance, non_gaap, insiders, holders, events, consensus] = await Promise.all([
+  const [{ company, listing }, profile, facts, splits, price, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus] = await Promise.all([
     listingRead,
     profileRead,
     factsRead,
@@ -253,6 +254,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
       : section(() => loadPerformance(db, read, listing, turn, shared && shared.chart.then((chart) => ({ chart, index: shared.index })))))),
     section(async () => listed(await loadFilingClaims(db, read, factsRead.then((read) => (read.status === "ok" ? latestQuarterEnds(read.data) : []))))),
     section(async (): Promise<SectionStatus<BalanceComponentPresence>> => ({ status: "ok", data: await loadBalanceComponentPresence(db, read) })),
+    section(async (): Promise<SectionStatus<ReadonlyArray<BalanceFaceRead>>> => ({ status: "ok", data: await loadBalanceFaceReads(db, read) })),
     section(async () => listed(await loadIssuerSegments(db, read))),
     section(() => loadIssuerGuidance(db, read)),
     section(async (): Promise<SectionStatus<NonGaapHistory>> => {
@@ -270,6 +272,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     profile,
     facts,
     balance_presence,
+    balance_faces,
     segments,
     price,
     splits: splits.status === "ok" ? splits.data : null,
@@ -529,6 +532,23 @@ function factRow({
     ...(as_filed_on !== null ? { as_filed_on } : {}),
     ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
   };
+}
+
+/** Each 10-K's balance sheet read for lines that may hold debt, filed and read by the cutoff (#886). */
+export async function loadBalanceFaceReads(db: QueryExecutor, read: IssuerRead): Promise<BalanceFaceRead[]> {
+  const { rows } = await db.query<Omit<BalanceFaceRead, "reported_at" | "observed_at"> & { reported_at: Date; observed_at: Date }>(
+    `select r.period_end::text as period_end, r.source_id::text as source_id, r.evidence_ref, r.evidence_hash,
+            r.statement_role, r.unread_debt_lines, r.failure, r.reported_at, r.observed_at
+       from balance_sheet_face_reads r
+       join sources s on s.source_id = r.source_id
+      where r.issuer_id = any(issuer_family_ids($1::uuid))
+        and r.reported_at <= $2::timestamptz
+        and r.observed_at <= $2::timestamptz
+        and (s.user_id is null or s.user_id = $3::uuid)
+      order by r.period_end, r.reported_at, r.observed_at, r.source_id`,
+    [read.issuer_id, read.as_of, read.user_id],
+  );
+  return rows.map(({ reported_at, observed_at, ...face }) => ({ ...face, reported_at: iso(reported_at), observed_at: iso(observed_at) }));
 }
 
 /**
