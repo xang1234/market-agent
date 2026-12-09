@@ -570,7 +570,7 @@ test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borro
   assert.deepEqual(surveyedSides("DHR"), ["cash"], "DHR: its cash line includes restricted cash");
   assert.deepEqual(surveyedSides("WMT"), ["cash", "debt"], "WMT: finance lease liabilities on lines of their own");
   assert.deepEqual(surveyedSides("ORCL"), ["cash", "debt"], "ORCL: NotesPayableCurrent and LongTermNotesAndLoans");
-  assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: LongTermDebt, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
+  assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: LongTermDebt, RestrictedCashCurrent, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
   assert.deepEqual(surveyedSides("ADBE"), ["cash", "debt"], "ADBE: LongTermDebt");
   assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: deposits, trading lines and company lines");
 });
@@ -582,6 +582,8 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
   const lone = (concept: string, crdr: "debit" | "credit") =>
     [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
+  // Pin unclassified "other assets" catch-alls by name so moving either into HOLDS_NO_COMPONENT fails this test.
+  for (const concept of ["PrepaidExpenseAndOtherAssets", "OtherAssets"]) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   const leftOut: ReadonlyArray<readonly [string, "debit" | "credit"]> = [
     ["FinanceLeaseLiabilityCurrent", "credit"], ["FinanceLeaseLiabilityNoncurrent", "credit"],
     ["NotesAndLoansReceivableNetCurrent", "debit"], ["NotesAndLoansReceivableNetNoncurrent", "debit"],

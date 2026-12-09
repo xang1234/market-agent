@@ -111,7 +111,7 @@ export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: strin
 //   OtherLiabilities (unclassified) is left out: AXP's holds 4.054B of bank overdrafts.
 // ponytail: grows by reviewed 10-K; an issuer with an unreviewed line proves nothing.
 export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
-  // Debit: receivables, inventory, prepaid and deferred costs (none a loan book).
+  // Debit: trade and operating receivables, inventory, prepaid and deferred costs (finance-arm loan books stay unlisted).
   "AccountsReceivableNetCurrent", "ReceivablesNetCurrent", "AccountsNotesAndLoansReceivableNetCurrent", "AccountsAndNotesReceivableNet",
   "AccountsAndOtherReceivablesNetCurrent", "OtherReceivables", "OtherReceivablesNetCurrent", "IncomeTaxesReceivable", "UnbilledReceivablesCurrent",
   "ContractWithCustomerAssetNetCurrent", "ContractWithCustomerAssetNetNoncurrent", "InventoryNet", "InventoryFinishedGoodsNetOfReserves",
