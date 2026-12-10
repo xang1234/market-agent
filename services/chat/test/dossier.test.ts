@@ -1151,41 +1151,44 @@ test("a comparison names continuing-operations EPS in its P/E cell, and spreads 
 
 // A 10-K's balance sheet read for lines that may hold debt on its own date (#886), by default COST's FY2026 one, which reads in full.
 const faceAt = (overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
-  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], failure: null,
+  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], off_face_debt_lines: [], failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
 });
 
+// COST's FY2026 year beside the face reads given: certified as before, or withheld with the note given.
+const COST_FACE_ROWS = [
+  ...QUARTERS,
+  ...YEARS.filter((row) => !(row.period_kind === "point" && row.period_end === FY && row.metric_key !== "shares_outstanding")),
+  ...Object.entries(SHAPES.COST.lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" })),
+];
+const faceDossier = (faces?: CompanyRead["balance_faces"]) =>
+  buildTurnDossier({ as_of: AS_OF, companies: [companyRead(COST_FACE_ROWS, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), ...(faces === undefined ? {} : { balance_faces: faces }) })] });
+const faceYearOf = (dossier: TurnDossier) => (dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {});
+const debtCertified = (why: string, faces?: CompanyRead["balance_faces"]) => {
+  const dossier = faceDossier(faces);
+  assert.equal(derived(dossier, faceYearOf(dossier).total_debt).numeric_value, SHAPES.COST.debt, why);
+  assert.equal(derived(dossier, faceYearOf(dossier).net_cash).numeric_value, SHAPES.COST.net_cash, why);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.values.enterprise_value !== undefined && valuation.data.reverse_dcf.kind === "value", why);
+};
+const debtWithheld = (why: string, faces: CompanyRead["balance_faces"], text?: string) => {
+  const dossier = faceDossier(faces);
+  const year = faceYearOf(dossier);
+  assert.deepEqual([year.total_debt, year.net_cash], [undefined, undefined], why);
+  assert.ok(year.cash !== undefined, `${why}: the cash side is not gated`);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  assert.deepEqual([valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.values.ev_to_ebit, valuation.data.inputs], [undefined, undefined, undefined, null], why);
+  for (const metric of ["price", "shares", "market_cap", "pe"] as const) assert.ok(valuation.data.values[metric] !== undefined, `${why}: ${metric} does not rest on debt`);
+  if (text === undefined) return;
+  assert.deepEqual(valuation.data.reverse_dcf, { kind: "declined", reason_code: "absence_unverified", text: `The reverse DCF is not computed: ${text}.` }, why);
+  assert.ok(valuation.data.notes.includes(`Enterprise value is not shown: ${text}.`), why);
+  assert.ok(renderDossierMarkdown(dossier).includes(`Enterprise value is not shown: ${text}.`), why);
+};
+
 test("total debt, net cash, EV, its multiples and the reverse DCF are withheld while the 10-K's balance sheet presents a line nothing reads that may hold debt (#886)", () => {
-  const { lines } = SHAPES.COST;
-  const rows = [
-    ...QUARTERS,
-    ...YEARS.filter((row) => !(row.period_kind === "point" && row.period_end === FY && row.metric_key !== "shares_outstanding")),
-    ...Object.entries(lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" })),
-  ];
-  const read = (faces?: CompanyRead["balance_faces"]) =>
-    buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), ...(faces === undefined ? {} : { balance_faces: faces }) })] });
-  const yearOf = (dossier: TurnDossier) => (dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {});
-  const certified = (why: string, faces?: CompanyRead["balance_faces"]) => {
-    const dossier = read(faces);
-    assert.equal(derived(dossier, yearOf(dossier).total_debt).numeric_value, SHAPES.COST.debt, why);
-    assert.equal(derived(dossier, yearOf(dossier).net_cash).numeric_value, SHAPES.COST.net_cash, why);
-    const valuation = dossier.companies[0]!.valuation;
-    assert.ok(valuation.status === "ok" && valuation.data.values.enterprise_value !== undefined && valuation.data.reverse_dcf.kind === "value", why);
-  };
-  const withheld = (why: string, faces: CompanyRead["balance_faces"], text?: string) => {
-    const dossier = read(faces);
-    const year = yearOf(dossier);
-    assert.deepEqual([year.total_debt, year.net_cash], [undefined, undefined], why);
-    assert.ok(year.cash !== undefined, `${why}: the cash side is not gated`);
-    const valuation = dossier.companies[0]!.valuation;
-    assert.equal(valuation.status, "ok");
-    assert.deepEqual([valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.values.ev_to_ebit, valuation.data.inputs], [undefined, undefined, undefined, null], why);
-    for (const metric of ["price", "shares", "market_cap", "pe"] as const) assert.ok(valuation.data.values[metric] !== undefined, `${why}: ${metric} does not rest on debt`);
-    if (text === undefined) return;
-    assert.deepEqual(valuation.data.reverse_dcf, { kind: "declined", reason_code: "absence_unverified", text: `The reverse DCF is not computed: ${text}.` }, why);
-    assert.ok(valuation.data.notes.includes(`Enterprise value is not shown: ${text}.`), why);
-    assert.ok(renderDossierMarkdown(dossier).includes(`Enterprise value is not shown: ${text}.`), why);
-  };
+  const certified = debtCertified;
+  const withheld = debtWithheld;
 
   certified("no read on file (a golden or older store) changes nothing");
   certified("a balance sheet whose debt side reads in full", ok([faceAt()]));
@@ -1210,4 +1213,17 @@ test("total debt, net cash, EV, its multiples and the reverse DCF are withheld w
   withheld("a rejected index over a later failure to fetch it", ok([faceAt(rejected), faceAt({ ...failure, ...later })]),
     `total debt at ${FY} is withheld: the balance sheet of the 10-K filed 2026-03-01 was not read for lines that may hold debt, since ${rejected.failure}, per ${INDEX} (sha256 ${"c".repeat(64)})`);
   withheld("a newer filing's read for the date", ok([faceAt(), faceAt({ ...failure, source_id: stableUuid("dossier-test:10-K/A"), reported_at: "2026-04-01T00:00:00.000Z" })]));
+});
+
+test("total debt is withheld while the 10-K states a debt line on no line of its balance sheet that a presented line may hold (#890)", () => {
+  const index = `${INDEX} (sha256 ${"c".repeat(64)})`;
+  debtCertified("a read stored before off-face lines were recorded", ok([faceAt({ off_face_debt_lines: null })]));
+  debtCertified("off-face lines at another balance date", ok([faceAt({ period_end: "2025-01-26", off_face_debt_lines: ["CommercialPaper"] })]));
+  // LIN's FY2025 10-K: its 4.226B of commercial paper, which its short-term debt holds, is stated in a note alone.
+  debtWithheld("commercial paper stated off the face", ok([faceAt({ off_face_debt_lines: ["CommercialPaper"] })]),
+    `total debt at ${FY} is withheld: the 10-K filed 2026-03-01 states us-gaap:CommercialPaper on no line of its balance sheet (${ROLE}), so a presented debt line may already hold it and the sum would count it twice, per ${index}`);
+  debtWithheld("an unread face line and an off-face line", ok([faceAt({ unread_debt_lines: ["LongTermDebt"], off_face_debt_lines: ["LongTermDebtCurrent", "ShortTermBorrowings"] })]),
+    `total debt at ${FY} is withheld: the balance sheet (${ROLE}) of the 10-K filed 2026-03-01 presents us-gaap:LongTermDebt, which may hold debt the stored debt lines do not account for; and the 10-K filed 2026-03-01 states us-gaap:LongTermDebtCurrent, us-gaap:ShortTermBorrowings on no line of its balance sheet (${ROLE}), so a presented debt line may already hold them and the sum would count them twice, per ${index}`);
+  debtWithheld("the newest read names one", ok([faceAt(), faceAt({ off_face_debt_lines: ["CommercialPaper"], observed_at: "2026-03-05T00:00:00.000Z" })]));
+  debtCertified("a later read that names none", ok([faceAt({ off_face_debt_lines: ["CommercialPaper"] }), faceAt({ observed_at: "2026-03-05T00:00:00.000Z" })]));
 });

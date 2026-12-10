@@ -191,6 +191,8 @@ export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
 
 // A 10-K's balance sheet read on its own balance date for lines that may hold debt (#886): the lines
 // nothing reads (none when its debt side reads in full), or why it was not read, with the index read.
+// The debt lines the 10-K states on no line of it that no presented line accounts for (#890), null
+// on a read stored before they were recorded.
 export type BalanceFaceRead = Readonly<{
   period_end: IsoDate;
   source_id: string;
@@ -198,6 +200,7 @@ export type BalanceFaceRead = Readonly<{
   evidence_hash: string | null;
   statement_role: string | null;
   unread_debt_lines: ReadonlyArray<string> | null;
+  off_face_debt_lines: ReadonlyArray<string> | null;
   failure: string | null;
   reported_at: string;
   observed_at: string;
@@ -833,7 +836,9 @@ function balanceSum(
   if (side === "debt") {
     if (balanceFaces?.status === "read_failed") return { status: "unverified", reason: "missing" };
     const face = balanceFaces?.status === "ok" ? newestFaceRead(balanceFaces.data, end) : undefined;
-    if (face !== undefined && (face.failure !== null || (face.unread_debt_lines?.length ?? 0) > 0)) return { status: "unverified", reason: "face_unread", face };
+    if (face !== undefined && (face.failure !== null || (face.unread_debt_lines?.length ?? 0) > 0 || (face.off_face_debt_lines?.length ?? 0) > 0)) {
+      return { status: "unverified", reason: "face_unread", face };
+    }
   }
   const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
   const reported = sideComponents
@@ -902,13 +907,23 @@ function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): Ba
       || a.source_id.localeCompare(b.source_id))[0];
 }
 
-/** Why total debt at a balance date is withheld: the face lines nothing reads, or why the face was not read (#886). */
+/**
+ * Why total debt at a balance date is withheld: the face lines nothing reads (#886), the debt lines the 10-K
+ * states on no face line that a presented line may hold (#890), or why the face was not read.
+ */
 function faceUnreadText(face: BalanceFaceRead): string {
   const filing = `the 10-K filed ${face.reported_at.slice(0, 10)}`;
   const index = face.evidence_hash === null ? face.evidence_ref : `${face.evidence_ref} (sha256 ${face.evidence_hash})`;
   if (face.failure !== null) return `total debt at ${face.period_end} is withheld: the balance sheet of ${filing} was not read for lines that may hold debt, since ${face.failure}, per ${index}`;
-  const lines = (face.unread_debt_lines ?? []).map((line) => (line.includes(":") ? line : `us-gaap:${line}`));
-  return `total debt at ${face.period_end} is withheld: the balance sheet (${face.statement_role}) of ${filing} presents ${lines.join(", ")}, which may hold debt the stored debt lines do not account for, per ${index}`;
+  const named = (lines: ReadonlyArray<string>) => lines.map((line) => (line.includes(":") ? line : `us-gaap:${line}`)).join(", ");
+  const unread = face.unread_debt_lines ?? [];
+  const offFace = face.off_face_debt_lines ?? [];
+  const them = offFace.length === 1 ? "it" : "them";
+  const why = [
+    ...(unread.length > 0 ? [`the balance sheet (${face.statement_role}) of ${filing} presents ${named(unread)}, which may hold debt the stored debt lines do not account for`] : []),
+    ...(offFace.length > 0 ? [`${filing} states ${named(offFace)} on no line of its balance sheet (${face.statement_role}), so a presented debt line may already hold ${them} and the sum would count ${them} twice`] : []),
+  ];
+  return `total debt at ${face.period_end} is withheld: ${why.join("; and ")}, per ${index}`;
 }
 
 /**

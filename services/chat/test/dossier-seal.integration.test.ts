@@ -1261,17 +1261,18 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     for (const [end, filed, observed, failure] of [["2020-01-26", "2020-02-20", "2021-03-01", null], ["2020-01-26", "2020-02-20", "2021-03-02", "its index could not be fetched (sec_edgar: HTTP 503)"],
       ["2021-01-31", "2021-02-26", "2099-01-01", null], ["2022-01-30", "2099-01-01", "2021-03-01", null]] as const) {
       await client.query(
-        `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at)
-         values ($1::uuid, $2::date, $3::uuid, 'https://www.sec.gov/nvda-balance-sheet-index', $4, $5, $6::text[], $7, $8::timestamptz, $9::timestamptz)`,
-        [NVDA, end, indexSource, failure === null ? "b".repeat(64) : null, failure === null ? "balance-sheet-role" : null, failure === null ? ["nvda:Borrowings"] : null, failure, `${filed}T00:00:00Z`, `${observed}T00:00:00Z`],
+        `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, off_face_debt_lines, failure, reported_at, observed_at)
+         values ($1::uuid, $2::date, $3::uuid, 'https://www.sec.gov/nvda-balance-sheet-index', $4, $5, $6::text[], $7::text[], $8, $9::timestamptz, $10::timestamptz)`,
+        [NVDA, end, indexSource, failure === null ? "b".repeat(64) : null, failure === null ? "balance-sheet-role" : null, failure === null ? ["nvda:Borrowings"] : null,
+          failure === null ? ["CommercialPaper"] : null, failure, `${filed}T00:00:00Z`, `${observed}T00:00:00Z`],
       );
     }
     assert.deepEqual(await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read }), [{
       period_end: "2020-01-26", source_id: indexSource, evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index", evidence_hash: "b".repeat(64), statement_role: "balance-sheet-role",
-      unread_debt_lines: ["nvda:Borrowings"], failure: null, reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
+      unread_debt_lines: ["nvda:Borrowings"], off_face_debt_lines: ["CommercialPaper"], failure: null, reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
     }, {
       period_end: "2020-01-26", source_id: indexSource, evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index", evidence_hash: null, statement_role: null,
-      unread_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)", reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-02T00:00:00.000Z",
+      unread_debt_lines: null, off_face_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)", reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-02T00:00:00.000Z",
     }], "only a 10-K filed and read by the cutoff");
     // A read on another user's private source is that user's alone.
     const privateIndex = (await client.query<{ id: string }>(
