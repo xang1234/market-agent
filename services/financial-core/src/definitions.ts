@@ -225,11 +225,13 @@ const CONTAINED_BY = new Map<MetricKey, ReadonlySet<MetricKey>>(
   BALANCE_COMPONENTS.map((component) => [component.metric_key, transitiveContains(component.metric_key)]),
 );
 
+/** Whether `total` includes `part`, directly or through a line it includes. */
+export function includesComponent(total: BalanceComponent, part: BalanceComponent): boolean {
+  return CONTAINED_BY.get(total.metric_key)?.has(part.metric_key) ?? false;
+}
+
 export function explainsAbsence(present: BalanceComponent, absent: BalanceComponent): boolean {
-  return Boolean(
-    present.excludes?.includes(absent.metric_key) || absent.excludes?.includes(present.metric_key) ||
-    CONTAINED_BY.get(present.metric_key)?.has(absent.metric_key),
-  );
+  return Boolean(present.excludes?.includes(absent.metric_key) || absent.excludes?.includes(present.metric_key)) || includesComponent(present, absent);
 }
 
 export type BalanceSelection<T> =
@@ -246,7 +248,7 @@ export function selectBalanceComponents<T extends Readonly<{ component: BalanceC
   if (reported.some(({ component }) => component.excludes?.some((key) => keys.has(key)))) {
     return { ok: false, reason: "overlapping" };
   }
-  const contains = (total: T, part: T) => (CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false)
+  const contains = (total: T, part: T) => includesComponent(total.component, part.component)
     || ((total.component.mayHold?.includes(part.component.metric_key) ?? false) && samePositive(total, part));
   // Holding is transitive: short-term borrowings at the figure of current debt and leases that hold current maturities
   // at another figure would hold the maturities and sit beside them (#895).
