@@ -2,7 +2,7 @@
 // buildTurnDossier on real companyfacts and MetaLinks.json, in a fresh database. SEC bytes come
 // from the cache directory; a miss is fetched (fair access, SEC_EDGAR_USER_AGENT) and kept there.
 // usage: node --experimental-strip-types debt-e2e.ts CHECKOUT CACHE_DIR PG_URL LABEL WINDOW AS_OF TICKER...
-// Prints one tab-separated line per ticker: how many balance sheet indexes it fetched, its fiscal years'
+// Prints one tab-separated line per ticker: how many balance sheet index requests it made, its fiscal years'
 // total debt and net cash, EV (at a stub price of 100 a share), the reverse DCF, the newest face read's
 // debt lines, and each balance date's face read verdict. DEBT_E2E_INGEST=backfill ingests as
 // `backfill:sec-statements --annual-history-years WINDOW` does.
@@ -60,11 +60,14 @@ await db.query(readFileSync(`${checkout}/spec/finance_research_db_schema.sql`, "
 await db.query(readFileSync(`${checkout}/db/seed/metrics.sql`, "utf8"));
 
 type Read = { period_end: string; reported_at: string; observed_at: string; source_id: string; evidence_hash: string | null; failure: string | null; unread_debt_lines: string[] | null; off_face_debt_lines: string[] | null };
-// Each balance date's verdict from the read the dossier takes for it (newestFaceRead): ok, unread, off or fail.
-const verdicts = (faces: ReadonlyArray<Read>) => [...new Set(faces.map((face) => face.period_end))].sort().reverse().map((end) => {
-  const [read] = faces.filter((face) => face.period_end === end).sort((a, b) => b.reported_at.localeCompare(a.reported_at)
-    || Number(a.evidence_hash === null) - Number(b.evidence_hash === null) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id));
-  return `${end}:${read!.failure ? "fail" : read!.unread_debt_lines?.length ? "unread" : read!.off_face_debt_lines?.length ? "off" : "ok"}`;
+// The read the dossier takes for a balance date (newestFaceRead).
+const readFor = (faces: ReadonlyArray<Read>, end: string) => faces.filter((face) => face.period_end === end).sort((a, b) => b.reported_at.localeCompare(a.reported_at)
+  || Number(a.evidence_hash === null) - Number(b.evidence_hash === null) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
+const ends = (faces: ReadonlyArray<Read>) => [...new Set(faces.map((face) => face.period_end))].sort().reverse();
+// Each balance date's verdict from that read: ok, unread, off or fail.
+const verdicts = (faces: ReadonlyArray<Read>) => ends(faces).map((end) => {
+  const read = readFor(faces, end)!;
+  return `${end}:${read.failure ? "fail" : read.unread_debt_lines?.length ? "unread" : read.off_face_debt_lines?.length ? "off" : "ok"}`;
 }).join(",");
 const id = (seed: string, tail: string) => `${createHash("sha256").update(seed).digest("hex").slice(0, 8)}-0000-4000-8000-${tail}`;
 const amount = (value: string | null | undefined) =>
@@ -91,10 +94,11 @@ for (const ticker of tickers) {
   const entry = (key: string | undefined) => (key === undefined ? null : (dossier.entries.get(key) as { numeric_value?: string } | undefined)?.numeric_value ?? null);
   const years = company.annual_financials.status === "ok" ? company.annual_financials.data : [];
   const valuation = company.valuation.status === "ok" ? company.valuation.data : null;
-  const face = [...faces].sort((a, b) => b.period_end.localeCompare(a.period_end) || b.observed_at.localeCompare(a.observed_at))[0] as Record<string, unknown> | undefined;
+  const [newestEnd] = ends(faces);
+  const face = (newestEnd === undefined ? undefined : readFor(faces, newestEnd)) as Record<string, unknown> | undefined;
   const lines = (key: string) => (face?.[key] === undefined ? "n/a" : ((face[key] as string[] | null) ?? []).join(","));
   console.log([
-    ticker, outcome.status, `indexes=${new Set(indexes).size}`,
+    ticker, outcome.status, `indexes=${indexes.length}`,
     ...years.flatMap((year: { period_end: string; values: Record<string, string | undefined> }) => [year.period_end, amount(entry(year.values.total_debt)), amount(entry(year.values.net_cash))]),
     amount(entry(valuation?.values.enterprise_value)), valuation === null ? "—" : valuation.reverse_dcf.kind === "value" ? "value" : valuation.reverse_dcf.reason_code,
     face === undefined ? "no face read" : `unread=[${lines("unread_debt_lines")}] off_face=[${lines("off_face_debt_lines")}]${face.failure ? " failure" : ""}`,
