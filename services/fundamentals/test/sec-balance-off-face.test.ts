@@ -117,7 +117,7 @@ test("each 10-K's face read records the debt lines its 10-K states on no line of
   );
 });
 
-// IBM's companyfacts cut to its FY2025 and FY2024 10-Ks' entries (SEC, 2026-12-10): the mapped concepts, its
+// IBM's companyfacts cut to its FY2025, FY2024 and FY2023 10-Ks' entries (SEC, 2026-12-10): the mapped concepts, its
 // balance sheet's lines, and its cover counts; and each 10-K's MetaLinks.json cut to its balance-sheet role with
 // its calculation. The FY2025 10-K's balance sheet has a 2024-12-31 column, where 5.089B of short-term debt sits
 // beside the 5.059B of current maturities its note states.
@@ -134,11 +134,13 @@ const IBM_2024: ReadonlyMap<string, number | null> = new Map([
   ["total_assets", 137_175_000_000], ["short_term_borrowings", 5_089_000_000], ["long_term_debt_and_lease_current", 5_059_000_000],
   ["long_term_debt_noncurrent", 49_884_000_000], ["long_term_debt_and_lease_noncurrent", 49_884_000_000],
 ]);
-const ibmRead = (filing: SecBalanceSheetFiling) => readSecBalanceFace(
-  async (path) => secFetched(IBM_METALINKS[IBM_K25], { url: path, completed_at: "2026-12-10T10:00:00.000Z" }),
+// A 10-K's read, at its own date or a comparative one, from its cut index.
+const readFrom = (indexes: Readonly<Record<string, unknown>>) => (filing: SecBalanceSheetFiling) => readSecBalanceFace(
+  async (path) => secFetched(indexes[filing.accessionNumber], { url: path, completed_at: "2026-12-10T10:00:00.000Z" }),
   { ...filing, attemptedAt: "2026-12-10T09:59:00.000Z" },
 );
-// The facts with the FY2025 10-K stating `val` for the concept at `end`, or nothing.
+const ibmRead = readFrom(IBM_METALINKS);
+// The facts with the FY2025 10-K stating `val` for the concept at `end`, or no filing stating any.
 const statingAt = (facts: SecCompanyFacts, concept: string, end: string, val?: number): SecCompanyFacts => {
   const usGaap = facts.facts["us-gaap"]!;
   const stated = val === undefined ? [] : [{ end, val, val_token: String(val), accn: IBM_K25, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-24" }];
@@ -161,27 +163,54 @@ test("only a date a 10-K's balance sheet has a column for is read from it: total
   assert.equal(secComparativeBalanceSheet(IBM_FY2025, "2023-12-31", IBM_2024), null, "a date it states no balance for");
   assert.equal(secComparativeBalanceSheet({ ...IBM_FY2025, facts: statingAt(IBM_FACTS, "LiabilitiesAndStockholdersEquity", "2024-12-31") }, "2024-12-31", IBM_2024), null,
     "total assets alone, as a note states an earlier year's (MKC's, COST's and OKE's third year)");
+  assert.equal(secComparativeBalanceSheet({ ...IBM_FY2025, facts: statingAt(IBM_FACTS, "Assets", "2024-12-31") }, "2024-12-31", IBM_2024), null,
+    "total liabilities and equity alone");
 });
 
-test("a debt line the store holds that a comparative column leaves out is named only where the column restates a stored debt line (#890)", async () => {
+test("a nonzero debt line the store holds that a comparative column leaves out is named off its face; one at zero adds nothing (#890)", async () => {
   const offFace = async (stored: ReadonlyMap<string, number | null>, facts = IBM_FACTS) =>
     (await ibmRead(secComparativeBalanceSheet({ ...IBM_FY2025, facts }, "2024-12-31", stored)!)).off_face_debt_lines;
-  // The column states each debt line the store holds at the store's figure, so a line it leaves out was moved into none the sum reads.
-  assert.deepEqual(await offFace(new Map([...IBM_2024, ["commercial_paper", 1_000_000]])), ["LongTermDebtAndCapitalLeaseObligationsCurrent"],
-    "NKE's shape: the FY2026 10-K folds the notes payable its FY2025 10-K presented into a line holding no debt");
-  // Short-term debt the store holds at 5.088B, which the column states at 5.089B, may have taken the line in.
-  const restated = new Map([...IBM_2024, ["short_term_borrowings", 5_088_000_000]]);
-  assert.deepEqual(await offFace(new Map([...restated, ["commercial_paper", 1_000_000]])), ["CommercialPaper", "LongTermDebtAndCapitalLeaseObligationsCurrent"],
-    "a line left out beside one the column restates");
-  assert.deepEqual(await offFace(new Map([...restated, ["commercial_paper", 0]])), ["LongTermDebtAndCapitalLeaseObligationsCurrent"],
-    "a line the store holds at zero adds nothing (MSFT's FY2025 commercial paper)");
-  assert.deepEqual(
-    await offFace(new Map([...IBM_2024, ["long_term_debt_noncurrent", 49_883_000_000]]), statingAt(IBM_FACTS, "ShortTermBorrowings", "2024-12-31")),
-    ["LongTermDebtAndCapitalLeaseObligationsCurrent", "ShortTermBorrowings"],
-    "a face line whose 2024 cell the column leaves empty, beside a line it restates, presents none of the earlier 10-K's 5.089B",
-  );
+  assert.deepEqual(await offFace(IBM_2024, statingAt(IBM_FACTS, "LongTermDebtAndCapitalLeaseObligationsCurrent", "2024-12-31")), ["LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    "the FY2025 10-K no longer stating FY2024's 5.059B of current maturities keeps the FY2024 10-K's own catch");
+  assert.deepEqual(await offFace(new Map([...IBM_2024, ["commercial_paper", 1_000_000]])), ["CommercialPaper", "LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    "an earlier filing's figure the column no longer states may sit in a presented line");
+  assert.deepEqual(await offFace(new Map([...IBM_2024, ["commercial_paper", 0]])), ["LongTermDebtAndCapitalLeaseObligationsCurrent"],
+    "one the store holds at zero adds nothing (MSFT's FY2025 commercial paper)");
+  assert.deepEqual(await offFace(IBM_2024, statingAt(IBM_FACTS, "ShortTermBorrowings", "2024-12-31")), ["LongTermDebtAndCapitalLeaseObligationsCurrent", "ShortTermBorrowings"],
+    "a face line whose 2024 cell the column leaves empty presents none of the earlier 10-K's 5.089B");
   const zero = secComparativeBalanceSheet({ ...IBM_FY2025, facts: statingAt(IBM_FACTS, "ShortTermBorrowings", "2024-12-31", 0) }, "2024-12-31", new Map([...IBM_2024, ["short_term_borrowings", 0]]))!;
   assert.deepEqual((await ibmRead(zero)).unread_debt_lines, [], "a face line the column states at zero, which the store holds at zero, reads");
+});
+
+// COST's and GEHC's companyfacts cut as IBM's: COST's to its FY2022 and FY2023 10-Ks, GEHC's to its FY2023 and
+// FY2024 10-Ks and its Q1 2024 10-Q; and each 10-K's MetaLinks.json cut to its balance-sheet role (SEC, 2026-12-10).
+const COMPARATIVE_METALINKS = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-comparative.json", import.meta.url), "utf8")) as Record<string, unknown>;
+const COST_FACTS = JSON.parse(await readFile(new URL("./cost-fy2023.companyfacts.json", import.meta.url), "utf8")) as SecCompanyFacts;
+const GEHC_FACTS = JSON.parse(await readFile(new URL("./gehc-fy2024.companyfacts.json", import.meta.url), "utf8")) as SecCompanyFacts;
+const tenKOf = (cik: number, accessionNumber: string, balanceDate: string, filed: string, facts: SecCompanyFacts): SecBalanceSheetFiling =>
+  ({ issuerId: "11111111-1111-4111-8111-111111111111", cik, accessionNumber, sourceId: sourceIdForAccession(accessionNumber), balanceDate, filed, facts, lines: new Set(), logger: { warn: () => {} } });
+
+test("COST's FY2023 10-K, which no longer states the 88M of other short-term borrowings its FY2022 10-K stated off its face, keeps them named (#890)", async () => {
+  const read = readFrom(COMPARATIVE_METALINKS);
+  // The FY2022 10-K's statement for 2022-08-28: 73M of current and 6.484B of long-term debt beside them.
+  const stored = new Map([["total_assets", 64_166_000_000], ["long_term_debt_current", 73_000_000], ["long_term_debt_noncurrent", 6_484_000_000], ["other_short_term_borrowings", 88_000_000]]);
+  const own = await read({ ...tenKOf(909832, "0000909832-22-000021", "2022-08-28", "2022-10-05", COST_FACTS), lines: new Set(stored.keys()) });
+  assert.deepEqual(own.off_face_debt_lines, ["OtherShortTermBorrowings"], "the FY2022 10-K's own read");
+  const comparative = secComparativeBalanceSheet(tenKOf(909832, "0000909832-23-000042", "2023-09-03", "2023-10-11", COST_FACTS), "2022-08-28", stored)!;
+  assert.deepEqual((await read(comparative)).off_face_debt_lines, ["OtherShortTermBorrowings"], "the FY2023 10-K's column, which states the face lines alone");
+});
+
+test("a balance sheet with an axis presents a stored line only where its 10-K states it for the date: GEHC's (#890)", async () => {
+  const read = readFrom(COMPARATIVE_METALINKS);
+  const fy2024 = (facts: SecCompanyFacts) => tenKOf(1932393, "0001932393-25-000005", "2024-12-31", "2025-02-13", facts);
+  assert.equal(secBalanceSheetFace(COMPARATIVE_METALINKS["0001932393-25-000005"])?.dimensional, true);
+  // The FY2023 10-K's statement for 2023-12-31: 1.006B of short-term borrowings and 8.436B of long-term debt.
+  const stored = new Map([["total_assets", 32_454_000_000], ["short_term_borrowings", 1_006_000_000], ["long_term_debt_noncurrent", 8_436_000_000]]);
+  const offFace = async (lines: ReadonlyMap<string, number | null>, facts = GEHC_FACTS) => (await read(secComparativeBalanceSheet(fy2024(facts), "2023-12-31", lines)!)).off_face_debt_lines;
+  assert.deepEqual(await offFace(stored), [], "both lines on the face, stated for the date");
+  assert.deepEqual(await offFace(stored, statingAt(GEHC_FACTS, "ShortTermBorrowings", "2023-12-31")), ["ShortTermBorrowings"], "a face line the 10-K states nothing for on the date");
+  // Its Q1 2024 10-Q first states 1.002B of current debt for 2023-12-31, which the FY2024 10-K states on no line of its balance sheet.
+  assert.deepEqual(await offFace(new Map([...stored, ["long_term_debt_current", 1_002_000_000]])), ["LongTermDebtCurrent"], "a line a later filing recovered");
 });
 
 test("an index on a dated us-gaap namespace reads, as one on the 2021 taxonomy or earlier names it (#887)", () => {
@@ -190,4 +219,8 @@ test("an index on a dated us-gaap namespace reads, as one on the 2021 taxonomy o
   assert.equal(face?.role, "http://www.ibm.com/role/StatementConsolidatedBalanceSheet");
   assert.equal(face.concepts.get("ShortTermBorrowings"), "credit", "a us-gaap line by its name");
   assert.equal(face.assets.size, 20, "its debit lines that add into Assets");
+  const index = IBM_METALINKS["0001558370-21-001489"] as { instance: Record<string, { tag: Record<string, { nsuri?: string }> }> };
+  const [[name, instance]] = Object.entries(index.instance);
+  const suffixed = { instance: { [name]: { ...instance, tag: Object.fromEntries(Object.entries(instance.tag).map(([id, tag]) => [id, { ...tag, nsuri: `${tag.nsuri}/extra` }])) } } };
+  assert.equal(secBalanceSheetFace(suffixed), null, "a namespace with more after its date is no us-gaap one");
 });

@@ -1,14 +1,16 @@
 // IBM's FY2025 10-K's balance sheet has a 2024-12-31 column, where its 5.089B of
 // short-term debt sits beside 5.059B of current maturities its note states (#890).
 // A cold fetch reads that column from the one index it fetches for the newest
-// 10-K; a backfill reads every 10-K's index (#887). The download is IBM's, cut to
-// its FY2025 and FY2024 10-Ks (ibm-fy2025.companyfacts.json).
+// 10-K; a backfill reads every 10-K's index (#887). The downloads are IBM's, cut
+// to its FY2025, FY2024 and FY2023 10-Ks (ibm-fy2025.companyfacts.json), and GEHC's, cut
+// to its FY2024 and FY2023 10-Ks and its Q1 2024 10-Q (gehc-fy2024.companyfacts.json).
 
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
+import { FundamentalsDataUnavailableError } from "../src/availability.ts";
 import { secFaceRetryDueSql } from "../src/sec-balance-absence.ts";
 import { backfillSecCompanionStatements, hydrateSecIssuerLatestYears, type FundamentalsTransactionalQueryExecutor } from "../src/sec-facts-repository.ts";
 import { backfillSecStatements } from "../src/sec-statements-backfill-cli.ts";
@@ -21,12 +23,15 @@ const FALLBACK_SOURCE_ID = "89000000-0000-4000-8000-000000000009";
 const FACTS = JSON.parse(await readFile(new URL("./ibm-fy2025.companyfacts.json", import.meta.url), "utf8")) as unknown;
 const METALINKS = JSON.parse(await readFile(new URL("./ibm-balance-sheet-metalinks.json", import.meta.url), "utf8")) as Record<string, unknown>;
 const OFF_FACE_2024 = ["LongTermDebtAndCapitalLeaseObligationsCurrent"];
+const GEHC_K24 = "0001932393-25-000005";
+const GEHC_FACTS = JSON.parse(await readFile(new URL("./gehc-fy2024.companyfacts.json", import.meta.url), "utf8")) as unknown;
+const GEHC_METALINKS = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-comparative.json", import.meta.url), "utf8")) as Record<string, unknown>;
 
-// IBM's SEC responses under `cik`, an index given as null answering as SEC does for a 10-K filed before inline XBRL.
-const ibmFetcher = (requests: string[], indexes: Readonly<Record<string, unknown>> = METALINKS): SecEdgarFetcher => async (path) => {
+// SEC's responses, an index given as null answering as SEC does for a 10-K filed before inline XBRL.
+const ibmFetcher = (requests: string[], indexes: Readonly<Record<string, unknown>> = METALINKS, facts: unknown = FACTS): SecEdgarFetcher => async (path) => {
   requests.push(path);
   const completed_at = "2026-12-10T10:00:00.000Z";
-  if (path.startsWith("/api/xbrl/companyfacts/")) return secFetched(FACTS, { url: `https://data.sec.gov${path}`, completed_at });
+  if (path.startsWith("/api/xbrl/companyfacts/")) return secFetched(facts, { url: `https://data.sec.gov${path}`, completed_at });
   if (path.endsWith("/MetaLinks.json")) {
     const index = indexes[Object.keys(indexes).find((accn) => path.includes(accn.replaceAll("-", ""))) ?? ""];
     if (index === null || index === undefined) throw new Error("sec_edgar: HTTP 404");
@@ -44,11 +49,11 @@ test("a 10-K's comparative column is read from its own index and committed with 
   const pool = await connectedPool(t, databaseUrl);
   await pool.query(await readFile(join(workspaceRoot, "db", "seed", "metrics.sql"), "utf8"));
   const clock = () => new Date("2026-12-10T12:00:00.000Z");
-  // A company of its own for each case, holding IBM's CIK (its reviewed lines are IBM's alone).
-  const issuer = async (n: number) => {
+  // A company of its own for each case, holding the CIK (reviewed lines are an issuer's own).
+  const issuer = async (n: number, cik = "51143") => {
     const issuerId = `89000000-0000-4000-8000-00000000000${n}`;
-    await pool.query(`update issuers set cik = null where cik = '51143'`);
-    await pool.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'INTERNATIONAL BUSINESS MACHINES CORP', '51143')`, [issuerId]);
+    await pool.query(`update issuers set cik = null where cik = $1`, [cik]);
+    await pool.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'ISSUER', $2)`, [issuerId, cik]);
     return issuerId;
   };
   // Each face read with the fiscal years of the facts committed in its transaction.
@@ -118,6 +123,67 @@ test("a 10-K's comparative column is read from its own index and committed with 
       period_end: "2024-12-31", source_id: sourceIdForAccession(K24), filed: "2025-02-25", unread_debt_lines: null, off_face_debt_lines: null,
       failure: "its index could not be fetched (sec_edgar: HTTP 404)", committed_with: [2024],
     });
+    // A FY2017 10-K's 404, which no later column reads.
+    const { rows: [{ id }] } = await pool.query<{ id: string }>(
+      `insert into sources (provider, kind, canonical_url, trust_tier, license_class, retrieved_at)
+       values ('sec_edgar', 'filing', 'https://www.sec.gov/Archives/edgar/data/51143/000104746918001117/', 'primary', 'public', '2026-12-10T10:00:00Z')
+       returning source_id::text as id`,
+    );
+    await pool.query(
+      `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, failure, reported_at, observed_at)
+       values ($1::uuid, '2017-12-31', $2::uuid, 'https://www.sec.gov/Archives/edgar/data/51143/000104746918001117/MetaLinks.json',
+               'its index could not be fetched (sec_edgar: HTTP 404)', '2018-02-27T00:00:00Z', '2026-12-10T10:00:00Z')`,
+      [issuerId, id],
+    );
     assert.equal(await retryDue(issuerId, "2026-12-11T12:00:00.000Z"), false, "only the newest balance date's outage is retried");
+  });
+
+  await t.test("when the newest 10-K fails to store, the newest stored 10-K's own and comparative columns are read after the store", async () => {
+    const issuerId = await issuer(4);
+    // A store whose first transaction, the newest 10-K's, SEC's data fails.
+    const failingFirstTransaction = (): FundamentalsTransactionalQueryExecutor => {
+      let transactions = 0;
+      return {
+        query: (text, values) => pool.query(text, values),
+        connect: async () => {
+          const client = await pool.connect();
+          const transaction = ++transactions;
+          return {
+            query: (text: string, values?: unknown[]) => (transaction === 1 && text !== "rollback"
+              ? Promise.reject(new FundamentalsDataUnavailableError("provider_error", "sec_edgar: the FY2025 10-K is unavailable", true))
+              : client.query(text, values)),
+            release: () => client.release(),
+          };
+        },
+      } as FundamentalsTransactionalQueryExecutor;
+    };
+    await hydrateSecIssuerLatestYears(failingFirstTransaction(), {
+      issuerId, reads: new Map([["revenue", 3]]), fetcher: ibmFetcher([]), sourceId: FALLBACK_SOURCE_ID, clock, logger: { warn: () => {} },
+    });
+    assert.deepEqual((await facesOf(issuerId)).map(({ period_end, source_id, off_face_debt_lines }) => ({ period_end, source_id, off_face_debt_lines })), [
+      { period_end: "2023-12-31", source_id: sourceIdForAccession(K24), off_face_debt_lines: ["LongTermDebtAndCapitalLeaseObligationsCurrent"] },
+      { period_end: "2024-12-31", source_id: sourceIdForAccession(K24), off_face_debt_lines: OFF_FACE_2024 },
+    ]);
+  });
+
+  await t.test("a comparative column reads the lines later filings recovered for the earlier 10-K: GEHC's FY2023 current debt (#807)", async () => {
+    // GEHC's FY2023 10-K presents an equity line no review covers, so its Q1 2024 10-Q's 1.002B of current debt for
+    // 2023-12-31 is stored beside the 10-K's 1.006B of short-term borrowings. The FY2024 10-K states it on no face line.
+    const hydrateGehc = async (n: number, indexes: Readonly<Record<string, unknown>>) => {
+      const issuerId = await issuer(n, "1932393");
+      await hydrateSecIssuerLatestYears(pool, { issuerId, reads: new Map([["revenue", 2]]), fetcher: ibmFetcher([], indexes, GEHC_FACTS), sourceId: FALLBACK_SOURCE_ID, clock, logger: { warn: () => {} } });
+      const read = (await facesOf(issuerId)).find((face) => face.period_end === "2023-12-31" && face.source_id === sourceIdForAccession(GEHC_K24))!;
+      return { unread_debt_lines: read.unread_debt_lines, off_face_debt_lines: read.off_face_debt_lines };
+    };
+    assert.deepEqual(await hydrateGehc(5, GEHC_METALINKS), { unread_debt_lines: [], off_face_debt_lines: ["LongTermDebtCurrent"] },
+      "the recovered line is named, so 10.444B is withheld");
+    // As though the FY2024 10-K presented current debt on its balance sheet: the recovered line reads it.
+    const index = GEHC_METALINKS[GEHC_K24] as { instance: Record<string, { tag: Record<string, unknown>; report: Record<string, { role: string }> }> };
+    const [[name, instance]] = Object.entries(index.instance);
+    const role = Object.values(instance.report)[0]!.role;
+    const presented = { instance: { [name]: { ...instance, tag: { ...instance.tag, "us-gaap_LongTermDebtCurrent": {
+      xbrltype: "monetaryItemType", nsuri: "http://fasb.org/us-gaap/2024", localname: "LongTermDebtCurrent", crdr: "credit", presentation: [role],
+    } } } } };
+    assert.deepEqual(await hydrateGehc(6, { ...GEHC_METALINKS, [GEHC_K24]: presented }), { unread_debt_lines: [], off_face_debt_lines: [] });
   });
 });

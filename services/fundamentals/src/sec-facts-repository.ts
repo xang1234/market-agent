@@ -595,9 +595,12 @@ type FaceReads = ReadonlyArray<Readonly<{ tenK: SecBalanceSheetFiling; read: Sec
 type TenKBalanceSheets = Readonly<{ filing: ExtractedFiling; sheets: readonly [SecBalanceSheetFiling, ...SecBalanceSheetFiling[]] }>;
 
 // Each 10-K among a download's filings, newest first, with its balance sheets,
-// or null for one whose balance statement did not extract: a comparative
-// column reads against the statement the download stores for that date
-// (secComparativeBalanceSheet).
+// or null for one whose balance statement did not extract. A comparative
+// column reads against what the download stores for that date
+// (secComparativeBalanceSheet): the earlier 10-K's statement and the lines
+// later filings recovered for it (#807), as GEHC's FY2023 current debt, first
+// stated in its Q1 2024 10-Q. A read is seen from when it is observed, so one
+// recovered after the reading 10-K was filed still reads against it.
 function tenKBalanceSheets(filings: ReadonlyArray<ExtractedFiling>, issuerId: UUID, cik: number, logger: Pick<Console, "warn">): Array<TenKBalanceSheets | null> {
   const tenKs = filings
     .filter((filing) => filing.target.fiscal_period === "FY")
@@ -617,11 +620,16 @@ function tenKBalanceSheets(filings: ReadonlyArray<ExtractedFiling>, issuerId: UU
         facts: filing.input.fetched.facts,
         logger,
       };
-      return { filing, tenK, figures: new Map(balance.statement.lines.map((line) => [line.metric_key, line.value_num] as const)) };
+      const stored = new Map([
+        ...balance.statement.lines.map((line) => [line.metric_key, line.value_num] as const),
+        ...filing.laterBalance.map((entry) => [entry.line.metric_key, entry.line.value_num] as const),
+      ]);
+      return { filing, tenK, stored };
     });
   return tenKs.map((entry) => entry && {
     filing: entry.filing,
-    sheets: [entry.tenK, ...tenKs.flatMap((earlier) => (earlier && secComparativeBalanceSheet(entry.tenK, earlier.tenK.balanceDate, earlier.figures)) ?? [])],
+    sheets: [entry.tenK, ...tenKs.flatMap((earlier) =>
+      (earlier && secComparativeBalanceSheet(entry.tenK, earlier.tenK.balanceDate, earlier.stored)) ?? [])],
   });
 }
 

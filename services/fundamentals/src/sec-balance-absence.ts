@@ -311,18 +311,6 @@ const OPTIONAL_COMPONENTS = BALANCE_COMPONENTS.filter((component) => !component.
 const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
 
 /**
- * The balance sheet's lines with a cell for the date: a us-gaap line whose cell
- * the 10-K leaves empty holds nothing, since on a statement with no axis,
- * member, or table every us-gaap cell is a fact companyfacts holds. MNST's
- * long-term debt, stated for the prior year alone, has no cell in its newest
- * column.
- */
-function columnOf(face: SecBalanceSheetFace, stated: ReadonlySet<string>): SecBalanceSheetFace {
-  if (face.dimensional || !stated.has("Assets")) return face;
-  return { ...face, concepts: new Map([...face.concepts].filter(([concept]) => concept.includes(":") || stated.has(concept))) };
-}
-
-/**
  * The monetary lines on a 10-K's balance sheet that leave a side (cash, debt)
  * unread, by concept: an unmapped us-gaap concept not known to hold no
  * component, or a mapped component the stored statement lacks (such as a
@@ -330,16 +318,21 @@ function columnOf(face: SecBalanceSheetFace, stated: ReadonlySet<string>): SecBa
  * this issuer (JPM's) may be any line, so it leaves both sides unread, unless
  * the statement adds it into Assets: NVDA's marketable securities and META's
  * nonmarketable equity securities may hold cash-side securities, never debt.
- * Only lines with a cell for the balance date count (columnOf).
+ * A us-gaap line whose cell for the balance date the 10-K leaves empty holds
+ * nothing: on a statement with no axis, member, or table every us-gaap cell is
+ * a fact companyfacts holds, so MNST's long-term debt, stated for the prior
+ * year alone, is no unread line.
  */
 export function unreadBalanceLines(
   face: SecBalanceSheetFace,
   statement: SecBalanceStatement,
 ): Readonly<Record<"cash" | "debt", ReadonlyArray<string>>> {
+  const cellsKnown = !face.dimensional && statement.stated.has("Assets");
   const unread = { cash: [] as string[], debt: [] as string[] };
-  for (const [concept, crdr] of columnOf(face, statement.stated).concepts) {
+  for (const [concept, crdr] of face.concepts) {
     if (REVIEWED_ISSUER_LINES.some((line) => line.cik === statement.cik && line.name === concept && line.crdr === crdr)) continue;
     const company = concept.includes(":");
+    if (!company && cellsKnown && !statement.stated.has(concept)) continue;
     const metric = company ? undefined : METRIC_OF_CONCEPT.get(concept);
     const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
     if (side !== undefined) {
@@ -615,10 +608,10 @@ const DEBT_COMPONENTS: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filt
  * (IBM's FY2025 short-term debt and current maturities). Any other such figure
  * is a note's, on a line the tags do not name: a presented debt line may hold
  * it (LIN's and MKC's short-term borrowings hold their commercial paper), so
- * the sum may count it twice. `figures` maps each debt component the stored
- * statement holds to its figure, null where the 10-K states two, or none: an
- * earlier 10-K's figure that a comparative column leaves out may sit inside
- * another line now.
+ * the sum may count it twice. `face` holds the lines with a figure stated for
+ * the date. `figures` maps each debt component the stored statement holds to
+ * its figure, null where the 10-K states two, or none: an earlier filing's
+ * figure that a comparative column leaves out may sit inside a presented line.
  */
 export function offFaceDebtLines(face: SecBalanceSheetFace, figures: ReadonlyMap<string, number | null>): string[] {
   const stored = DEBT_COMPONENTS.filter((component) => figures.has(component.metric_key));
@@ -653,12 +646,11 @@ function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, nu
  * LiabilitiesAndStockholdersEquity outside any dimension; a note's earlier
  * total assets (MKC's, COST's and OKE's third year) states no total
  * liabilities and equity. A debt line the store holds that the column leaves
- * out stays in the sum at the earlier 10-K's figure, which counts it twice
- * only if the column moved it into a debt line the sum reads, which the
- * column then states at a figure other than the store's. So it is left out of
- * the read when it is zero, or when the column restates no debt line the store
- * holds: NKE's FY2026 10-K folds the 5M of notes payable its FY2025 10-K
- * presented for 2025-05-31 into a line holding no debt.
+ * out stays in the sum at an earlier filing's figure, which a presented line
+ * may hold as it may on the earlier 10-K's own face: COST's FY2023 10-K no
+ * longer states the 88M of other short-term borrowings its FY2022 10-K stated
+ * off its face. So it stays, to be named off the face, unless the store holds
+ * it at zero, which adds nothing: MSFT's FY2025 commercial paper.
  */
 export function secComparativeBalanceSheet(
   tenK: SecBalanceSheetFiling,
@@ -667,11 +659,9 @@ export function secComparativeBalanceSheet(
 ): SecBalanceSheetFiling | null {
   const stated = secStatedConcepts(tenK.facts, tenK.accessionNumber, balanceDate);
   if (balanceDate >= tenK.balanceDate || !stated.has("Assets") || !stated.has("LiabilitiesAndStockholdersEquity")) return null;
-  const column = statedDebtFigures({ ...tenK, balanceDate, lines: new Set(stored.keys()) });
-  const omitted = (metricKey: string) => column.has(metricKey) && !stated.has(CONCEPT_OF_METRIC.get(metricKey)!);
-  const restates = [...column].some(([metricKey, figure]) => !omitted(metricKey) && figure !== stored.get(metricKey));
-  const lines = [...stored.keys()].filter((metricKey) => !omitted(metricKey) || (restates && stored.get(metricKey) !== 0));
-  return { ...tenK, balanceDate, lines: new Set(lines) };
+  const emptyZero = (metricKey: string, figure: number | null) =>
+    figure === 0 && SIDE_OF_METRIC.get(metricKey) === "debt" && !stated.has(CONCEPT_OF_METRIC.get(metricKey)!);
+  return { ...tenK, balanceDate, lines: new Set([...stored].filter(([metricKey, figure]) => !emptyZero(metricKey, figure)).map(([metricKey]) => metricKey)) };
 }
 
 /**
@@ -681,8 +671,8 @@ export function secComparativeBalanceSheet(
  * not be read. Total debt sums the lines the store maps, so such a line may
  * hold debt the sum leaves out, and the dossier withholds total debt while the
  * newest read names one or a failure. From the same index it records the debt
- * lines the store holds that no line with a cell for the date presents or
- * accounts for (offFaceDebtLines, #890), which the sum may count twice. A
+ * lines the store holds that no line stated for the date presents or accounts
+ * for (offFaceDebtLines, #890), which the sum may count twice. A
  * failed fetch is a failure, dated when it was tried, never a balance sheet
  * with nothing unread. Only the fetch's failure is caught: a fault reading a
  * fetched index throws.
@@ -710,7 +700,8 @@ export async function readSecBalanceFace(
     ...read,
     statement_role: face.role,
     unread_debt_lines: [...debt].sort((left, right) => left.localeCompare(right)),
-    off_face_debt_lines: offFaceDebtLines(columnOf(face, stated), statedDebtFigures(input)),
+    // A line presents a stored component only where the 10-K states it for the date, on a face with an axis too.
+    off_face_debt_lines: offFaceDebtLines({ ...face, concepts: new Map([...face.concepts].filter(([concept]) => stated.has(concept))) }, statedDebtFigures(input)),
     failure: null,
   };
 }
