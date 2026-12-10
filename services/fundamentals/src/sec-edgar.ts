@@ -895,7 +895,7 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
 );
 
 const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation"]);
-const BALANCE_KEYS: ReadonlySet<string> = new Set([
+export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "total_assets",
   "total_liabilities",
   "total_equity",

@@ -1700,7 +1700,7 @@ const SEC_CONTEXT_VERSION = "sec_companyfacts_context.v1";
 // capex's scope. Facts from the other concepts stay readable in statements but
 // get no context. A Call's inputs (#594) are each one reviewed concept, so an
 // alias mapped beside one later is never certified unreviewed.
-const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
+export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   capex: "PaymentsToAcquirePropertyPlantAndEquipment",
   operating_cash_flow: "NetCashProvidedByUsedInOperatingActivities",
   eps_basic: "EarningsPerShareBasic",
