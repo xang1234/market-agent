@@ -758,25 +758,26 @@ test("PLTR's customer deposits and ABT's long-term liabilities line read for the
   }
 });
 
+// The components a cut FY2025 10-K proves absent, from each face concept it states for the date beside an earlier 10-K value its download holds.
+const recordCut = async (filing: CutFiling, filed: string, earlier: readonly [string, SecConceptValue], cik = filing.cik) => {
+  const usGaap = new Map<string, SecConceptValue[]>(filing.stated.map((concept) => [concept, [{ end: filing.date, val: 1, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed }]]));
+  usGaap.set(earlier[0], [...usGaap.get(earlier[0]) ?? [], earlier[1]]);
+  const facts = { cik, entityName: "", facts: { "us-gaap": Object.fromEntries([...usGaap].map(([concept, USD]) => [concept, { label: "", description: "", units: { USD } }])) } } as SecCompanyFacts;
+  const queries: unknown[][] = [];
+  await recordSecBalanceAbsences(
+    { query: async (_text: string, values: unknown[] = []) => { queries.push(values); return { rows: [] }; } },
+    async (path) => secFetched(filing.metaLinks, { url: path, completed_at: "2026-12-10T10:00:00.000Z" }),
+    {
+      issuerId: "44444444-4444-4444-8444-444444444444", cik, accessionNumber: filing.accn, sourceId: sourceIdForAccession(filing.accn), balanceDate: filing.date,
+      filed, lines: storedOf(secBalanceSheetFace(filing.metaLinks)!, new Set(filing.stated)), facts, logger: { warn: () => {} },
+    },
+  );
+  return queries.map((values) => values[1]);
+};
+
 test("each #887 10-K proves what its read sides allow: PLTR and ISRG debt-free, PLTR's 2021 marketable securities, ABT's and PM's dropped borrowings; another CIK proves nothing", async () => {
   const filed = { PLTR: "2026-02-17", ISRG: "2026-02-03", ABT: "2026-02-20", PM: "2026-02-06" } as const;
-  // Each face concept the 10-K states for the date, beside the earlier 10-K value its download holds.
-  const record = async (ticker: keyof typeof REVIEWED_887, earlier: readonly [string, SecConceptValue], cik = REVIEWED_887[ticker].cik) => {
-    const filing = REVIEWED_887[ticker];
-    const usGaap = new Map<string, SecConceptValue[]>(filing.stated.map((concept) => [concept, [{ end: filing.date, val: 1, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed: filed[ticker] }]]));
-    usGaap.set(earlier[0], [...usGaap.get(earlier[0]) ?? [], earlier[1]]);
-    const facts = { cik, entityName: ticker, facts: { "us-gaap": Object.fromEntries([...usGaap].map(([concept, USD]) => [concept, { label: "", description: "", units: { USD } }])) } } as SecCompanyFacts;
-    const queries: unknown[][] = [];
-    await recordSecBalanceAbsences(
-      { query: async (_text: string, values: unknown[] = []) => { queries.push(values); return { rows: [] }; } },
-      async (path) => secFetched(filing.metaLinks, { url: path, completed_at: "2026-12-10T10:00:00.000Z" }),
-      {
-        issuerId: "44444444-4444-4444-8444-444444444444", cik, accessionNumber: filing.accn, sourceId: sourceIdForAccession(filing.accn), balanceDate: filing.date,
-        filed: filed[ticker], lines: storedOf(secBalanceSheetFace(filing.metaLinks)!, new Set(filing.stated)), facts, logger: { warn: () => {} },
-      },
-    );
-    return queries.map((values) => values[1]);
-  };
+  const record = (ticker: keyof typeof REVIEWED_887, earlier: readonly [string, SecConceptValue], cik?: number) => recordCut(REVIEWED_887[ticker], filed[ticker], earlier, cik);
   // The newest earlier 10-K value of a component each balance sheet no longer presents.
   const earlier = {
     PLTR: ["MarketableSecurities", { end: "2021-12-31", val: 234_153_000, accn: "0001193125-22-050913", fy: 2021, fp: "FY", form: "10-K", filed: "2022-02-24" }],
@@ -790,4 +791,67 @@ test("each #887 10-K proves what its read sides allow: PLTR and ISRG debt-free, 
   assert.deepEqual(await record("PM", earlier.PM), [["commercial_paper"]]);
   assert.deepEqual(await record("PLTR", earlier.PLTR, REVIEWED_887.ABT.cik), []);
   assert.deepEqual(await record("ABT", earlier.ABT, REVIEWED_887.PLTR.cik), []);
+});
+
+// The FY2025 10-Ks of the other 17 issuers #886 withheld only for liabilities likely to hold no borrowing (#887), cut as the others are.
+const LIABILITIES_887 = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-887-liabilities.json", import.meta.url), "utf8")) as Record<string, CutFiling>;
+// Each issuer's lines in REVIEWED_ISSUER_LINES, all credits; the others' lines are us-gaap ones in HOLDS_NO_COMPONENT.
+const REVIEWED_887_LINES: Readonly<Record<string, ReadonlyArray<string>>> = {
+  BKNG: ["bkng:DeferredMerchantBookings"], CMCSA: ["cmcsa:AdvanceOnSaleOfInvestment"], COP: ["cop:AssetRetirementObligationsAndAccruedEnvironmentalCostNonCurrent"],
+  FCX: ["fcx:EnvironmentalAndAssetRetirementObligationsCurrent", "fcx:EnvironmentalAndAssetRetirementObligationsNoncurrent"], GILD: ["gild:AccruedRebates"],
+  HCA: ["hca:IncomeTaxesAndOtherLiabilities", "hca:ProfessionalLiabilityRisks"], IBM: ["ibm:AccruedLiabilitiesAndOtherLiabilitiesCurrent"],
+  LLY: ["lly:SalesRebatesAndDiscounts"], MO: ["mo:AccruedSettlementLiabilityCurrent"], NEE: ["nee:AccruedInterestAndTaxes"],
+  NFLX: ["nflx:ContentLiabilitiesCurrent", "nflx:ContentLiabilitiesNoncurrent"], UPS: ["ups:AccruedGroupWelfareAndRetirementPlanContributions"],
+};
+const UBER_UNREAD = ["uber:AccruedLiabilitiesAndOtherLiabilitiesCurrent", "uber:InsuranceReserveCurrent", "uber:InsuranceReserveNoncurrent"];
+
+test("16 of the 17 #887 balance sheets read their debt side; UBER's accrued liabilities, which held its current debt at 2024, and its insurance reserves keep it unread", () => {
+  // The cash side's unread lines, which nothing gates: investments, restricted cash, and asset lines the calculation adds into Assets.
+  const cash: Record<string, ReadonlyArray<string>> = {
+    AMT: ["DeferredRentReceivablesNetNoncurrent", "RestrictedCashAndCashEquivalentsAtCarryingValue"], BKNG: ["LongTermInvestments"],
+    CMCSA: ["LongTermInvestments", "cmcsa:FilmMonetizedOnItsOwnAndEntertainmentLicenseAgreementForProgramMaterialIncludingSportsRightsAdvancesCapitalizedCostsNoncurrent"],
+    COP: ["LongTermInvestmentsAndReceivablesNet"], ETN: ["etn:LandAndBuildings"],
+    FCX: ["IncomeTaxesReceivableNoncurrent", "InventoryNoncurrent", "RestrictedCashAndCashEquivalentsAtCarryingValue", "ValueAddedTaxReceivableCurrent", "fcx:InventoryMillandStockpilesonLeachPadsCurrent", "fcx:Product"],
+    GILD: ["CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents"], HCA: ["EquityMethodInvestments"],
+    IBM: ["InvestmentsAndOtherNoncurrentAssets", "NotesAndLoansReceivableNetNoncurrent", "RestrictedCash", "TradeAndLoansReceivablesHeldForSaleNetNotPartOfDisposalGroup", "ibm:NotesAndLoansReceivableAndNetInvestmentInLeaseHeldForInvestmentNetCurrent"],
+    LLY: ["LongTermInvestments"], MDLZ: ["CashAndCashEquivalentsAtCarryingValueIncludingDiscontinuedOperations", "EquityMethodInvestments"],
+    MO: ["Investments", "mo:InventoryRawMaterialsPlantMaterialNetofReserves", "mo:OtherInventoryRawMaterialsNetofReserves"],
+    NEE: ["DecommissioningFundInvestments", "DerivativeAssetsCurrent", "DerivativeAssetsNoncurrent", "EquityMethodInvestments", "PublicUtilitiesPropertyPlantAndEquipmentNet", "RegulatoryAssetsCurrent", "RegulatoryAssetsNoncurrent"],
+    NFLX: ["nflx:ContentAssetsNetNoncurrent"], UPS: [], WM: ["InvestmentsInAffiliatesSubsidiariesAssociatesAndJointVentures", "RestrictedCashAndInvestmentsNoncurrent", "Supplies"],
+    UBER: ["EquityMethodInvestments", "RestrictedCashAndCashEquivalentsAtCarryingValue", "RestrictedCashAndCashEquivalentsNoncurrent", "RestrictedInvestments", ...UBER_UNREAD, "uber:MarketableAndNonMarketableInvestments"],
+  };
+  assert.equal(Object.keys(LIABILITIES_887).length, 17);
+  for (const [ticker, filing] of Object.entries(LIABILITIES_887)) {
+    assert.deepEqual(unreadOf(filing), { cash: cash[ticker], debt: ticker === "UBER" ? UBER_UNREAD : [] }, ticker);
+  }
+});
+
+test("the #887 company lines read for their issuer and balance alone; an unreviewed line beside them still withholds debt", () => {
+  for (const [ticker, lines] of Object.entries(REVIEWED_887_LINES)) {
+    const filing = LIABILITIES_887[ticker]!;
+    assert.deepEqual(unreadOf(filing, { cik: LIABILITIES_887.UBER!.cik }).debt, lines, `${ticker}'s lines on UBER's CIK`);
+    for (const line of lines) {
+      const id = line.replace(":", "_");
+      assert.deepEqual(unreadOf(filing, { metaLinks: withLine(filing.metaLinks, id, { ...tagOf(filing, id), crdr: "debit" }) }).debt, [line], `${line} as a debit`);
+    }
+  }
+  for (const [ticker, filing] of Object.entries(LIABILITIES_887)) {
+    const prefix = ticker.toLowerCase();
+    const added = withLine(filing.metaLinks, `${prefix}_OtherBorrowings`, { nsuri: `http://www.${prefix}.com/20251231`, localname: "OtherBorrowings", crdr: "credit" });
+    assert.deepEqual(unreadOf(filing, { metaLinks: added }).debt, [...ticker === "UBER" ? UBER_UNREAD : [], `${prefix}:OtherBorrowings`].sort(), `an unreviewed line of ${ticker}`);
+  }
+});
+
+test("the newly read #887 sides prove what their 10-Ks dropped: NEE's 2019 short-term borrowings, IBM's 2019 commercial paper, UPS's 2024 marketable securities; another CIK proves nothing", async () => {
+  const { NEE, IBM, UPS } = LIABILITIES_887;
+  const earlier = {
+    NEE: ["ShortTermBorrowings", { end: "2019-12-31", val: 400_000_000, accn: "0000753308-20-000021", fy: 2019, fp: "FY", form: "10-K", filed: "2020-02-14" }],
+    IBM: ["CommercialPaper", { end: "2019-12-31", val: 304_000_000, accn: "0001558370-21-001489", fy: 2020, fp: "FY", form: "10-K", filed: "2021-02-23" }],
+    UPS: ["MarketableSecuritiesCurrent", { end: "2024-12-31", val: 206_000_000, accn: "0001090727-25-000019", fy: 2024, fp: "FY", form: "10-K", filed: "2025-02-18" }],
+  } as const;
+  assert.deepEqual(await recordCut(NEE!, "2026-02-13", earlier.NEE), [["short_term_borrowings"]], "beside its commercial paper and other short-term debt");
+  assert.deepEqual(await recordCut(IBM!, "2026-02-24", earlier.IBM), [["commercial_paper"]]);
+  assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS), [["marketable_securities_current"]], "its cash side reads too: 2025's 3M are equity securities");
+  assert.deepEqual(await recordCut(NEE!, "2026-02-13", earlier.NEE, UPS!.cik), []);
+  assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS, NEE!.cik), []);
 });

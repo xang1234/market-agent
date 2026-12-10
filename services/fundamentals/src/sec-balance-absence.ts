@@ -128,6 +128,14 @@ export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: strin
 //   AccountsPayableAndOtherAccruedLiabilitiesCurrent holds its 275M current finance
 //   lease, folded as SHW, GD, VRTX and LIN fold theirs into OtherLiabilities*.
 //   OtherLiabilities (unclassified) is left out: AXP's holds 4.054B of bank overdrafts.
+// - The FY2025 10-Ks of AMT (0001053507-26-000035), BKNG, ETN (0001551182-26-000007), HCA,
+//   LLY, MDLZ (0001628280-26-005345), NEE, UBER, UPS and WM (0001104659-26-012049) (#887):
+//   asset retirement, landfill and environmental obligations, payroll, advertising, construction
+//   and trade payables, derivatives, regulatory liabilities, transition tax, self-insurance
+//   (UPS's own workers' compensation and auto claims, not an insurer's), and equity lines.
+//   None has a debt, cash or securities calculation child in any role of those 10-Ks or the
+//   FY2024 ones; each 10-K's debt note totals its face debt lines. Of 132 large caps' newest
+//   10-Ks, only AXP and MS present one besides; their bank lines keep both sides unread.
 // ponytail: grows by reviewed 10-K; an issuer with an unreviewed line proves nothing.
 export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   // Debit: trade and operating receivables, inventory, prepaid and deferred costs (finance-arm loan books stay unlisted).
@@ -145,9 +153,10 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   "OperatingLeaseRightOfUseAsset", "FinanceLeaseRightOfUseAsset", "Goodwill", "IntangibleAssetsNetIncludingGoodwill", "FiniteLivedIntangibleAssetsNet",
   "IntangibleAssetsNetExcludingGoodwill", "OtherIntangibleAssetsNet", "IndefiniteLivedIntangibleAssetsExcludingGoodwill", "IndefiniteLivedTrademarks",
   "IndefiniteLivedLicenseAgreements", "IndefiniteLivedFranchiseRights",
-  // Debit: Reg S-X 5-02 catch-alls and subtotals whose parts are face lines of their own, and treasury stock.
+  // Debit: Reg S-X 5-02 catch-alls and subtotals whose parts are face lines of their own, treasury stock and other contra-equity.
   "OtherAssetsCurrent", "PrepaidExpenseAndOtherAssetsCurrent", "OtherAssetsNoncurrent", "AssetsCurrent", "AssetsNoncurrent",
   "AssetsNoncurrentOtherThanNoncurrentInvestmentsAndPropertyPlantAndEquipment", "TreasuryStockValue", "TreasuryStockCommonValue",
+  "DeferredCompensationEquity", "CommonStockSharesHeldInEmployeeTrust",
   // Credit: contra-assets.
   "AllowanceForDoubtfulAccountsReceivableCurrent", "AccumulatedDepreciationDepletionAndAmortizationPropertyPlantAndEquipment",
   "PropertyPlantAndEquipmentAndFinanceLeaseRightOfUseAssetAccumulatedDepreciationAndAmortization",
@@ -162,6 +171,10 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   "LiabilityForUncertainTaxPositionsNoncurrent", "DeferredIncomeTaxLiabilitiesNet", "PensionAndOtherPostretirementDefinedBenefitPlansLiabilitiesNoncurrent",
   "DefinedBenefitPensionPlanLiabilitiesNoncurrent", "OtherPostretirementDefinedBenefitPlanLiabilitiesNoncurrent",
   "PensionAndOtherPostretirementAndPostemploymentBenefitPlansLiabilitiesNoncurrent", "PostemploymentBenefitsLiabilityNoncurrent",
+  "AccountsPayableCurrentAndNoncurrent", "ConstructionPayableCurrent", "AccruedSalariesCurrent", "AccruedAdvertisingCurrent",
+  "SelfInsuranceReserveCurrent", "DerivativeLiabilitiesNoncurrent", "RegulatoryLiabilityCurrent", "RegulatoryLiabilityNoncurrent",
+  "TaxCutsAndJobsActOf2017TransitionTaxForAccumulatedForeignEarningsLiabilityNoncurrent", "AssetRetirementObligation",
+  "AssetRetirementObligationsNoncurrent", "AccruedCappingClosurePostClosureAndEnvironmentalCostsNoncurrent",
   // Credit: catch-alls and subtotals whose parts are face lines of their own.
   "OtherLiabilitiesCurrent", "OtherLiabilitiesNoncurrent", "DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent", "DeferredTaxAndOtherLiabilitiesNoncurrent",
   "DeferredCreditsAndOtherLiabilities", "DeferredCreditsAndOtherLiabilitiesNoncurrent", "LiabilitiesOtherThanLongtermDebtNoncurrent", "LiabilitiesCurrent",
@@ -173,6 +186,7 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   "RedeemableNoncontrollingInterestEquityCarryingAmount", "RedeemableNoncontrollingInterestEquityCommonCarryingAmount",
   "TemporaryEquityCarryingAmountAttributableToParent", "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
   "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "LiabilitiesAndStockholdersEquity",
+  "NonredeemableNoncontrollingInterest", "CompensationAndBenefitsTrust",
 ]);
 // Known asset-side unmapped concepts that may hold cash/investments without
 // holding debt. Any other unmapped concept fails closed on BOTH sides, because
@@ -221,6 +235,45 @@ export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
 //   1.397B, deferred taxes 559M, operating leases 931M and all other 2.538B (its
 //   calculation children, OtherLiabilitiesNoncurrent for the last). Note 10's 12.929B
 //   of debt is its two face debt lines; finance leases are not significant.
+// - The FY2025 10-Ks below (#887): no line has a calculation child in any role of the
+//   10-K or the FY2024 one, and each debt note totals the face debt lines, to its
+//   rounding (finance leases inside them unless named).
+//   - BKNG (0001075531-26-000009): deferred merchant bookings, 5.270B, travelers' payments
+//     ahead of their stays, mostly owed to travel providers and refundable on cancellation.
+//     Debt 18.736B; its 6M finance lease is in accrued liabilities.
+//   - CMCSA (0001628280-26-004994): advance on sale of investment, 0 (9.167B at 2024), Disney's
+//     2023 payment for the Hulu stake, held until the June 2025 sale; the Hulu-collateralized
+//     term loan was repaid in 2023. Debt 98.9B.
+//   - COP (0001163165-26-000009): AROs (8.364B) and accrued environmental costs (220M), less
+//     370M current in other accruals: 8.214B. Debt 23.444B.
+//   - FCX (0000831259-26-000012): environmental obligations 2.018B and AROs 3.836B, 313M of
+//     them current. Debt 9.379B. Its 1.113B of leases, operating and finance (2025 finance
+//     lease cost 76M), are its noncurrent operating lease line and 103M in accrued liabilities.
+//   - GILD (0000882095-26-000006): accrued rebates, 4.337B, owed to payers and providers. Debt 24.937B.
+//   - HCA (0001193125-26-044769): professional liability risks, 1.466B, the noncurrent part of
+//     its 2.044B malpractice reserves for its own facilities' claims, part insured through
+//     its captive (self-insurance, no policies sold to others; Note 6 captive investments of
+//     485M are tagged AvailableForSaleSecuritiesDebtSecuritiesNoncurrent); income taxes and
+//     other liabilities, 2.219B (no separate deferred-tax face line; Note 4 discloses 919M net
+//     deferred tax liability, 519M gross unrecognized tax benefits and 78M accrued interest).
+//     Debt 46.492B, 758M finance leases inside.
+//   - IBM (0000051143-26-000010): other accrued expenses and liabilities, 4.116B (derivatives
+//     254M, workforce reductions, warranties). Debt 61.259B: 6.424B short-term, all current
+//     maturities, and 54.836B long-term, 1.153B finance leases inside.
+//   - LLY (0000059478-26-000013): sales rebates and discounts, 17.382B (managed care, Medicare,
+//     Medicaid and chargebacks). Debt 42.503B.
+//   - MO (0000764180-26-000017): accrued settlement charges, 2.178B, State Settlement
+//     Agreements payments to the states. Debt 25.709B.
+//   - NEE (0000753308-26-000015): accrued interest and taxes, 1.185B. Long-term debt 93.056B
+//     beside 1.955B commercial paper and 608M other short-term debt; no storm-recovery bonds.
+//     Its 1.143B of finance leases are in other liabilities.
+//   - NFLX (0001065280-26-000034): content liabilities, 4.085B current and 1.579B noncurrent,
+//     owed for licensed and produced content. Senior notes 14.463B.
+//   - UPS (0001628280-26-008432): accrued group welfare and retirement plan contributions,
+//     1.389B, owed to its defined contribution and multiemployer plans. Debt 24.127B.
+//   UBER (0001543151-26-000015) is not reviewed: its accrued and other current liabilities sum
+//   LongTermDebtCurrent (1.150B at 2024, 0 at 2025) and a 138M finance lease, and its
+//   insurance reserves (12.463B) are its captive's reserves for platform auto liability.
 const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string; crdr: "debit" | "credit" }>> = [
   { cik: 865752, name: "mnst:AccruedPromotionalAllowancesLiabilitiesCurrent", crdr: "credit" },
   { cik: 1418135, name: "kdp:StructuredPayablesCurrent", crdr: "credit" },
@@ -229,6 +282,21 @@ const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string;
   { cik: 1321655, name: "pltr:CustomerDepositCurrent", crdr: "credit" },
   { cik: 1321655, name: "pltr:CustomerDepositNoncurrent", crdr: "credit" },
   { cik: 1800, name: "abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities", crdr: "credit" },
+  { cik: 1075531, name: "bkng:DeferredMerchantBookings", crdr: "credit" },
+  { cik: 1166691, name: "cmcsa:AdvanceOnSaleOfInvestment", crdr: "credit" },
+  { cik: 1163165, name: "cop:AssetRetirementObligationsAndAccruedEnvironmentalCostNonCurrent", crdr: "credit" },
+  { cik: 831259, name: "fcx:EnvironmentalAndAssetRetirementObligationsCurrent", crdr: "credit" },
+  { cik: 831259, name: "fcx:EnvironmentalAndAssetRetirementObligationsNoncurrent", crdr: "credit" },
+  { cik: 882095, name: "gild:AccruedRebates", crdr: "credit" },
+  { cik: 860730, name: "hca:ProfessionalLiabilityRisks", crdr: "credit" },
+  { cik: 860730, name: "hca:IncomeTaxesAndOtherLiabilities", crdr: "credit" },
+  { cik: 51143, name: "ibm:AccruedLiabilitiesAndOtherLiabilitiesCurrent", crdr: "credit" },
+  { cik: 59478, name: "lly:SalesRebatesAndDiscounts", crdr: "credit" },
+  { cik: 764180, name: "mo:AccruedSettlementLiabilityCurrent", crdr: "credit" },
+  { cik: 753308, name: "nee:AccruedInterestAndTaxes", crdr: "credit" },
+  { cik: 1065280, name: "nflx:ContentLiabilitiesCurrent", crdr: "credit" },
+  { cik: 1065280, name: "nflx:ContentLiabilitiesNoncurrent", crdr: "credit" },
+  { cik: 1090727, name: "ups:AccruedGroupWelfareAndRetirementPlanContributions", crdr: "credit" },
 ];
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
