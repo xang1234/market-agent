@@ -10,9 +10,10 @@
 // machine: it also stores each issuer's newest N fiscal years of 10-K
 // statements and cover counts from the same download, with or without income
 // on file, so an offline backtest has history to read. One companyfacts download
-// per issuer, paced under SEC's fair-access rate with a backoff on HTTP 429
+// per issuer, and each of its 10-Ks' balance sheet index (MetaLinks.json, #887),
+// paced under SEC's fair-access rate with a backoff on HTTP 429
 // (withSecFairAccess). A rerun is safe: a stored fact the filing still states
-// is kept and gains the proofs it lacks.
+// is kept and gains the proofs it lacks, and each index is read again.
 
 import { parseArgs } from "node:util";
 import { Pool } from "pg";
@@ -61,6 +62,7 @@ export async function backfillSecStatements(
         sourceId: SEC_EDGAR_FILING_SOURCE_ID,
         logger: log,
         annualHistoryYears,
+        readAllTenKFaces: true,
       });
       log.log(outcome.status === "stored"
         ? `${issuer.legal_name}: statements on file for ${outcome.rows.length} period(s)`
