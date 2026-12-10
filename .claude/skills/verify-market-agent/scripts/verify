@@ -355,8 +355,8 @@ cmd_suite() {
 
 # debt-e2e BASE_REF WINDOW TICKER...: hydrates each ticker's real companyfacts and
 # MetaLinks.json into a throwaway Postgres with BASE_REF's code and with this
-# checkout's, then prints both dossiers' total debt, net cash, EV and face read
-# side by side. SEC bytes are cached in $SEC_CACHE (default .dev/sec-cache); a miss
+# checkout's, then prints both dossiers' index requests, total debt, net cash, EV
+# and face read side by side (DEBT_E2E_INGEST=backfill ingests as the backfill does). SEC bytes are cached in $SEC_CACHE (default .dev/sec-cache); a miss
 # is fetched under SEC_EDGAR_USER_AGENT, so both sides read the same bytes.
 cmd_debt_e2e() {
   local base="${1:?usage: debt-e2e BASE_REF WINDOW TICKER...}" window="${2:?usage: debt-e2e BASE_REF WINDOW TICKER...}"; shift 2
@@ -369,7 +369,8 @@ cmd_debt_e2e() {
     [[ -d "$dir" ]] && ln -s "$dir" "$out/base/${dir#"$ROOT"/}"
   done
   docker run -d --rm --name "$container" -e POSTGRES_PASSWORD=postgres -p 127.0.0.1::5432 postgres:15 >/dev/null
-  trap 'docker stop "$container" >/dev/null 2>&1 || true' EXIT
+  # Expanded now: $container is local, and gone by the time the EXIT trap runs.
+  trap "docker stop $container >/dev/null 2>&1 || true" EXIT
   port="$(docker port "$container" 5432/tcp | head -1 | sed 's/.*://')"
   local tries=0
   until docker exec "$container" psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do

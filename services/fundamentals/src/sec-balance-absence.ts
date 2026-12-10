@@ -33,7 +33,8 @@ export type SecBalanceStatement = Readonly<{
   stated: ReadonlySet<string>;
 }>;
 
-const US_GAAP_NAMESPACE = /^http:\/\/fasb\.org\/us-gaap\/\d{4}$/u;
+// Dated through the 2021 taxonomy (http://fasb.org/us-gaap/2021-01-31), by year since.
+const US_GAAP_NAMESPACE = /^http:\/\/fasb\.org\/us-gaap\/\d{4}(?:-\d{2}-\d{2})?$/u;
 
 export function secMetaLinksUrl(cik: number, accessionNumber: string): string {
   return `https://www.sec.gov/Archives/edgar/data/${cik}/${accessionNumber.replaceAll("-", "")}/MetaLinks.json`;
@@ -573,7 +574,7 @@ export async function recordSecBalanceAbsences(
   ]));
 }
 
-/** The 10-K whose balance sheet is read, at its own balance date, with the statement the store holds for it. */
+/** The 10-K whose balance sheet is read, at its own balance date or a comparative one, with the statement the store holds for that date. */
 export type SecBalanceSheetFiling = Readonly<{
   issuerId: UUID;
   cik: number;
@@ -600,15 +601,17 @@ export type SecBalanceFaceRead = Readonly<{
 const DEBT_COMPONENTS: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === "debt");
 
 /**
- * The debt components a 10-K states for its balance date, at a figure other
- * than zero, on no line of its balance sheet, that no presented debt line
- * accounts for (#890). A presented line accounts for one it includes or
- * excludes, or one it states at the same figure under a related concept (IBM's
- * FY2025 short-term debt and current maturities). Any other such figure is a
- * note's, on a line the tags do not name: a presented debt line may hold it
- * (LIN's and MKC's short-term borrowings hold their commercial paper), so the
- * sum may count it twice. `figures` maps each debt component the stored
- * statement holds to its figure, null where the 10-K states two.
+ * The debt components the stored statement holds for a 10-K's balance date, at
+ * a figure other than zero, on no line of its balance sheet, that no presented
+ * debt line accounts for (#890). A presented line accounts for one it includes
+ * or excludes, or one it states at the same figure under a related concept
+ * (IBM's FY2025 short-term debt and current maturities). Any other such figure
+ * is a note's, on a line the tags do not name: a presented debt line may hold
+ * it (LIN's and MKC's short-term borrowings hold their commercial paper), so
+ * the sum may count it twice. `face` holds the lines with a figure stated for
+ * the date. `figures` maps each debt component the stored statement holds to
+ * its figure, null where the 10-K states two, or none: an earlier filing's
+ * figure that a comparative column leaves out may sit inside a presented line.
  */
 export function offFaceDebtLines(face: SecBalanceSheetFace, figures: ReadonlyMap<string, number | null>): string[] {
   const stored = DEBT_COMPONENTS.filter((component) => figures.has(component.metric_key));
@@ -626,7 +629,7 @@ export function offFaceDebtLines(face: SecBalanceSheetFace, figures: ReadonlyMap
     .sort((left, right) => left.localeCompare(right));
 }
 
-/** The figure of each debt line a 10-K's stored statement holds, as the 10-K states it for its balance date; null when it states two. */
+/** The figure of each debt line the stored statement holds, as the 10-K states it for the balance date; null when it states two or none. */
 function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, number | null> {
   return new Map(DEBT_COMPONENTS.filter((component) => input.lines.has(component.metric_key)).map((component) => {
     const values = new Set((input.facts.facts["us-gaap"]?.[CONCEPT_OF_METRIC.get(component.metric_key)!]?.units.USD ?? [])
@@ -637,17 +640,42 @@ function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, nu
 }
 
 /**
- * Reads what a 10-K's balance sheet shows on the debt side for its own balance
- * date (#886): the lines that may hold debt that nothing reads
+ * A 10-K's balance sheet at an earlier date it presents a column for, against
+ * the statement the store holds for that date (#890), or null for any other
+ * date. A balance sheet column states us-gaap Assets and
+ * LiabilitiesAndStockholdersEquity outside any dimension; a note's earlier
+ * total assets (MKC's, COST's and OKE's third year) states no total
+ * liabilities and equity. A debt line the store holds that the column leaves
+ * out stays in the sum at an earlier filing's figure, which a presented line
+ * may hold as it may on the earlier 10-K's own face: COST's FY2023 10-K no
+ * longer states the 88M of other short-term borrowings its FY2022 10-K stated
+ * off its face. So it stays, to be named off the face, unless the store holds
+ * it at zero, which adds nothing: MSFT's FY2025 commercial paper.
+ */
+export function secComparativeBalanceSheet(
+  tenK: SecBalanceSheetFiling,
+  balanceDate: string,
+  stored: ReadonlyMap<string, number | null>,
+): SecBalanceSheetFiling | null {
+  const stated = secStatedConcepts(tenK.facts, tenK.accessionNumber, balanceDate);
+  if (balanceDate >= tenK.balanceDate || !stated.has("Assets") || !stated.has("LiabilitiesAndStockholdersEquity")) return null;
+  const emptyZero = (metricKey: string, figure: number | null) =>
+    figure === 0 && SIDE_OF_METRIC.get(metricKey) === "debt" && !stated.has(CONCEPT_OF_METRIC.get(metricKey)!);
+  return { ...tenK, balanceDate, lines: new Set([...stored].filter(([metricKey, figure]) => !emptyZero(metricKey, figure)).map(([metricKey]) => metricKey)) };
+}
+
+/**
+ * Reads what a 10-K's balance sheet shows on the debt side for a balance date
+ * it presents (#886): the lines that may hold debt that nothing reads
  * (unreadBalanceLines), none when the side reads in full, or why the face could
  * not be read. Total debt sums the lines the store maps, so such a line may
  * hold debt the sum leaves out, and the dossier withholds total debt while the
  * newest read names one or a failure. From the same index it records the debt
- * lines the 10-K states on no line of the face that no presented line accounts
- * for (offFaceDebtLines, #890), which the sum may count twice. A failed fetch
- * is a failure, dated when it was tried, never a balance sheet with nothing
- * unread. Only the fetch's failure is caught: a fault reading a fetched index
- * throws.
+ * lines the store holds that no line stated for the date presents or accounts
+ * for (offFaceDebtLines, #890), which the sum may count twice. A
+ * failed fetch is a failure, dated when it was tried, never a balance sheet
+ * with nothing unread. Only the fetch's failure is caught: a fault reading a
+ * fetched index throws.
  */
 export async function readSecBalanceFace(
   fetcher: SecEdgarFetcher,
@@ -666,12 +694,14 @@ export async function readSecBalanceFace(
   if (face === null) {
     return { ...read, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
   }
-  const { debt } = unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated: secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate) });
+  const stated = secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate);
+  const { debt } = unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated });
   return {
     ...read,
     statement_role: face.role,
     unread_debt_lines: [...debt].sort((left, right) => left.localeCompare(right)),
-    off_face_debt_lines: offFaceDebtLines(face, statedDebtFigures(input)),
+    // A line presents a stored component only where the 10-K states it for the date, on a face with an axis too.
+    off_face_debt_lines: offFaceDebtLines({ ...face, concepts: new Map([...face.concepts].filter(([concept]) => stated.has(concept))) }, statedDebtFigures(input)),
     failure: null,
   };
 }
@@ -722,6 +752,8 @@ const SEC_FACE_RETRY_HOURS = 6;
  * index never fetched, and last tried SEC_FACE_RETRY_HOURS or more before
  * `at` (#886): an SEC outage while it was read. A turn fetches its filings
  * again then; a read the index answered, even one it could not parse, is final.
+ * Only the newest balance date counts: an earlier one's failure, such as a
+ * pre-2019 10-K's index that SEC never rendered (HTTP 404), is never retried.
  * `issuer` and `at` are SQL expressions (a uuid, a timestamptz).
  */
 export function secFaceRetryDueSql(issuer: string, at: string): string {
