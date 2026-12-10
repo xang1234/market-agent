@@ -229,7 +229,7 @@ export type BalanceSelection<T> =
   | Readonly<{ ok: true; selected: ReadonlyArray<T> }>
   | Readonly<{ ok: false; reason: "overlapping" | "part_exceeds_total" }>;
 
-// `mayHold` edges are evaluated non-transitively and must stay acyclic and subordinate to any shared `contains` container.
+// `mayHold` edges must stay acyclic and subordinate to any shared `contains` container.
 export function selectBalanceComponents<T extends Readonly<{ component: BalanceComponent }>>(
   reported: ReadonlyArray<T>,
   exceeds: (parts: ReadonlyArray<T>, total: T) => boolean,
@@ -241,6 +241,11 @@ export function selectBalanceComponents<T extends Readonly<{ component: BalanceC
   }
   const contains = (total: T, part: T) => (CONTAINED_BY.get(total.component.metric_key)?.has(part.component.metric_key) ?? false)
     || ((total.component.mayHold?.includes(part.component.metric_key) ?? false) && samePositive(total, part));
+  // Holding is transitive: short-term borrowings at the figure of current debt and leases that hold current maturities
+  // at another figure would hold the maturities and sit beside them (#895).
+  if (reported.some((total) => reported.some((line) => contains(total, line) && reported.some((part) => contains(line, part) && !contains(total, part))))) {
+    return { ok: false, reason: "overlapping" };
+  }
   const outermost = (lines: ReadonlyArray<T>) => lines.filter((part) => !lines.some((total) => contains(total, part)));
   if (reported.some((total) => {
     const parts = outermost(reported.filter((part) => contains(total, part)));
