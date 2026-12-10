@@ -80,6 +80,19 @@ test("notes and loans, and convertible notes, due after a year read on the face,
   });
 });
 
+test("a part presented on its own line beside a total that includes it leaves its side unread (#900)", () => {
+  const read = (concepts: ReadonlyArray<string>, side: "cash" | "debt" = "debt") => {
+    const face: SecBalanceSheetFace = { role: "r", concepts: new Map(concepts.map((concept) => [concept, side === "debt" ? "credit" : "debit"])), assets: new Set(), dimensional: false };
+    return [...unreadBalanceLines(face, { cik: 1, lines: new Set(concepts.map((concept) => US_GAAP_TO_METRIC_KEY[concept]!)), stated: new Set(["Assets", ...concepts]) })[side]];
+  };
+  // Grown Rogue, VolitionRx, ZICIX and Nexera present convertible notes on a line of their own beside noncurrent or convertible debt:
+  // each line adds into total liabilities, so counting the notes inside the larger line drops them.
+  assert.deepEqual(read(["LongTermDebtNoncurrent", "ConvertibleLongTermNotesPayable"]), ["ConvertibleLongTermNotesPayable"]);
+  assert.deepEqual(read(["ConvertibleDebtNoncurrent", "ConvertibleLongTermNotesPayable"]), ["ConvertibleLongTermNotesPayable"]);
+  assert.deepEqual(read(["ShortTermInvestments", "OtherShortTermInvestments"], "cash"), ["OtherShortTermInvestments"]);
+  assert.deepEqual(read(["ConvertibleLongTermNotesPayable"]), [], "a part alone is read");
+});
+
 test("each 10-K's face read records the debt lines its 10-K states on no line of the balance sheet, from the same request (#890)", async () => {
   const msft = FILINGS.MSFT!;
   type UnitEntry = Readonly<{ end: string; val: number; accn?: string; start?: string }>;

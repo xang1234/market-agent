@@ -9,7 +9,7 @@
 // or a line the 10-K leaves empty on its balance date, has no line for any
 // other component on that side.
 
-import { BALANCE_COMPONENTS, explainsAbsence, type BalanceComponent } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, includesComponent, type BalanceComponent } from "../../financial-core/src/definitions.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecFetchResult, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
@@ -300,6 +300,7 @@ const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string;
   { cik: 1090727, name: "ups:AccruedGroupWelfareAndRetirementPlanContributions", crdr: "credit" },
 ];
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
+const COMPONENT_OF_METRIC: ReadonlyMap<string, BalanceComponent> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component] as const));
 const SIDE_OF_METRIC: ReadonlyMap<string, "cash" | "debt"> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component.side] as const));
 const CONCEPT_OF_METRIC: ReadonlyMap<string, string> = new Map(
   Object.entries(US_GAAP_TO_METRIC_KEY)
@@ -321,7 +322,9 @@ const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
  * A us-gaap line whose cell for the balance date the 10-K leaves empty holds
  * nothing: on a statement with no axis, member, or table every us-gaap cell is
  * a fact companyfacts holds, so MNST's long-term debt, stated for the prior
- * year alone, is no unread line.
+ * year alone, is no unread line. A read part on a line of its own beside a
+ * read total that includes it is unread (#900): each line adds into the
+ * statement's total, so counting the part inside the total would drop it.
  */
 export function unreadBalanceLines(
   face: SecBalanceSheetFace,
@@ -329,6 +332,7 @@ export function unreadBalanceLines(
 ): Readonly<Record<"cash" | "debt", ReadonlyArray<string>>> {
   const cellsKnown = !face.dimensional && statement.stated.has("Assets");
   const unread = { cash: [] as string[], debt: [] as string[] };
+  const read: Array<readonly [string, BalanceComponent]> = [];
   for (const [concept, crdr] of face.concepts) {
     if (REVIEWED_ISSUER_LINES.some((line) => line.cik === statement.cik && line.name === concept && line.crdr === crdr)) continue;
     const company = concept.includes(":");
@@ -337,10 +341,14 @@ export function unreadBalanceLines(
     const side = metric === undefined ? undefined : SIDE_OF_METRIC.get(metric);
     if (side !== undefined) {
       if (!statement.lines.has(metric!)) unread[side].push(concept);
+      else read.push([concept, COMPONENT_OF_METRIC.get(metric!)!]);
     } else if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
       unread.cash.push(concept);
       if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept)) unread.debt.push(concept);
     }
+  }
+  for (const [concept, part] of read) {
+    if (read.some(([, total]) => includesComponent(total, part))) unread[part.side].push(concept);
   }
   return unread;
 }
