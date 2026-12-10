@@ -1714,6 +1714,8 @@ const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   long_term_debt_noncurrent: "LongTermDebtNoncurrent",
   convertible_debt_current: "ConvertibleDebtCurrent",
   convertible_debt_noncurrent: "ConvertibleDebtNoncurrent",
+  notes_and_loans_noncurrent: "LongTermNotesAndLoans",
+  convertible_notes_noncurrent: "ConvertibleLongTermNotesPayable",
   commercial_paper: "CommercialPaper",
   short_term_borrowings: "ShortTermBorrowings",
   marketable_securities_current: "MarketableSecuritiesCurrent",

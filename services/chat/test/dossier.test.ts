@@ -577,6 +577,35 @@ test("convertible debt and AFS debt securities certify net cash and reverse DCF 
     { cash: undefined, debt: "8826000", net_cash: undefined, revKind: "declined" });
 });
 
+test("notes and loans, and convertible notes, due after a year are noncurrent debt: alone each is a debt line, and beside noncurrent long-term or convertible debt it is counted in that line (#887)", () => {
+  const read = (lines: Readonly<Record<string, string>>, dropped: Shape["dropped"] = {}) => {
+    const dossier = shapeRead({ lines, dropped, debt: "0", net_cash: "0" }, {});
+    const values = dossier.companies[0]!.annual_financials.status === "ok" ? dossier.companies[0]!.annual_financials.data[0]!.values : {};
+    const val = (id: string | undefined) => (id === undefined ? undefined : entry(dossier, id).numeric_value);
+    return { debt: val(values.total_debt), net_cash: val(values.net_cash) };
+  };
+  // ServiceNow's FY2025 10-K (0001373715-26-000007) presents 1.491B of convertible notes, its only debt line.
+  assert.deepEqual(read({ cash_and_equivalents: "3726000000", convertible_notes_noncurrent: "1491000000" }), { debt: "1491000000", net_cash: "2235000000" });
+  // Oracle's FY2025 10-K (0000950170-25-087926) presents 7.271B of current notes, stated again as DebtCurrent, and 85.297B of noncurrent notes and loans.
+  assert.deepEqual(read({ cash_and_equivalents: "10786000000", debt_current: "7271000000", notes_and_loans_noncurrent: "85297000000" }), { debt: "92568000000", net_cash: "-81782000000" });
+  // Planet Fitness's FY2025 10-K (0001637207-26-000011) presents 2.458B of notes and loans; its note states the same figure as noncurrent long-term debt.
+  const planetFitness = { cash_and_equivalents: "345652000", long_term_debt_current: "23875000", long_term_debt_noncurrent: "2458379000", notes_and_loans_noncurrent: "2458379000" };
+  assert.deepEqual(read(planetFitness), { debt: "2482254000", net_cash: "-2136602000" });
+  // Bruker's FY2025 10-K (0001193125-26-082523) presents 1.853B of noncurrent debt; its note states 1.850B of it as notes and loans.
+  assert.deepEqual(read({ cash_and_equivalents: "298800000", long_term_debt_and_lease_current: "16600000", long_term_debt_noncurrent: "1852500000", notes_and_loans_noncurrent: "1850100000" }),
+    { debt: "1869100000", net_cash: "-1570300000" });
+  // Varonis's FY2025 10-K (0001628280-26-005450) presents 452M of convertible debt; its note states the same figure as convertible notes.
+  assert.deepEqual(read({ cash_and_equivalents: "202482000", convertible_debt_current: "0", convertible_debt_noncurrent: "452259000", convertible_notes_noncurrent: "452259000" }),
+    { debt: "452259000", net_cash: "-249777000" });
+  // A part larger than the line said to hold it is conflicting evidence; a zero part adds nothing.
+  assert.deepEqual(read({ ...planetFitness, notes_and_loans_noncurrent: "2458379001" }), { debt: undefined, net_cash: undefined });
+  assert.deepEqual(read({ ...planetFitness, notes_and_loans_noncurrent: "0", convertible_notes_noncurrent: "0" }), { debt: "2482254000", net_cash: "-2136602000" });
+  // Noncurrent long-term debt on file holds the convertible notes an earlier 10-K stated (CRM's, through 2017); convertible
+  // notes never hold the long-term debt an earlier 10-K stated (ServiceNow's, 2019-2021), which stays unproven.
+  assert.deepEqual(read({ cash_and_equivalents: "1000", long_term_debt_noncurrent: "500" }, { convertible_notes_noncurrent: [["2024-01-28", "400"]] }), { debt: "500", net_cash: "500" });
+  assert.deepEqual(read({ cash_and_equivalents: "3726000000", convertible_notes_noncurrent: "1491000000" }, { long_term_debt_noncurrent: [["2024-01-28", "1"]] }), { debt: undefined, net_cash: undefined });
+});
+
 test("short-term borrowings at the figure of current maturities or commercial paper are one line; at another figure each is its own (#884)", () => {
   const read = (lines: Readonly<Record<string, string>>, dropped: Shape["dropped"] = {}, absent: Readonly<Record<string, ReadonlyArray<string>>> = {}) => {
     const dossier = shapeRead({ lines, dropped, debt: "0", net_cash: "0" }, absent);
@@ -1192,9 +1221,9 @@ test("total debt, net cash, EV, its multiples and the reverse DCF are withheld w
 
   certified("no read on file (a golden or older store) changes nothing");
   certified("a balance sheet whose debt side reads in full", ok([faceAt()]));
-  certified("a read of another balance date", ok([faceAt({ period_end: "2025-01-26", unread_debt_lines: ["LongTermNotesAndLoans"] })]));
-  withheld("an unmapped us-gaap borrowing and a company line", ok([faceAt({ unread_debt_lines: ["LongTermNotesAndLoans", "orcl:NotesPayable"] })]),
-    `total debt at ${FY} is withheld: the balance sheet (${ROLE}) of the 10-K filed 2026-03-01 presents us-gaap:LongTermNotesAndLoans, orcl:NotesPayable, which may hold debt the stored debt lines do not account for, per ${INDEX} (sha256 ${"c".repeat(64)})`);
+  certified("a read of another balance date", ok([faceAt({ period_end: "2025-01-26", unread_debt_lines: ["NotesPayableCurrent"] })]));
+  withheld("an unmapped us-gaap borrowing and a company line", ok([faceAt({ unread_debt_lines: ["NotesPayableCurrent", "orcl:NotesPayable"] })]),
+    `total debt at ${FY} is withheld: the balance sheet (${ROLE}) of the 10-K filed 2026-03-01 presents us-gaap:NotesPayableCurrent, orcl:NotesPayable, which may hold debt the stored debt lines do not account for, per ${INDEX} (sha256 ${"c".repeat(64)})`);
   withheld("an index that could not be fetched", ok([faceAt({ evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" })]),
     `total debt at ${FY} is withheld: the balance sheet of the 10-K filed 2026-03-01 was not read for lines that may hold debt, since its index could not be fetched (sec_edgar: HTTP 503), per ${INDEX}`);
   withheld("an unread face read", { status: "read_failed", reason: "the read failed" });

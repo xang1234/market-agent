@@ -18,6 +18,8 @@ const BALANCES = [
   "long_term_debt_noncurrent",
   "convertible_debt_current",
   "convertible_debt_noncurrent",
+  "notes_and_loans_noncurrent",
+  "convertible_notes_noncurrent",
   "commercial_paper",
   "short_term_borrowings",
   "marketable_securities_current",

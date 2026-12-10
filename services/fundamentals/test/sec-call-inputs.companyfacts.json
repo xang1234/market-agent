@@ -5313,5 +5313,194 @@
     }
    }
   }
+ },
+ "NOW": {
+  "cik": 1373715,
+  "entityName": "SERVICENOW, INC.",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2023-12-31",
+        "val": 1897000000,
+        "accn": "0001373715-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-01-29",
+        "frame": "CY2023Q4I"
+       },
+       {
+        "end": "2024-12-31",
+        "val": 2304000000,
+        "accn": "0001373715-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-01-29",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 3726000000,
+        "accn": "0001373715-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-01-29"
+       }
+      ]
+     }
+    },
+    "ConvertibleLongTermNotesPayable": {
+     "label": "Convertible Notes Payable, Noncurrent",
+     "description": "Carrying value as of the balance sheet date of long-term debt (with maturities initially due after one year or beyond the operating cycle if longer) identified as Convertible Notes Payable, excluding current portion. Convertible Notes Payable is a written promise to pay a note which can be exchanged for a specified amount of another, related security, at the option of the issuer and the holder.",
+     "units": {
+      "USD": [
+       {
+        "end": "2024-12-31",
+        "val": 1489000000,
+        "accn": "0001373715-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-01-29",
+        "frame": "CY2024Q4I"
+       },
+       {
+        "end": "2025-12-31",
+        "val": 1491000000,
+        "accn": "0001373715-26-000007",
+        "fy": 2025,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-01-29"
+       }
+      ]
+     }
+    }
+   }
+  }
+ },
+ "ORCL": {
+  "cik": 1341439,
+  "entityName": "ORACLE CORP",
+  "facts": {
+   "us-gaap": {
+    "CashAndCashEquivalentsAtCarryingValue": {
+     "label": "Cash and Cash Equivalents, at Carrying Value",
+     "description": "Amount of currency on hand as well as demand deposits with banks or financial institutions. Includes other kinds of accounts that have the general characteristics of demand deposits. Also includes short-term, highly liquid investments that are both readily convertible to known amounts of cash and so near their maturity that they present insignificant risk of changes in value because of changes in interest rates. Excludes cash and cash equivalents within disposal group and discontinued operation.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-05-31",
+        "val": 10786000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-05-31",
+        "val": 31289000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22"
+       }
+      ]
+     }
+    },
+    "DebtCurrent": {
+     "label": "Debt, Current",
+     "description": "Amount of short-term debt and current maturity of long-term debt and capital lease obligations due within one year or the normal operating cycle, if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-05-31",
+        "val": 7271000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-05-31",
+        "val": 7199000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22",
+        "frame": "CY2026Q2I"
+       }
+      ]
+     }
+    },
+    "NotesPayableCurrent": {
+     "label": "Notes Payable, Current",
+     "description": "Sum of the carrying values as of the balance sheet date of the portions of long-term notes payable due within one year or the operating cycle if longer.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-05-31",
+        "val": 7271000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-05-31",
+        "val": 7199000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22"
+       }
+      ]
+     }
+    },
+    "LongTermNotesAndLoans": {
+     "label": "Notes and Loans, Noncurrent",
+     "description": "Carrying value as of the balance sheet date of all notes and loans payable (with maturities initially due after one year or beyond the operating cycle if longer), excluding current portion.",
+     "units": {
+      "USD": [
+       {
+        "end": "2025-05-31",
+        "val": 85297000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22",
+        "frame": "CY2025Q2I"
+       },
+       {
+        "end": "2026-05-31",
+        "val": 122342000000,
+        "accn": "0001193125-26-277521",
+        "fy": 2026,
+        "fp": "FY",
+        "form": "10-K",
+        "filed": "2026-06-22"
+       }
+      ]
+     }
+    }
+   }
+  }
  }
 }

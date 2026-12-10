@@ -96,6 +96,8 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("long_term_debt_noncurrent", "Long-term debt (noncurrent)", "balance", "currency"),
     metric("convertible_debt_current", "Convertible debt (current)", "balance", "currency"),
     metric("convertible_debt_noncurrent", "Convertible debt (noncurrent)", "balance", "currency"),
+    metric("notes_and_loans_noncurrent", "Notes and loans payable (noncurrent)", "balance", "currency"),
+    metric("convertible_notes_noncurrent", "Convertible notes payable (noncurrent)", "balance", "currency"),
     metric("commercial_paper", "Commercial paper", "balance", "currency"),
     metric("short_term_borrowings", "Short-term borrowings", "balance", "currency"),
     metric("other_short_term_borrowings", "Other short-term borrowings", "balance", "currency"),
@@ -174,7 +176,9 @@ export const BALANCE_COMPONENTS = [
   },
   { metric_key: "other_short_term_investments", side: "cash", required: false },
   { metric_key: "long_term_debt_current", side: "debt", required: false },
-  { metric_key: "long_term_debt_noncurrent", side: "debt", required: false },
+  // Notes and loans, and convertible notes, due after a year: beside noncurrent long-term debt, and convertible notes beside
+  // convertible debt, a 10-K states each at that line's figure (Planet Fitness, Varonis) or inside it (Bruker) (#887, ADR 0006).
+  { metric_key: "long_term_debt_noncurrent", side: "debt", required: false, contains: ["notes_and_loans_noncurrent", "convertible_notes_noncurrent"] },
   {
     metric_key: "convertible_debt_current", side: "debt", required: false,
     excludes: ["long_term_debt_current", "long_term_debt_and_lease_current"],
@@ -182,7 +186,10 @@ export const BALANCE_COMPONENTS = [
   {
     metric_key: "convertible_debt_noncurrent", side: "debt", required: false,
     excludes: ["long_term_debt_noncurrent", "long_term_debt_and_lease_noncurrent"],
+    contains: ["convertible_notes_noncurrent"],
   },
+  { metric_key: "notes_and_loans_noncurrent", side: "debt", required: false },
+  { metric_key: "convertible_notes_noncurrent", side: "debt", required: false },
   { metric_key: "commercial_paper", side: "debt", required: false },
   // A short-term debt line may hold commercial paper and current maturities (IBM's does) or sit beside them (Honeywell's
   // does), and the tags never say which. 10-Ks state one figure under both concepts only for one line (ADR 0006).

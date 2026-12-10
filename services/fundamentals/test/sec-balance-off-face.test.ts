@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { offFaceDebtLines, readSecBalanceFace, recordSecBalanceFaceRead, secBalanceSheetFace, secComparativeBalanceSheet, type SecBalanceSheetFace, type SecBalanceSheetFiling } from "../src/sec-balance-absence.ts";
+import { offFaceDebtLines, readSecBalanceFace, recordSecBalanceFaceRead, secBalanceSheetFace, secComparativeBalanceSheet, unreadBalanceLines, type SecBalanceSheetFace, type SecBalanceSheetFiling } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -58,6 +58,26 @@ test("only a nonzero figure under a related concept, the same to the unit, makes
   const convertible: SecBalanceSheetFace = { role: "r", concepts: new Map([["ConvertibleDebtCurrent", "credit"]]), assets: new Set(), dimensional: false };
   assert.deepEqual(offFaceDebtLines(convertible, figuresOf({ ConvertibleDebtCurrent: 4, LongTermDebtCurrent: 4 })), []);
   assert.deepEqual(offFaceDebtLines(convertible, figuresOf({ ConvertibleDebtCurrent: 4, CashAndCashEquivalentsAtCarryingValue: 9 })), [], "a cash line is never a debt line");
+});
+
+// The newest 10-Ks of four issuers that state notes and loans, or convertible notes, due after a year (#887), cut the same way.
+const BORROWINGS = JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-887-borrowings.json", import.meta.url), "utf8")) as Record<string, OffFaceFiling>;
+
+test("notes and loans, and convertible notes, due after a year read on the face, and a presented noncurrent line accounts for them in a note (#887)", () => {
+  const read = (ticker: string) => {
+    const filing = BORROWINGS[ticker]!;
+    const face = secBalanceSheetFace(filing.metaLinks)!;
+    const figures = figuresOf(Object.fromEntries(Object.entries(filing.debt).filter(([concept]) => US_GAAP_TO_METRIC_KEY[concept] !== undefined)));
+    const lines = new Set([...figures.keys(), ...filing.stated.flatMap((concept) => US_GAAP_TO_METRIC_KEY[concept] ?? [])]);
+    return { unread: [...unreadBalanceLines(face, { cik: filing.cik, lines, stated: new Set(filing.stated) }).debt].sort(), offFace: offFaceDebtLines(face, figures) };
+  };
+  assert.deepEqual(read("NOW"), { unread: [], offFace: [] }, "NOW: 1.491B of convertible notes, its only debt line");
+  assert.deepEqual(read("BRKR"), { unread: [], offFace: [] }, "BRKR: its note's 1.850B of notes and loans sit inside its 1.853B of noncurrent debt");
+  assert.deepEqual(read("VRNS"), { unread: [], offFace: [] }, "VRNS: its note states its 452M of convertible debt again as convertible notes");
+  // Planet Fitness's note states its 2.458B of notes and loans again as noncurrent long-term debt; three company lines keep its debt side unread.
+  assert.deepEqual(read("PLNT"), {
+    unread: ["plnt:EquipmentDepositsCurrent", "plnt:TaxBenefitArrangementPayableCurrent", "plnt:TaxBenefitArrangementPayableNoncurrent"], offFace: [],
+  });
 });
 
 test("each 10-K's face read records the debt lines its 10-K states on no line of the balance sheet, from the same request (#890)", async () => {
