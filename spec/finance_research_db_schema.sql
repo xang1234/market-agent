@@ -1390,7 +1390,11 @@ create table balance_sheet_face_reads (
   check (
     (failure is null and evidence_hash is not null and statement_role is not null and unread_debt_lines is not null)
     or (failure is not null and statement_role is null and unread_debt_lines is null)
-  )
+  ),
+  -- The debt lines the 10-K states for the date on no line of its balance sheet that no presented
+  -- debt line accounts for (#890, migration 0094). Null on a failure, and on a read stored before 0094.
+  off_face_debt_lines text[],
+  constraint balance_sheet_face_reads_off_face_check check (failure is null or off_face_debt_lines is null)
 );
 create trigger balance_sheet_face_reads_append_only
 before update on balance_sheet_face_reads

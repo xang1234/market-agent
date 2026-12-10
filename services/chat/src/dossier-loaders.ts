@@ -538,7 +538,7 @@ function factRow({
 export async function loadBalanceFaceReads(db: QueryExecutor, read: IssuerRead): Promise<BalanceFaceRead[]> {
   const { rows } = await db.query<Omit<BalanceFaceRead, "reported_at" | "observed_at"> & { reported_at: Date; observed_at: Date }>(
     `select r.period_end::text as period_end, r.source_id::text as source_id, r.evidence_ref, r.evidence_hash,
-            r.statement_role, r.unread_debt_lines, r.failure, r.reported_at, r.observed_at
+            r.statement_role, r.unread_debt_lines, r.off_face_debt_lines, r.failure, r.reported_at, r.observed_at
        from balance_sheet_face_reads r
        join sources s on s.source_id = r.source_id
       where r.issuer_id = any(issuer_family_ids($1::uuid))

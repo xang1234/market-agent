@@ -9,7 +9,7 @@
 // or a line the 10-K leaves empty on its balance date, has no line for any
 // other component on that side.
 
-import { BALANCE_COMPONENTS, explainsAbsence } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, type BalanceComponent } from "../../financial-core/src/definitions.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecFetchResult, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
@@ -592,9 +592,49 @@ export type SecBalanceFaceRead = Readonly<{
   evidence_hash: string | null;
   statement_role: string | null;
   unread_debt_lines: ReadonlyArray<string> | null;
+  off_face_debt_lines: ReadonlyArray<string> | null;
   failure: string | null;
   observed_at: string;
 }>;
+
+const DEBT_COMPONENTS: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === "debt");
+
+/**
+ * The debt components a 10-K states for its balance date, at a figure other
+ * than zero, on no line of its balance sheet, that no presented debt line
+ * accounts for (#890). A presented line accounts for one it includes or
+ * excludes, or one it states at the same figure under a related concept (IBM's
+ * FY2025 short-term debt and current maturities). Any other such figure is a
+ * note's, on a line the tags do not name: a presented debt line may hold it
+ * (LIN's and MKC's short-term borrowings hold their commercial paper), so the
+ * sum may count it twice. `figures` maps each debt component the stored
+ * statement holds to its figure, null where the 10-K states two.
+ */
+export function offFaceDebtLines(face: SecBalanceSheetFace, figures: ReadonlyMap<string, number | null>): string[] {
+  const stored = DEBT_COMPONENTS.filter((component) => figures.has(component.metric_key));
+  const presented = stored.filter((component) => face.concepts.has(CONCEPT_OF_METRIC.get(component.metric_key)!));
+  const related = (a: BalanceComponent, b: BalanceComponent) =>
+    explainsAbsence(a, b) || explainsAbsence(b, a) || Boolean(a.mayHold?.includes(b.metric_key) || b.mayHold?.includes(a.metric_key));
+  const sameFigure = (a: BalanceComponent, b: BalanceComponent) => {
+    const figure = figures.get(a.metric_key);
+    return figure !== null && figure !== undefined && figure > 0 && figure === figures.get(b.metric_key);
+  };
+  return stored
+    .filter((part) => !presented.includes(part) && figures.get(part.metric_key) !== 0)
+    .filter((part) => !presented.some((line) => explainsAbsence(line, part) || (related(line, part) && sameFigure(line, part))))
+    .map((part) => CONCEPT_OF_METRIC.get(part.metric_key)!)
+    .sort((left, right) => left.localeCompare(right));
+}
+
+/** The figure of each debt line a 10-K's stored statement holds, as the 10-K states it for its balance date; null when it states two. */
+function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, number | null> {
+  return new Map(DEBT_COMPONENTS.filter((component) => input.lines.has(component.metric_key)).map((component) => {
+    const values = new Set((input.facts.facts["us-gaap"]?.[CONCEPT_OF_METRIC.get(component.metric_key)!]?.units.USD ?? [])
+      .filter((value) => value.accn === input.accessionNumber && value.start === undefined && value.end === input.balanceDate)
+      .map((value) => value.val));
+    return [component.metric_key, values.size === 1 ? [...values][0]! : null] as const;
+  }));
+}
 
 /**
  * Reads what a 10-K's balance sheet shows on the debt side for its own balance
@@ -602,9 +642,12 @@ export type SecBalanceFaceRead = Readonly<{
  * (unreadBalanceLines), none when the side reads in full, or why the face could
  * not be read. Total debt sums the lines the store maps, so such a line may
  * hold debt the sum leaves out, and the dossier withholds total debt while the
- * newest read names one or a failure. A failed fetch is a failure, dated when
- * it was tried, never a balance sheet with nothing unread. Only the fetch's
- * failure is caught: a fault reading a fetched index throws.
+ * newest read names one or a failure. From the same index it records the debt
+ * lines the 10-K states on no line of the face that no presented line accounts
+ * for (offFaceDebtLines, #890), which the sum may count twice. A failed fetch
+ * is a failure, dated when it was tried, never a balance sheet with nothing
+ * unread. Only the fetch's failure is caught: a fault reading a fetched index
+ * throws.
  */
 export async function readSecBalanceFace(
   fetcher: SecEdgarFetcher,
@@ -616,15 +659,21 @@ export async function readSecBalanceFace(
     fetched = await fetcher(url);
   } catch (error) {
     const failure = `its index could not be fetched (${error instanceof Error ? error.message : String(error)})`;
-    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, failure, observed_at: input.attemptedAt };
+    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure, observed_at: input.attemptedAt };
   }
   const read = { evidence_ref: fetched.url, evidence_hash: fetched.body_sha256, observed_at: fetched.completed_at };
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) {
-    return { ...read, statement_role: null, unread_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
+    return { ...read, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
   }
   const { debt } = unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated: secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate) });
-  return { ...read, statement_role: face.role, unread_debt_lines: [...debt].sort((left, right) => left.localeCompare(right)), failure: null };
+  return {
+    ...read,
+    statement_role: face.role,
+    unread_debt_lines: [...debt].sort((left, right) => left.localeCompare(right)),
+    off_face_debt_lines: offFaceDebtLines(face, statedDebtFigures(input)),
+    failure: null,
+  };
 }
 
 /** Stores a 10-K's face read; inside the transaction that stores the 10-K's facts, so a cutoff that reads them reads it (#886). */
@@ -635,8 +684,8 @@ export async function storeSecBalanceFaceRead(
 ): Promise<void> {
   await db.query(
     `insert into balance_sheet_face_reads
-       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at)
-     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz)
+       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines)
+     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[])
      on conflict do nothing`,
     [
       filing.issuerId,
@@ -650,6 +699,7 @@ export async function storeSecBalanceFaceRead(
       // Midnight UTC, so the stored instant's date is the filing date wherever it is read.
       `${filing.filed}T00:00:00.000Z`,
       read.observed_at,
+      read.off_face_debt_lines,
     ],
   );
 }

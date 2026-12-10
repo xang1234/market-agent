@@ -12,6 +12,8 @@ const ALL_METALINKS = JSON.parse(await readFile(new URL("./sec-balance-sheet-met
 export const NVDA_FACTS = JSON.parse(await readFile(new URL("./nvda-fy2026.companyfacts.json", import.meta.url), "utf8")) as SecCompanyFacts;
 export const NVDA_METALINKS = ALL_METALINKS.NVDA;
 export const MSFT_METALINKS = ALL_METALINKS.MSFT;
+// ADI's FY2026 10-K balance sheet, which presents its commercial paper beside its current and noncurrent long-term debt (#890).
+export const ADI_METALINKS = (JSON.parse(await readFile(new URL("./sec-balance-sheet-metalinks-890.json", import.meta.url), "utf8")) as { ADI: { metaLinks: unknown } }).ADI.metaLinks;
 export const NVDA_K26 = "0001045810-26-000021";
 export const NVDA_Q1_FY27 = "0001045810-26-000052";
 export const NVDA_Q2_FY27 = "0001045810-26-000075";
