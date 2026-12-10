@@ -1195,14 +1195,14 @@ test("total debt, net cash, EV, its multiples and the reverse DCF are withheld w
   certified("a read of another balance date", ok([faceAt({ period_end: "2025-01-26", unread_debt_lines: ["LongTermNotesAndLoans"] })]));
   withheld("an unmapped us-gaap borrowing and a company line", ok([faceAt({ unread_debt_lines: ["LongTermNotesAndLoans", "orcl:NotesPayable"] })]),
     `total debt at ${FY} is withheld: the balance sheet (${ROLE}) of the 10-K filed 2026-03-01 presents us-gaap:LongTermNotesAndLoans, orcl:NotesPayable, which may hold debt the stored debt lines do not account for, per ${INDEX} (sha256 ${"c".repeat(64)})`);
-  withheld("an index that could not be fetched", ok([faceAt({ evidence_hash: null, statement_role: null, unread_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" })]),
+  withheld("an index that could not be fetched", ok([faceAt({ evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" })]),
     `total debt at ${FY} is withheld: the balance sheet of the 10-K filed 2026-03-01 was not read for lines that may hold debt, since its index could not be fetched (sec_edgar: HTTP 503), per ${INDEX}`);
   withheld("an unread face read", { status: "read_failed", reason: "the read failed" });
 
   // The newest 10-K's read for the date: a read of its index over a failure to fetch it, and of those the newest.
   const unread = faceAt({ unread_debt_lines: ["LongTermDebt"] });
-  const failure = { evidence_hash: null, statement_role: null, unread_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" };
-  const rejected = { statement_role: null, unread_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
+  const failure = { evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)" };
+  const rejected = { statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
   const later = { observed_at: "2026-03-05T00:00:00.000Z" };
   certified("a later read once the line is reviewed", ok([unread, faceAt(later)]));
   withheld("a read newer than the one that read in full", ok([faceAt(), faceAt({ unread_debt_lines: ["LongTermDebt"], ...later })]));

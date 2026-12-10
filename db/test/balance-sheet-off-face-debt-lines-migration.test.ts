@@ -10,7 +10,7 @@ const HASH = `'${"a".repeat(64)}'`;
 const ROLE = "'http://www.linde.com/role/CONSOLIDATEDBALANCESHEETS'";
 const read = (observed: string, columns: string, values: string) =>
   `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, reported_at, observed_at, ${columns})
-   values ('${ISSUER}', '2025-12-31', '${SOURCE}', ${INDEX}, '2026-02-27T00:00:00Z', '${observed}', ${values})`;
+   values ('${ISSUER}', '2025-12-31', '${SOURCE}', ${INDEX}, '2026-02-25T00:00:00Z', '${observed}', ${values})`;
 
 test("0094 off-face debt lines", { timeout: 300_000 }, async (t) => {
   if (!dockerAvailable()) {

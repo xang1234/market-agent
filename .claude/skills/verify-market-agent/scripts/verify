@@ -369,9 +369,14 @@ cmd_debt_e2e() {
     [[ -d "$dir" ]] && ln -s "$dir" "$out/base/${dir#"$ROOT"/}"
   done
   docker run -d --rm --name "$container" -e POSTGRES_PASSWORD=postgres -p 127.0.0.1::5432 postgres:15 >/dev/null
-  trap 'docker stop "$container" >/dev/null' RETURN
+  trap 'docker stop "$container" >/dev/null 2>&1 || true' EXIT
   port="$(docker port "$container" 5432/tcp | head -1 | sed 's/.*://')"
-  until docker exec "$container" psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 1; done
+  local tries=0
+  until docker exec "$container" psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do
+    tries=$((tries + 1))
+    [[ "$tries" -lt 60 ]] || { echo "postgres container $container did not become ready within 60s" >&2; return 1; }
+    sleep 1
+  done
   for side in base head; do
     dir="$ROOT"; [[ "$side" == "base" ]] && dir="$out/base"
     PATH="$NODE_TEST:$PATH" caffeinate -ims node --experimental-strip-types --no-warnings "$HERE/debt-e2e.ts" \

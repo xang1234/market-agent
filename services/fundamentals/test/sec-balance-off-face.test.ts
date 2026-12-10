@@ -62,14 +62,19 @@ test("only a nonzero figure under a related concept, the same to the unit, makes
 
 test("each 10-K's face read records the debt lines its 10-K states on no line of the balance sheet, from the same request (#890)", async () => {
   const msft = FILINGS.MSFT!;
-  const factsWith = (stated: Readonly<Record<string, ReadonlyArray<number>>>): SecCompanyFacts => ({
+  type UnitEntry = Readonly<{ end: string; val: number; accn?: string; start?: string }>;
+  const factsWith = (stated: Readonly<Record<string, ReadonlyArray<number | UnitEntry>>>): SecCompanyFacts => ({
     cik: msft.cik, entityName: "MICROSOFT CORP",
     facts: { "us-gaap": Object.fromEntries(Object.entries({ ...msft.debt, ...stated }).map(([concept, figures]) => [concept, {
       label: concept, description: "",
-      units: { USD: [figures].flat().map((val) => ({ end: msft.date, val, accn: msft.accn, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" })) },
+      units: {
+        USD: [figures].flat().map((entry) => (typeof entry === "number"
+          ? { end: msft.date, val: entry, accn: msft.accn, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }
+          : { accn: msft.accn, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29", ...entry })),
+      },
     }])) },
   } as never);
-  const record = async (stated: Readonly<Record<string, ReadonlyArray<number>>>) => {
+  const record = async (stated: Readonly<Record<string, ReadonlyArray<number | UnitEntry>>>) => {
     const queries: unknown[][] = [];
     const requests: string[] = [];
     await recordSecBalanceFaceRead(
@@ -90,4 +95,24 @@ test("each 10-K's face read records the debt lines its 10-K states on no line of
   assert.deepEqual((await record({ CommercialPaper: [0] }))[10], [], "a zero figure adds nothing");
   assert.deepEqual((await record({ ShortTermBorrowings: [9_227_000_000] }))[10], [], "short-term borrowings at the figure of the current maturities MSFT presents");
   assert.deepEqual((await record({ ShortTermBorrowings: [9_227_000_000, 1] }))[10], ["ShortTermBorrowings"], "two figures for the date compare with nothing");
+  assert.deepEqual(
+    (await record({
+      ShortTermBorrowings: [
+        9_227_000_000,
+        { start: "2025-07-01", end: msft.date, val: 1 },
+      ],
+    }))[10],
+    [],
+    "duration facts ending on the balance date do not pollute this 10-K's balance-sheet instant",
+  );
+  assert.deepEqual(
+    (await record({
+      ShortTermBorrowings: [
+        9_227_000_000,
+        { end: msft.date, val: 1, accn: "0000789019-27-000001" },
+      ],
+    }))[10],
+    [],
+    "another filing's comparative entry for the same date does not pollute this 10-K's figure",
+  );
 });

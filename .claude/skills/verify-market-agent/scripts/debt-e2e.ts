@@ -38,7 +38,9 @@ const cached = (async (input: URL | string, init?: RequestInit) => {
   return new Response(body);
 }) as typeof fetch;
 const fetcher = withSecFairAccess(createSecCompanyFactsHttpFetcher({ userAgent: userAgent || "cache only", clock: () => new Date(asOf), fetchImpl: cached }));
-const ciks = new Map(Object.values(JSON.parse(await (await cached("https://www.sec.gov/files/company_tickers.json")).text()) as Record<string, { ticker: string; cik_str: number }>)
+const tickersResponse = await cached("https://www.sec.gov/files/company_tickers.json", { headers: { "User-Agent": userAgent || "cache only" } });
+if (!tickersResponse.ok) throw new Error(`SEC company_tickers.json returned HTTP ${tickersResponse.status}`);
+const ciks = new Map(Object.values(JSON.parse(await tickersResponse.text()) as Record<string, { ticker: string; cik_str: number }>)
   .map((entry) => [entry.ticker, entry.cik_str] as const));
 
 const database = `debt_e2e_${label}_${window}`.replace(/[^a-z0-9_]/giu, "_").toLowerCase();
@@ -54,7 +56,8 @@ await db.query(readFileSync(`${checkout}/db/seed/metrics.sql`, "utf8"));
 const id = (seed: string, tail: string) => `${createHash("sha256").update(seed).digest("hex").slice(0, 8)}-0000-4000-8000-${tail}`;
 const amount = (value: string | null | undefined) =>
   value === null || value === undefined ? "—" : `${(Number(value) / (Math.abs(Number(value)) >= 1e9 ? 1e9 : 1e6)).toFixed(3)}${Math.abs(Number(value)) >= 1e9 ? "B" : "M"}`;
-const price = ok({ value: "100.00", trade_date: asOf.slice(0, 10), source_id: id("price", "000000000001"), kind: "market_bar", as_filed_on: asOf.slice(0, 10), currency: "USD" });
+const nyDate = new Intl.DateTimeFormat("en-CA", { timeZone: "America/New_York" }).format(new Date(asOf));
+const price = ok({ value: "100.00", trade_date: nyDate, source_id: id("price", "000000000001"), kind: "market_bar", as_filed_on: nyDate, currency: "USD" });
 const splits = { status: "ok", listing_id: id("listing", "000000000002"), timezone: "America/New_York", checked_at: asOf, splits: [] };
 for (const ticker of tickers) {
   const cik = ciks.get(ticker);
