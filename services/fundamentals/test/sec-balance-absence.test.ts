@@ -582,7 +582,7 @@ test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borro
   assert.deepEqual(surveyedSides("TGT"), ["cash"], "TGT: a cash and short-term investments subtotal");
   assert.deepEqual(surveyedSides("DHR"), ["cash"], "DHR: its cash line includes restricted cash");
   assert.deepEqual(surveyedSides("WMT"), ["cash", "debt"], "WMT: finance lease liabilities on lines of their own");
-  assert.deepEqual(surveyedSides("ORCL"), ["cash", "debt"], "ORCL: NotesPayableCurrent and LongTermNotesAndLoans");
+  assert.deepEqual(surveyedSides("ORCL"), ["cash", "debt"], "ORCL: NotesPayableCurrent");
   assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: LongTermDebt, RestrictedCashCurrent, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
   assert.deepEqual(surveyedSides("ADBE"), ["cash", "debt"], "ADBE: LongTermDebt");
   assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: deposits, trading lines and company lines");
@@ -600,6 +600,11 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
     assert.ok(mapped.has(concept), concept);
     assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   }
+  // A debt component the stored statement lacks leaves the debt side alone unread (#887).
+  for (const concept of ["LongTermNotesAndLoans", "ConvertibleLongTermNotesPayable"]) {
+    assert.ok(mapped.has(concept), concept);
+    assert.deepEqual(lone(concept, "credit"), ["debt"], concept);
+  }
   // Pin unclassified "other assets" catch-alls by name so moving either into HOLDS_NO_COMPONENT fails this test.
   for (const concept of ["PrepaidExpenseAndOtherAssets", "OtherAssets"]) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   const leftOut: ReadonlyArray<readonly [string, "debit" | "credit"]> = [
@@ -608,7 +613,7 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
     ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation", "credit"], ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent", "credit"],
     ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationNoncurrent", "credit"], ["LongTermDebt", "credit"], ["NotesPayable", "credit"],
     ["NotesPayableCurrent", "credit"], ["SecuredDebt", "credit"], ["ShortTermBankLoansAndNotesPayable", "credit"], ["NotesAndLoansPayable", "credit"],
-    ["LongTermNotesPayable", "credit"], ["LongTermNotesAndLoans", "credit"], ["ConvertibleLongTermNotesPayable", "credit"], ["BankOverdrafts", "credit"],
+    ["LongTermNotesPayable", "credit"], ["BankOverdrafts", "credit"],
     ["OtherLiabilities", "credit"], ["LiabilityForClaimsAndClaimsAdjustmentExpense", "credit"], ["UnearnedPremiums", "credit"],
     ["SeparateAccountsLiability", "credit"], ["DepositLiabilityCurrent", "credit"], ["FundsHeldForClients", "debit"],
   ];
@@ -653,7 +658,7 @@ test("a debit line the balance sheet's calculation adds into Assets may hold cas
 
 test("the debt side of each surveyed balance sheet names the lines total debt would leave out (#886)", () => {
   for (const ticker of ["HD", "MRK", "TXN", "TJX", "NKE", "DOCU", "ABBV", "CRM", "AMAT", "TGT", "DHR"]) assert.deepEqual(surveyedDebtLines(ticker), [], ticker);
-  assert.deepEqual(surveyedDebtLines("ORCL"), ["LongTermNotesAndLoans", "NotesPayableCurrent"], "ORCL: 122.342B of notes beside the current notes");
+  assert.deepEqual(surveyedDebtLines("ORCL"), ["NotesPayableCurrent"], "ORCL: its 7.199B of current notes; its 122.342B of noncurrent notes and loans read (#887)");
   assert.deepEqual(surveyedDebtLines("ADBE"), ["LongTermDebt"]);
   assert.deepEqual(surveyedDebtLines("QCOM"), ["LongTermDebt", "OtherLiabilities"], "QCOM: its restricted cash adds into its current assets");
   assert.deepEqual(surveyedDebtLines("WMT"), ["FinanceLeaseLiabilityCurrent", "FinanceLeaseLiabilityNoncurrent"]);
@@ -693,14 +698,14 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   assert.match(String(hash), /^[0-9a-f]{64}$/u);
 
   const stating = structuredClone(MSFT_FACTS);
-  stating.facts["us-gaap"]!.LongTermNotesAndLoans = { label: "", description: "", units: { USD: [{ end: "2026-06-30", val: 1, accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }] } } as never;
-  const notes = await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_LongTermNotesAndLoans", { localname: "LongTermNotesAndLoans", crdr: "credit" }), facts: stating });
-  assert.deepEqual(notes.queries[0]![6], ["LongTermNotesAndLoans"], "an unmapped borrowing line");
+  stating.facts["us-gaap"]!.SecuredDebt = { label: "", description: "", units: { USD: [{ end: "2026-06-30", val: 1, accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }] } } as never;
+  const notes = await record({ metaLinks: withLine(METALINKS.MSFT, "us-gaap_SecuredDebt", { localname: "SecuredDebt", crdr: "credit" }), facts: stating });
+  assert.deepEqual(notes.queries[0]![6], ["SecuredDebt"], "an unmapped borrowing line");
   const both = structuredClone(stating);
-  both.facts["us-gaap"]!.NotesPayableCurrent = structuredClone(stating.facts["us-gaap"]!.LongTermNotesAndLoans!);
+  both.facts["us-gaap"]!.NotesPayableCurrent = structuredClone(stating.facts["us-gaap"]!.SecuredDebt!);
   const credit = (localname: string) => ({ localname, crdr: "credit" });
-  const listed = await record({ metaLinks: withLine(withLine(METALINKS.MSFT, "us-gaap_NotesPayableCurrent", credit("NotesPayableCurrent")), "us-gaap_LongTermNotesAndLoans", credit("LongTermNotesAndLoans")), facts: both });
-  assert.deepEqual(listed.queries[0]![6], ["LongTermNotesAndLoans", "NotesPayableCurrent"], "by name, whatever order the index lists them in");
+  const listed = await record({ metaLinks: withLine(withLine(METALINKS.MSFT, "us-gaap_SecuredDebt", credit("SecuredDebt")), "us-gaap_NotesPayableCurrent", credit("NotesPayableCurrent")), facts: both });
+  assert.deepEqual(listed.queries[0]![6], ["NotesPayableCurrent", "SecuredDebt"], "by name, whatever order the index lists them in");
   const unstored = await record({ lines: ["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_noncurrent"] });
   assert.deepEqual(unstored.queries[0]![6], ["LongTermDebtCurrent"], "a mapped debt line the store lacks");
   const company = await record({ metaLinks: withLine(METALINKS.MSFT, "msft_Borrowings", { nsuri: "http://www.microsoft.com/20260630", localname: "Borrowings", crdr: "credit" }) });

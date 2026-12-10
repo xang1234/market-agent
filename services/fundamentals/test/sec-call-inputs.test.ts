@@ -13,10 +13,10 @@ import type { FiscalPeriod, StatementFamily } from "../src/statement.ts";
 import { aaplIssuer } from "./fixtures.ts";
 import { secFetched } from "./fakes.ts";
 
-// Real data.sec.gov companyfacts, downloaded 2026-11-09 (INTU 2026-12-09) and
+// Real data.sec.gov companyfacts, downloaded 2026-11-09 (INTU 2026-12-09, NOW and ORCL 2026-12-10) and
 // trimmed to the concepts a Call reads, for the fiscal years these tests use.
 const FIXTURE = parseFinancialJson(readFileSync(new URL("./sec-call-inputs.companyfacts.json", import.meta.url), "utf8")) as Record<string, unknown>;
-const CIK = { AAPL: 320193, NVDA: 1045810, COST: 909832, CAT: 18230, ADBE: 796343, KO: 21344, HON: 773840, PEP: 77476, CSCO: 858877, QCOM: 804328, INTU: 896878 } as const;
+const CIK = { AAPL: 320193, NVDA: 1045810, COST: 909832, CAT: 18230, ADBE: 796343, KO: 21344, HON: 773840, PEP: 77476, CSCO: 858877, QCOM: 804328, INTU: 896878, NOW: 1373715, ORCL: 1341439 } as const;
 type Ticker = keyof typeof CIK;
 
 async function companyFacts(ticker: Ticker): Promise<SecCompanyFacts> {
@@ -46,6 +46,8 @@ const CALL_INPUT_KEYS = [
   "long_term_debt_noncurrent",
   "convertible_debt_current",
   "convertible_debt_noncurrent",
+  "notes_and_loans_noncurrent",
+  "convertible_notes_noncurrent",
   "commercial_paper",
   "short_term_borrowings",
   "marketable_securities_current",
@@ -158,6 +160,15 @@ const CASES: ReadonlyArray<{ ticker: Ticker; family: StatementFamily; fy: number
     long_term_debt_current: [1_249_000_000, "LongTermDebtCurrent"],
     long_term_debt_noncurrent: [6_420_000_000, "LongTermDebtNoncurrent"],
   } },
+  // NOW presents its convertible notes as its only debt line. ORCL presents notes due after a year beside current notes
+  // tagged NotesPayableCurrent, which stays unmapped; it states the current notes again as DebtCurrent (#887).
+  { ticker: "NOW", family: "balance", fy: 2025, fp: "FY", accn: "0001373715-26-000007", start: null, end: "2025-12-31", lines: {
+    convertible_notes_noncurrent: [1_491_000_000, "ConvertibleLongTermNotesPayable"],
+  } },
+  { ticker: "ORCL", family: "balance", fy: 2026, fp: "FY", accn: "0001193125-26-277521", start: null, end: "2026-05-31", lines: {
+    debt_current: [7_199_000_000, "DebtCurrent"],
+    notes_and_loans_noncurrent: [122_342_000_000, "LongTermNotesAndLoans"],
+  } },
   { ticker: "ADBE", family: "balance", fy: 2026, fp: "Q3", accn: "0000796343-26-000156", start: null, end: "2026-08-28", lines: {
     short_term_investments: [1_280_000_000, "ShortTermInvestments"],
     remaining_performance_obligations: [22_160_000_000, "RevenueRemainingPerformanceObligation"],
@@ -253,6 +264,8 @@ test("every metric key SEC ingestion maps to is listed here, so a new key is add
     "long_term_debt_noncurrent",
     "convertible_debt_current",
     "convertible_debt_noncurrent",
+    "notes_and_loans_noncurrent",
+    "convertible_notes_noncurrent",
     "commercial_paper",
     "short_term_borrowings",
     "marketable_securities",
@@ -280,6 +293,9 @@ test("figures that are not the same economic figure keep their own keys", () => 
   assert.equal(US_GAAP_TO_METRIC_KEY.DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent, "available_for_sale_debt_securities_excluding_accrued_interest_noncurrent");
   assert.equal(US_GAAP_TO_METRIC_KEY.ConvertibleDebtCurrent, "convertible_debt_current");
   assert.equal(US_GAAP_TO_METRIC_KEY.ConvertibleDebtNoncurrent, "convertible_debt_noncurrent");
+  // Parts of noncurrent long-term debt that some 10-Ks present as their own lines (ORCL, NOW; #887).
+  assert.equal(US_GAAP_TO_METRIC_KEY.LongTermNotesAndLoans, "notes_and_loans_noncurrent");
+  assert.equal(US_GAAP_TO_METRIC_KEY.ConvertibleLongTermNotesPayable, "convertible_notes_noncurrent");
 });
 
 test("every metric SEC ingestion stores is seeded in the metrics registry", () => {
