@@ -128,8 +128,9 @@ export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: strin
 //   AccountsPayableAndOtherAccruedLiabilitiesCurrent holds its 275M current finance
 //   lease, folded as SHW, GD, VRTX and LIN fold theirs into OtherLiabilities*.
 //   OtherLiabilities (unclassified) is left out: AXP's holds 4.054B of bank overdrafts.
-// - The FY2025 10-Ks of AMT, BKNG, ETN, HCA, LLY, MDLZ, NEE, UBER, UPS and WM (#887): asset
-//   retirement, landfill and environmental obligations, payroll, advertising, construction
+// - The FY2025 10-Ks of AMT (0001053507-26-000035), BKNG, ETN (0001551182-26-000007), HCA,
+//   LLY, MDLZ (0001628280-26-005345), NEE, UBER, UPS and WM (0001104659-26-012049) (#887):
+//   asset retirement, landfill and environmental obligations, payroll, advertising, construction
 //   and trade payables, derivatives, regulatory liabilities, transition tax, self-insurance
 //   (UPS's own workers' compensation and auto claims, not an insurer's), and equity lines.
 //   None has a debt, cash or securities calculation child in any role of those 10-Ks or the
@@ -251,8 +252,11 @@ export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
 //   - GILD (0000882095-26-000006): accrued rebates, 4.337B, owed to payers and providers. Debt 24.937B.
 //   - HCA (0001193125-26-044769): professional liability risks, 1.466B, the noncurrent part of
 //     its 2.044B malpractice reserves for its own facilities' claims, part insured through
-//     its captive (self-insurance, no policies sold to others); income taxes and other
-//     liabilities, 2.219B, with no breakdown. Debt 46.492B, 758M finance leases inside.
+//     its captive (self-insurance, no policies sold to others; Note 6 captive investments of
+//     485M are tagged AvailableForSaleSecuritiesDebtSecuritiesNoncurrent); income taxes and
+//     other liabilities, 2.219B (no separate deferred-tax face line; Note 4 discloses 919M net
+//     deferred tax liability, 519M gross unrecognized tax benefits and 78M accrued interest).
+//     Debt 46.492B, 758M finance leases inside.
 //   - IBM (0000051143-26-000010): other accrued expenses and liabilities, 4.116B (derivatives
 //     254M, workforce reductions, warranties). Debt 61.259B: 6.424B short-term, all current
 //     maturities, and 54.836B long-term, 1.153B finance leases inside.
