@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/media/hero.gif" width="92%" alt="Asking the analyst to compare NVDA and AMD, then inspecting the verified calculation behind one figure">
+  <img src="docs/media/hero.gif" width="92%" alt="Asking the analyst to compare GOOGL, AMZN and MSFT as hyperscalers: a verdict with a decision rule, comparison bars for revenue, income and YTD return, the SEC source behind one figure, and a YTD price chart">
 </p>
 
 ---

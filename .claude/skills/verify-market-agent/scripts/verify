@@ -278,6 +278,14 @@ cmd_page_layout() {
     node "$HERE/page-layout.mjs"
 }
 
+# hero: records the README hero GIF on this stack (one live chat turn) and writes docs/media/hero.gif.
+cmd_hero() {
+  local out="$EVIDENCE/hero-$(stamp)"
+  PATH="$NODE_APP:$PATH" ROOT="$ROOT" WEB_URL="$WEB_URL" OUT="$out" node "$HERE/hero.mjs" || return 1
+  cp "$out/hero.gif" "$ROOT/docs/media/hero.gif"
+  echo "docs/media/hero.gif <- $out/hero.gif ($(du -h "$out/hero.gif" | cut -f1))"
+}
+
 # run_scorecard OUT CASES_FILE ONLY RUNS. Traces and [llm] usage lines exist only
 # in DEV_MODE=analyst; dev-shell.sh resolves CHAT_TRACE_DIR the same way.
 run_scorecard() {
@@ -403,10 +411,11 @@ case "${1:-}" in
   backfill-8k) cmd_backfill_8k "${2:-}" ;;
   restatements) shift; cmd_restatements "$@" ;;
   page-layout) shift; cmd_page_layout "$@" ;;
+  hero) cmd_hero ;;
   chat) shift; cmd_chat "$@" ;;
   scroll) shift; cmd_scroll "$@" ;;
   scorecard) shift; cmd_scorecard "$@" ;;
   suite) shift; cmd_suite "$@" ;;
   debt-e2e) shift; cmd_debt_e2e "$@" ;;
-  *) echo "usage: verify <init-env PORT_OFFSET|up [MODE]|down [--volumes]|doctor|sql QUERY|resolve TICKER...|identity [save|diff NAME]|ten-k-sections [save|diff NAME]|blob-strip files PATH...|seed PATH...|readers save|diff NAME|reingest PATH...|upload PATH...|rewrite-blobs [--dry-run] [--after ID]|import [--force]|fill-ciks|splits [--repair]|backfill-8k TICKER|restatements TICKER...|page-layout [TICKER]|chat QUESTION...|scroll THREAD_ID [MESSAGES_JSON]|scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]|suite DIR [FILE...]|debt-e2e BASE_REF WINDOW TICKER...>" >&2; exit 2 ;;
+  *) echo "usage: verify <init-env PORT_OFFSET|up [MODE]|down [--volumes]|doctor|sql QUERY|resolve TICKER...|identity [save|diff NAME]|ten-k-sections [save|diff NAME]|blob-strip files PATH...|seed PATH...|readers save|diff NAME|reingest PATH...|upload PATH...|rewrite-blobs [--dry-run] [--after ID]|import [--force]|fill-ciks|splits [--repair]|backfill-8k TICKER|restatements TICKER...|page-layout [TICKER]|hero|chat QUESTION...|scroll THREAD_ID [MESSAGES_JSON]|scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]|suite DIR [FILE...]|debt-e2e BASE_REF WINDOW TICKER...>" >&2; exit 2 ;;
 esac
