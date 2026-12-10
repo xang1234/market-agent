@@ -22,14 +22,14 @@ if [[ "${1:-}" == "init-env" ]]; then
 fi
 
 # The example's default ports may belong to another checkout's stack.
-# ten-k-sections reads only fixtures, and suite runs each file under env -i,
-# so both run without the file.
+# ten-k-sections reads only fixtures, suite runs each file under env -i, and
+# debt-e2e reads SEC from its cache, so they run without the file.
 if [[ -f "$ENV_FILE" ]]; then
   set -a
   # shellcheck disable=SC1090
   . "$ENV_FILE"
   set +a
-elif [[ "${1:-}" != "ten-k-sections" && "${1:-}" != "suite" && "${1:-}" != "blob-strip" ]]; then
+elif [[ "${1:-}" != "ten-k-sections" && "${1:-}" != "suite" && "${1:-}" != "blob-strip" && "${1:-}" != "debt-e2e" ]]; then
   echo "no $ENV_FILE: run init-env first" >&2
   exit 2
 fi
@@ -353,6 +353,34 @@ cmd_suite() {
   [[ "$failed" == "0" ]]
 }
 
+# debt-e2e BASE_REF WINDOW TICKER...: hydrates each ticker's real companyfacts and
+# MetaLinks.json into a throwaway Postgres with BASE_REF's code and with this
+# checkout's, then prints both dossiers' total debt, net cash, EV and face read
+# side by side. SEC bytes are cached in $SEC_CACHE (default .dev/sec-cache); a miss
+# is fetched under SEC_EDGAR_USER_AGENT, so both sides read the same bytes.
+cmd_debt_e2e() {
+  local base="${1:?usage: debt-e2e BASE_REF WINDOW TICKER...}" window="${2:?usage: debt-e2e BASE_REF WINDOW TICKER...}"; shift 2
+  [[ $# -gt 0 ]] || { echo "usage: debt-e2e BASE_REF WINDOW TICKER..." >&2; return 2; }
+  local out="$EVIDENCE/debt-e2e-$(stamp)" container="debt-e2e-$$" as_of port side dir
+  as_of="$(date -u +%Y-%m-%dT%H:%M:%S.000Z)"
+  mkdir -p "$out/base"
+  git -C "$ROOT" archive "$base" services spec db | tar -x -C "$out/base"
+  for dir in "$ROOT"/services/*/node_modules "$ROOT/db/node_modules"; do
+    [[ -d "$dir" ]] && ln -s "$dir" "$out/base/${dir#"$ROOT"/}"
+  done
+  docker run -d --rm --name "$container" -e POSTGRES_PASSWORD=postgres -p 127.0.0.1::5432 postgres:15 >/dev/null
+  trap 'docker stop "$container" >/dev/null' RETURN
+  port="$(docker port "$container" 5432/tcp | head -1 | sed 's/.*://')"
+  until docker exec "$container" psql -h 127.0.0.1 -U postgres -c 'select 1' >/dev/null 2>&1; do sleep 1; done
+  for side in base head; do
+    dir="$ROOT"; [[ "$side" == "base" ]] && dir="$out/base"
+    PATH="$NODE_TEST:$PATH" caffeinate -ims node --experimental-strip-types --no-warnings "$HERE/debt-e2e.ts" \
+      "$dir" "${SEC_CACHE:-$ROOT/.dev/sec-cache}" "postgresql://postgres:postgres@127.0.0.1:$port" "$side" "$window" "$as_of" "$@" > "$out/$side.tsv"
+  done
+  echo "base $base ($(git -C "$ROOT" rev-parse --short "$base")) | head $(git -C "$ROOT" rev-parse --short HEAD)$(git -C "$ROOT" diff --quiet HEAD || echo ' + working tree'), as of $as_of, $window-year window"
+  paste "$out/base.tsv" "$out/head.tsv" | tee "$out/side-by-side.tsv"
+}
+
 case "${1:-}" in
   up) shift; cmd_up "$@" ;;
   down) shift; cmd_down "$@" ;;
@@ -373,5 +401,6 @@ case "${1:-}" in
   scroll) shift; cmd_scroll "$@" ;;
   scorecard) shift; cmd_scorecard "$@" ;;
   suite) shift; cmd_suite "$@" ;;
-  *) echo "usage: verify <init-env PORT_OFFSET|up [MODE]|down [--volumes]|doctor|sql QUERY|resolve TICKER...|identity [save|diff NAME]|ten-k-sections [save|diff NAME]|blob-strip files PATH...|seed PATH...|readers save|diff NAME|reingest PATH...|upload PATH...|rewrite-blobs [--dry-run] [--after ID]|import [--force]|fill-ciks|splits [--repair]|backfill-8k TICKER|restatements TICKER...|page-layout [TICKER]|chat QUESTION...|scroll THREAD_ID [MESSAGES_JSON]|scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]|suite DIR [FILE...]>" >&2; exit 2 ;;
+  debt-e2e) shift; cmd_debt_e2e "$@" ;;
+  *) echo "usage: verify <init-env PORT_OFFSET|up [MODE]|down [--volumes]|doctor|sql QUERY|resolve TICKER...|identity [save|diff NAME]|ten-k-sections [save|diff NAME]|blob-strip files PATH...|seed PATH...|readers save|diff NAME|reingest PATH...|upload PATH...|rewrite-blobs [--dry-run] [--after ID]|import [--force]|fill-ciks|splits [--repair]|backfill-8k TICKER|restatements TICKER...|page-layout [TICKER]|chat QUESTION...|scroll THREAD_ID [MESSAGES_JSON]|scorecard [--cases=ID,ID] [--runs=N] [--file=PATH]|suite DIR [FILE...]|debt-e2e BASE_REF WINDOW TICKER...>" >&2; exit 2 ;;
 esac
