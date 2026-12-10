@@ -46,6 +46,7 @@ test("0093 balance sheet face reads", { timeout: 300_000 }, async (t) => {
     assert.equal((await db.query(`select to_regclass('balance_sheet_face_reads')::text as t`)).rows[0].t, null);
     await applyMigration(db, "0093", "up");
     await applyMigration(db, "0093", "up");
+    await applyMigration(db, "0094", "up");
     assert.deepEqual(await catalogSnapshot(db), canonical);
   });
 });
