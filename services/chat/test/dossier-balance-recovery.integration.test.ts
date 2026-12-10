@@ -13,7 +13,7 @@ import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
 import { backfillSecCompanionStatements, hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
 import type { SecCompanyFacts, SecEdgarFetcher } from "../../fundamentals/src/sec-edgar.ts";
-import { amendedFacts, balanceRecoveryFetcher, filedBy, fullyReadTotalFacts, MSFT_METALINKS, NVDA_FACTS, recastFacts } from "../../fundamentals/test/sec-balance-recovery-fixture.ts";
+import { ADI_METALINKS, amendedFacts, balanceRecoveryFetcher, filedBy, fullyReadTotalFacts, MSFT_METALINKS, NVDA_FACTS, recastFacts } from "../../fundamentals/test/sec-balance-recovery-fixture.ts";
 import { buildTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
 import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerFacts } from "../src/dossier-loaders.ts";
 import { companyRead, ok } from "./dossier-fixtures.ts";
@@ -93,9 +93,10 @@ test("a fiscal year's net cash reads a later filing's balance line only from the
   });
 
   await t.test("a 10-Q comparative that recasts a 10-K debt line is never summed beside the 10-K's line (Genuine Parts pattern)", async () => {
+    // MSFT's balance sheet presents both its debt lines; NVDA's presents DebtCurrent in place of LongTermDebtCurrent (#890).
     const facts = recastFacts(807003);
-    await hydrate(RECAST, filedBy(facts, "2025-03-01"), "2025-03-01T15:00:00.000Z");
-    await hydrate(RECAST, facts, "2025-05-01T15:00:00.000Z");
+    await hydrate(RECAST, filedBy(facts, "2025-03-01"), "2025-03-01T15:00:00.000Z", MSFT_METALINKS);
+    await hydrate(RECAST, facts, "2025-05-01T15:00:00.000Z", MSFT_METALINKS);
     assert.deepEqual(await yearAt(RECAST, "2025-05-02T00:00:00.000Z", "2024-12-31"), {
       cash: "480000000",
       total_debt: "4284345000",
@@ -104,9 +105,10 @@ test("a fiscal year's net cash reads a later filing's balance line only from the
   });
 
   await t.test("a next 10-K total cannot recover into a fully-read debt face (Analog Devices pattern)", async () => {
+    // ADI's own balance sheet presents its commercial paper; MSFT's presents none (#890).
     const facts = fullyReadTotalFacts(807004);
-    await hydrate(TOTAL_OVERLAP, filedBy(facts, "2025-03-01"), "2025-03-01T15:00:00.000Z", MSFT_METALINKS);
-    await hydrate(TOTAL_OVERLAP, facts, "2026-03-01T15:00:00.000Z", MSFT_METALINKS);
+    await hydrate(TOTAL_OVERLAP, filedBy(facts, "2025-03-01"), "2025-03-01T15:00:00.000Z", ADI_METALINKS);
+    await hydrate(TOTAL_OVERLAP, facts, "2026-03-01T15:00:00.000Z", ADI_METALINKS);
     assert.deepEqual(await yearAt(TOTAL_OVERLAP, "2026-03-02T00:00:00.000Z", "2024-12-31"), {
       cash: "2363000000",
       total_debt: "7582000000",

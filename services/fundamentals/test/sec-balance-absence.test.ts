@@ -709,7 +709,7 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   const failed = await record({ fail: new Error("sec_edgar: HTTP 503") });
   assert.deepEqual(failed.queries[0], [
     "11111111-1111-4111-8111-111111111111", "2026-06-30", sourceIdForAccession(K26), index, null, null, null,
-    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z",
+    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null,
   ], "a failed fetch is a failure, never a balance sheet with nothing unread");
   const twoBalanceSheets = structuredClone(METALINKS.MSFT) as { instance: Record<string, { report: Record<string, { role: string }>; tag: Record<string, { presentation: string[] }> }> };
   const [instance] = Object.values(twoBalanceSheets.instance);

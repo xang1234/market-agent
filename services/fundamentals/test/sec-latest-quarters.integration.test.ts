@@ -99,7 +99,7 @@ test("a cold hydrate stores the latest quarters, the newest cover count, and the
   await t.test("the newest 10-K's balance sheet is read for lines that may hold debt on its own date: MSFT's debt side reads in full (#886)", async () => {
     const faces = (await db.query(
       `select period_end::text as period_end, source_id::text as source_id, evidence_ref, evidence_hash is not null as hashed, statement_role,
-              unread_debt_lines, failure, to_char(reported_at at time zone 'UTC', 'YYYY-MM-DD') as filed, observed_at
+              unread_debt_lines, off_face_debt_lines, failure, to_char(reported_at at time zone 'UTC', 'YYYY-MM-DD') as filed, observed_at
          from balance_sheet_face_reads where issuer_id = $1`,
       [ISSUER],
     )).rows;
@@ -110,6 +110,7 @@ test("a cold hydrate stores the latest quarters, the newest cover count, and the
       hashed: true,
       statement_role: "http://www.microsoft.com/20260630/taxonomy/role/Role_StatementBALANCESHEETS",
       unread_debt_lines: [],
+      off_face_debt_lines: [],
       failure: null,
       filed: "2026-07-29",
       observed_at: new Date("2026-12-07T10:00:00.000Z"),
@@ -179,13 +180,13 @@ test("the newest 10-K's facts and its face read commit in one transaction, befor
       )).rows;
       assert.equal(facts.length, 1, "one transaction committed before the crash");
       assert.deepEqual(facts[0]!.fiscal_years, [2026], "the newest 10-K's");
-      const faces = (await pool.query<{ xmin: string; period_end: string; hashed: boolean; unread_debt_lines: string[]; observed_at: Date }>(
-        `select xmin::text as xmin, period_end::text as period_end, evidence_hash is not null as hashed, unread_debt_lines, observed_at
+      const faces = (await pool.query<{ xmin: string; period_end: string; hashed: boolean; unread_debt_lines: string[]; off_face_debt_lines: string[]; observed_at: Date }>(
+        `select xmin::text as xmin, period_end::text as period_end, evidence_hash is not null as hashed, unread_debt_lines, off_face_debt_lines, observed_at
            from balance_sheet_face_reads where issuer_id = $1`,
         [issuerId],
       )).rows;
-      assert.deepEqual(faces.map(({ xmin, period_end, hashed, unread_debt_lines }) => ({ xmin, period_end, hashed, unread_debt_lines })),
-        [{ xmin: facts[0]!.xmin, period_end: "2026-06-30", hashed: true, unread_debt_lines: [] }], "the face read committed with the 10-K's facts");
+      assert.deepEqual(faces.map(({ xmin, period_end, hashed, unread_debt_lines, off_face_debt_lines }) => ({ xmin, period_end, hashed, unread_debt_lines, off_face_debt_lines })),
+        [{ xmin: facts[0]!.xmin, period_end: "2026-06-30", hashed: true, unread_debt_lines: [], off_face_debt_lines: [] }], "the face read committed with the 10-K's facts");
       assert.ok(faces[0]!.observed_at <= facts[0]!.first_observed, "so every cutoff that reads the facts reads the face");
     });
   }
