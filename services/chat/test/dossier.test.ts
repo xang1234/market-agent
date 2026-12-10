@@ -1256,3 +1256,22 @@ test("total debt is withheld while the 10-K states a debt line on no line of its
   debtWithheld("the newest read names one", ok([faceAt(), faceAt({ off_face_debt_lines: ["CommercialPaper"], observed_at: "2026-03-05T00:00:00.000Z" })]));
   debtCertified("a later read that names none", ok([faceAt({ off_face_debt_lines: ["CommercialPaper"] }), faceAt({ observed_at: "2026-03-05T00:00:00.000Z" })]));
 });
+
+test("short-term borrowings at the figure of current debt and leases that hold current maturities at another figure are conflicting evidence, though the face read names no off-face line (#895)", () => {
+  // COST's FY2026 balance sheet with short-term borrowings beside its 2.248B of current maturities, and a note stating the
+  // borrowings' figure as current debt and leases: the face read accounts for that note by the borrowings' figure (#890).
+  const read = (lines: Readonly<Record<string, string>>) => buildTurnDossier({ as_of: AS_OF, companies: [companyRead(
+    [...COST_FACE_ROWS, ...Object.entries(lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" }))],
+    { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt()]) },
+  )] });
+  const triple = { short_term_borrowings: "3000000000", long_term_debt_and_lease_current: "3000000000" };
+  for (const [why, lines] of [["the triple", triple], ["a current debt total at their figure", { ...triple, debt_current: "3000000000" }]] as const) {
+    const dossier = read(lines);
+    assert.deepEqual([faceYearOf(dossier).total_debt, faceYearOf(dossier).net_cash], [undefined, undefined], why);
+    const valuation = dossier.companies[0]!.valuation;
+    assert.ok(valuation.status === "ok" && valuation.data.notes.includes("Enterprise value is not shown: latest fiscal year cash or debt balance lines conflict or overlap, so they cannot be summed safely."), why);
+  }
+  // At the figure of the current maturities, the borrowings and the note's line are that one line.
+  const atOneFigure = read({ short_term_borrowings: "2248000000", long_term_debt_and_lease_current: "2248000000" });
+  assert.equal(derived(atOneFigure, faceYearOf(atOneFigure).total_debt).numeric_value, SHAPES.COST.debt);
+});
