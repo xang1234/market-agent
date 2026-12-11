@@ -35,6 +35,7 @@ import {
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -319,6 +320,8 @@ export type ValuationData = Readonly<{
   // The inputs compute_valuation reruns the model on; null when one is not on file.
   inputs: ValuationInputsText | null;
   reverse_dcf: ReverseDcfSection;
+  // Warnings that a multiple shown may mislead (multiple-flags.ts); none when no price is shown, so no multiple is.
+  flags: ReadonlyArray<MultipleFlag>;
   // What was declined and why ("Share-based multiples are not shown: ...").
   notes: ReadonlyArray<string>;
 }>;
@@ -955,7 +958,7 @@ export function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): 
 
 function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
   if (read.price.status === "declined") {
-    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), notes: [read.price.text] } };
+    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), flags: [], notes: [read.price.text] } };
   }
   if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
   const profile = read.profile.status === "ok" ? read.profile.data : null;
@@ -966,7 +969,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const reference = splitReferenceDate(asOf, zone);
   if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
     const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), notes: [text] } };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), flags: [], notes: [text] } };
   }
   const splits = read.splits?.status === "ok" && splitHistoryCovers(read.splits.checked_at, reference, zone) ? read.splits : null;
   const restate = (native: ExactRational, kind: MetricValueKind, filedOn: IsoDate): ExactRational | null => {
@@ -1015,7 +1018,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     book.derived({ company, label, period, value, unit, currency: priceCurrency, formula, primary: null, operands, sources });
   if (priceValue === null) {
     const text = "The price is not shown: the split history is not verified through the cutoff, so the stored close cannot be put on its share basis.";
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), notes: [text] } };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), flags: [], notes: [text] } };
   }
   values.price = plain(price.kind === "price_observation" ? "Share price" : "Last close", priceValue, "per_share",
     price.kind === "price_observation" ? `latest price observation known by the cutoff, traded ${price.trade_date}` : `close of the ${price.trade_date} session (split-adjusted market bar)`, [], `on ${price.trade_date}`);
@@ -1135,6 +1138,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   }
 
+  let pe: FlagInput["pe"] = null;
   if (eps) {
     if (sameCurrency([eps], priceCurrency)) {
       // Diluted EPS filed for continuing operations (#875) names that scope in P/E's label, as FCF's does in EV/FCF.
@@ -1143,6 +1147,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       const restatedEps = restateFact(eps, "per_share");
       if (restatedEps.status === "ok" && rationalSign(restatedEps.value) > 0) {
         values.pe = plain(`P/E on ${latest!.label} ${epsLabel}`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+        pe = { id: values.pe, eps: restatedEps.value, row: eps, period: latest!.label };
         if (epsScopes.length > 0) notes.push(`Note: ${latest!.label} ${epsLabel}.`);
       } else if (restatedEps.status === "incompatible_basis") {
         notes.push("P/E is not shown: diluted EPS does not have a verifiable as-filed split basis.");
@@ -1154,9 +1159,17 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   }
 
+  const flags = multipleFlags({
+    company, book, years, quarters: periodsOf(rows, "fiscal_q"), price: { value: priceValue, currency: priceCurrency, period, source_ids: priceSource }, pe, ev_to_fcf: values.ev_to_fcf,
+    restate_shares: (row) => {
+      const restated = restateFact(row, "share_count_average");
+      return restated.status === "ok" ? restated.value : null;
+    },
+  });
+
   if (shareDecline !== null || shareRow === null || shares === null) {
     const decline = shareDecline ?? { reason: "missing_input", text: "No share count is on file." };
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), notes } };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), flags, notes } };
   }
 
   const revenue = facts?.get("revenue");
@@ -1179,16 +1192,16 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     : null;
   if (inputs === null) {
     if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), notes } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes } };
     }
     if (debtFace !== null) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${faceUnreadText(debtFace)}.`), notes } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${faceUnreadText(debtFace)}.`), flags, notes } };
     }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
-    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
+    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
-  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, evSources), notes } };
+  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, evSources), flags, notes } };
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {
@@ -1639,6 +1652,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
         if (v.reverse_dcf.base_rate) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}: ${tagged(v.reverse_dcf.base_rate)}`);
         else if (v.reverse_dcf.base_rate_note) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}`);
       } else out.push(`- Reverse DCF: ${v.reverse_dcf.text}`);
+      out.push(...flagLines(v.flags, named));
       for (const note of v.notes) out.push(`- ${note}`);
     }
     if (company.segments.status === "ok") {
