@@ -229,6 +229,7 @@ function capitalBasis(read: CompanyRead, rows: ReadonlyArray<FactRow>, latestEnd
     if (!start.ok) return start;
     const close = capitalAt(read, rows, end);
     if (!close.ok) return close;
+    if (!oneCurrency([...start.rows, ...close.rows])) return fail("incompatible_currency", `the balances at ${opening} and at ${end} are not in one currency`);
     const proven = provenAbsent(`(${CAPITAL}) at ${opening} and at ${end}, averaged`, [...start.sums, ...close.sums]);
     return {
       ok: true, value: ratio(addRationals(start.value, close.value)!, TWO), rows: [...close.rows, ...start.rows],

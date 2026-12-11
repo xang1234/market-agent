@@ -153,6 +153,14 @@ test("without a certified opening balance, every year reads invested capital at 
   assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and investments, the closing balance;/u);
 });
 
+test("an opening balance sheet in another currency is not averaged with the closing one: every year reads its close", () => {
+  const facts = rows().map((row) => (row.period_end === "2024-12-31" && row.period_kind === "point" ? { ...row, currency: "EUR" } : row));
+  const { data, value } = returnsOf(facts);
+  assert.equal(value(data.invested_capital).label, "Invested capital at 2025-12-31");
+  assert.equal(value(data.invested_capital).numeric_value, "4100000000");
+  assert.equal(data.returns.kind, "value");
+});
+
 const FACE: BalanceFaceRead = {
   period_end: "2025-12-31", source_id: stableUuid("returns-test:10-K"), evidence_ref: "https://www.sec.gov/Archives/edgar/data/1/000000000026000001/MetaLinks.json",
   evidence_hash: "c".repeat(64), statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: ["NotesPayableCurrent"], off_face_debt_lines: [], failure: null,
