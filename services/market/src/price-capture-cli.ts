@@ -36,7 +36,7 @@ export async function capturePrices(
   fetcher: PolygonCaptureFetcher,
   listingIds: ReadonlyArray<string>,
   options: { log?: Pick<Console, "log" | "error">; clock?: () => Date } = {},
-): Promise<{ failures: number }> {
+): Promise<{ failures: number; observed: number }> {
   const log = options.log ?? console;
   const clock = options.clock ?? (() => new Date());
   const { rows: listings } = await db.query<CaptureListing>(
@@ -46,6 +46,7 @@ export async function capturePrices(
     [listingIds],
   );
   let failures = 0;
+  let observed = 0;
   const found = new Set(listings.map((listing) => listing.listing_id));
   for (const id of listingIds) {
     if (found.has(id.toLowerCase())) continue;
@@ -61,13 +62,14 @@ export async function capturePrices(
       const closes = sessionCloses(listing, await fetchEvidence(fetcher, dailyBarsPath(listing, clock())));
       const trade = await lastTradeIfEntitled(listing, fetcher, log);
       const recorded = await recordPriceObservations(db, [...closes, ...trade]);
+      observed += closes.length + trade.length;
       log.log(`${listing.ticker} (${listing.listing_id}): ${closes.length} session close(s) and ${trade.length} last trade observed, ${recorded} new`);
     } catch (error) {
       failures += 1;
       log.error(`${listing.ticker} (${listing.listing_id}): price capture failed: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  return { failures };
+  return { failures, observed };
 }
 
 /** The unadjusted daily closes whose sessions had ended when the response finished arriving. */
