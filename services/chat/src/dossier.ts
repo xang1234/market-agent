@@ -950,21 +950,11 @@ function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formu
 // ---------------------------------------------------------------------------
 // Valuation
 
-function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
-  if (read.price.status === "declined") {
-    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), notes: [read.price.text] } };
-  }
-  if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
+/** A company's split basis at the cutoff: prices and filed per-share figures restated to its reference date, by the split history when it is verified through it. */
+function splitBasis(read: CompanyRead, asOf: string) {
   const profile = read.profile.status === "ok" ? read.profile.data : null;
   const zone = profile?.listing_timezone ?? "America/New_York";
-  const price = read.price.data;
-  const notes: string[] = [];
-  const values: Partial<Record<ValuationMetric, string>> = {};
   const reference = splitReferenceDate(asOf, zone);
-  if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
-    const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), notes: [text] } };
-  }
   const splits = read.splits?.status === "ok" && splitHistoryCovers(read.splits.checked_at, reference, zone) ? read.splits : null;
   const restate = (native: ExactRational, kind: MetricValueKind, filedOn: IsoDate): ExactRational | null => {
     if (filedOn > reference) return null;
@@ -1003,6 +993,22 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     });
     return restated.ok ? { status: "ok", value: restated.value } : { status: "incompatible_basis" };
   };
+  return { zone, splits, restate, restateFact };
+}
+
+function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
+  if (read.price.status === "declined") {
+    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), notes: [read.price.text] } };
+  }
+  if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
+  const { zone, restate, restateFact } = splitBasis(read, asOf);
+  const price = read.price.data;
+  const notes: string[] = [];
+  const values: Partial<Record<ValuationMetric, string>> = {};
+  if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
+    const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), notes: [text] } };
+  }
   const priceValue = price.as_filed_on === null ? rational(price.value) : restate(rational(price.value)!, "price", price.as_filed_on);
   const priceSource = [price.source_id];
   const priceCurrency = price.currency.trim().toUpperCase();
