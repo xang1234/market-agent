@@ -171,8 +171,10 @@ function divergenceInputs({ years }: FlagInput): Divergence | Declined {
     income.push(net);
   }
   const cashRows = fcf.flatMap((cash) => [cash.ocf, cash.capex]);
-  if (cashRows.some((row) => (row.concept_scopes ?? []).length > 0)) {
-    return decline("incompatible_scope", "Operating cash flow or capex is filed for a narrower scope than consolidated net income, so the two are not compared.");
+  // As the dossier's FCF conversion does, a scoped free cash flow is not held against net income.
+  const scopes = [...new Set(cashRows.flatMap((row) => row.concept_scopes ?? []))];
+  if (scopes.length > 0) {
+    return decline("incompatible_scope", `${figureLabel("free_cash_flow", scopes)} is a scoped figure, and the dossier holds no scoped free cash flow against net income, as its FCF conversion does not.`);
   }
   if (currencyOf([...income, ...cashRows]) === null) return decline("incompatible_currency", "Net income and free cash flow are not all in one currency.");
   const totalIncome = sum(income.map(amount));

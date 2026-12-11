@@ -104,7 +104,8 @@ test("earnings_fcf_divergence: net income up while FCF fell, or three years' FCF
   const gap = flagsOf(build([...BASE, ...cashYears({ 2024: [60, 95, 5] })])).flag("earnings_fcf_divergence");
   assert.deepEqual(declined(gap), ["missing_input", "FY2026 and the two fiscal years before it, matched by end date, are not all on file."]);
   const scoped = cashYears({ 2024: [60, 95, 5], 2025: [80, 85, 5] }).map((row) => (row.metric_key === "operating_cash_flow" && row.period_end === ENDS[2025] ? { ...row, concept_scopes: ["continuing_operations_ocf" as const] } : row));
-  assert.equal(declined(flagsOf(build([...BASE, ...scoped])).flag("earnings_fcf_divergence"))[0], "incompatible_scope");
+  assert.deepEqual(declined(flagsOf(build([...BASE, ...scoped])).flag("earnings_fcf_divergence")), ["incompatible_scope",
+    "Free cash flow (continuing-operations OCF less PP&E cash capex) is a scoped figure, and the dossier holds no scoped free cash flow against net income, as its FCF conversion does not."]);
   const losses = flagsOf(build([...BASE, ...cashYears({ 2024: [-120, 5, 5], 2025: [-10, 5, 5] })])).flag("earnings_fcf_divergence");
   assert.deepEqual(declined(losses), ["non_positive_earnings", "Consolidated net income from FY2024 to FY2026 sums to zero or less, so there are no earnings to hold cash against."]);
 });
