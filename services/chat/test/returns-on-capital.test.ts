@@ -95,7 +95,7 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
     `- Sustainable growth, FY2025: 10.00% [${data.sustainable_growth.id}]`,
     "",
   ].join("\n"));
-  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income\); invested capital is stockholders' equity \+ total debt − cash and investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
+  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
 });
 
 test("returns on capital are the same whatever order the rows arrive in", () => {
@@ -112,6 +112,16 @@ test("an earlier year is found by its end date, not its fiscal label", () => {
   assert.equal(three.kind, "value");
   assert.equal(value(three.id).numeric_value, "16");
   assert.equal(value(three.id).period, "FY2021 to FY2025");
+});
+
+test("a filer that tags only pretax income before equity-method income is taxed at that figure's rate, and the inspector names it", () => {
+  // PM's and CAT's case: 200 / 800 is a 25% rate, so NOPAT is 1,000 × 75%.
+  const facts = [...without(rows(), "pretax_income", "2025-12-31"), ...year("2025-12-31", 2025, { pretax_income_before_equity_method: M(800) })];
+  const { data, value } = returnsOf(facts);
+  assert.equal(value(data.nopat).numeric_value, "750000000");
+  assert.equal(value(data.nopat).formula, "operating income × (1 − income tax expense / pretax income before equity-method income), an effective tax rate of 25.00%");
+  assert.deepEqual(declinedText(returnsOf(replaced(facts, "pretax_income_before_equity_method", "2025-12-31", "0")).data.returns),
+    ["nonpositive_denominator", "ROIC, ROIIC and the ROIC trajectory are not computed: FY2025 pretax income before equity-method income is not positive, so it has no effective tax rate."]);
 });
 
 test("ROIIC at or above ROIC says ROIC is not falling", () => {

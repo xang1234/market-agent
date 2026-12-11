@@ -74,11 +74,13 @@ const HUNDRED = exactly(100n);
 // ponytail: a fixed floor; invested capital that grew less than this is within ordinary year-end swings, so a return on the change is noise.
 const MIN_CAPITAL_GROWTH = exactly(5n, 2);
 const CAPITAL = "stockholders' equity + total debt − cash and investments";
-const NOPAT = "operating income × (1 − income tax expense / pretax income)";
+const NOPAT = "operating income × (1 − income tax expense / pretax income, or pretax income before equity-method income when only that is filed)";
+// Pretax income, else the figure before equity-method income a filer such as PM or CAT tags alone (sec-edgar.ts).
+const PRETAX = [["pretax income", "pretax_income"], ["pretax income before equity-method income", "pretax_income_before_equity_method"]] as const;
 
 type Why = Readonly<{ ok: false; reason_code: DeclineCode; why: string }>;
 type Amount = Readonly<{ ok: true; value: ExactRational; rows: ReadonlyArray<FactRow> }>;
-type Nopat = Amount & Readonly<{ rate: ExactRational }>;
+type Nopat = Amount & Readonly<{ rate: ExactRational; pretax: string }>;
 type Capital = Amount & Readonly<{ label: string; formula: string; sources: ReadonlyArray<string> }>;
 type Roic = Amount & Readonly<{ nopat: Nopat; capital: Capital }>;
 type Window =
@@ -93,7 +95,7 @@ const notOnFile = (label: string, names: ReadonlyArray<string>) => fail("missing
 const oneCurrency = (rows: ReadonlyArray<FactRow>) => new Set(rows.map((row) => row.currency?.trim().toUpperCase() ?? "")).size <= 1;
 const ratio = (numerator: ExactRational, denominator: ExactRational) => divideRationals(numerator, denominator)!;
 const percent = (value: ExactRational) => multiplyRationals(value, HUNDRED)!;
-const nopatFormula = (nopat: Nopat) => `${NOPAT}, an effective tax rate of ${displayValue(percent(nopat.rate), "percent")}`;
+const nopatFormula = (nopat: Nopat) => `operating income × (1 − income tax expense / ${nopat.pretax}), an effective tax rate of ${displayValue(percent(nopat.rate), "percent")}`;
 
 /** The section from a company's fiscal years, newest first, and the rows they were read from. */
 export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>, years: ReadonlyArray<Period>, company: Company, book: Book): SectionStatus<ReturnsOnCapital> {
@@ -160,17 +162,18 @@ export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>
 
 // Operating income taxed at the year's effective rate, income tax expense over pretax income.
 function nopatOf(year: Period): Nopat | Why {
-  const lines = [["operating income", "operating_income"], ["income tax expense", "income_tax_expense"], ["pretax income", "pretax_income"]] as const;
-  const missing = lines.filter(([, key]) => !year.facts.has(key)).map(([name]) => name);
+  const [name, key] = PRETAX.find(([, metric]) => year.facts.has(metric)) ?? PRETAX[0];
+  const lines = [["operating income", "operating_income"], ["income tax expense", "income_tax_expense"], [name, key]] as const;
+  const missing = lines.filter(([, metric]) => !year.facts.has(metric)).map(([line]) => line);
   if (missing.length > 0) return notOnFile(year.label, missing);
-  const [operating, tax, pretax] = lines.map(([, key]) => year.facts.get(key)!) as [FactRow, FactRow, FactRow];
-  if (!oneCurrency([operating, tax, pretax])) return fail("incompatible_currency", `${year.label} operating income, income tax expense and pretax income are not in one currency`);
+  const [operating, tax, pretax] = lines.map(([, metric]) => year.facts.get(metric)!) as [FactRow, FactRow, FactRow];
+  if (!oneCurrency([operating, tax, pretax])) return fail("incompatible_currency", `${year.label} operating income, income tax expense and ${name} are not in one currency`);
   const before = rational(pretax.value)!;
-  if (rationalSign(before) <= 0) return fail("nonpositive_denominator", `${year.label} pretax income is not positive, so it has no effective tax rate`);
+  if (rationalSign(before) <= 0) return fail("nonpositive_denominator", `${year.label} ${name} is not positive, so it has no effective tax rate`);
   const rate = ratio(rational(tax.value)!, before);
-  if (rationalSign(rate) < 0) return fail("tax_rate_out_of_range", `the ${year.label} effective tax rate (income tax expense / pretax income) is negative, a net tax benefit`);
-  if (compareRationals(rate, ONE) > 0) return fail("tax_rate_out_of_range", `${year.label} income tax expense exceeds pretax income`);
-  return { ok: true, value: multiplyRationals(rational(operating.value)!, subtractRationals(ONE, rate)!)!, rate, rows: [operating, tax, pretax] };
+  if (rationalSign(rate) < 0) return fail("tax_rate_out_of_range", `the ${year.label} effective tax rate (income tax expense / ${name}) is negative, a net tax benefit`);
+  if (compareRationals(rate, ONE) > 0) return fail("tax_rate_out_of_range", `${year.label} income tax expense exceeds ${name}`);
+  return { ok: true, value: multiplyRationals(rational(operating.value)!, subtractRationals(ONE, rate)!)!, rate, pretax: name, rows: [operating, tax, pretax] };
 }
 
 // Invested capital at a balance date, its debt and cash read as net cash reads them.
