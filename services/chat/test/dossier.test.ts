@@ -4,7 +4,7 @@ import test from "node:test";
 import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
 const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
@@ -1274,4 +1274,106 @@ test("short-term borrowings at the figure of current debt and leases that hold c
   // At the figure of the current maturities, the borrowings and the note's line are that one line.
   const atOneFigure = read({ short_term_borrowings: "2248000000", long_term_debt_and_lease_current: "2248000000" });
   assert.equal(derived(atOneFigure, faceYearOf(atOneFigure).total_debt).numeric_value, SHAPES.COST.debt);
+});
+
+// #905: what the reverse DCF's price leans on.
+const reverseOf = (dossier: TurnDossier) => {
+  const valuation = dossier.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.reverse_dcf.kind === "value");
+  return valuation.data.reverse_dcf;
+};
+// FY2025 at 46 / 130 and FY2024 at 25%, beside FY2026's 40%. FY2023 mixes currencies, FY2022's FCF is on another scope and FY2021 has no revenue: none is counted.
+const HISTORY: FactRow[] = [
+  ...year("2025-01-26", 2025, { operating_cash_flow: "50000000000", capex: "4000000000" }),
+  ...year("2024-01-28", 2024, { revenue: "100000000000", operating_cash_flow: "30000000000", capex: "5000000000" }),
+  ...year("2023-01-29", 2023, { revenue: "80000000000", operating_cash_flow: "30000000000" }),
+  fact("capex", "fiscal_y", "2023-01-29", "2000000000", { period_start: "2022-01-31", fiscal_year: 2023, fiscal_period: "FY", currency: "EUR" }),
+  ...year("2022-01-30", 2022, { revenue: "60000000000", capex: "1000000000" }),
+  fact("operating_cash_flow", "fiscal_y", "2022-01-30", "50000000000", { period_start: "2021-02-01", fiscal_year: 2022, fiscal_period: "FY", concept_scopes: ["continuing_operations_ocf"] }),
+  ...year("2021-01-31", 2021, { revenue: "0", operating_cash_flow: "1000000000", capex: "0" }),
+];
+
+test("the reverse DCF shows where value sits at the required growth, the growth at the exit 25% either side, and the implied FCF margin against the margins on file", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY], { price: PRICE, splits: SPLITS_NONE })] });
+  const reverse = reverseOf(dossier);
+  assert.ok(reverse.value_shares.kind === "value");
+  const shares = [reverse.value_shares.exit, reverse.value_shares.cash_flows, reverse.value_shares.net_cash].map((id) => derived(dossier, id));
+  assert.deepEqual(shares.map((share) => share.value_text), ["90.53%", "8.73%", "0.74%"]);
+  assert.ok(Math.abs(shares.reduce((sum, share) => sum + Number(share.numeric_value), 0) - 100) < 1e-9, "the three shares are the whole value");
+  assert.match(shares[0]!.formula, /^X·\(F0\/S0\)·k\^5 \/ V\(g\)/u);
+  assert.deepEqual(shares[0]!.operand_fact_ids, derived(dossier, reverse.required_growth).operand_fact_ids, "a share rests on the reverse DCF's own facts");
+
+  assert.deepEqual(reverse.exit_sensitivity.map((moved) => (moved.kind === "value" ? [entry(dossier, moved.exit_multiple).value_text, entry(dossier, moved.required_growth).value_text] : moved.text)), [["40.34x", "13.99%"], ["67.24x", "3.51%"]]);
+
+  assert.ok(reverse.implied_fcf_margin.kind === "value" && reverse.fcf_margin_history.kind === "value");
+  const implied = derived(dossier, reverse.implied_fcf_margin.margin);
+  assert.equal(implied.value_text, "49.35%");
+  assert.deepEqual([derived(dossier, reverse.implied_fcf_margin.revenue_growth).label, derived(dossier, reverse.implied_fcf_margin.revenue_growth).value_text], ["Median five-year revenue growth of 650 windows (revenue_50B_plus), a year", "3.55%"]);
+  assert.ok(implied.operand_fact_ids.includes(YEARS.find((row) => row.metric_key === "revenue")!.fact_id), "the implied margin names the revenue it divides");
+  const { low, median, high } = reverse.fcf_margin_history;
+  assert.deepEqual([low, median, high].map((id) => [derived(dossier, id).period, derived(dossier, id).value_text]), [["FY2024", "25.00%"], ["FY2024 to FY2026", "35.38%"], ["FY2026", "40.00%"]]);
+  assert.equal(derived(dossier, median).formula, "median of free cash flow / revenue over FY2026, FY2025, FY2024");
+  assert.equal(derived(dossier, median).operand_fact_ids.length, 9);
+  assert.equal(reverse.implied_fcf_margin.above_history, true);
+
+  const markdown = renderDossierMarkdown(dossier);
+  for (const line of [
+    /^- Where value per share sits at the required growth: year-5 exit value 90\.53% \[D\d+\], five years' FCF 8\.73% \[D\d+\], net cash 0\.74% \[D\d+\]$/mu,
+    /^- FCF growth the price requires with the exit multiple 25% either side of today's: exit at 40\.34x \[D\d+\]: 13\.99% \[D\d+\]; exit at 67\.24x \[D\d+\]: 3\.51% \[D\d+\]$/mu,
+    /^- Median five-year revenue growth of 650 windows \(revenue_50B_plus\), a year, SEC filers' history: 3\.55% \[D\d+\]$/mu,
+    /^- Year-5 FCF margin the price requires \(.*\), at the 2026-08-31 price: 49\.35% \[D\d+\]$/mu,
+    /^- Lowest FCF margin of the 3 fiscal years with FCF on file, FY2024: 25\.00% \[D\d+\]$/mu,
+    /^- Median FCF margin of the 3 fiscal years with FCF on file, FY2024 to FY2026: 35\.38% \[D\d+\]$/mu,
+    /^- Highest FCF margin of the 3 fiscal years with FCF on file, FY2026: 40\.00% \[D\d+\]$/mu,
+    /^- The year-5 FCF margin the price requires is above the highest FCF margin on file\.$/mu,
+  ]) assert.match(markdown, line);
+  // The years are read by end date, so any arrival order gives the same entries and ids.
+  const rows = [...QUARTERS, ...YEARS, ...HISTORY];
+  for (const order of [[...rows].reverse(), [...rows].sort((a, b) => a.fact_id.localeCompare(b.fact_id))]) {
+    assert.equal(renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(order, { price: PRICE, splits: SPLITS_NONE })] })), markdown);
+  }
+});
+
+test("a year on file above the implied margin clears the flag, and an even count of years takes the mean of the middle two", () => {
+  const richer = HISTORY.map((row) => (row.metric_key === "operating_cash_flow" && row.period_end === "2024-01-28" ? { ...row, value: "65000000000" } : row));
+  const above = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...richer], { price: PRICE, splits: SPLITS_NONE })] });
+  const reverse = reverseOf(above);
+  assert.ok(reverse.implied_fcf_margin.kind === "value" && reverse.fcf_margin_history.kind === "value");
+  assert.equal(reverse.implied_fcf_margin.above_history, false);
+  assert.deepEqual([derived(above, reverse.fcf_margin_history.high).period, derived(above, reverse.fcf_margin_history.high).value_text], ["FY2024", "60.00%"]);
+  assert.match(renderDossierMarkdown(above), /^- The year-5 FCF margin the price requires is not above the highest FCF margin on file\.$/mu);
+
+  const two = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY.filter((row) => row.period_end !== "2024-01-28")], { price: PRICE, splits: SPLITS_NONE })] });
+  const pair = reverseOf(two);
+  assert.ok(pair.fcf_margin_history.kind === "value");
+  // (40% + 46/130) / 2
+  assert.equal(derived(two, pair.fcf_margin_history.median).numeric_value, "37.6923076923");
+
+  // One year on file is one entry, shown once.
+  const one = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE })] });
+  const single = reverseOf(one);
+  assert.ok(single.fcf_margin_history.kind === "value");
+  assert.equal(new Set([single.fcf_margin_history.low, single.fcf_margin_history.median, single.fcf_margin_history.high]).size, 1);
+  assert.equal(renderDossierMarkdown(one).match(/FCF margin of the only fiscal year with FCF on file, FY2026: 40\.00%/gu)?.length, 1);
+});
+
+test("an implied margin with no bucket and no FCF margin on file each decline in words, and no flag is raised", () => {
+  // Revenue of zero: no base-rate bucket holds it, and no year has positive revenue to divide by.
+  const zero = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS.map((row) => (row.metric_key === "revenue" && row.period_end === "2026-01-25" ? { ...row, value: "0" } : row))], { price: PRICE, splits: SPLITS_NONE })] });
+  const reverse = reverseOf(zero);
+  assert.deepEqual(reverse.implied_fcf_margin, { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
+  assert.deepEqual(reverse.fcf_margin_history, { kind: "declined", reason_code: "missing_input", text: "No fiscal year on file has operating cash flow, capex and positive revenue in one currency on the latest year's FCF scope." });
+  const markdown = renderDossierMarkdown(zero);
+  assert.match(markdown, /^- Year-5 FCF margin the price requires: not computed\. No base-rate bucket holds this revenue\.$/mu);
+  assert.match(markdown, /^- FCF margin on file: No fiscal year on file has operating cash flow/mu);
+  assert.doesNotMatch(markdown, /highest FCF margin on file\.$/mu);
+});
+
+test("a sub-cent price under heavy net debt can leave value at the required growth below zero, and the split declines rather than dividing by it", () => {
+  const indebted = YEARS.map((row) => (row.metric_key === "long_term_debt_noncurrent" ? { ...row, value: "1040000000000" } : row));
+  const penny = ok({ value: "0.001", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...indebted], { price: penny, splits: SPLITS_NONE })] });
+  const reverse = reverseOf(dossier);
+  assert.deepEqual(reverse.value_shares, { kind: "declined", reason_code: "non_positive_base", text: "Value per share at the required growth is not positive, so it is not split." });
+  assert.match(renderDossierMarkdown(dossier), /^- Where value per share sits at the required growth: Value per share at the required growth is not positive, so it is not split\.$/mu);
 });
