@@ -26,12 +26,12 @@ test("each window's start close is the latest stored split-adjusted close in the
        values ($1::uuid, $2::uuid, 'polygon', '1d', $3, $5::timestamptz, '2026-08-31T04:00:00Z',
                '2026-08-31T04:00:00Z', 'eod', 'USD', $4::timestamptz, $4::timestamptz + interval '100 years')
        returning bar_range_id::text as bar_range_id`,
-      [NVDA.listing_id, MARKET_SOURCE_ID, basis, fetchedAt, `${bars.at(-1)![0]}T00:00:00Z`],
+      [NVDA.listing_id, MARKET_SOURCE_ID, basis, fetchedAt, `${bars.at(-1)![0].slice(0, 10)}T00:00:00Z`],
     );
     for (const [date, close] of bars) {
       await client.query(
         `insert into market_bars (bar_range_id, ts, open, high, low, close, volume) values ($1::uuid, $2::timestamptz, $3, $3, $3, $3, 1)`,
-        [rows[0]!.bar_range_id, `${date}T04:00:00.000Z`, close],
+        [rows[0]!.bar_range_id, date.includes("T") ? date : `${date}T04:00:00.000Z`, close],
       );
     }
   };
@@ -40,6 +40,8 @@ test("each window's start close is the latest stored split-adjusted close in the
   // Fetched after the cutoff, so its split basis is unknown then; and a dividend-adjusted range.
   await range("split_adjusted", "2026-09-05T22:00:00Z", [["2025-08-29", 999], ["2021-08-31", 999]]);
   await range("split_and_div_adjusted", "2026-08-31T22:00:00Z", [["2021-08-31", 777]]);
+  // An overnight-stamped bar (20:30 EDT on Aug 30 is the Aug 31 session) fetched at 11:00 EDT that day: still forming, not a close.
+  await range("split_adjusted", "2021-08-31T15:00:00Z", [["2021-08-31T00:30:00.000Z", 555], ["2021-08-20", 1]]);
 
   const closes = await loadWindowCloses(client as unknown as QueryExecutor, { issuer_id: NVDA.issuer_id, as_of: AS_OF, user_id: null }, { id: NVDA.listing_id, label: "NVDA", timezone: "America/New_York" }, "2026-08-31");
   assert.deepEqual(closes, [

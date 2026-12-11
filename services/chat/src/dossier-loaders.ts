@@ -980,7 +980,11 @@ export async function loadWindowCloses(db: QueryExecutor, read: IssuerRead, list
   const closes = rows.flatMap((row) => {
     const barIso = iso(row.ts);
     const basis = localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone);
-    return basis <= reference ? [{ date: dailyBarSessionDate(barIso, listing.timezone), close: row.close, source_id: row.source_id, as_filed_on: basis }] : [];
+    // An overnight-stamped bar fetched before its session closed was still forming, as loadOneYearCloses reads it.
+    const overnightStamped = sessionDate(barIso, listing.timezone) !== dailyBarSessionDate(barIso, listing.timezone);
+    const completed = isCompletedSession(barIso, read.as_of, listing.timezone)
+      && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), listing.timezone));
+    return completed && basis <= reference ? [{ date: dailyBarSessionDate(barIso, listing.timezone), close: row.close, source_id: row.source_id, as_filed_on: basis }] : [];
   });
   return starts.flatMap(({ years, date }) => {
     const close = closes.find((row) => row.date <= date && row.date > shiftDate(date, -7));
