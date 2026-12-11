@@ -46,6 +46,7 @@ import {
   type TurnDossier,
 } from "./dossier.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf-block.ts";
+import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
 
@@ -241,14 +242,18 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
       : { kind: "issuer" as const, id: read.issuer_id };
     return { status: "ok", data: await loadSubjectSplitHistory(db, splitSubject, read.as_of) };
   }));
-  const [{ company, listing }, profile, facts, splits, price, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus] = await Promise.all([
+  const priceRead = Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
+    ? { status: "not_on_file" } as const
+    : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined))));
+  const [{ company, listing }, profile, facts, splits, price, window_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus] = await Promise.all([
     listingRead,
     profileRead,
     factsRead,
     splitsRead,
-    Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
+    priceRead,
+    Promise.all([listingRead, priceRead]).then(([{ listing }, latest]) => (listing === null || latest.status !== "ok"
       ? { status: "not_on_file" } as const
-      : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined)))),
+      : section(async (): Promise<SectionStatus<ReadonlyArray<WindowClose>>> => ({ status: "ok", data: await loadWindowCloses(db, read, listing, latest.data.trade_date) })))),
     listingRead.then(({ listing }) => (listing === null
       ? { status: "not_on_file" } as const
       : section(() => loadPerformance(db, read, listing, turn, shared && shared.chart.then((chart) => ({ chart, index: shared.index })))))),
@@ -284,6 +289,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     events,
     filing_claims,
     consensus,
+    window_closes,
   };
 }
 
@@ -947,6 +953,39 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
     return oneYear === null ? { status: "not_on_file" } : { status: "ok", data: { chart_blocks: [], figures: [], gap, one_year: oneYear } };
   }
   return { status: "ok", data: { chart_blocks: [chart], figures: priceFigures(chart, "ytd"), gap: null, one_year: oneYear } };
+}
+
+// Each price-move window's start close: the latest stored split-adjusted daily
+// close on or before the session date 1, 3 or 5 years before `endDate` (the
+// latest price's session), within a week, from any stored range, dated by its
+// exchange-local session as the latest price is (loadLatestPrice). Its split
+// basis is its range's fetch date, which must not postdate the cutoff's
+// reference date; a window with no such close is left out.
+export async function loadWindowCloses(db: QueryExecutor, read: IssuerRead, listing: Listing, endDate: string): Promise<WindowClose[]> {
+  const starts = PRICE_MOVE_YEARS.map((years) => ({ years, date: yearsBefore(endDate, years) }));
+  const { rows } = await db.query<{ ts: Date | string; close: string; source_id: string; range_as_of: Date | string; fetched_at: Date | string }>(
+    `select b.ts, b.close::text as close, r.source_id::text as source_id, r.as_of as range_as_of, r.fetched_at
+       from market_bar_ranges r
+       join market_bars b on b.bar_range_id = r.bar_range_id
+       join sources s on s.source_id = r.source_id
+      where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+        and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+        and r.as_of <= $2::timestamptz and b.ts <= $2::timestamptz
+        and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
+        and exists (select 1 from unnest($4::date[]) as start(day) where b.ts >= start.day - interval '9 days' and b.ts < start.day + interval '2 days')
+      order by b.ts desc, r.fetched_at desc, r.bar_range_id`,
+    [listing.id, read.as_of, read.user_id, starts.map((start) => start.date)],
+  );
+  const reference = splitReferenceDate(read.as_of, listing.timezone);
+  const closes = rows.flatMap((row) => {
+    const barIso = iso(row.ts);
+    const basis = localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone);
+    return basis <= reference ? [{ date: dailyBarSessionDate(barIso, listing.timezone), close: row.close, source_id: row.source_id, as_filed_on: basis }] : [];
+  });
+  return starts.flatMap(({ years, date }) => {
+    const close = closes.find((row) => row.date <= date && row.date > shiftDate(date, -7));
+    return close === undefined ? [] : [{ years, ...close }];
+  });
 }
 
 // How far before the cutoff a stored range must start to hold a one-year

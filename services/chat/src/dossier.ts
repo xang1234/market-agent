@@ -35,6 +35,7 @@ import {
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
 type IsoDate = string;
@@ -295,6 +296,8 @@ export type CompanyRead = Readonly<{
   events: SectionStatus<ReadonlyArray<ClaimRow>>;
   filing_claims: SectionStatus<ReadonlyArray<ClaimRow>>;
   consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
+  // Each price-move window's start close, when the price was read (price-move.ts).
+  window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
 }>;
 
 // ---------------------------------------------------------------------------
@@ -353,6 +356,7 @@ export type CompanyDossier = Readonly<{
   events: SectionStatus<ReadonlyArray<string>>;
   filing_claims: SectionStatus<ReadonlyArray<string>>;
   consensus: SectionStatus<ReadonlyArray<string>>;
+  price_move: SectionStatus<PriceMoveSection>;
 }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
@@ -624,6 +628,9 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     events: mapRows(read.events, (row) => book.claim(row, company, "event")),
     filing_claims: mapRows(read.filing_claims, (row) => book.claim(row, company, row.predicate)),
     consensus: read.consensus.status === "ok" ? nonEmpty(read.consensus.data.flatMap((row) => consensusEntry(row, company, book))) : read.consensus,
+    price_move: facts.status === "ok"
+      ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis: splitBasis(read, asOf), derive: (entry) => book.derived({ company, primary: null, ...entry }) })
+      : passThrough(facts),
   };
 }
 
@@ -951,6 +958,8 @@ function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formu
 // Valuation
 
 /** A company's split basis at the cutoff: prices and filed per-share figures restated to its reference date, by the split history when it is verified through it. */
+export type SplitBasis = ReturnType<typeof splitBasis>;
+
 function splitBasis(read: CompanyRead, asOf: string) {
   const profile = read.profile.status === "ok" ? read.profile.data : null;
   const zone = profile?.listing_timezone ?? "America/New_York";
@@ -1582,6 +1591,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
+  ["price_move", "price move split"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -1656,6 +1666,22 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       out.push("", "### Price performance");
       for (const id of [p.ytd_return, p.last_close, p.one_year_return]) if (id) out.push(`- ${named(id)}`);
       for (const note of p.notes) out.push(`- ${note}`);
+    }
+    if (company.price_move.status === "ok") {
+      const move = company.price_move.data;
+      out.push("", "### Price move split: TTM diluted EPS and trailing P/E (price = EPS × P/E, so the log shares sum to 100%)");
+      if (move.kind === "declined") out.push(`- ${move.text}`);
+      else {
+        for (const window of move.windows) {
+          const over = `Over ${window.years === 1 ? "1 year" : `${window.years} years`}`;
+          if (window.kind === "declined") {
+            out.push(`- ${over}: not split. ${window.text}`);
+            continue;
+          }
+          const shares = window.eps_share && window.pe_share ? `; of the log move, EPS ${tagged(window.eps_share)} and P/E ${tagged(window.pe_share)}` : "; the price did not move, so there is no move to share out";
+          out.push(`- ${over} (${window.start_date} close to the ${move.price_date} price; TTM EPS to ${window.ttm_start} and to ${move.ttm_end}): price ${tagged(window.price)}, from EPS ${tagged(window.eps)} compounded with P/E ${tagged(window.pe)}${shares}`);
+        }
+      }
     }
     if (company.guidance_record.status === "ok") {
       out.push("", "### Guidance record", ...company.guidance_record.data.rows.map((row) => `- ${row}`), ...company.guidance_record.data.summary.map((row) => `- ${row}`));

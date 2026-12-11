@@ -1,0 +1,49 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
+import type { QueryExecutor } from "../../shared/src/http.ts";
+import { loadWindowCloses } from "../src/dossier-loaders.ts";
+import { GOLDEN_COMPANIES, MARKET_SOURCE_ID, seedGoldenDataset } from "./golden/dataset.ts";
+
+const NVDA = GOLDEN_COMPANIES.find((company) => company.ticker === "NVDA")!;
+const AS_OF = "2026-09-01T00:00:00.000Z";
+
+test("each window's start close is the latest stored split-adjusted close in the week to its date, on a basis known by the cutoff", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for window-close coverage");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-window-closes");
+  const client = await connectedClient(t, databaseUrl);
+  await seedGoldenDataset(client);
+  // Daily bars stamped at New York midnight (EDT in August), as Polygon's are stored.
+  const range = async (basis: string, fetchedAt: string, bars: ReadonlyArray<readonly [string, number]>) => {
+    const { rows } = await client.query<{ bar_range_id: string }>(
+      `insert into market_bar_ranges
+         (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end,
+          as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, $2::uuid, 'polygon', '1d', $3, $5::timestamptz, '2026-08-31T04:00:00Z',
+               '2026-08-31T04:00:00Z', 'eod', 'USD', $4::timestamptz, $4::timestamptz + interval '100 years')
+       returning bar_range_id::text as bar_range_id`,
+      [NVDA.listing_id, MARKET_SOURCE_ID, basis, fetchedAt, `${bars.at(-1)![0]}T00:00:00Z`],
+    );
+    for (const [date, close] of bars) {
+      await client.query(
+        `insert into market_bars (bar_range_id, ts, open, high, low, close, volume) values ($1::uuid, $2::timestamptz, $3, $3, $3, $3, 1)`,
+        [rows[0]!.bar_range_id, `${date}T04:00:00.000Z`, close],
+      );
+    }
+  };
+  // 2025-08-31 is a Sunday, so the 1-year start is Friday's close. The 5-year start's only bar is 7 days before it, outside the week.
+  await range("split_adjusted", "2026-08-31T22:00:00Z", [["2025-08-28", 158], ["2025-08-29", 160], ["2023-08-30", 99], ["2023-08-31", 100], ["2021-08-24", 48]]);
+  // Fetched after the cutoff, so its split basis is unknown then; and a dividend-adjusted range.
+  await range("split_adjusted", "2026-09-05T22:00:00Z", [["2025-08-29", 999], ["2021-08-31", 999]]);
+  await range("split_and_div_adjusted", "2026-08-31T22:00:00Z", [["2021-08-31", 777]]);
+
+  const closes = await loadWindowCloses(client as unknown as QueryExecutor, { issuer_id: NVDA.issuer_id, as_of: AS_OF, user_id: null }, { id: NVDA.listing_id, label: "NVDA", timezone: "America/New_York" }, "2026-08-31");
+  assert.deepEqual(closes, [
+    { years: 1, date: "2025-08-29", close: "160", source_id: MARKET_SOURCE_ID, as_filed_on: "2026-08-31" },
+    { years: 3, date: "2023-08-31", close: "100", source_id: MARKET_SOURCE_ID, as_filed_on: "2026-08-31" },
+  ]);
+});
