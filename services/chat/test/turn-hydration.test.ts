@@ -357,6 +357,62 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     }
   });
 
+  await t.test("after the close, before the provider posts the session's bar, a listing still stale is priced from Polygon's latest prices; a failure reads failed, never no prices", async () => {
+    const NY = "America/New_York";
+    const POLYGON = { MARKET_ORIGIN: "http://market.test", POLYGON_API_KEY: "test-key" };
+    // A year of bars through the last completed session, as a bars fetch that found it stores.
+    const storeCurrentBar = async () => {
+      const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(new Date().toISOString(), NY), NY);
+      const { rows: [range] } = await db.query<{ bar_range_id: string }>(
+        `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+         values ($1, $2, 'polygon', '1d', 'split_adjusted', $3::timestamptz - interval '1 year 14 days', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
+         returning bar_range_id::text as bar_range_id`,
+        [LISTING, IDS.sourceV1, lastSession],
+      );
+      await db.query(`insert into market_bars (bar_range_id, ts, open, high, low, close, volume) values ($1, $2::timestamptz, 100, 105, 99, 104, 1000)`, [range!.bar_range_id, lastSession]);
+    };
+    const run = async (options: { env?: NodeJS.ProcessEnv; storesBar?: boolean; bars?: Outcome<unknown>; prices: () => Promise<Outcome<unknown>> }) => {
+      const priced: Array<{ listing: HydrationListing; cutoff: string }> = [];
+      const hydrate = createTurnHydrator({
+        db: pool,
+        env: options.env ?? POLYGON,
+        fetchFilings: async () => EMPTY,
+        fetchBars: async (_origin, listings) => {
+          if (options.storesBar) await storeCurrentBar();
+          return new Map(listings.map((listing) => [listing.id, options.bars ?? STORED]));
+        },
+        fetchPrices: async (listing, cutoff) => { priced.push({ listing, cutoff }); return options.prices(); },
+        logger: { warn: () => {} },
+      });
+      const { events, turn } = recorder();
+      try {
+        await hydrate([{ issuer_id: ZETA, label: "ZETA" }], turn);
+      } finally {
+        await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
+      }
+      const completed = events.find((event) => event.type === "tool.completed");
+      return { priced: priced.map(({ listing }) => listing), cutoffs: priced.map(({ cutoff }) => cutoff), completed: [completed?.label, completed?.status] };
+    };
+
+    const stale = await run({ prices: async () => STORED });
+    assert.deepEqual(stale.priced, [{ id: LISTING, timeZone: NY }], "bars that still lack the last session's are priced");
+    assert.ok(stale.cutoffs.every((cutoff) => Number.isFinite(Date.parse(cutoff))), "priced as of the turn's cutoff");
+    assert.deepEqual(stale.completed, ["Loading prices for ZETA", "ok"]);
+    assert.deepEqual((await run({ bars: EMPTY, prices: async () => STORED })).completed, ["Loading prices for ZETA", "ok"], "a price found though no bars were reads loaded, not no prices");
+    assert.deepEqual((await run({ prices: async () => EMPTY })).completed, ["Loading prices for ZETA", "ok"], "no new price keeps the bars fetch's outcome");
+
+    const fresh = await run({ storesBar: true, prices: async () => STORED });
+    assert.deepEqual(fresh.priced, [], "a bar for the last session leaves nothing to price");
+
+    for (const prices of [async () => failed(new Error("polygon: 500")), async (): Promise<Outcome<unknown>> => { throw new Error("socket hang up"); }]) {
+      assert.deepEqual((await run({ prices })).completed, ["Loading prices for ZETA", "failed"], "a failed price fetch reads failed, never no prices");
+    }
+
+    for (const env of [{ MARKET_ORIGIN: "http://market.test" }, { ...POLYGON, POLYGON_API_KEY: " " }, { ...POLYGON, DEV_MODE: "analyst" }]) {
+      assert.deepEqual((await run({ env, prices: async () => STORED })).priced, [], JSON.stringify(env));
+    }
+  });
+
   await t.test("current bars stored over a YTD range are fetched once for a year of them; a year range holding a recent listing's few months is not fetched again, and reads no one-year return", async () => {
     const NY = "America/New_York";
     const now = new Date().toISOString();

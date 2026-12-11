@@ -2,7 +2,9 @@
 // filings for a company with none on file, its latest 8-Ks and its latest
 // 10-K's segment revenue when none recent are (#853), daily bars for one whose
 // listing lacks a bar from the last completed regular session or a year of
-// them, and the split history of a listing not checked through the cutoff
+// them, the latest prices of one whose bars still lack that session's after
+// the fetch (asked after the close, before the provider posts the day's bar),
+// and the split history of a listing not checked through the cutoff
 // (#851), so a ticker named in chat is answered and valued from its own data
 // without first opening its page. A turn that charts a YTD window has every company's bars fetched to the
 // window's cutoff (#232). With unofficial dev providers on, a company with no
@@ -11,7 +13,7 @@
 // one still running past it keeps running and stores what it gets, and the turn
 // answers from what is stored by then. A frozen data mode fetches nothing
 // (ytd-hydration.ts), SEC is fetched only with a user agent, splits only
-// with a Polygon key, and consensus only with the dev-providers sidecar.
+// and latest prices with a Polygon key, and consensus only with the dev-providers sidecar.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers.ts";
@@ -80,6 +82,9 @@ export function createTurnHydrator(deps: {
   fetchBars(origin: string, listings: ReadonlyArray<HydrationListing>, cutoff: string): Promise<ReadonlyMap<string, Outcome<unknown>>>;
   // Records the listing's split history as checked now; none is fetched without it.
   fetchSplits?(listing: SplitListing): Promise<Outcome<unknown>>;
+  // Records the listing's latest prices as of `cutoff` as price observations, for a listing whose
+  // bars still lack the last completed session's (after the close, before the provider posts its bar).
+  fetchPrices?(listing: HydrationListing, cutoff: string): Promise<Outcome<unknown>>;
   budgetMs?: number;
   now?: () => number;
   logger?: Pick<Console, "warn">;
@@ -133,7 +138,10 @@ export function createTurnHydrator(deps: {
     const origin = marketHydrationOrigin(deps.env);
     const live = !turn.pricesOnly && !frozenDataMode(deps.env);
     const enabled = { sec: live && Boolean(deps.env.SEC_EDGAR_USER_AGENT?.trim()), dev_providers: live && devProvidersBaseUrlFromEnv(deps.env) !== null };
-    const fetchSplits = live && deps.env.POLYGON_API_KEY?.trim() ? deps.fetchSplits : undefined;
+    const polygon = live && Boolean(deps.env.POLYGON_API_KEY?.trim());
+    const fetchSplits = polygon ? deps.fetchSplits : undefined;
+    // A YTD turn's cutoff may be past; prices are captured only as of now.
+    const fetchPrices = polygon && turn.ytdCutoff === undefined ? deps.fetchPrices : undefined;
     const reads = TURN_READS.flatMap((read) => {
       const fetch = deps[read.dep];
       return fetch && enabled[read.provider] ? [{ ...read, fetch }] : [];
@@ -194,7 +202,17 @@ export function createTurnHydrator(deps: {
       if (anyFailed && turn.ytdCutoff !== undefined && noBars.length > 0) {
         fetches.set(ytdKey(dueListings.filter((listing) => !noBars.includes(listing))), fetches.get(due[0]!.key)!);
       }
-      return outcomes;
+      if (!fetchPrices) return outcomes;
+      // A listing still without the last session's bar is priced from the provider's latest prices.
+      // Its outcome is the price fetch's, unless that found none or the bars fetch failed.
+      const stale = await withoutCurrentBar(deps.db, dueListings, cutoff);
+      const prices = await Promise.all(stale.map(async (listing) => [listing.id, await fetchPrices({ id: listing.id, timeZone: listing.timeZone }, cutoff).catch(failed)] as const));
+      const merged = new Map(outcomes);
+      for (const [id, price] of prices) {
+        const bars = outcomes.get(id);
+        if (bars?.status !== "failed" && price.status !== "empty") merged.set(id, price);
+      }
+      return merged;
     })];
     const listingLabel = new Map([...unsplit.map((listing) => [listing.issuer_id, listing.ticker] as const), ...unpriced.map((listing) => [listing.issuer_id, listing.label] as const)]);
     const labelOf = new Map(capped.map((company) => [company.issuer_id, company.label ?? listingLabel.get(company.issuer_id) ?? company.issuer_id]));
@@ -279,7 +297,13 @@ async function listingsToPrice(
   const unzoned = listed.filter((listing) => listing.timezone === undefined);
   const zones = unzoned.length === 0 ? new Map<string, string>() : await listingTimeZones(db, unzoned);
   const withZones = listed.map(({ timezone, ...listing }) => ({ ...listing, timeZone: timezone ?? zones.get(listing.id) ?? "UTC" }));
-  if (!staleOnly) return withZones;
+  return staleOnly ? withoutCurrentBar(db, withZones, cutoff) : withZones;
+}
+
+// The listings without a usable daily bar on or after the last completed
+// regular session in a range that starts a year back (listingsToPrice).
+async function withoutCurrentBar<Listing extends HydrationListing>(db: QueryExecutor, listings: ReadonlyArray<Listing>, cutoff: string): Promise<Listing[]> {
+  if (listings.length === 0) return [];
   const { rows } = await db.query<{ listing_id: string; ts: Date | string; fetched_at: Date | string }>(
     `select listing_id, ts, fetched_at
        from (
@@ -300,12 +324,12 @@ async function listingsToPrice(
        ) ranked
       where rn <= 2`,
     [
-      withZones.map((listing) => listing.id),
-      withZones.map((listing) => completedSessionsEnd(cutoff, listing.timeZone)),
+      listings.map((listing) => listing.id),
+      listings.map((listing) => completedSessionsEnd(cutoff, listing.timeZone)),
       cutoff,
     ],
   );
-  const zoneByListing = new Map(withZones.map((listing) => [listing.id, listing.timeZone]));
+  const zoneByListing = new Map(listings.map((listing) => [listing.id, listing.timeZone]));
   const latestDateByListing = new Map<string, string>();
   for (const row of rows) {
     const timeZone = zoneByListing.get(row.listing_id);
@@ -319,7 +343,7 @@ async function listingsToPrice(
     const prev = latestDateByListing.get(row.listing_id);
     if (prev === undefined || tradeDate > prev) latestDateByListing.set(row.listing_id, tradeDate);
   }
-  return withZones.filter((listing) => {
+  return listings.filter((listing) => {
     const latest = latestDateByListing.get(listing.id);
     if (latest === undefined) return true;
     return latest < lastRegularSessionDate(cutoff, listing.timeZone);
