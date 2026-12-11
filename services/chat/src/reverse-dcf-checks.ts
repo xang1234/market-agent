@@ -5,8 +5,7 @@
 
 import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
-import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
-import { fixed } from "../../financial-core/src/value-text.ts";
+import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import type { Book, Company, FactRow } from "./dossier.ts";
 import type { ReverseDcf } from "./valuation-tool.ts";
 
@@ -15,10 +14,10 @@ type Declined = Readonly<{ kind: "declined"; reason_code: string; text: string }
 export type ReverseDcfChecks = Readonly<{
   // Entry ids: the share of value per share at the required growth in the year-5 exit value, five years' FCF and net cash.
   value_shares: Readonly<{ kind: "value"; exit: string; cash_flows: string; net_cash: string }> | Declined;
-  // The growth the price requires with the exit at 0.75× and at 1.25× today's multiple.
+  // Entry ids: the exit at 0.75× and at 1.25× today's multiple, and the growth the price requires there.
   exit_sensitivity: ReadonlyArray<Readonly<{ kind: "value"; exit_multiple: string; required_growth: string }> | (Declined & Readonly<{ exit_multiple: string }>)>;
-  // above_history: whether it is above the highest FCF margin on file; null when none is on file.
-  implied_fcf_margin: Readonly<{ kind: "value"; margin: string; above_history: boolean | null }> | Declined;
+  // Entry ids: the margin and the median revenue growth it assumes. above_history: whether the margin is above the highest FCF margin on file; null when none is on file.
+  implied_fcf_margin: Readonly<{ kind: "value"; margin: string; revenue_growth: string; above_history: boolean | null }> | Declined;
   fcf_margin_history: Readonly<{ kind: "value"; low: string; median: string; high: string }> | Declined;
 }>;
 
@@ -29,12 +28,11 @@ type Context = Readonly<{ book: Book; company: Company; operands: ReadonlyArray<
 const TWO = rationalFromDecimal({ coefficient: 2n, scale: 0 })!;
 const HUNDRED = rationalFromDecimal({ coefficient: 100n, scale: 0 })!;
 const percent = (fraction: ExactRational) => multiplyRationals(fraction, HUNDRED)!;
-const multipleText = (value: ExactRational) => `${fixed(roundRational(value, 2), 2)}x`;
 
 export function reverseDcfChecks(result: Extract<ReverseDcf, { kind: "value" }>, years: ReadonlyArray<Year>, context: Context): ReverseDcfChecks {
   const { book, company, operands, sources } = context;
-  const priced = (label: string, fraction: ExactRational, formula: string, more: ReadonlyArray<FactRow> = []) =>
-    book.derived({ company, label, period: `at the ${result.inputs.price_date} price`, value: percent(fraction), unit: "percent", formula, primary: null, operands: [...operands, ...more], sources });
+  const priced = (label: string, value: ExactRational, formula: string, more: ReadonlyArray<FactRow> = [], unit: "percent" | "multiple" = "percent") =>
+    book.derived({ company, label, period: `at the ${result.inputs.price_date} price`, value: unit === "percent" ? percent(value) : value, unit, formula, primary: null, operands: [...operands, ...more], sources });
 
   const { cash_flows, exit, net_cash } = result.parts;
   const value = addRationals(addRationals(cash_flows, exit)!, net_cash)!;
@@ -49,12 +47,12 @@ export function reverseDcfChecks(result: Extract<ReverseDcf, { kind: "value" }>,
     };
 
   const exitSensitivity = result.exit_sensitivity.map((moved) => {
-    const shown = multipleText(moved.exit_multiple);
+    const multiple = priced(`Exit multiple at ${moved.scale}× today's EV / FCF (reverse DCF sensitivity)`, moved.exit_multiple, `${moved.scale} × (price × shares − net cash) / free cash flow`, [], "multiple");
     return moved.kind === "declined"
-      ? { kind: "declined" as const, exit_multiple: shown, reason_code: moved.reason_code ?? moved.outcome, text: moved.text }
+      ? { kind: "declined" as const, exit_multiple: multiple, reason_code: moved.reason_code ?? moved.outcome, text: moved.text }
       : {
-        kind: "value" as const, exit_multiple: shown,
-        required_growth: priced(`FCF growth the price requires (5 years, exit at ${shown}, ${moved.scale}× today's multiple, 10% return)`, moved.required_growth,
+        kind: "value" as const, exit_multiple: multiple,
+        required_growth: priced(`FCF growth the price requires (5 years, exit at ${moved.scale}× today's multiple, 10% return)`, moved.required_growth,
           `growth g where value per share at g equals the price, with the exit multiple ${moved.scale} × today's`),
       };
   });
@@ -68,8 +66,12 @@ export function reverseDcfChecks(result: Extract<ReverseDcf, { kind: "value" }>,
     ? implied
     : {
       kind: "value",
+      revenue_growth: book.derived({
+        company, label: `Median five-year revenue growth of ${implied.n} windows (${implied.bucket}), a year`, period: "SEC filers' history", value: percent(implied.revenue_growth), unit: "percent",
+        formula: `the nearest-rank median of the base-rate table's five-year revenue growths for windows that began at this revenue`, primary: null, operands: [],
+      }),
       margin: priced(
-        `Year-5 FCF margin the price requires (FCF at the required growth; revenue at ${fixed(roundRational(percent(implied.revenue_growth), 2), 2)}% a year, the median five-year revenue growth of ${implied.n} SEC filer windows at this revenue scale)`,
+        "Year-5 FCF margin the price requires (FCF at the required growth; revenue at the median five-year revenue growth of filers at this revenue scale)",
         implied.margin,
         `FCF × (1 + g)^5 / (revenue × (1 + m)^5), g the required growth, m the median five-year revenue growth in base-rate bucket ${implied.bucket}: a reference class, not a forecast`,
         revenue ? [revenue] : [],
@@ -148,8 +150,8 @@ export function reverseDcfCheckLines(checks: ReverseDcfChecks, named: (id: strin
     shares.kind === "value"
       ? `- Where value per share sits at the required growth: year-5 exit value ${tagged(shares.exit)}, five years' FCF ${tagged(shares.cash_flows)}, net cash ${tagged(shares.net_cash)}`
       : `- Where value per share sits at the required growth: ${shares.text}`,
-    `- FCF growth the price requires with the exit multiple 25% either side of today's: ${checks.exit_sensitivity.map((moved) => (moved.kind === "value" ? `at ${moved.exit_multiple} ${tagged(moved.required_growth)}` : `at ${moved.exit_multiple}, ${moved.text}`)).join("; ")}`,
-    implied.kind === "value" ? `- ${named(implied.margin)}` : `- Year-5 FCF margin the price requires: not computed. ${implied.text}`,
+    `- FCF growth the price requires with the exit multiple 25% either side of today's: ${checks.exit_sensitivity.map((moved) => `exit at ${tagged(moved.exit_multiple)}: ${moved.kind === "value" ? tagged(moved.required_growth) : moved.text}`).join("; ")}`,
+    ...(implied.kind === "value" ? [`- ${named(implied.revenue_growth)}`, `- ${named(implied.margin)}`] : [`- Year-5 FCF margin the price requires: not computed. ${implied.text}`]),
     ...(history.kind === "value" ? [...new Set([history.low, history.median, history.high])].map((id) => `- ${named(id)}`) : [`- FCF margin on file: ${history.text}`]),
     ...(implied.kind === "value" && implied.above_history !== null
       ? [`- The year-5 FCF margin the price requires is ${implied.above_history ? "above" : "not above"} the highest FCF margin on file.`]

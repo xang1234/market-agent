@@ -1303,12 +1303,12 @@ test("the reverse DCF shows where value sits at the required growth, the growth 
   assert.match(shares[0]!.formula, /^X·\(F0\/S0\)·k\^5 \/ V\(g\)/u);
   assert.deepEqual(shares[0]!.operand_fact_ids, derived(dossier, reverse.required_growth).operand_fact_ids, "a share rests on the reverse DCF's own facts");
 
-  assert.deepEqual(reverse.exit_sensitivity.map((moved) => (moved.kind === "value" ? [moved.exit_multiple, entry(dossier, moved.required_growth).value_text] : moved.text)), [["40.34x", "13.99%"], ["67.24x", "3.51%"]]);
+  assert.deepEqual(reverse.exit_sensitivity.map((moved) => (moved.kind === "value" ? [entry(dossier, moved.exit_multiple).value_text, entry(dossier, moved.required_growth).value_text] : moved.text)), [["40.34x", "13.99%"], ["67.24x", "3.51%"]]);
 
   assert.ok(reverse.implied_fcf_margin.kind === "value" && reverse.fcf_margin_history.kind === "value");
   const implied = derived(dossier, reverse.implied_fcf_margin.margin);
   assert.equal(implied.value_text, "49.35%");
-  assert.match(implied.label, /revenue at 3\.55% a year, the median five-year revenue growth of 650 SEC filer windows at this revenue scale/u);
+  assert.deepEqual([derived(dossier, reverse.implied_fcf_margin.revenue_growth).label, derived(dossier, reverse.implied_fcf_margin.revenue_growth).value_text], ["Median five-year revenue growth of 650 windows (revenue_50B_plus), a year", "3.55%"]);
   assert.ok(implied.operand_fact_ids.includes(YEARS.find((row) => row.metric_key === "revenue")!.fact_id), "the implied margin names the revenue it divides");
   const { low, median, high } = reverse.fcf_margin_history;
   assert.deepEqual([low, median, high].map((id) => [derived(dossier, id).period, derived(dossier, id).value_text]), [["FY2024", "25.00%"], ["FY2024 to FY2026", "35.38%"], ["FY2026", "40.00%"]]);
@@ -1319,7 +1319,8 @@ test("the reverse DCF shows where value sits at the required growth, the growth 
   const markdown = renderDossierMarkdown(dossier);
   for (const line of [
     /^- Where value per share sits at the required growth: year-5 exit value 90\.53% \[D\d+\], five years' FCF 8\.73% \[D\d+\], net cash 0\.74% \[D\d+\]$/mu,
-    /^- FCF growth the price requires with the exit multiple 25% either side of today's: at 40\.34x 13\.99% \[D\d+\]; at 67\.24x 3\.51% \[D\d+\]$/mu,
+    /^- FCF growth the price requires with the exit multiple 25% either side of today's: exit at 40\.34x \[D\d+\]: 13\.99% \[D\d+\]; exit at 67\.24x \[D\d+\]: 3\.51% \[D\d+\]$/mu,
+    /^- Median five-year revenue growth of 650 windows \(revenue_50B_plus\), a year, SEC filers' history: 3\.55% \[D\d+\]$/mu,
     /^- Year-5 FCF margin the price requires \(.*\), at the 2026-08-31 price: 49\.35% \[D\d+\]$/mu,
     /^- Lowest FCF margin of the 3 fiscal years with FCF on file, FY2024: 25\.00% \[D\d+\]$/mu,
     /^- Median FCF margin of the 3 fiscal years with FCF on file, FY2024 to FY2026: 35\.38% \[D\d+\]$/mu,
