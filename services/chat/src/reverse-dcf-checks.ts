@@ -97,7 +97,7 @@ function fcfMargins(years: ReadonlyArray<Year>): Margin[] {
     const rows = ["operating_cash_flow", "capex", "revenue"].map((key) => year.facts.get(key));
     if (rows.some((row) => row === undefined)) return [];
     const [ocf, capex, revenue] = rows as [FactRow, FactRow, FactRow];
-    if (new Set(rows.map((row) => row!.currency?.trim().toUpperCase() ?? "")).size !== 1 || scopeOf([ocf, capex]) !== latestScope) return [];
+    if (new Set([ocf, capex, revenue].map((row) => row.currency?.trim().toUpperCase() ?? "")).size !== 1 || scopeOf([ocf, capex]) !== latestScope) return [];
     const [cash, spent, sales] = [ocf, capex, revenue].map((row) => exact(row.value));
     if (!cash || !spent || !sales || rationalSign(sales) <= 0) return [];
     // Capex is a nonnegative outflow (definitions.ts), so free cash flow is OCF less it.
