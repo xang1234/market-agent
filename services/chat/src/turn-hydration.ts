@@ -12,8 +12,8 @@
 // (#876). The fetches run together inside one budget per turn;
 // one still running past it keeps running and stores what it gets, and the turn
 // answers from what is stored by then. A frozen data mode fetches nothing
-// (ytd-hydration.ts), SEC is fetched only with a user agent, splits only
-// and latest prices with a Polygon key, and consensus only with the dev-providers sidecar.
+// (ytd-hydration.ts), SEC is fetched only with a user agent, splits and
+// latest prices only with a Polygon key, and consensus only with the dev-providers sidecar.
 
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers.ts";
