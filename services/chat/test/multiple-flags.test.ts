@@ -176,6 +176,11 @@ test("peak_margin declines without five consecutive past years or four current q
   assert.equal(noShares.status, "present");
   assert.match(noShares.text, /The mid-cycle P\/E is not computed: the latest fiscal year's diluted share count is not on file/u);
   assert.equal(noShares.status === "present" && noShares.refs.length, 3);
+
+  // A zero diluted share count gives no mid-cycle EPS to divide by, so the mid-cycle P/E declines and the dossier still builds.
+  const zeroShares = flagsOf(build([...replaced(BASE, fy2026({ weighted_average_diluted_shares: "0" })), ...marginYears(RISING)])).flag("peak_margin");
+  assert.equal(zeroShares.status, "present");
+  assert.match(zeroShares.text, /The mid-cycle P\/E is not computed: the latest fiscal year's diluted share count is zero or less/u);
 });
 
 test("no price means no multiple, so no flags; with a price every rule reads, whatever order the rows arrive in", () => {

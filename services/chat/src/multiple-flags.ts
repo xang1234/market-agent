@@ -249,6 +249,8 @@ function peakInputs({ years, quarters, price, restate_shares }: FlagInput): Peak
   const shares = shareRow && (shareRow.coverage_level === undefined || shareRow.coverage_level === "full") ? restate_shares(shareRow) : null;
   const mid_cycle = shareRow === undefined || shares === null
     ? { why: "the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis" }
+    : rationalSign(shares) <= 0
+      ? { why: "the latest fiscal year's diluted share count is zero or less" }
     : currencyOf(revenue) !== price.currency
       ? { why: `revenue is not in ${price.currency}, the price's currency` }
       : rationalSign(median) <= 0
