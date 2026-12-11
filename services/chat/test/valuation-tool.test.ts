@@ -3,9 +3,9 @@ import test from "node:test";
 
 import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, rational, type FactRow } from "../src/dossier.ts";
-import { computeValuation, currentGrowthBaseRates, fcfBaseRate, reverseDcf } from "../src/valuation-tool.ts";
+import { computeValuation, currentGrowthBaseRates, fcfBaseRate, impliedFcfMargin, reverseDcf } from "../src/valuation-tool.ts";
 import { growthBaseRate } from "../../financial-core/src/growth-base-rates.ts";
-import { rationalFromDecimal, roundRational, type ExactRational } from "../../financial-core/src/rational.ts";
+import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, type ExactRational } from "../../financial-core/src/rational.ts";
 import { valuePerShare } from "../../financial-core/src/valuation-model.ts";
 import { AS_OF, companyRead, LISTING, ok, PRICE_SOURCE, QUARTERS, YEARS } from "./dossier-fixtures.ts";
 
@@ -111,4 +111,64 @@ test("arguments outside the model's ranges or with malformed shapes are refused 
 
 test("a revenue no bucket holds declines the base rate rather than inventing one", () => {
   assert.deepEqual(fcfBaseRate(exact("0"), exact("0.1")), { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
+});
+
+test("at the growth solved for, the value splits into its three terms, and the exit moves 25% either side of today's multiple", () => {
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  assert.ok(solved.kind === "value");
+  const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
+  const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
+  assert.ok(atSolved.kind === "value");
+  const { cash_flows, exit, net_cash } = solved.parts;
+  assert.deepEqual(addRationals(addRationals(cash_flows, exit)!, net_cash), atSolved.value, "the three terms are V at the required growth, exactly");
+  // N/S0 = 32B / 24.3B, and the exit term holds most of the value.
+  assert.deepEqual(net_cash, divideRationals(exact("32000000000"), exact("24300000000")));
+  assert.equal(roundRational(multiplyRationals(divideRationals(exit, atSolved.value)!, exact("100"))!, 2).coefficient, 9053n);
+
+  assert.deepEqual(solved.exit_sensitivity.map((moved) => [moved.kind, moved.scale, moved.exit_multiple]), [
+    ["value", "0.75", multiplyRationals(solved.todays_multiple, exact("0.75"))],
+    ["value", "1.25", multiplyRationals(solved.todays_multiple, exact("1.25"))],
+  ]);
+  const [lower, higher] = solved.exit_sensitivity.map((moved) => (moved.kind === "value" ? moved.required_growth : null));
+  assert.deepEqual([compareRationals(lower!, solved.required_growth), compareRationals(solved.required_growth, higher!)], [1, 1], "a lower exit multiple needs more growth");
+});
+
+test("the year-5 FCF margin the price requires grows revenue at the median five-year revenue growth of its base-rate bucket", () => {
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  assert.ok(solved.kind === "value" && solved.implied_fcf_margin.kind === "value");
+  const median = growthBaseRate(currentGrowthBaseRates()!, "revenue", exact("200000000000"), exact("0"));
+  assert.ok(median.kind === "value");
+  const fifth = (value: ExactRational) => [value, value, value, value].reduce((power, next) => multiplyRationals(power, next)!, value);
+  const expected = divideRationals(multiplyRationals(exact("80000000000"), fifth(addRationals(exact("1"), solved.required_growth)!))!, multiplyRationals(exact("200000000000"), fifth(addRationals(exact("1"), median.p50)!))!);
+  assert.deepEqual(solved.implied_fcf_margin, { kind: "value", margin: expected, revenue_growth: median.p50, bucket: "revenue_50B_plus", n: median.n });
+  // 40% today, grown by (1 + g) / (1 + m) a year for five years.
+  assert.equal(roundRational(multiplyRationals(expected!, exact("100"))!, 2).coefficient, 4935n);
+});
+
+test("the implied margin declines without a table, without a bucket, or on a thin one, and says why", () => {
+  const table = currentGrowthBaseRates()!;
+  const thin = { ...table, buckets: table.buckets.map((bucket) => ({ ...bucket, metrics: { ...bucket.metrics, revenue: { ...bucket.metrics.revenue, points: bucket.metrics.revenue.points.slice(0, 99) } } })) };
+  assert.deepEqual(
+    [impliedFcfMargin(exact("80"), exact("200000000000"), exact("0.05"), null), impliedFcfMargin(exact("80"), exact("0"), exact("0.05")), impliedFcfMargin(exact("80"), exact("200000000000"), exact("0.05"), thin)],
+    [
+      { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." },
+      { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." },
+      { kind: "declined", reason_code: "thin_bucket", text: "Too few five-year revenue windows at this revenue scale (99) for a median." },
+    ],
+  );
+});
+
+test("an exit multiple 25% above today's that leaves the solve's domain declines with its outcome, and the other side still solves", () => {
+  // Net cash is 95 of the 100 price, so at 1.25x today's multiple even -50% a year values above the price.
+  const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: "6000000000", fcf_period_end: "2026-01-25", revenue: "20000000000", shares: "1000000000", net_cash: "95000000000", price: "100", price_date: "2026-08-31", currency: "USD", reporting_currency: "USD" };
+  const solved = reverseDcf(inputs, { required_return: "0.1" });
+  assert.ok(solved.kind === "value");
+  assert.deepEqual(solved.exit_sensitivity.map((moved) => [moved.scale, moved.kind, moved.kind === "declined" ? [moved.outcome, moved.reason_code, moved.text] : null]), [
+    ["0.75", "value", null],
+    ["1.25", "declined", ["below_domain", null, "The price requires free cash flow per share to shrink faster than 50% a year."]],
+  ]);
 });

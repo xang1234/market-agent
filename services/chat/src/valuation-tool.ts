@@ -8,8 +8,8 @@ import { readFileSync } from "node:fs";
 
 import { parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
 import { BASE_RATE_POINT_PLACES, growthBaseRate, parseGrowthBaseRates, type GrowthBaseRates } from "../../financial-core/src/growth-base-rates.ts";
-import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
-import { requiredGrowth, todaysMultiple, valuePerShare, type ValuationInputs } from "../../financial-core/src/valuation-model.ts";
+import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { requiredGrowth, todaysMultiple, valuePerShare, type ValuationInputs, type ValueParts } from "../../financial-core/src/valuation-model.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { TurnDossier } from "./dossier.ts";
 
@@ -35,12 +35,31 @@ export type BaseRateResult =
   | Readonly<{ kind: "value"; bucket: string; n: number; at_or_above: number; growth: string }>
   | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | "no_table"; text: string }>;
 
+// The growth the price requires with the exit multiple moved off today's.
+export type ExitSensitivity =
+  | Readonly<{ kind: "value"; scale: string; exit_multiple: ExactRational; required_growth: ExactRational }>
+  | Readonly<{ kind: "declined"; scale: string; exit_multiple: ExactRational; outcome: string; reason_code: string | null; text: string }>;
+
+// Year-5 FCF at the required growth over year-5 revenue at the median five-year revenue growth of filers at this revenue scale.
+export type ImpliedFcfMargin =
+  | Readonly<{ kind: "value"; margin: ExactRational; revenue_growth: ExactRational; bucket: string; n: number }>
+  | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | "no_table" | "numeric_limit_exceeded"; text: string }>;
+
 export type ReverseDcf =
-  | Readonly<{ kind: "value"; inputs: ValuationInputsText; todays_multiple: ExactRational; required_growth: ExactRational; base_rate: BaseRateResult }>
+  | Readonly<{
+    kind: "value"; inputs: ValuationInputsText; todays_multiple: ExactRational; required_growth: ExactRational; base_rate: BaseRateResult;
+    // V's three terms per share at the required growth: they sum to the value there exactly.
+    parts: ValueParts;
+    exit_sensitivity: ReadonlyArray<ExitSensitivity>;
+    implied_fcf_margin: ImpliedFcfMargin;
+  }>
   | Readonly<{ kind: "declined"; outcome: string; reason_code: string | null; text: string }>;
 
 const ZERO = exact("0")!;
+const ONE = exact("1")!;
 const HUNDRED = exact("100")!;
+// The exit multiple 25% either side of today's (#905).
+const EXIT_SCALES = ["0.75", "1.25"] as const;
 
 function exact(text: string): ExactRational | null {
   const parsed = parseFinancialDecimal(text);
@@ -96,7 +115,42 @@ export function reverseDcf(text: ValuationInputsText, options: Readonly<{ requir
   if (today.kind === "outcome") return { kind: "declined", outcome: today.outcome, reason_code: today.reason_code, text: today.text };
   const growth = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: today.value });
   if (growth.kind === "outcome") return { kind: "declined", outcome: growth.outcome, reason_code: growth.reason_code, text: growth.text };
-  return { kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(exact(text.revenue)!, growth.growth) };
+  const atSolved = valuePerShare(inputs, { share_change: ZERO, exit_multiple: today.value }, growth.growth);
+  if (atSolved.kind === "outcome") return { kind: "declined", outcome: atSolved.outcome, reason_code: atSolved.reason_code, text: atSolved.text };
+  const exitSensitivity = EXIT_SCALES.map((scale): ExitSensitivity => {
+    const exit = multiplyRationals(today.value, exact(scale)!)!;
+    const moved = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: exit });
+    return moved.kind === "outcome"
+      ? { kind: "declined", scale, exit_multiple: exit, outcome: moved.outcome, reason_code: moved.reason_code, text: moved.text }
+      : { kind: "value", scale, exit_multiple: exit, required_growth: moved.growth };
+  });
+  const revenue = exact(text.revenue)!;
+  return {
+    kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(revenue, growth.growth),
+    parts: atSolved.parts, exit_sensitivity: exitSensitivity, implied_fcf_margin: impliedFcfMargin(inputs.free_cash_flow, revenue, growth.growth),
+  };
+}
+
+/** F0·(1+g)^5 / (R0·(1+m)^5), m the median five-year revenue growth of the windows that began at this revenue. */
+export function impliedFcfMargin(freeCashFlow: ExactRational, revenue: ExactRational, growth: ExactRational, table = currentGrowthBaseRates()): ImpliedFcfMargin {
+  if (table === null) return { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." };
+  const rate = growthBaseRate(table, "revenue", revenue, ZERO);
+  if (rate.kind === "outcome") {
+    return { kind: "declined", reason_code: rate.outcome, text: rate.outcome === "no_bucket" ? "No base-rate bucket holds this revenue." : `Too few five-year revenue windows at this revenue scale (${rate.n}) for a median.` };
+  }
+  // base·(1 + annual)^5, or null past the exact-arithmetic limits.
+  const grown = (base: ExactRational, annual: ExactRational) => {
+    const factor = addRationals(ONE, annual);
+    let value: ExactRational | null = factor && base;
+    for (let year = 1; year <= 5 && value !== null; year += 1) value = multiplyRationals(value, factor!);
+    return value;
+  };
+  const fcf = grown(freeCashFlow, growth);
+  const sales = grown(revenue, rate.p50);
+  const margin = fcf && sales && divideRationals(fcf, sales);
+  return margin
+    ? { kind: "value", margin, revenue_growth: rate.p50, bucket: rate.bucket.id, n: rate.n }
+    : { kind: "declined", reason_code: "numeric_limit_exceeded", text: "The calculation exceeds the exact-arithmetic limits, so no number is shown." };
 }
 
 // ---------------------------------------------------------------------------
