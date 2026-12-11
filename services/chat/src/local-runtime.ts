@@ -37,9 +37,11 @@ import { SEC_EDGAR_FILING_SOURCE_ID } from "../../fundamentals/src/provider-sour
 import { hydrateSecIssuerLatestYears } from "../../fundamentals/src/sec-facts-repository.ts";
 import { processSecFetcher, processSecSlots } from "../../fundamentals/src/sec-edgar-http.ts";
 import { hydrateSecIssuerSegments } from "../../fundamentals/src/sec-segment-revenue.ts";
-import { createPolygonHttpFetcher } from "../../market/src/adapters/polygon.ts";
+import { createPolygonCaptureFetcher, createPolygonHttpFetcher } from "../../market/src/adapters/polygon.ts";
+import { capturePrices } from "../../market/src/price-capture-cli.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
+import { failed } from "../../shared/src/outcome.ts";
 import { createTurnHydrator } from "./turn-hydration.ts";
 import { analystAgentRouter } from "./turn-deadline.ts";
 import { createLlmThreadTitleModel, createThreadTitleGenerationJob } from "./thread-title.ts";
@@ -107,21 +109,32 @@ const hydrateTurn = createTurnHydrator({
     const splits = await syncListingSplits(pool(), polygonSplitsFetcher(), listing);
     return { status: "stored", rows: [{ listing_id: listing.listing_id, splits }] };
   },
+  // Polygon's latest session closes and last trade, recorded as `npm run capture:price`
+  // records them, for a listing whose daily bar for the last session is not posted yet.
+  fetchPrices: async (listing, cutoff) => {
+    const errors: string[] = [];
+    const { failures, observed } = await capturePrices(pool(), polygonCaptureFetcher(), [listing.id], {
+      clock: () => new Date(cutoff),
+      log: { log: () => {}, error: (message: string) => errors.push(message) },
+    });
+    if (failures > 0) return failed(new Error(errors.join("; ")));
+    return observed > 0 ? { status: "stored", rows: [{ listing_id: listing.id, observed }] } : { status: "empty", reason: "no_price_observed" };
+  },
 });
 
-let cachedSplitsFetcher: { key: string; fetcher: ReturnType<typeof createPolygonHttpFetcher> } | null = null;
-function polygonSplitsFetcher() {
-  const apiKey = process.env.POLYGON_API_KEY ?? "";
-  const baseUrl = process.env.POLYGON_API_BASE_URL ?? "";
-  const key = `${apiKey}\0${baseUrl}`;
-  if (cachedSplitsFetcher?.key !== key) {
-    cachedSplitsFetcher = {
-      key,
-      fetcher: createPolygonHttpFetcher({ apiKey, baseUrl: baseUrl || undefined, minIntervalMs: 200 }),
-    };
-  }
-  return cachedSplitsFetcher.fetcher;
+// One paced fetcher per Polygon key and base URL, made again when either changes.
+function cachedPolygonFetcher<Fetcher>(create: (options: { apiKey: string; baseUrl: string | undefined; minIntervalMs: number }) => Fetcher): () => Fetcher {
+  let cached: { key: string; fetcher: Fetcher } | null = null;
+  return () => {
+    const apiKey = process.env.POLYGON_API_KEY ?? "";
+    const baseUrl = process.env.POLYGON_API_BASE_URL ?? "";
+    const key = `${apiKey}\0${baseUrl}`;
+    if (cached?.key !== key) cached = { key, fetcher: create({ apiKey, baseUrl: baseUrl || undefined, minIntervalMs: 200 }) };
+    return cached.fetcher;
+  };
 }
+const polygonSplitsFetcher = cachedPolygonFetcher(createPolygonHttpFetcher);
+const polygonCaptureFetcher = cachedPolygonFetcher(createPolygonCaptureFetcher);
 
 const CONVERSATION_MESSAGES = 6;
 
