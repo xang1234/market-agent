@@ -35,6 +35,7 @@ import {
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
 type IsoDate = string;
@@ -323,7 +324,7 @@ export type ValuationData = Readonly<{
 }>;
 
 export type ReverseDcfSection =
-  | Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }>
+  | (Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }> & ReverseDcfChecks)
   | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
 type SegmentShare = Readonly<{ revenue: string; share: string | null }>;
@@ -562,7 +563,7 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
   };
 }
 
-type Book = ReturnType<typeof entryBook>;
+export type Book = ReturnType<typeof entryBook>;
 export type Company = Readonly<{ issuer_id: string; label: string }>;
 
 // ---------------------------------------------------------------------------
@@ -1185,14 +1186,14 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
-  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), company, book, operands, evSources), notes } };
+  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), notes } };
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {
   return { kind: "declined", reason_code, text };
 }
 
-function reverseDcfSection(result: ReverseDcf, company: Company, book: Book, operands: ReadonlyArray<FactRow>, sources: ReadonlyArray<string>): ReverseDcfSection {
+function reverseDcfSection(result: ReverseDcf, years: ReadonlyArray<Period>, company: Company, book: Book, operands: ReadonlyArray<FactRow>, sources: ReadonlyArray<string>): ReverseDcfSection {
   if (result.kind === "declined") return declined(result.reason_code ?? result.outcome, result.text);
   const entry = (label: string, value: ExactRational, unit: DossierUnit, formula: string) =>
     book.derived({ company, label, period: `at the ${result.inputs.price_date} price`, value, unit, formula, primary: null, operands, sources });
@@ -1205,6 +1206,7 @@ function reverseDcfSection(result: ReverseDcf, company: Company, book: Book, ope
       ? book.derived({ company, label: `Share of ${result.base_rate.n} five-year windows (${result.base_rate.bucket}) whose FCF grew at least ${result.base_rate.growth} a year`, period: "SEC filers' history", value: percentOf(rational(String(result.base_rate.at_or_above))!, rational(String(result.base_rate.n))!)!, unit: "percent", formula: `${result.base_rate.at_or_above} of ${result.base_rate.n} windows`, primary: null, operands: [] })
       : null,
     base_rate_note: result.base_rate.kind === "value" ? `${result.base_rate.at_or_above} of ${result.base_rate.n} five-year windows at this revenue scale grew FCF at least that fast` : result.base_rate.text,
+    ...reverseDcfChecks(result, years, { book, company, operands, sources }),
   };
 }
 
@@ -1634,6 +1636,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
         out.push(`- ${named(v.reverse_dcf.todays_multiple)}`, `- ${named(v.reverse_dcf.required_growth)}`);
         if (v.reverse_dcf.base_rate) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}: ${tagged(v.reverse_dcf.base_rate)}`);
         else if (v.reverse_dcf.base_rate_note) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}`);
+        out.push(...reverseDcfCheckLines(v.reverse_dcf, named, tagged));
       } else out.push(`- Reverse DCF: ${v.reverse_dcf.text}`);
       for (const note of v.notes) out.push(`- ${note}`);
     }

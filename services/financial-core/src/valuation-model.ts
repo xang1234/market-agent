@@ -30,6 +30,8 @@ export const VALUATION_OUTCOMES = {
 export type ValuationOutcome = keyof typeof VALUATION_OUTCOMES;
 export type ValuationOutcomeResult = Readonly<{ kind: "outcome"; outcome: ValuationOutcome; reason_code: ReasonCode | null; text: string }>;
 export type ValuationValue = Readonly<{ kind: "value"; value: ExactRational; text: string }>;
+/** V(g)'s three terms per share: the five years' discounted free cash flow, the discounted year-5 exit value, and net cash. They sum to V(g) exactly. */
+export type ValueParts = Readonly<{ cash_flows: ExactRational; exit: ExactRational; net_cash: ExactRational }>;
 export type RequiredGrowth = Readonly<{ kind: "value"; growth: ExactRational; steps: number; text: string }>;
 
 /** A Call's reported inputs and the owner's required return, each already certified upstream (ADR 0006's input table). */
@@ -86,13 +88,14 @@ const ASSUMPTION_RULES: ReadonlyArray<readonly [ValuationOutcome, (assumptions: 
   ["share_change_out_of_range", (a) => compareRationals(a.share_change, MINUS_ONE) <= 0],
 ];
 
-/** V(g): value per share at the Call date for annual growth `g`. */
-export function valuePerShare(inputs: ValuationInputs, assumptions: ValuationAssumptions, g: ExactRational): ValuationValue | ValuationOutcomeResult {
+/** V(g): value per share at the Call date for annual growth `g`, with its three terms. */
+export function valuePerShare(inputs: ValuationInputs, assumptions: ValuationAssumptions, g: ExactRational): (ValuationValue & Readonly<{ parts: ValueParts }>) | ValuationOutcomeResult {
   const declined = check(inputs, assumptions);
   if (declined !== null) return declined;
   if (compareRationals(g, MINUS_ONE) <= 0) return outcome("growth_out_of_range");
-  const value = model(inputs, assumptions, g);
-  return value === null ? outcome("numeric_limit_exceeded") : { kind: "value", value, text: fixed(roundRational(value, 2), 2) };
+  const parts = model(inputs, assumptions, g);
+  const value = total(parts);
+  return parts === null || value === null ? outcome("numeric_limit_exceeded") : { kind: "value", value, text: fixed(roundRational(value, 2), 2), parts };
 }
 
 /** Today's multiple, (P·S0 − N) / F0. */
@@ -113,8 +116,8 @@ export function todaysMultiple(inputs: ValuationInputs): ValuationValue | Valuat
 export function requiredGrowth(inputs: ValuationInputs, assumptions: ValuationAssumptions): RequiredGrowth | ValuationOutcomeResult {
   const declined = check(inputs, assumptions);
   if (declined !== null) return declined;
-  const lowest = model(inputs, assumptions, DOMAIN_LOW);
-  const highest = model(inputs, assumptions, DOMAIN_HIGH);
+  const lowest = total(model(inputs, assumptions, DOMAIN_LOW));
+  const highest = total(model(inputs, assumptions, DOMAIN_HIGH));
   if (lowest === null || highest === null) return outcome("numeric_limit_exceeded");
   if (compareRationals(lowest, inputs.price) > 0) return outcome("below_domain");
   if (compareRationals(highest, inputs.price) < 0) return outcome("above_domain");
@@ -124,7 +127,7 @@ export function requiredGrowth(inputs: ValuationInputs, assumptions: ValuationAs
   let high = DOMAIN_HIGH;
   for (let steps = 1; steps <= MAX_STEPS; steps += 1) {
     const middle = half(add(low, high));
-    const value = model(inputs, assumptions, middle);
+    const value = total(model(inputs, assumptions, middle));
     if (middle === null || value === null) return outcome("numeric_limit_exceeded");
     if (compareRationals(value, inputs.price) <= 0) low = middle;
     else high = middle;
@@ -149,8 +152,8 @@ function outcome(name: ValuationOutcome): ValuationOutcomeResult {
   return { kind: "outcome", outcome: name, ...VALUATION_OUTCOMES[name] };
 }
 
-// V(g) = Σ_{t=1..5} (F0/S0)·k^t + X·(F0/S0)·k^5 + N/S0, with k = (1+g) / ((1+d)(1+r)). Null past the numeric limits.
-function model(inputs: ValuationInputs, assumptions: ValuationAssumptions, g: ExactRational | null): ExactRational | null {
+// V(g) = Σ_{t=1..5} (F0/S0)·k^t + X·(F0/S0)·k^5 + N/S0, with k = (1+g) / ((1+d)(1+r)), as its three terms. Null past the numeric limits.
+function model(inputs: ValuationInputs, assumptions: ValuationAssumptions, g: ExactRational | null): ValueParts | null {
   const perShare = div(inputs.free_cash_flow, inputs.shares);
   const yearly = div(add(ONE, g), mul(add(ONE, assumptions.share_change), add(ONE, inputs.required_return)));
   let factor: ExactRational | null = ONE;
@@ -159,8 +162,12 @@ function model(inputs: ValuationInputs, assumptions: ValuationAssumptions, g: Ex
     factor = mul(factor, yearly);
     sum = add(sum, mul(perShare, factor));
   }
-  return add(add(sum, mul(mul(assumptions.exit_multiple, perShare), factor)), div(inputs.net_cash, inputs.shares));
+  const exit = mul(mul(assumptions.exit_multiple, perShare), factor);
+  const netCash = div(inputs.net_cash, inputs.shares);
+  return sum === null || exit === null || netCash === null ? null : { cash_flows: sum, exit, net_cash: netCash };
 }
+
+const total = (parts: ValueParts | null): Nullable => (parts === null ? null : add(add(parts.cash_flows, parts.exit), parts.net_cash));
 
 type Nullable = ExactRational | null;
 const lift = (operation: (left: ExactRational, right: ExactRational) => Nullable) => (left: Nullable, right: Nullable): Nullable =>

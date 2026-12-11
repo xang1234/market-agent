@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseFinancialDecimal } from "../src/exact-decimal.ts";
-import { compareRationals, rationalFromDecimal, type ExactRational } from "../src/rational.ts";
+import { addRationals, compareRationals, multiplyRationals, rationalFromDecimal, type ExactRational } from "../src/rational.ts";
 import { requiredGrowth, todaysMultiple, valuePerShare, type ValuationAssumptions, type ValuationInputs } from "../src/valuation-model.ts";
 
 function q(text: string): ExactRational {
@@ -41,6 +41,30 @@ test("V(g) reproduces ADR 0006's worked example, and V(10%) is exactly 205", () 
   assert.deepEqual(exact.value, q("205"));
   // Growth and share change enter only as (1 + g) / (1 + d): 10% growth diluted 10% a year is V(0%) undiluted.
   assert.deepEqual(text(valuePerShare(SYNTHETIC, { ...ASSUMED, share_change: q("0.1") }, q("0.1"))), ["value", "136.05"]);
+});
+
+test("V(g)'s three terms sum to V(g) exactly: at 10% growth they are 50 of cash flows, 150 of exit value and 5 of net cash", () => {
+  const sum = (parts: { cash_flows: ExactRational; exit: ExactRational; net_cash: ExactRational }) => addRationals(addRationals(parts.cash_flows, parts.exit)!, parts.net_cash)!;
+  // At g = r and d = 0, k = 1: five years of F0/S0 = 10, the exit 15 × 10, and N/S0 = 50 / 10.
+  const exact = valuePerShare(SYNTHETIC, ASSUMED, q("0.1"));
+  assert.ok(exact.kind === "value");
+  assert.deepEqual(exact.parts, { cash_flows: q("50"), exit: q("150"), net_cash: q("5") });
+  // Under net debt and at a solved growth whose fifth power has a long denominator, the parts still sum to V exactly.
+  for (const [inputs, g] of [[SYNTHETIC, q("-0.5")], [at({ net_cash: q("-300") }), q("0.093856811523437500")], [SYNTHETIC, q("1")]] as const) {
+    const result = valuePerShare(inputs, ASSUMED, g);
+    assert.ok(result.kind === "value");
+    assert.deepEqual(sum(result.parts), result.value);
+  }
+});
+
+test("required growth falls as the exit multiple rises: at 0.75x, 1x and 1.25x of 15 it is 14.6%, 9.4% and 5.3%", () => {
+  const solved = ["0.75", "1", "1.25"].map((scale) => {
+    const result = requiredGrowth(SYNTHETIC, { ...ASSUMED, exit_multiple: multiplyRationals(q("15"), q(scale))! });
+    assert.ok(result.kind === "value");
+    return result;
+  });
+  assert.deepEqual(solved.map((result) => result.text), ["14.6%", "9.4%", "5.3%"]);
+  assert.deepEqual([compareRationals(solved[0]!.growth, solved[1]!.growth), compareRationals(solved[1]!.growth, solved[2]!.growth)], [1, 1]);
 });
 
 test("V strictly increases in g across the domain", () => {
