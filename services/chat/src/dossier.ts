@@ -35,6 +35,8 @@ import {
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
+import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -296,6 +298,8 @@ export type CompanyRead = Readonly<{
   events: SectionStatus<ReadonlyArray<ClaimRow>>;
   filing_claims: SectionStatus<ReadonlyArray<ClaimRow>>;
   consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
+  // Each price-move window's start close, when the price was read (price-move.ts).
+  window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
 }>;
 
 // ---------------------------------------------------------------------------
@@ -319,6 +323,8 @@ export type ValuationData = Readonly<{
   // The inputs compute_valuation reruns the model on; null when one is not on file.
   inputs: ValuationInputsText | null;
   reverse_dcf: ReverseDcfSection;
+  // Warnings that a multiple shown may mislead (multiple-flags.ts); none when no price is shown, so no multiple is.
+  flags: ReadonlyArray<MultipleFlag>;
   // What was declined and why ("Share-based multiples are not shown: ...").
   notes: ReadonlyArray<string>;
 }>;
@@ -354,6 +360,7 @@ export type CompanyDossier = Readonly<{
   events: SectionStatus<ReadonlyArray<string>>;
   filing_claims: SectionStatus<ReadonlyArray<string>>;
   consensus: SectionStatus<ReadonlyArray<string>>;
+  price_move: SectionStatus<PriceMoveSection>;
 }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
@@ -625,6 +632,9 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     events: mapRows(read.events, (row) => book.claim(row, company, "event")),
     filing_claims: mapRows(read.filing_claims, (row) => book.claim(row, company, row.predicate)),
     consensus: read.consensus.status === "ok" ? nonEmpty(read.consensus.data.flatMap((row) => consensusEntry(row, company, book))) : read.consensus,
+    price_move: facts.status === "ok"
+      ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis: splitBasis(read, asOf), derive: (entry) => book.derived({ company, primary: null, ...entry }) })
+      : passThrough(facts),
   };
 }
 
@@ -642,7 +652,7 @@ function mapRows<R>(section: SectionStatus<ReadonlyArray<R>>, entry: (row: R) =>
 }
 
 // One fact per metric and period end: the loaders already chose one per period.
-type Period = Readonly<{ end: IsoDate; label: string; facts: ReadonlyMap<string, FactRow> }>;
+export type Period = Readonly<{ end: IsoDate; label: string; facts: ReadonlyMap<string, FactRow> }>;
 
 // Rows in one order whatever order they arrived in, so a period that holds two of a metric keeps the same one.
 const byIdentity = (a: FactRow, b: FactRow) =>
@@ -951,21 +961,13 @@ function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formu
 // ---------------------------------------------------------------------------
 // Valuation
 
-function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
-  if (read.price.status === "declined") {
-    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), notes: [read.price.text] } };
-  }
-  if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
+/** A company's split basis at the cutoff: prices and filed per-share figures restated to its reference date, by the split history when it is verified through it. */
+export type SplitBasis = ReturnType<typeof splitBasis>;
+
+function splitBasis(read: CompanyRead, asOf: string) {
   const profile = read.profile.status === "ok" ? read.profile.data : null;
   const zone = profile?.listing_timezone ?? "America/New_York";
-  const price = read.price.data;
-  const notes: string[] = [];
-  const values: Partial<Record<ValuationMetric, string>> = {};
   const reference = splitReferenceDate(asOf, zone);
-  if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
-    const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), notes: [text] } };
-  }
   const splits = read.splits?.status === "ok" && splitHistoryCovers(read.splits.checked_at, reference, zone) ? read.splits : null;
   const restate = (native: ExactRational, kind: MetricValueKind, filedOn: IsoDate): ExactRational | null => {
     if (filedOn > reference) return null;
@@ -1004,6 +1006,22 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     });
     return restated.ok ? { status: "ok", value: restated.value } : { status: "incompatible_basis" };
   };
+  return { zone, splits, restate, restateFact };
+}
+
+function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, company: Company, book: Book, asOf: string): SectionStatus<ValuationData> {
+  if (read.price.status === "declined") {
+    return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), flags: [], notes: [read.price.text] } };
+  }
+  if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
+  const { zone, restate, restateFact } = splitBasis(read, asOf);
+  const price = read.price.data;
+  const notes: string[] = [];
+  const values: Partial<Record<ValuationMetric, string>> = {};
+  if (!price.frozen && price.trade_date < lastRegularSessionDate(asOf, zone)) {
+    const text = "The price is not shown: the latest stored price is older than the last completed trading session.";
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("stale_input", text), flags: [], notes: [text] } };
+  }
   const priceValue = price.as_filed_on === null ? rational(price.value) : restate(rational(price.value)!, "price", price.as_filed_on);
   const priceSource = [price.source_id];
   const priceCurrency = price.currency.trim().toUpperCase();
@@ -1013,7 +1031,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     book.derived({ company, label, period, value, unit, currency: priceCurrency, formula, primary: null, operands, sources });
   if (priceValue === null) {
     const text = "The price is not shown: the split history is not verified through the cutoff, so the stored close cannot be put on its share basis.";
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), notes: [text] } };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined("split_history_unverified", text), flags: [], notes: [text] } };
   }
   values.price = plain(price.kind === "price_observation" ? "Share price" : "Last close", priceValue, "per_share",
     price.kind === "price_observation" ? `latest price observation known by the cutoff, traded ${price.trade_date}` : `close of the ${price.trade_date} session (split-adjusted market bar)`, [], `on ${price.trade_date}`);
@@ -1133,6 +1151,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   }
 
+  let pe: FlagInput["pe"] = null;
   if (eps) {
     if (sameCurrency([eps], priceCurrency)) {
       // Diluted EPS filed for continuing operations (#875) names that scope in P/E's label, as FCF's does in EV/FCF.
@@ -1141,6 +1160,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       const restatedEps = restateFact(eps, "per_share");
       if (restatedEps.status === "ok" && rationalSign(restatedEps.value) > 0) {
         values.pe = plain(`P/E on ${latest!.label} ${epsLabel}`, div(priceValue, restatedEps.value)!, "multiple", "price / diluted EPS (split-restated)", [eps], period);
+        pe = { id: values.pe, eps: restatedEps.value, row: eps, period: latest!.label };
         if (epsScopes.length > 0) notes.push(`Note: ${latest!.label} ${epsLabel}.`);
       } else if (restatedEps.status === "incompatible_basis") {
         notes.push("P/E is not shown: diluted EPS does not have a verifiable as-filed split basis.");
@@ -1152,9 +1172,17 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   }
 
+  const flags = multipleFlags({
+    company, book, years, quarters: periodsOf(rows, "fiscal_q"), price: { value: priceValue, currency: priceCurrency, period, source_ids: priceSource }, pe, ev_to_fcf: values.ev_to_fcf,
+    restate_shares: (row) => {
+      const restated = restateFact(row, "share_count_average");
+      return restated.status === "ok" ? restated.value : null;
+    },
+  });
+
   if (shareDecline !== null || shareRow === null || shares === null) {
     const decline = shareDecline ?? { reason: "missing_input", text: "No share count is on file." };
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), notes } };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), flags, notes } };
   }
 
   const revenue = facts?.get("revenue");
@@ -1177,16 +1205,16 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     : null;
   if (inputs === null) {
     if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), notes } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes } };
     }
     if (debtFace !== null) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${faceUnreadText(debtFace)}.`), notes } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${faceUnreadText(debtFace)}.`), flags, notes } };
     }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
-    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), notes } };
+    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
-  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), notes } };
+  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), flags, notes } };
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {
@@ -1578,6 +1606,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
+  ["price_move", "price move split"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -1638,6 +1667,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
         else if (v.reverse_dcf.base_rate_note) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}`);
         out.push(...reverseDcfCheckLines(v.reverse_dcf, named, tagged));
       } else out.push(`- Reverse DCF: ${v.reverse_dcf.text}`);
+      out.push(...flagLines(v.flags, named));
       for (const note of v.notes) out.push(`- ${note}`);
     }
     if (company.segments.status === "ok") {
@@ -1653,6 +1683,22 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       out.push("", "### Price performance");
       for (const id of [p.ytd_return, p.last_close, p.one_year_return]) if (id) out.push(`- ${named(id)}`);
       for (const note of p.notes) out.push(`- ${note}`);
+    }
+    if (company.price_move.status === "ok") {
+      const move = company.price_move.data;
+      out.push("", "### Price move split: TTM diluted EPS and trailing P/E (price = EPS × P/E, so the log shares sum to 100%)");
+      if (move.kind === "declined") out.push(`- ${move.text}`);
+      else {
+        for (const window of move.windows) {
+          const over = `Over ${window.years === 1 ? "1 year" : `${window.years} years`}`;
+          if (window.kind === "declined") {
+            out.push(`- ${over}: not split. ${window.text}`);
+            continue;
+          }
+          const shares = window.eps_share && window.pe_share ? `; of the log move, EPS ${tagged(window.eps_share)} and P/E ${tagged(window.pe_share)}` : "; the price did not move, so there is no move to share out";
+          out.push(`- ${over} (${window.start_date} close to the ${move.price_date} price; TTM EPS to ${window.ttm_start} and to ${move.ttm_end}): price ${tagged(window.price)}, from EPS ${tagged(window.eps)} compounded with P/E ${tagged(window.pe)}${shares}`);
+        }
+      }
     }
     if (company.guidance_record.status === "ok") {
       out.push("", "### Guidance record", ...company.guidance_record.data.rows.map((row) => `- ${row}`), ...company.guidance_record.data.summary.map((row) => `- ${row}`));
