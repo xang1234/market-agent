@@ -117,6 +117,10 @@ test("small_denominator: EPS under $0.20 makes a $0.10 fall more than double the
   assert.deepEqual(cited(tiny, present), ["Diluted EPS, FY2026: $0.15", "P/E on FY2026 diluted EPS, at the 2026-08-31 price: 1,189.33x"]);
 
   assert.equal(flagsOf(build(replaced(BASE, fy2026({ eps_diluted: "0.20" })))).flag("small_denominator").status, "absent");
+  // At $0.10 or less the fall leaves no positive EPS, so there is no larger P/E to speak of.
+  const wiped = flagsOf(build(replaced(BASE, fy2026({ eps_diluted: "0.10" })))).flag("small_denominator");
+  assert.equal(wiped.status, "present");
+  assert.match(wiped.text, /^Diluted EPS is \$0\.10 or less, so a \$0\.10 fall in it would leave no positive earnings and no P\/E/u);
   assert.equal(flagsOf(build(BASE)).flag("small_denominator").status, "absent");
 
   // $0.60 filed before a 1:4 split is $0.15 on the price's basis.

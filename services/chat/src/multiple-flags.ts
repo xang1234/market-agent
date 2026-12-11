@@ -309,9 +309,11 @@ const RULES = [
       ? decline("no_multiple", "No P/E is shown.")
       : price.currency !== "USD" ? decline("incompatible_currency", `The $0.10 test is in US dollars and the price is in ${price.currency}.`) : pe),
     predicate: (pe) => compareRationals(pe.eps, SMALL_EPS) < 0,
-    text: (_pe, present) => present
-      ? "Diluted EPS is under $0.20, so a $0.10 fall in it would more than double the P/E: the multiple is noise."
-      : "Diluted EPS is $0.20 or more, so a $0.10 fall in it at most doubles the P/E.",
+    text: (pe, present) => !present
+      ? "Diluted EPS is $0.20 or more, so a $0.10 fall in it at most doubles the P/E."
+      : compareRationals(pe.eps, EPS_MOVE) <= 0
+        ? "Diluted EPS is $0.10 or less, so a $0.10 fall in it would leave no positive earnings and no P/E: the multiple is noise."
+        : "Diluted EPS is under $0.20, so a $0.10 fall in it would more than double the P/E: the multiple is noise.",
     // The EPS the P/E divides by: the filed fact, or the fact restated to the price's split basis.
     refs: (pe, cite) => [
       compareRationals(pe.eps, amount(pe.row)) === 0
