@@ -1,0 +1,228 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { buildTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type CompanyRead, type DerivedEntry, type FactRow } from "../src/dossier.ts";
+import type { ReturnFigure, ReturnsOnCapital } from "../src/returns-on-capital.ts";
+import { stableUuid } from "../src/chat-ids.ts";
+import { AS_OF, companyRead, fact, ok, year } from "./dossier-fixtures.ts";
+
+const M = (millions: number) => `${millions}000000`;
+
+// Fiscal years ending Dec 31: operating income in $M, taxed at 20% (pretax income equal to it).
+const INCOME: ReadonlyArray<readonly [end: string, fiscalYear: number, operating: number]> = [
+  ["2025-12-31", 2025, 1000], ["2024-12-31", 2024, 900], ["2023-12-31", 2023, 700],
+  ["2022-12-31", 2022, 600], ["2021-12-31", 2021, 550], ["2020-12-31", 2020, 500],
+];
+// Invested capital at each year end in $M: equity + 1,000 debt − 500 cash.
+const CAPITAL: Readonly<Record<string, number>> = {
+  "2025-12-31": 4100, "2024-12-31": 3900, "2023-12-31": 3900, "2022-12-31": 2100, "2021-12-31": 1900, "2020-12-31": 1100, "2019-12-31": 900,
+};
+
+function rows(capital: Readonly<Record<string, number>> = CAPITAL): FactRow[] {
+  return [
+    ...INCOME.flatMap(([end, fiscalYear, operating]) =>
+      year(end, fiscalYear, { revenue: M(operating * 4), operating_income: M(operating), pretax_income: M(operating), income_tax_expense: M(operating / 5) })),
+    ...Object.entries(capital).flatMap(([end, invested]) => [
+      fact("total_equity", "point", end, M(invested - 500)),
+      fact("long_term_debt_noncurrent", "point", end, M(1000)),
+      fact("cash_and_equivalents", "point", end, M(500)),
+    ]),
+    ...year("2025-12-31", 2025, { operating_cash_flow: M(900), capex: M(100), dividends_paid: M(150), share_repurchases: M(250) }),
+  ];
+}
+
+const without = (facts: ReadonlyArray<FactRow>, metric: string, end: string) => facts.filter((row) => !(row.metric_key === metric && row.period_end === end));
+const replaced = (facts: ReadonlyArray<FactRow>, metric: string, end: string, value: string, extra: Partial<FactRow> = {}) =>
+  facts.map((row) => (row.metric_key === metric && row.period_end === end ? { ...row, value, ...extra } : row));
+
+function returnsOf(facts: ReadonlyArray<FactRow>, overrides: Partial<CompanyRead> = {}) {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(facts, overrides)] });
+  const section = dossier.companies[0]!.returns_on_capital;
+  assert.equal(section.status, "ok");
+  const value = (id: string | null | undefined) => dossier.entries.get(id!) as DerivedEntry;
+  return { data: section.data, value, markdown: renderDossierMarkdown(dossier) };
+}
+
+const ROIIC = (data: ReturnsOnCapital, years: number): ReturnFigure => {
+  assert.equal(data.returns.kind, "value");
+  return data.returns.roiic.find((window) => window.years === years)!.figure;
+};
+const declinedText = (figure: ReturnFigure | ReturnsOnCapital["returns"]) => (figure.kind === "declined" ? [figure.reason_code, figure.text] : ["value"]);
+
+test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the payout and sustainable growth are exact", () => {
+  const { data, value, markdown } = returnsOf(rows());
+  // 1,000 × (1 − 200 / 1,000)
+  assert.equal(value(data.nopat).numeric_value, "800000000");
+  // (3,900 + 4,100) / 2
+  assert.equal(value(data.invested_capital).numeric_value, "4000000000");
+  assert.equal(value(data.invested_capital).label, "Invested capital (average of 2024-12-31 and 2025-12-31 balances)");
+  assert.equal(data.returns.kind, "value");
+  const roic = value(data.returns.roic);
+  assert.equal(roic.numeric_value, "20");
+  assert.match(roic.formula, /^NOPAT \/ invested capital; NOPAT = operating income × \(1 − income tax expense \/ pretax income\), an effective tax rate of 20\.00%; invested capital = \(stockholders' equity \+ total debt − cash and investments\) at 2024-12-31 and at 2025-12-31, averaged$/u);
+  // Operating income, tax and pretax income, then the closing and opening balances' equity, debt and cash.
+  assert.equal(roic.operand_fact_ids.length, 3 + 6);
+  assert.equal(value(data.invested_capital).primary_fact_id, rows().find((row) => row.metric_key === "total_equity" && row.period_end === "2025-12-31")!.fact_id);
+  // (800 − 480) / (4,000 − 2,000): below ROIC, so ROIC fell from 24% in FY2022.
+  const three = ROIIC(data, 3);
+  assert.equal(three.kind, "value");
+  assert.equal(value(three.id).numeric_value, "16");
+  assert.equal(value(three.id).period, "FY2022 to FY2025");
+  // (800 − 400) / (4,000 − 1,000)
+  const five = ROIIC(data, 5);
+  assert.equal(five.kind, "value");
+  assert.equal(value(five.id).numeric_value, "13.3333333333");
+  // 4,000 against FY2024's 3,900 is under 5% growth: no return on so small a change.
+  assert.deepEqual(declinedText(ROIIC(data, 1)), ["small_capital_change", "ROIIC over 1 year is not computed: invested capital grew less than 5% from FY2024 to FY2025, too little for a return on the change to mean anything."]);
+  assert.deepEqual(data.returns.trajectory, { kind: "falling", roiic: three.id });
+  // (150 + 250) / (900 − 100), then 20% × (1 − 50%)
+  assert.equal(data.payout.kind, "value");
+  assert.equal(value(data.payout.id).numeric_value, "50");
+  assert.equal(data.sustainable_growth.kind, "value");
+  assert.equal(value(data.sustainable_growth.id).numeric_value, "10");
+
+  const section = markdown.slice(markdown.indexOf("### Returns on capital"), markdown.indexOf("- Basis:"));
+  assert.equal(section, [
+    "### Returns on capital, FY2025",
+    `- NOPAT, FY2025: $800.00M [${data.nopat}]`,
+    `- Invested capital (average of 2024-12-31 and 2025-12-31 balances), FY2025: $4.00B [${data.invested_capital}]`,
+    `- ROIC, FY2025: 20.00% [${data.returns.roic}]`,
+    "- ROIIC over 1 year is not computed: invested capital grew less than 5% from FY2024 to FY2025, too little for a return on the change to mean anything.",
+    `- ROIIC over 3 years, FY2022 to FY2025: 16.00% [${three.id}]`,
+    `- ROIIC over 5 years, FY2020 to FY2025: 13.33% [${five.id}]`,
+    `- ROIIC over three years 16.00% [${three.id}] is below ROIC 20.00% [${data.returns.roic}]: returns on new capital are below the current return, so ROIC is falling.`,
+    `- Reinvestment payout, FY2025: 50.00% [${data.payout.id}]`,
+    `- Sustainable growth, FY2025: 10.00% [${data.sustainable_growth.id}]`,
+    "",
+  ].join("\n"));
+  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income\); invested capital is stockholders' equity \+ total debt − cash and investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
+});
+
+test("returns on capital are the same whatever order the rows arrive in", () => {
+  const facts = rows();
+  const first = returnsOf(facts).markdown;
+  for (const order of [[...facts].reverse(), [...facts].sort((a, b) => a.fact_id.localeCompare(b.fact_id))]) assert.equal(returnsOf(order).markdown, first);
+});
+
+test("an earlier year is found by its end date, not its fiscal label", () => {
+  // A moved fiscal calendar labels the year ending 2022-12-31 FY2021; it is still the year three years back.
+  const facts = rows().map((row) => (row.period_kind === "fiscal_y" && row.period_end === "2022-12-31" ? { ...row, fiscal_year: 2021 } : row));
+  const { data, value } = returnsOf(facts);
+  const three = ROIIC(data, 3);
+  assert.equal(three.kind, "value");
+  assert.equal(value(three.id).numeric_value, "16");
+  assert.equal(value(three.id).period, "FY2021 to FY2025");
+});
+
+test("ROIIC at or above ROIC says ROIC is not falling", () => {
+  // FY2022 NOPAT 240: (800 − 240) / 2,000 = 28%, above ROIC's 20%.
+  const facts = [...without(without(without(without(rows(), "operating_income", "2022-12-31"), "pretax_income", "2022-12-31"), "income_tax_expense", "2022-12-31"), "revenue", "2022-12-31"),
+    ...year("2022-12-31", 2022, { revenue: M(1200), operating_income: M(300), pretax_income: M(300), income_tax_expense: M(60) })];
+  const { data, value, markdown } = returnsOf(facts);
+  assert.equal(data.returns.kind, "value");
+  const three = ROIIC(data, 3);
+  assert.equal(three.kind, "value");
+  assert.equal(value(three.id).numeric_value, "28");
+  assert.deepEqual(data.returns.trajectory, { kind: "not_falling", roiic: three.id });
+  assert.match(markdown, /^- ROIIC over three years 28\.00% \[D\d+\] is at or above ROIC 20\.00% \[D\d+\]: returns on new capital are not below the current return, so ROIC is not falling\.$/mu);
+});
+
+test("without a certified opening balance, every year reads invested capital at its close, and says so", () => {
+  const facts = without(rows(), "total_equity", "2024-12-31");
+  const { data, value, markdown } = returnsOf(facts);
+  assert.equal(value(data.invested_capital).label, "Invested capital at 2025-12-31");
+  assert.equal(value(data.invested_capital).numeric_value, "4100000000");
+  assert.equal(data.returns.kind, "value");
+  // 800 / 4,100
+  assert.equal(value(data.returns.roic).numeric_value, "19.512195122");
+  // (800 − 480) / (4,100 − 2,100), each year at its close.
+  const three = ROIIC(data, 3);
+  assert.equal(three.kind, "value");
+  assert.equal(value(three.id).numeric_value, "16");
+  assert.deepEqual(declinedText(ROIIC(data, 1)), ["missing_input", "ROIIC over 1 year is not computed: stockholders' equity at 2024-12-31 is not on file."]);
+  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and investments, the closing balance;/u);
+});
+
+const FACE: BalanceFaceRead = {
+  period_end: "2025-12-31", source_id: stableUuid("returns-test:10-K"), evidence_ref: "https://www.sec.gov/Archives/edgar/data/1/000000000026000001/MetaLinks.json",
+  evidence_hash: "c".repeat(64), statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: ["NotesPayableCurrent"], off_face_debt_lines: [], failure: null,
+  reported_at: "2026-02-25T00:00:00.000Z", observed_at: "2026-02-26T00:00:00.000Z",
+};
+
+test("ROIC declines with its reason, never as zero: the latest year's NOPAT or invested capital cannot be read", () => {
+  const cases: ReadonlyArray<readonly [string, FactRow[], Partial<CompanyRead>, string, string]> = [
+    ["a missing tax line", without(rows(), "income_tax_expense", "2025-12-31"), {}, "missing_input", "FY2025 income tax expense is not on file"],
+    ["no tax line or pretax income", without(without(rows(), "income_tax_expense", "2025-12-31"), "pretax_income", "2025-12-31"), {}, "missing_input", "FY2025 income tax expense and pretax income are not on file"],
+    ["a pretax loss", replaced(rows(), "pretax_income", "2025-12-31", "-10000000"), {}, "nonpositive_denominator", "FY2025 pretax income is not positive, so it has no effective tax rate"],
+    ["a net tax benefit", replaced(rows(), "income_tax_expense", "2025-12-31", "-50000000"), {}, "tax_rate_out_of_range", "the FY2025 effective tax rate (income tax expense / pretax income) is negative, a net tax benefit"],
+    ["tax above pretax income", replaced(rows(), "income_tax_expense", "2025-12-31", M(1200)), {}, "tax_rate_out_of_range", "FY2025 income tax expense exceeds pretax income"],
+    ["tax in another currency", replaced(rows(), "income_tax_expense", "2025-12-31", M(200), { currency: "EUR" }), {}, "incompatible_currency", "FY2025 operating income, income tax expense and pretax income are not in one currency"],
+    ["no equity at the close", without(rows(), "total_equity", "2025-12-31"), {}, "missing_input", "stockholders' equity at 2025-12-31 is not on file"],
+    ["no cash at the close", without(rows(), "cash_and_equivalents", "2025-12-31"), {}, "missing_input", "cash at 2025-12-31 is not on file"],
+    ["debt lines in two currencies", [...rows(), fact("commercial_paper", "point", "2025-12-31", M(10), { currency: "EUR" })], {}, "incompatible_currency", "the total debt lines at 2025-12-31 are in different currencies"],
+    ["debt lines that overlap", [...rows(), fact("debt_current", "point", "2025-12-31", M(60)), fact("long_term_debt_current", "point", "2025-12-31", M(40)), fact("short_term_borrowings", "point", "2025-12-31", M(30))], {}, "conflicting_evidence", "the total debt lines at 2025-12-31 conflict or overlap, so they cannot be summed"],
+    ["a debt line reported before and missing now", [...rows(), fact("commercial_paper", "point", "2024-12-31", M(10))], {}, "missing_input", "a total debt line reported before is missing or ineligible at 2025-12-31, so it cannot be read as zero"],
+    ["equity in another currency", replaced(rows(), "total_equity", "2025-12-31", M(3600), { currency: "EUR" }), {}, "incompatible_currency", "stockholders' equity, debt and cash at 2025-12-31 are not in one currency"],
+    // #886: a balance sheet line nothing reads may hold debt, so total debt, and invested capital with it, is withheld.
+    ["a debt face line nothing reads", rows(), { balance_faces: ok([FACE]) }, "absence_unverified",
+      `total debt at 2025-12-31 is withheld: the balance sheet (${FACE.statement_role}) of the 10-K filed 2026-02-25 presents us-gaap:NotesPayableCurrent, which may hold debt the stored debt lines do not account for, per ${FACE.evidence_ref} (sha256 ${"c".repeat(64)})`],
+  ];
+  for (const [name, facts, overrides, code, why] of cases) {
+    const { data, markdown } = returnsOf(facts, overrides);
+    assert.deepEqual(declinedText(data.returns), [code, `ROIC, ROIIC and the ROIC trajectory are not computed: ${why}.`], name);
+    assert.deepEqual(declinedText(data.sustainable_growth), [code, "Sustainable growth is not computed: ROIC is not computed."], name);
+    assert.ok(markdown.includes(`- ROIC, ROIIC and the ROIC trajectory are not computed: ${why}.\n`), name);
+    assert.doesNotMatch(markdown, /- ROIC, FY2025:/u, name);
+  }
+});
+
+test("invested capital at or below zero is shown with its tag, and ROIC declines on it", () => {
+  // A negative-equity name holding more cash than debt: equity −2,000 at both ends, so capital is −1,500.
+  const { data, value, markdown } = returnsOf(rows({ ...CAPITAL, "2025-12-31": -1500, "2024-12-31": -1500 }));
+  assert.equal(value(data.invested_capital).numeric_value, "-1500000000");
+  assert.equal(value(data.nopat).numeric_value, "800000000");
+  assert.deepEqual(declinedText(data.returns), ["nonpositive_denominator", "ROIC, ROIIC and the ROIC trajectory are not computed: invested capital for FY2025 is not positive."]);
+  assert.match(markdown, /^- Invested capital \(average of 2024-12-31 and 2025-12-31 balances\), FY2025: -\$1\.50B \[D\d+\]$/mu);
+});
+
+test("each ROIIC window declines on its own reason, and the trajectory declines with the three-year window", () => {
+  const cases: ReadonlyArray<readonly [string, FactRow[], number, string, string]> = [
+    ["no year five years back", INCOME.filter(([end]) => end === "2020-12-31").reduce((facts, [end]) => facts.filter((row) => !(row.period_kind === "fiscal_y" && row.period_end === end)), rows()),
+      5, "missing_input", "no fiscal year ending five years before FY2025 is on file"],
+    ["no tax line three years back", without(rows(), "income_tax_expense", "2022-12-31"), 3, "missing_input", "FY2022 income tax expense is not on file"],
+    ["no cash at the opening three years back", without(rows(), "cash_and_equivalents", "2021-12-31"), 3, "missing_input", "cash at 2021-12-31 is not on file"],
+    ["no balance sheet a year before the window's start", without(rows(), "total_equity", "2019-12-31"), 5, "missing_input", "no balance sheet a year before 2020-12-31 is on file"],
+    ["capital at or below zero three years back", rows({ ...CAPITAL, "2022-12-31": -100, "2021-12-31": -100 }), 3, "nonpositive_denominator", "invested capital for FY2022 is not positive"],
+    ["capital that fell", rows({ ...CAPITAL, "2020-12-31": 4500, "2019-12-31": 4500 }), 5, "nonpositive_denominator", "invested capital did not grow from FY2020 to FY2025"],
+    ["a year in another currency", rows().map((row) => (row.period_end === "2022-12-31" || row.period_end === "2021-12-31" ? { ...row, currency: "EUR" } : row)), 3, "incompatible_currency", "FY2022 and FY2025 figures are not in one currency"],
+  ];
+  for (const [name, facts, years, code, why] of cases) {
+    const { data } = returnsOf(facts);
+    assert.deepEqual(declinedText(ROIIC(data, years)), [code, `ROIIC over ${years} year${years === 1 ? "" : "s"} is not computed: ${why}.`], name);
+    assert.equal(data.returns.kind, "value");
+    if (years === 3) assert.deepEqual(data.returns.trajectory, { kind: "declined", reason_code: code, text: "The ROIC trajectory is not computed: ROIIC over three years is not computed." }, name);
+    else assert.equal(data.returns.trajectory.kind, "falling", name);
+  }
+});
+
+test("the reinvestment payout and sustainable growth decline with their reason, while ROIC still computes", () => {
+  const cases: ReadonlyArray<readonly [string, FactRow[], string, string]> = [
+    ["no dividends or buybacks on file", without(without(rows(), "dividends_paid", "2025-12-31"), "share_repurchases", "2025-12-31"), "missing_input", "FY2025 dividends paid and share repurchases are not on file"],
+    ["no capex on file", without(rows(), "capex", "2025-12-31"), "missing_input", "FY2025 capex is not on file"],
+    ["negative free cash flow", replaced(rows(), "capex", "2025-12-31", M(950)), "nonpositive_denominator", "FY2025 free cash flow is not positive"],
+    ["cash flows in two currencies", replaced(rows(), "dividends_paid", "2025-12-31", M(150), { currency: "EUR" }), "incompatible_currency", "FY2025 cash flow figures are not in one currency"],
+  ];
+  for (const [name, facts, code, why] of cases) {
+    const { data, value } = returnsOf(facts);
+    assert.deepEqual(declinedText(data.payout), [code, `The reinvestment payout is not computed: ${why}.`], name);
+    assert.deepEqual(declinedText(data.sustainable_growth), [code, "Sustainable growth is not computed: the reinvestment payout is not computed."], name);
+    assert.equal(data.returns.kind, "value");
+    assert.equal(value(data.returns.roic).numeric_value, "20", name);
+  }
+});
+
+test("with no fiscal year on file, returns on capital are not on file", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([fact("total_equity", "point", "2025-12-31", M(100))])] });
+  assert.deepEqual(dossier.companies[0]!.returns_on_capital, { status: "not_on_file" });
+  assert.match(renderDossierMarkdown(dossier), /^Not on file: .*returns on capital/mu);
+});

@@ -61,6 +61,7 @@ const EXPLANATIONS_PER_QUARTER = 3;
 export const DOSSIER_METRICS = [
   "revenue", "gross_profit", "operating_income", "net_income", "net_income_consolidated", "operating_cash_flow", "capex",
   "stock_based_compensation", "stock_based_compensation_expense", "eps_diluted", "weighted_average_diluted_shares", "shares_outstanding",
+  "income_tax_expense", "pretax_income", "total_equity",
   ...BALANCE_COMPONENTS.map((component) => component.metric_key), "total_debt",
 ];
 
