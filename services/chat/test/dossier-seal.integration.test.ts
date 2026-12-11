@@ -880,7 +880,8 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
 
     // After Monday 2026-08-31 closes (GOLDEN_AS_OF), Friday's bar is stale in live mode, but allowed in frozen mode.
     const liveStale = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: nvdpListing }, listing, false);
-    assert.equal(liveStale.status, "not_on_file");
+    assert.equal(liveStale.status, "declined");
+    assert.equal(liveStale.reason_code, "stale_input", "a bar found but older than the last session reads as stale, not as no price on file");
     const frozenOk = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: nvdpListing }, listing, true);
     assert.equal(frozenOk.status, "ok");
     assert.equal(frozenOk.data.frozen, true);

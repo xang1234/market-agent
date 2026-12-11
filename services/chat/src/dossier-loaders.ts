@@ -897,8 +897,9 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
     );
   if (picked === undefined) return noUsableBar();
   const tradeDate = picked.tradeDate;
+  // A bar older than the last completed session is a stale price, whatever selectPrice found.
   if (!frozenPrices && tradeDate < lastRegularSessionDate(read.as_of, listing.timezone)) {
-    return noUsableBar();
+    return { status: "declined", reason_code: "stale_input", text: PRICE_DECLINE_TEXT.stale_input! };
   }
   return {
     status: "ok",
