@@ -82,7 +82,7 @@ test("sections not on file fold into one quiet line, and a failed read says noth
   const markdown = renderDossierMarkdown(dossier);
   const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
   assert.equal(missing.length, 1);
-  assert.equal(missing[0], "Not on file: annual financials, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus, price move split.");
+  assert.equal(missing[0], "Not on file: annual financials, returns on capital, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus, price move split.");
   assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
   assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
   assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");

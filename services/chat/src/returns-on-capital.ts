@@ -1,0 +1,316 @@
+// Returns on capital (#904): ROIC, ROIIC over one, three and five fiscal years, whether returns on new
+// capital run below ROIC, the reinvestment payout and sustainable growth, from a company's filed 10-K
+// figures with exact arithmetic. Earlier years are found by end date. A figure that cannot be computed
+// says why. dossier.ts builds the section with its entry book and balance sums.
+import { endsStepsApart } from "../../financial-core/src/periods.ts";
+import {
+  addRationals,
+  compareRationals,
+  divideRationals,
+  multiplyRationals,
+  rationalFromDecimal,
+  rationalSign,
+  subtractRationals,
+  type ExactRational,
+} from "../../financial-core/src/rational.ts";
+import {
+  balancesAt,
+  balanceSum,
+  displayValue,
+  faceUnreadText,
+  provenAbsent,
+  rational,
+  type BalanceSum,
+  type BalanceSumResult,
+  type Book,
+  type Company,
+  type CompanyRead,
+  type FactRow,
+  type Period,
+  type SectionStatus,
+} from "./dossier.ts";
+
+type IsoDate = string;
+
+export type DeclineCode =
+  | "missing_input"
+  | "incompatible_currency"
+  | "conflicting_evidence"
+  | "absence_unverified"
+  | "nonpositive_denominator"
+  | "tax_rate_out_of_range"
+  | "small_capital_change";
+
+export type ReturnsDecline = Readonly<{ kind: "declined"; reason_code: DeclineCode; text: string }>;
+export type ReturnFigure = Readonly<{ kind: "value"; id: string }> | ReturnsDecline;
+
+export type ReturnsOnCapital = Readonly<{
+  period: string;
+  basis: string;
+  // Entry ids, null when not computed (returns says why).
+  nopat: string | null;
+  invested_capital: string | null;
+  // ROIC with its ROIIC windows and their trajectory, declined as one when ROIC cannot be computed.
+  returns:
+    | Readonly<{
+      kind: "value";
+      roic: string;
+      roiic: ReadonlyArray<Readonly<{ years: number; figure: ReturnFigure }>>;
+      // ROIIC over TRAJECTORY_YEARS against ROIC: below it, ROIC fell over those years.
+      trajectory: Readonly<{ kind: "falling" | "not_falling"; roiic: string }> | ReturnsDecline;
+    }>
+    | ReturnsDecline;
+  payout: ReturnFigure;
+  sustainable_growth: ReturnFigure;
+}>;
+
+const ROIIC_YEARS = [1, 3, 5] as const;
+const TRAJECTORY_YEARS = 3;
+const YEARS_IN_WORDS: Readonly<Record<number, string>> = { 1: "one year", 3: "three years", 5: "five years" };
+const exactly = (coefficient: bigint, scale = 0) => rationalFromDecimal({ coefficient, scale })!;
+const ONE = exactly(1n);
+const TWO = exactly(2n);
+const HUNDRED = exactly(100n);
+// ponytail: a fixed floor; invested capital that grew less than this is within ordinary year-end swings, so a return on the change is noise.
+const MIN_CAPITAL_GROWTH = exactly(5n, 2);
+const CAPITAL = "stockholders' equity + total debt − cash and current investments";
+// Long-term securities are capital the business holds, not idle cash: netting them made AAPL's ROIC 275% (#911).
+// The marketable securities total is left out too: a filer of only the total declines, else its current line is summed.
+const NONCURRENT_CASH: ReadonlySet<string> = new Set(["marketable_securities", "marketable_securities_noncurrent", "available_for_sale_debt_securities_noncurrent", "available_for_sale_debt_securities_excluding_accrued_interest_noncurrent"]);
+const NOPAT = "operating income × (1 − income tax expense / pretax income, or pretax income before equity-method income when only that is filed)";
+// Pretax income, else the figure before equity-method income a filer such as PM or CAT tags alone (sec-edgar.ts).
+const PRETAX = [["pretax income", "pretax_income"], ["pretax income before equity-method income", "pretax_income_before_equity_method"]] as const;
+
+type Why = Readonly<{ ok: false; reason_code: DeclineCode; why: string }>;
+type Amount = Readonly<{ ok: true; value: ExactRational; rows: ReadonlyArray<FactRow> }>;
+type Nopat = Amount & Readonly<{ rate: ExactRational; pretax: string }>;
+type Capital = Amount & Readonly<{ label: string; formula: string; sources: ReadonlyArray<string> }>;
+type Roic = Amount & Readonly<{ nopat: Nopat; capital: Capital }>;
+type Window =
+  | Readonly<{ kind: "value"; years: number; id: string; value: ExactRational }>
+  | Readonly<{ kind: "declined"; years: number; decline: ReturnsDecline }>;
+
+const fail = (reason_code: DeclineCode, why: string): Why => ({ ok: false, reason_code, why });
+const declined = (subject: string, failure: Pick<Why, "reason_code" | "why">, verb = "is"): ReturnsDecline =>
+  ({ kind: "declined", reason_code: failure.reason_code, text: `${subject} ${verb} not computed: ${failure.why}.` });
+const listed = (names: ReadonlyArray<string>) => (names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
+const notOnFile = (label: string, names: ReadonlyArray<string>) => fail("missing_input", `${label} ${listed(names)} ${names.length === 1 ? "is" : "are"} not on file`);
+const oneCurrency = (rows: ReadonlyArray<FactRow>) => new Set(rows.map((row) => row.currency?.trim().toUpperCase() ?? "")).size <= 1;
+const ratio = (numerator: ExactRational, denominator: ExactRational) => divideRationals(numerator, denominator)!;
+const percent = (value: ExactRational) => multiplyRationals(value, HUNDRED)!;
+const nopatFormula = (nopat: Nopat) => `operating income × (1 − income tax expense / ${nopat.pretax}), an effective tax rate of ${displayValue(percent(nopat.rate), "percent")}`;
+
+/** The section from a company's fiscal years, newest first, and the rows they were read from. */
+export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>, years: ReadonlyArray<Period>, company: Company, book: Book): SectionStatus<ReturnsOnCapital> {
+  const latest = years[0];
+  if (latest === undefined) return { status: "not_on_file" };
+  const employed = capitalBasis(read, rows, latest.end);
+  const nopat = nopatOf(latest);
+  const capital = employed.at(latest.end);
+  const roic = roicOf(latest, nopat, capital);
+  const payout = payoutOf(latest);
+  const entry = (label: string, period: string, value: ExactRational, unit: "currency" | "percent", formula: string, operands: ReadonlyArray<FactRow>, sources: ReadonlyArray<string> = []) => {
+    const used = [...new Map(operands.map((row) => [row.fact_id, row])).values()];
+    const currency = unit === "currency" ? used[0]?.currency : null;
+    return book.derived({ company, label, period, period_end: latest.end, value, unit, ...(currency ? { currency } : {}), formula, primary: used[0] ?? null, operands: used, sources });
+  };
+
+  const nopatId = nopat.ok ? entry("NOPAT", latest.label, nopat.value, "currency", nopatFormula(nopat), nopat.rows) : null;
+  const capitalId = capital.ok ? entry(capital.label, latest.label, capital.value, "currency", capital.formula, capital.rows, capital.sources) : null;
+  const returns = (): ReturnsOnCapital["returns"] => {
+    if (!roic.ok) return declined("ROIC, ROIIC and the ROIC trajectory", roic, "are");
+    const roicId = entry("ROIC", latest.label, percent(roic.value), "percent",
+      `NOPAT / invested capital; NOPAT = ${nopatFormula(roic.nopat)}; invested capital = ${roic.capital.formula}`,
+      [...roic.nopat.rows, ...roic.capital.rows], roic.capital.sources);
+    const windows = ROIIC_YEARS.map((count): Window => {
+      const subject = `ROIIC over ${count} year${count === 1 ? "" : "s"}`;
+      const earlier = years.find((period) => endsStepsApart(latest.end, period.end, 12 * count));
+      const result = roiicOf(latest, count, roic, earlier, employed.at);
+      if (!result.ok) return { kind: "declined", years: count, decline: declined(subject, result) };
+      const formula = `(NOPAT ${latest.label} − NOPAT ${result.earlier}) / (invested capital ${latest.label} − invested capital ${result.earlier}), each read as ROIC reads it`;
+      return { kind: "value", years: count, id: entry(subject, result.period, percent(result.value), "percent", formula, result.rows, result.sources), value: result.value };
+    });
+    const three = windows.find((window) => window.years === TRAJECTORY_YEARS)!;
+    return {
+      kind: "value",
+      roic: roicId,
+      roiic: windows.map((window) => ({ years: window.years, figure: window.kind === "value" ? { kind: "value", id: window.id } : window.decline })),
+      trajectory: three.kind === "value"
+        ? { kind: compareRationals(three.value, roic.value) < 0 ? "falling" : "not_falling", roiic: three.id }
+        : declined("The ROIC trajectory", { reason_code: three.decline.reason_code, why: `ROIIC over ${YEARS_IN_WORDS[TRAJECTORY_YEARS]} is not computed` }),
+    };
+  };
+  const returnsSection = returns();
+  const payoutFigure: ReturnFigure = payout.ok
+    ? { kind: "value", id: entry("Reinvestment payout", latest.label, percent(payout.value), "percent", "(dividends paid + share repurchases) / (operating cash flow − capex)", payout.rows) }
+    : declined("The reinvestment payout", payout);
+  const growth: ReturnFigure = !roic.ok
+    ? declined("Sustainable growth", { reason_code: roic.reason_code, why: "ROIC is not computed" })
+    : !payout.ok
+      ? declined("Sustainable growth", { reason_code: payout.reason_code, why: "the reinvestment payout is not computed" })
+      : { kind: "value", id: entry("Sustainable growth", latest.label, percent(multiplyRationals(roic.value, subtractRationals(ONE, payout.value)!)!), "percent", "ROIC × (1 − reinvestment payout)", [...roic.rows, ...payout.rows], roic.capital.sources) };
+  return {
+    status: "ok",
+    data: {
+      period: latest.label,
+      basis: `NOPAT is ${NOPAT}; invested capital is ${CAPITAL}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date`,
+      nopat: nopatId,
+      invested_capital: capitalId,
+      returns: returnsSection,
+      payout: payoutFigure,
+      sustainable_growth: growth,
+    },
+  };
+}
+
+// Operating income taxed at the year's effective rate, income tax expense over pretax income.
+function nopatOf(year: Period): Nopat | Why {
+  const [name, key] = PRETAX.find(([, metric]) => year.facts.has(metric)) ?? PRETAX[0];
+  const lines = [["operating income", "operating_income"], ["income tax expense", "income_tax_expense"], [name, key]] as const;
+  const missing = lines.filter(([, metric]) => !year.facts.has(metric)).map(([line]) => line);
+  if (missing.length > 0) return notOnFile(year.label, missing);
+  const [operating, tax, pretax] = lines.map(([, metric]) => year.facts.get(metric)!) as [FactRow, FactRow, FactRow];
+  if (!oneCurrency([operating, tax, pretax])) return fail("incompatible_currency", `${year.label} operating income, income tax expense and ${name} are not in one currency`);
+  const before = rational(pretax.value)!;
+  if (rationalSign(before) <= 0) return fail("nonpositive_denominator", `${year.label} ${name} is not positive, so it has no effective tax rate`);
+  const rate = ratio(rational(tax.value)!, before);
+  if (rationalSign(rate) < 0) return fail("tax_rate_out_of_range", `the ${year.label} effective tax rate (income tax expense / ${name}) is negative, a net tax benefit`);
+  if (compareRationals(rate, ONE) > 0) return fail("tax_rate_out_of_range", `${year.label} income tax expense exceeds ${name}`);
+  return { ok: true, value: multiplyRationals(rational(operating.value)!, subtractRationals(ONE, rate)!)!, rate, pretax: name, rows: [operating, tax, pretax] };
+}
+
+// Invested capital at a balance date, its debt and cash read as net cash reads them.
+function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate): (Amount & Readonly<{ sums: ReadonlyArray<BalanceSum> }>) | Why {
+  const balances = balancesAt(rows, end);
+  const equity = balances.get("total_equity");
+  if (equity === undefined) return fail("missing_input", `stockholders' equity at ${end} is not on file`);
+  const debtRow = balances.get("total_debt");
+  if (balances.has("marketable_securities") && !balances.has("marketable_securities_current")) {
+    return fail("missing_input", `marketable securities at ${end} are filed as one total, so their current part is not known`);
+  }
+  const cash = balanceSum(balances, "cash", rows, end, read.balance_presence, undefined, NONCURRENT_CASH);
+  const debt: BalanceSumResult = debtRow
+    ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [] }
+    : balanceSum(balances, "debt", rows, end, read.balance_presence, read.balance_faces);
+  if (cash.status !== "ok") return sumFailure("cash", end, cash);
+  if (debt.status !== "ok") return sumFailure("total debt", end, debt);
+  const used = [equity, ...debt.rows, ...cash.rows];
+  if (!oneCurrency(used)) return fail("incompatible_currency", `stockholders' equity, debt and cash at ${end} are not in one currency`);
+  return { ok: true, value: subtractRationals(addRationals(rational(equity.value)!, debt.value)!, cash.value)!, rows: used, sums: [cash, debt] };
+}
+
+function sumFailure(side: string, end: IsoDate, sum: Exclude<BalanceSumResult, BalanceSum>): Why {
+  if (sum.status === "missing") return fail("missing_input", `${side} at ${end} is not on file`);
+  switch (sum.reason) {
+    case "face_unread":
+      return fail("absence_unverified", faceUnreadText(sum.face));
+    case "conflict":
+      return fail("conflicting_evidence", `the ${side} lines at ${end} conflict or overlap, so they cannot be summed`);
+    case "mixed_currency":
+      return fail("incompatible_currency", `the ${side} lines at ${end} are in different currencies`);
+    case "missing":
+      return fail("missing_input", `a ${side} line reported before is missing or ineligible at ${end}, so it cannot be read as zero`);
+  }
+}
+
+/**
+ * The invested capital a fiscal year employs: the average of its opening and closing balances when the
+ * latest year's opening one is certified, else its closing balance. One basis for every year, so ROIIC
+ * and ROIC compare exactly: ROIIC over a window below ROIC means ROIC fell over it.
+ */
+function capitalBasis(read: CompanyRead, rows: ReadonlyArray<FactRow>, latestEnd: IsoDate): { average: boolean; at: (end: IsoDate) => Capital | Why } {
+  const balanceDates = [...new Set(rows.flatMap((row) =>
+    (row.metric_key === "total_equity" && row.period_end !== null && (row.period_kind === "point" || row.period_kind === "fiscal_y") ? [row.period_end] : [])))]
+    .sort((a, b) => b.localeCompare(a));
+  const closing = (end: IsoDate): Capital | Why => {
+    const at = capitalAt(read, rows, end);
+    if (!at.ok) return at;
+    const proven = provenAbsent(`${CAPITAL} at ${end}`, at.sums);
+    return { ...at, label: `Invested capital at ${end}`, formula: proven.formula, sources: proven.sources };
+  };
+  const averaged = (end: IsoDate): Capital | Why => {
+    const opening = balanceDates.find((date) => endsStepsApart(end, date, 12));
+    if (opening === undefined) return fail("missing_input", `no balance sheet a year before ${end} is on file`);
+    const start = capitalAt(read, rows, opening);
+    if (!start.ok) return start;
+    const close = capitalAt(read, rows, end);
+    if (!close.ok) return close;
+    if (!oneCurrency([...start.rows, ...close.rows])) return fail("incompatible_currency", `the balances at ${opening} and at ${end} are not in one currency`);
+    const proven = provenAbsent(`(${CAPITAL}) at ${opening} and at ${end}, averaged`, [...start.sums, ...close.sums]);
+    return {
+      ok: true, value: ratio(addRationals(start.value, close.value)!, TWO), rows: [...close.rows, ...start.rows],
+      label: `Invested capital (average of ${opening} and ${end} balances)`, formula: proven.formula, sources: proven.sources,
+    };
+  };
+  const average = averaged(latestEnd).ok;
+  return { average, at: average ? averaged : closing };
+}
+
+function roicOf(year: Period, nopat: Nopat | Why, capital: Capital | Why): Roic | Why {
+  if (!nopat.ok || !capital.ok) {
+    const failures = [nopat, capital].filter((part): part is Why => !part.ok);
+    return fail(failures[0]!.reason_code, failures.map((part) => part.why).join("; and "));
+  }
+  if (rationalSign(capital.value) <= 0) return fail("nonpositive_denominator", `invested capital for ${year.label} is not positive`);
+  if (!oneCurrency([...nopat.rows, ...capital.rows])) return fail("incompatible_currency", `${year.label} NOPAT and invested capital are not in one currency`);
+  return { ok: true, value: ratio(nopat.value, capital.value), rows: [...nopat.rows, ...capital.rows], nopat, capital };
+}
+
+// The change in NOPAT over the change in invested capital, from the fiscal year ending `years` before the latest.
+function roiicOf(
+  latest: Period,
+  years: number,
+  roic: Roic,
+  earlier: Period | undefined,
+  employedAt: (end: IsoDate) => Capital | Why,
+): (Amount & Readonly<{ period: string; earlier: string; sources: ReadonlyArray<string> }>) | Why {
+  if (earlier === undefined) return fail("missing_input", `no fiscal year ending ${YEARS_IN_WORDS[years]} before ${latest.label} is on file`);
+  const nopat = nopatOf(earlier);
+  if (!nopat.ok) return nopat;
+  const capital = employedAt(earlier.end);
+  if (!capital.ok) return capital;
+  if (rationalSign(capital.value) <= 0) return fail("nonpositive_denominator", `invested capital for ${earlier.label} is not positive`);
+  const rows = [...roic.rows, ...nopat.rows, ...capital.rows];
+  if (!oneCurrency(rows)) return fail("incompatible_currency", `${earlier.label} and ${latest.label} figures are not in one currency`);
+  const change = subtractRationals(roic.capital.value, capital.value)!;
+  if (rationalSign(change) <= 0) return fail("nonpositive_denominator", `invested capital did not grow from ${earlier.label} to ${latest.label}`);
+  if (compareRationals(change, multiplyRationals(capital.value, MIN_CAPITAL_GROWTH)!) < 0) {
+    return fail("small_capital_change", `invested capital grew less than 5% from ${earlier.label} to ${latest.label}, too little for a return on the change to mean anything`);
+  }
+  return {
+    ok: true, value: ratio(subtractRationals(roic.nopat.value, nopat.value)!, change), rows, period: `${earlier.label} to ${latest.label}`, earlier: earlier.label,
+    sources: [...new Set([...roic.capital.sources, ...capital.sources])],
+  };
+}
+
+// (Dividends paid + share repurchases) / free cash flow, all from the year's cash flow statement.
+function payoutOf(year: Period): Amount | Why {
+  const lines = [["operating cash flow", "operating_cash_flow"], ["capex", "capex"], ["dividends paid", "dividends_paid"], ["share repurchases", "share_repurchases"]] as const;
+  const missing = lines.filter(([, key]) => !year.facts.has(key)).map(([name]) => name);
+  if (missing.length > 0) return notOnFile(year.label, missing);
+  const [ocf, capex, dividends, buybacks] = lines.map(([, key]) => year.facts.get(key)!) as [FactRow, FactRow, FactRow, FactRow];
+  if (!oneCurrency([ocf, capex, dividends, buybacks])) return fail("incompatible_currency", `${year.label} cash flow figures are not in one currency`);
+  const fcf = subtractRationals(rational(ocf.value)!, rational(capex.value)!)!;
+  if (rationalSign(fcf) <= 0) return fail("nonpositive_denominator", `${year.label} free cash flow is not positive`);
+  return { ok: true, value: ratio(addRationals(rational(dividends.value)!, rational(buybacks.value)!)!, fcf), rows: [dividends, buybacks, ocf, capex] };
+}
+
+/** The section as the writer reads it: each value with its tag, each figure not computed with its reason. */
+export function returnsOnCapitalMarkdown(data: ReturnsOnCapital, named: (id: string) => string, tagged: (id: string) => string | null): string[] {
+  const line = (figure: ReturnFigure) => `- ${figure.kind === "value" ? named(figure.id) : figure.text}`;
+  const out = [`### Returns on capital, ${data.period}`, ...[data.nopat, data.invested_capital].flatMap((id) => (id === null ? [] : [`- ${named(id)}`]))];
+  const returns = data.returns;
+  if (returns.kind === "declined") {
+    out.push(`- ${returns.text}`);
+  } else {
+    const trajectory = returns.trajectory;
+    const over = `ROIIC over ${YEARS_IN_WORDS[TRAJECTORY_YEARS]}`;
+    out.push(`- ${named(returns.roic)}`, ...returns.roiic.map(({ figure }) => line(figure)), trajectory.kind === "declined"
+      ? `- ${trajectory.text}`
+      : trajectory.kind === "falling"
+        ? `- ${over} ${tagged(trajectory.roiic)} is below ROIC ${tagged(returns.roic)}: returns on new capital are below the current return, so ROIC is falling.`
+        : `- ${over} ${tagged(trajectory.roiic)} is at or above ROIC ${tagged(returns.roic)}: returns on new capital are not below the current return, so ROIC is not falling.`);
+  }
+  out.push(line(data.payout), line(data.sustainable_growth), `- Basis: ${data.basis}.`);
+  return out;
+}

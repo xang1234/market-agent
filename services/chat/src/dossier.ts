@@ -37,6 +37,7 @@ import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
+import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -360,6 +361,7 @@ export type CompanyDossier = Readonly<{
   events: SectionStatus<ReadonlyArray<string>>;
   filing_claims: SectionStatus<ReadonlyArray<string>>;
   consensus: SectionStatus<ReadonlyArray<string>>;
+  returns_on_capital: SectionStatus<ReturnsOnCapital>;
   price_move: SectionStatus<PriceMoveSection>;
 }>;
 
@@ -632,6 +634,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     events: mapRows(read.events, (row) => book.claim(row, company, "event")),
     filing_claims: mapRows(read.filing_claims, (row) => book.claim(row, company, row.predicate)),
     consensus: read.consensus.status === "ok" ? nonEmpty(read.consensus.data.flatMap((row) => consensusEntry(row, company, book))) : read.consensus,
+    returns_on_capital: facts.status === "ok" ? returnsOnCapital(read, facts.data, periodsOf(facts.data, "fiscal_y"), company, book) : passThrough(facts),
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis: splitBasis(read, asOf), derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
@@ -696,7 +699,7 @@ function periodsOf(rows: ReadonlyArray<FactRow>, kind: "fiscal_q" | "fiscal_y"):
 }
 
 // Year-end balances are point facts dated the fiscal year's end (sec-facts-repository.ts).
-function balancesAt(rows: ReadonlyArray<FactRow>, end: IsoDate): Map<string, FactRow> {
+export function balancesAt(rows: ReadonlyArray<FactRow>, end: IsoDate): Map<string, FactRow> {
   const found = new Map<string, FactRow>();
   const conflicted = new Set<string>();
   for (const row of [...rows].sort(byIdentity)) {
@@ -826,21 +829,22 @@ function periodRow(
 
 // A component a sum treats as absent because a 10-K's balance sheet proves it is (#807).
 type ProvenAbsent = BalanceLineAbsence & Readonly<{ metric_key: string }>;
-type BalanceSum = Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[]; absent: ReadonlyArray<ProvenAbsent> }>;
+export type BalanceSum = Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[]; absent: ReadonlyArray<ProvenAbsent> }>;
 
-type BalanceSumResult =
+export type BalanceSumResult =
   | BalanceSum
   | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" | "missing" }>
   | Readonly<{ status: "unverified"; reason: "face_unread"; face: BalanceFaceRead }>
   | Readonly<{ status: "missing" }>;
 
-function balanceSum(
+export function balanceSum(
   balances: ReadonlyMap<string, FactRow>,
   side: "cash" | "debt",
   allRows: ReadonlyArray<FactRow>,
   end: IsoDate,
   balancePresence?: SectionStatus<BalanceComponentPresence>,
   balanceFaces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>,
+  excluded: ReadonlySet<string> = new Set(),
 ): BalanceSumResult {
   if (balancePresence?.status === "read_failed") return { status: "unverified", reason: "missing" };
   // Total debt sums the lines the store maps, so a face line nothing reads may hold debt it leaves out (#886).
@@ -851,7 +855,7 @@ function balanceSum(
       return { status: "unverified", reason: "face_unread", face };
     }
   }
-  const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
+  const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side && !excluded.has(component.metric_key));
   const reported = sideComponents
     .filter((component) => balances.has(component.metric_key))
     .map((component) => {
@@ -922,7 +926,7 @@ function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): Ba
  * Why total debt at a balance date is withheld: the face lines nothing reads (#886), the debt lines the 10-K
  * states on no face line that a presented line may hold (#890), or why the face was not read.
  */
-function faceUnreadText(face: BalanceFaceRead): string {
+export function faceUnreadText(face: BalanceFaceRead): string {
   const filing = `the 10-K filed ${face.reported_at.slice(0, 10)}`;
   const index = face.evidence_hash === null ? face.evidence_ref : `${face.evidence_ref} (sha256 ${face.evidence_hash})`;
   if (face.failure !== null) return `total debt at ${face.period_end} is withheld: the balance sheet of ${filing} was not read for lines that may hold debt, since ${face.failure}, per ${index}`;
@@ -942,7 +946,7 @@ function faceUnreadText(face: BalanceFaceRead): string {
  * 10-K whose balance sheet proves it (#807), the statement role read, and the
  * renderer index with its hash. The 10-K is a source of the derivation.
  */
-function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[]; notes: string[] } {
+export function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[]; notes: string[] } {
   const absent = sums.flatMap((sum) => sum.absent);
   const filing = (line: ProvenAbsent) => `the balance sheet (${line.statement_role}) of the 10-K filed ${line.reported_at.slice(0, 10)}, per ${line.evidence_ref} (sha256 ${line.evidence_hash})`;
   const named = sums.flatMap((sum) => {
@@ -1603,7 +1607,7 @@ const METRIC_LABELS: Readonly<Record<PeriodMetric, string>> = {
 };
 
 const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
-  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["valuation", "valuation"],
+  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["returns_on_capital", "returns on capital"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
   ["price_move", "price move split"],
@@ -1657,6 +1661,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     };
     periods("Quarters (newest first)", company.quarterly_financials);
     periods("Fiscal years (newest first)", company.annual_financials);
+    if (company.returns_on_capital.status === "ok") out.push("", ...returnsOnCapitalMarkdown(company.returns_on_capital.data, named, tagged));
     if (company.valuation.status === "ok") {
       const v = company.valuation.data;
       out.push("", "### Valuation");
