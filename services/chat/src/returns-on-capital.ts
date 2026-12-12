@@ -73,7 +73,9 @@ const TWO = exactly(2n);
 const HUNDRED = exactly(100n);
 // ponytail: a fixed floor; invested capital that grew less than this is within ordinary year-end swings, so a return on the change is noise.
 const MIN_CAPITAL_GROWTH = exactly(5n, 2);
-const CAPITAL = "stockholders' equity + total debt − cash and investments";
+const CAPITAL = "stockholders' equity + total debt − cash and current investments";
+// Long-term securities are capital the business holds, not idle cash: netting them made AAPL's ROIC 275% (#911).
+const NONCURRENT_CASH = new Set(["marketable_securities_noncurrent", "available_for_sale_debt_securities_noncurrent", "available_for_sale_debt_securities_excluding_accrued_interest_noncurrent"]);
 const NOPAT = "operating income × (1 − income tax expense / pretax income, or pretax income before equity-method income when only that is filed)";
 // Pretax income, else the figure before equity-method income a filer such as PM or CAT tags alone (sec-edgar.ts).
 const PRETAX = [["pretax income", "pretax_income"], ["pretax income before equity-method income", "pretax_income_before_equity_method"]] as const;
@@ -188,9 +190,17 @@ function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate
     : balanceSum(balances, "debt", rows, end, read.balance_presence, read.balance_faces);
   if (cash.status !== "ok") return sumFailure("cash", end, cash);
   if (debt.status !== "ok") return sumFailure("total debt", end, debt);
-  const used = [equity, ...debt.rows, ...cash.rows];
+  if (cash.rows.some((row) => row.metric_key === "marketable_securities")) return fail("missing_input", `marketable securities at ${end} are filed as one total, so their current part is not known`);
+  const currentRows = cash.rows.filter((row) => !NONCURRENT_CASH.has(row.metric_key));
+  const current: BalanceSum = {
+    ...cash,
+    value: currentRows.reduce((sum, row) => addRationals(sum, rational(row.value)!)!, rational("0")!),
+    rows: currentRows,
+    absent: cash.absent.filter((absence) => !NONCURRENT_CASH.has(absence.metric_key)),
+  };
+  const used = [equity, ...debt.rows, ...current.rows];
   if (!oneCurrency(used)) return fail("incompatible_currency", `stockholders' equity, debt and cash at ${end} are not in one currency`);
-  return { ok: true, value: subtractRationals(addRationals(rational(equity.value)!, debt.value)!, cash.value)!, rows: used, sums: [cash, debt] };
+  return { ok: true, value: subtractRationals(addRationals(rational(equity.value)!, debt.value)!, current.value)!, rows: used, sums: [current, debt] };
 }
 
 function sumFailure(side: string, end: IsoDate, sum: Exclude<BalanceSumResult, BalanceSum>): Why {

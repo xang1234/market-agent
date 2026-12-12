@@ -59,7 +59,7 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
   assert.equal(data.returns.kind, "value");
   const roic = value(data.returns.roic);
   assert.equal(roic.numeric_value, "20");
-  assert.match(roic.formula, /^NOPAT \/ invested capital; NOPAT = operating income × \(1 − income tax expense \/ pretax income\), an effective tax rate of 20\.00%; invested capital = \(stockholders' equity \+ total debt − cash and investments\) at 2024-12-31 and at 2025-12-31, averaged$/u);
+  assert.match(roic.formula, /^NOPAT \/ invested capital; NOPAT = operating income × \(1 − income tax expense \/ pretax income\), an effective tax rate of 20\.00%; invested capital = \(stockholders' equity \+ total debt − cash and current investments\) at 2024-12-31 and at 2025-12-31, averaged$/u);
   // Operating income, tax and pretax income, then the closing and opening balances' equity, debt and cash.
   assert.equal(roic.operand_fact_ids.length, 3 + 6);
   assert.equal(value(data.invested_capital).primary_fact_id, rows().find((row) => row.metric_key === "total_equity" && row.period_end === "2025-12-31")!.fact_id);
@@ -95,7 +95,7 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
     `- Sustainable growth, FY2025: 10.00% [${data.sustainable_growth.id}]`,
     "",
   ].join("\n"));
-  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
+  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
 });
 
 test("returns on capital are the same whatever order the rows arrive in", () => {
@@ -150,7 +150,7 @@ test("without a certified opening balance, every year reads invested capital at 
   assert.equal(three.kind, "value");
   assert.equal(value(three.id).numeric_value, "16");
   assert.deepEqual(declinedText(ROIIC(data, 1)), ["missing_input", "ROIIC over 1 year is not computed: stockholders' equity at 2024-12-31 is not on file."]);
-  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and investments, the closing balance;/u);
+  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and current investments, the closing balance;/u);
 });
 
 test("an opening balance sheet in another currency is not averaged with the closing one: every year reads its close", () => {
@@ -192,6 +192,20 @@ test("ROIC declines with its reason, never as zero: the latest year's NOPAT or i
     assert.ok(markdown.includes(`- ROIC, ROIIC and the ROIC trajectory are not computed: ${why}.\n`), name);
     assert.doesNotMatch(markdown, /- ROIC, FY2025:/u, name);
   }
+});
+
+test("invested capital subtracts cash and current investments only: long-term securities stay in it", () => {
+  const ends = Object.keys(CAPITAL);
+  const securities = ends.flatMap((end) => [fact("marketable_securities_current", "point", end, M(200)), fact("marketable_securities_noncurrent", "point", end, M(300))]);
+  const { data, value, markdown } = returnsOf([...rows(), ...securities]);
+  // (3,900 − 200 + 4,100 − 200) / 2: the 300 of long-term securities is not netted.
+  assert.equal(value(data.invested_capital).numeric_value, "3800000000");
+  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and current investments,/u);
+});
+
+test("an undivided marketable securities total declines invested capital: its current part is unknown", () => {
+  const { data } = returnsOf([...rows(), fact("marketable_securities", "point", "2025-12-31", M(500))]);
+  assert.deepEqual(declinedText(data.returns), ["missing_input", "ROIC, ROIIC and the ROIC trajectory are not computed: marketable securities at 2025-12-31 are filed as one total, so their current part is not known."]);
 });
 
 test("invested capital at or below zero is shown with its tag, and ROIC declines on it", () => {
