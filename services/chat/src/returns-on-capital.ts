@@ -190,8 +190,11 @@ function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate
     : balanceSum(balances, "debt", rows, end, read.balance_presence, read.balance_faces);
   if (cash.status !== "ok") return sumFailure("cash", end, cash);
   if (debt.status !== "ok") return sumFailure("total debt", end, debt);
-  if (cash.rows.some((row) => row.metric_key === "marketable_securities")) return fail("missing_input", `marketable securities at ${end} are filed as one total, so their current part is not known`);
-  const currentRows = cash.rows.filter((row) => !NONCURRENT_CASH.has(row.metric_key));
+  // The cash sum keeps a marketable securities total over its parts, so its current part comes from the balances.
+  const currentSecurities = balances.get("marketable_securities_current");
+  const total = cash.rows.some((row) => row.metric_key === "marketable_securities");
+  if (total && currentSecurities === undefined) return fail("missing_input", `marketable securities at ${end} are filed as one total, so their current part is not known`);
+  const currentRows = cash.rows.flatMap((row) => (NONCURRENT_CASH.has(row.metric_key) ? [] : row.metric_key === "marketable_securities" ? [currentSecurities!] : [row]));
   const current: BalanceSum = {
     ...cash,
     value: currentRows.reduce((sum, row) => addRationals(sum, rational(row.value)!)!, rational("0")!),

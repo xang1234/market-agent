@@ -204,6 +204,15 @@ test("invested capital subtracts cash and current investments only: long-term se
   assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and current investments,/u);
 });
 
+test("a marketable securities total filed beside its split nets the current part", () => {
+  const ends = Object.keys(CAPITAL);
+  const securities = ends.flatMap((end) => [
+    fact("marketable_securities", "point", end, M(500)), fact("marketable_securities_current", "point", end, M(200)), fact("marketable_securities_noncurrent", "point", end, M(300)),
+  ]);
+  const { data, value } = returnsOf([...rows(), ...securities]);
+  assert.equal(value(data.invested_capital).numeric_value, "3800000000");
+});
+
 test("an undivided marketable securities total declines invested capital: its current part is unknown", () => {
   const { data } = returnsOf([...rows(), fact("marketable_securities", "point", "2025-12-31", M(500))]);
   assert.deepEqual(declinedText(data.returns), ["missing_input", "ROIC, ROIIC and the ROIC trajectory are not computed: marketable securities at 2025-12-31 are filed as one total, so their current part is not known."]);
