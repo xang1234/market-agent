@@ -844,6 +844,7 @@ export function balanceSum(
   end: IsoDate,
   balancePresence?: SectionStatus<BalanceComponentPresence>,
   balanceFaces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>,
+  excluded: ReadonlySet<string> = new Set(),
 ): BalanceSumResult {
   if (balancePresence?.status === "read_failed") return { status: "unverified", reason: "missing" };
   // Total debt sums the lines the store maps, so a face line nothing reads may hold debt it leaves out (#886).
@@ -854,7 +855,7 @@ export function balanceSum(
       return { status: "unverified", reason: "face_unread", face };
     }
   }
-  const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side);
+  const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side && !excluded.has(component.metric_key));
   const reported = sideComponents
     .filter((component) => balances.has(component.metric_key))
     .map((component) => {

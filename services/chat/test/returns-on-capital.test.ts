@@ -213,6 +213,11 @@ test("a marketable securities total filed beside its split nets the current part
   assert.equal(value(data.invested_capital).numeric_value, "3800000000");
 });
 
+test("a long-term securities line reported before and missing now does not block invested capital", () => {
+  const { data, value } = returnsOf([...rows(), fact("marketable_securities_noncurrent", "point", "2024-12-31", M(300))]);
+  assert.equal(value(data.invested_capital).numeric_value, "4000000000");
+});
+
 test("an undivided marketable securities total declines invested capital: its current part is unknown", () => {
   const { data } = returnsOf([...rows(), fact("marketable_securities", "point", "2025-12-31", M(500))]);
   assert.deepEqual(declinedText(data.returns), ["missing_input", "ROIC, ROIIC and the ROIC trajectory are not computed: marketable securities at 2025-12-31 are filed as one total, so their current part is not known."]);
