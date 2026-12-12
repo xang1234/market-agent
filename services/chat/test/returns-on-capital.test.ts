@@ -4,6 +4,7 @@ import test from "node:test";
 import { buildTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type CompanyRead, type DerivedEntry, type FactRow } from "../src/dossier.ts";
 import type { ReturnFigure, ReturnsOnCapital } from "../src/returns-on-capital.ts";
 import { stableUuid } from "../src/chat-ids.ts";
+import { DOSSIER_METRICS } from "../src/dossier-loaders.ts";
 import { AS_OF, companyRead, fact, ok, year } from "./dossier-fixtures.ts";
 
 const M = (millions: number) => `${millions}000000`;
@@ -257,4 +258,9 @@ test("with no fiscal year on file, returns on capital are not on file", () => {
   const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([fact("total_equity", "point", "2025-12-31", M(100))])] });
   assert.deepEqual(dossier.companies[0]!.returns_on_capital, { status: "not_on_file" });
   assert.match(renderDossierMarkdown(dossier), /^Not on file: .*returns on capital/mu);
+});
+
+test("the dossier loader reads every metric returns on capital uses", () => {
+  const used = new Set(rows().map((row) => row.metric_key));
+  assert.deepEqual([...used].filter((metric) => !DOSSIER_METRICS.includes(metric)), []);
 });
