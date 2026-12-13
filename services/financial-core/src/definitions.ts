@@ -62,6 +62,13 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     // PaymentsToAcquireProductiveAssets for a filer that tags that instead, with
     // its scope recorded (ProductiveAssetsCapexV1, #731).
     metric("capex", "Capital expenditures (PP&E cash payments)", "flow", "currency"),
+    // Cash paid to common shareholders, each a nonnegative outflow. SEC
+    // ingestion certifies PaymentsOfDividendsCommonStock and
+    // PaymentsForRepurchaseOfCommonStock, or the line for every class of equity
+    // for a filer that tags that instead, with its scope recorded
+    // (AllClassesDividendsV1, AllEquityRepurchasesV1, #910).
+    metric("dividends_paid", "Dividends paid (common stock)", "flow", "currency"),
+    metric("share_repurchases", "Share repurchases (common stock)", "flow", "currency"),
     // A Call's inputs (ADR 0005), each one reported us-gaap concept (#594),
     // never a sum of tags: net cash and total debt sum them (BALANCE_COMPONENTS).
     // Income from continuing operations before income taxes, including equity-method income.
@@ -272,7 +279,7 @@ export function resolveMetricDefinition(metricKey: MetricKey): MetricDefinition 
   return METRIC_CATALOG_V1.get(metricKey) ?? null;
 }
 
-// How a figure in each concept scope (#731, #743, #875) reads: its own label, and its part of a free cash flow, where the
+// How a figure in each concept scope (#731, #743, #875, #910) reads: its own label, and its part of a free cash flow, where the
 // reviewed concepts read "OCF" and "PP&E cash capex". One EPS scope covers both basic and diluted EPS.
 const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], ReadonlyArray<Readonly<{ metric_key: MetricKey; label: string; in_free_cash_flow?: string }>>>> = {
   productive_assets_capex: [{ metric_key: "capex", label: "Capital expenditures (productive-asset cash payments, may include intangibles)", in_free_cash_flow: "productive-asset capex" }],
@@ -281,6 +288,8 @@ const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], ReadonlyArray<Readon
     { metric_key: "eps_basic", label: "EPS (basic, continuing operations, excludes discontinued operations)" },
     { metric_key: "eps_diluted", label: "EPS (diluted, continuing operations, excludes discontinued operations)" },
   ],
+  all_classes_dividends: [{ metric_key: "dividends_paid", label: "Dividends paid (all classes, may include preferred and noncontrolling-interest dividends)" }],
+  all_equity_repurchases: [{ metric_key: "share_repurchases", label: "Share repurchases (all equity, may include preferred stock)" }],
 };
 
 /**

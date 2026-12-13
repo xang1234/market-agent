@@ -6,7 +6,7 @@ import {
 import { formatCompactCurrency, formatCurrency, formatPercent } from "../../shared/src/block-format.ts";
 import { closeLabel } from "../../market/src/perf-points.ts";
 import { isPricePeriod, PERIOD_WORDS } from "../../market/src/ytd-window.ts";
-import { inferenceNote } from "../../financial-core/src/contracts.ts";
+import { inferenceNote, isConceptScopeKind } from "../../financial-core/src/contracts.ts";
 import { isRecord } from "../../shared/src/http.ts";
 
 export const EVIDENCE_INSPECTION_REF_KINDS = [
@@ -594,11 +594,11 @@ async function derivationInputs(
   });
 }
 
-// A value standing for a metric its concept does not name (#342, #731, #743, #875) never reads as stated.
+// A value standing for a metric its concept does not name (#342, #731, #743, #875, #910) never reads as stated.
 function inferenceRows(qualityFlags: unknown): ReadonlyArray<{ label: string; value: string }> {
   return (Array.isArray(qualityFlags) ? qualityFlags : []).flatMap((flag) => {
     if (!isRecord(flag) || typeof flag.concept !== "string") return [];
-    if (flag.kind !== "no_noncontrolling_interest" && flag.kind !== "productive_assets_capex" && flag.kind !== "continuing_operations_ocf" && flag.kind !== "continuing_operations_eps") return [];
+    if (flag.kind !== "no_noncontrolling_interest" && !isConceptScopeKind(flag.kind)) return [];
     const { label, text } = inferenceNote({ kind: flag.kind, concept: flag.concept });
     return [{ label, value: text }];
   });

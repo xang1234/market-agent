@@ -279,6 +279,15 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   PaymentsToAcquirePropertyPlantAndEquipment: "capex",
   PaymentsToAcquireProductiveAssets: "capex",
   ShareBasedCompensation: "stock_based_compensation",
+  // Payments, reported as positive outflows (#910). Some filers (AAPL, NVDA) tag
+  // dividends to every class, which can include preferred and noncontrolling
+  // interests, and a few tag repurchases of any equity, instead of the common
+  // stock line. Each certifies with that scope recorded; a filing that tags both
+  // is read as common stock, since this order picks the first concept with a value.
+  PaymentsOfDividendsCommonStock: "dividends_paid",
+  PaymentsOfDividends: "dividends_paid",
+  PaymentsForRepurchaseOfCommonStock: "share_repurchases",
+  PaymentsForRepurchaseOfEquity: "share_repurchases",
 
   // Balance sheet (instants at the period end)
   Assets: "total_assets",
@@ -464,6 +473,10 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
           consolidatedDropped = true;
           break;
         }
+        // A payout line dated past the statement's period is a subsequent event's
+        // (Bluerock Homes' FY2025 Q1 10-Q tags dividends paid through
+        // 2025-04-15), never the period's figure, so it alone is left out (#910).
+        if (metricKey === "dividends_paid" || metricKey === "share_repurchases") break;
         throw new Error(
           `extractStatement: concept "${conceptName}" period (${match.start ?? "—"}..${match.end}) disagrees with prior matches (${resolvedPeriodStart ?? "—"}..${resolvedPeriodEnd})`,
         );
@@ -894,7 +907,7 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
   Array.from(INCOME_KEYS),
 );
 
-const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation"]);
+const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "dividends_paid", "share_repurchases"]);
 export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "total_assets",
   "total_liabilities",

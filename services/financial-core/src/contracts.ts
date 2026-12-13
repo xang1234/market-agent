@@ -162,15 +162,51 @@ export type ContinuingOperationsEpsV1 = {
   concept: "IncomeLossFromContinuingOperationsPerBasicShare" | "IncomeLossFromContinuingOperationsPerDilutedShare";
 };
 
-/** Why a filed value stands for a metric its concept does not name. */
-export type FactInferenceV1 = NoncontrollingInterestInferenceV1 | ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1;
+/**
+ * Dividends paid a filer tags as PaymentsOfDividends instead of
+ * PaymentsOfDividendsCommonStock (#910). The concept also covers dividends on
+ * preferred stock and distributions to noncontrolling interests. A filing that
+ * tags both is read as common stock.
+ */
+export type AllClassesDividendsV1 = {
+  kind: "all_classes_dividends";
+  concept: "PaymentsOfDividends";
+};
+
+/**
+ * Share repurchases a filer tags as PaymentsForRepurchaseOfEquity instead of
+ * PaymentsForRepurchaseOfCommonStock (#910). The concept also covers preferred
+ * stock. A filing that tags both is read as common stock.
+ */
+export type AllEquityRepurchasesV1 = {
+  kind: "all_equity_repurchases";
+  concept: "PaymentsForRepurchaseOfEquity";
+};
 
 /**
  * A figure filed under a concept that measures more or less than its metric's
  * reviewed one, so it is a measure of its own, never compared with that
- * concept's (#731, #743, #875).
+ * concept's (#731, #743, #875, #910).
  */
-export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1;
+export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1 | AllClassesDividendsV1 | AllEquityRepurchasesV1;
+
+/** Why a filed value stands for a metric its concept does not name. */
+export type FactInferenceV1 = NoncontrollingInterestInferenceV1 | ConceptScopeV1;
+
+// Every scope, so each reader of quality_flags names them all.
+const CONCEPT_SCOPE_KIND: Readonly<Record<ConceptScopeV1["kind"], true>> = {
+  productive_assets_capex: true,
+  continuing_operations_ocf: true,
+  continuing_operations_eps: true,
+  all_classes_dividends: true,
+  all_equity_repurchases: true,
+};
+export const CONCEPT_SCOPE_KINDS = Object.keys(CONCEPT_SCOPE_KIND) as ReadonlyArray<ConceptScopeV1["kind"]>;
+export const FACT_INFERENCE_KINDS: ReadonlyArray<FactInferenceV1["kind"]> = ["no_noncontrolling_interest", ...CONCEPT_SCOPE_KINDS];
+export const isConceptScopeKind = (kind: unknown): kind is ConceptScopeV1["kind"] => typeof kind === "string" && Object.hasOwn(CONCEPT_SCOPE_KIND, kind);
+
+/** A jsonpath that finds a quality flag of one of these kinds, for jsonb_path_query_first. */
+export const qualityFlagPath = (kinds: ReadonlyArray<string>): string => `$[*] ? (${kinds.map((kind) => `@.kind == "${kind}"`).join(" || ")})`;
 
 /** What every inspector shows beside such a figure. */
 export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept">): { label: string; text: string } {
@@ -183,6 +219,10 @@ export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept
       return { label: "Scope", text: `Operating cash flow is filed as ${inference.concept}, which excludes discontinued operations.` };
     case "continuing_operations_eps":
       return { label: "Scope", text: `EPS is filed as ${inference.concept}, which excludes discontinued operations.` };
+    case "all_classes_dividends":
+      return { label: "Scope", text: `Dividends paid are filed as ${inference.concept}, which may include preferred dividends and distributions to noncontrolling interests as well as common dividends.` };
+    case "all_equity_repurchases":
+      return { label: "Scope", text: `Share repurchases are filed as ${inference.concept}, which may include preferred stock as well as common stock.` };
   }
 }
 

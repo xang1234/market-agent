@@ -460,6 +460,18 @@ test("EPS filed for continuing operations names its concept and that it excludes
   assert.ok((await fact([])).rows.every((row) => row.label !== "Scope"));
 });
 
+test("dividends and repurchases filed for every class of equity name their concept and what it may include (#910)", async () => {
+  const fact = (metric_name: string, quality_flags: unknown[]) => inspectFactRow(factRow({
+    value: "15421000000", unit: "currency", currency: "USD", metric_name,
+    period_kind: "fiscal_y", fiscal_year: 2025, fiscal_period: "FY", quality_flags,
+  }));
+  const dividends = await fact("Dividends Paid", [{ kind: "all_classes_dividends", concept: "PaymentsOfDividends" }]);
+  assert.deepEqual(dividends.rows.at(-1), { label: "Scope", value: "Dividends paid are filed as PaymentsOfDividends, which may include preferred dividends and distributions to noncontrolling interests as well as common dividends." });
+  const repurchases = await fact("Share Repurchases", [{ kind: "all_equity_repurchases", concept: "PaymentsForRepurchaseOfEquity" }]);
+  assert.deepEqual(repurchases.rows.at(-1), { label: "Scope", value: "Share repurchases are filed as PaymentsForRepurchaseOfEquity, which may include preferred stock as well as common stock." });
+  assert.ok((await fact("Dividends Paid", [])).rows.every((row) => row.label !== "Scope"));
+});
+
 test("a derived fact lists the facts it was computed from, as their own inspections word them, before its source", async () => {
   const Q3_REVENUE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const Q2_REVENUE = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
