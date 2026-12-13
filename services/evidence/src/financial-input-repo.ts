@@ -11,7 +11,7 @@
 // contract names is no candidate, so input binding and the seal's reread of a
 // gap read the same rows.
 
-import { FISCAL_PERIODS, type DerivationProofV1, type FactInferenceV1, type FiscalPeriod } from "../../financial-core/src/contracts.ts";
+import { FACT_INFERENCE_KINDS, FISCAL_PERIODS, qualityFlagPath, type DerivationProofV1, type FactInferenceV1, type FiscalPeriod } from "../../financial-core/src/contracts.ts";
 import type { PrecisionClass, PublicationTimingPrecision } from "../../financial-core/src/evidence-vocabulary.ts";
 import type { CoverageLevel, FactEntitlementChannel } from "./fact-repo.ts";
 import type { FinancialContextFields } from "./financial-context.ts";
@@ -128,7 +128,7 @@ export async function listFinancialInputCandidates(db: RowQueryExecutor, request
             f.supersedes::text, f.superseded_by::text, f.source_id::text, s.kind::text as source_kind,
             normalized_content_hash(s.content_hash) as source_version_hash,
             ctx.context, prec.precision, coalesce(pub.publication, '[]'::jsonb) as publication,
-            jsonb_path_query_first(f.quality_flags, '$[*] ? (@.kind == "no_noncontrolling_interest" || @.kind == "productive_assets_capex" || @.kind == "continuing_operations_ocf" || @.kind == "continuing_operations_eps")') as inference
+            jsonb_path_query_first(f.quality_flags, '${qualityFlagPath(FACT_INFERENCE_KINDS)}') as inference
        from facts f
        join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id

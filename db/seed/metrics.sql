@@ -62,6 +62,8 @@ insert into metrics (metric_key, display_name, unit_class, aggregation, interpre
   ('operating_cash_flow',   'Operating Cash Flow',        'currency', 'sum',          'higher_is_better', 'gaap',    1, 'Net cash from operating activities.'),
   ('capex',                 'Capital Expenditures',       'currency', 'sum',          'neutral',          'gaap',    1, 'Investments in property, plant, and equipment.'),
   ('stock_based_compensation', 'Stock-Based Compensation',  'currency', 'sum',          'neutral',          'gaap',    1, 'Share-based compensation added back in operating cash flow (us-gaap ShareBasedCompensation).'),
+  ('dividends_paid',        'Dividends Paid',             'currency', 'sum',          'neutral',          'gaap',    1, 'Cash dividends paid on common stock (us-gaap PaymentsOfDividendsCommonStock), or on every class of equity (PaymentsOfDividends) for a filer that tags only that.'),
+  ('share_repurchases',     'Share Repurchases',          'currency', 'sum',          'neutral',          'gaap',    1, 'Cash paid to repurchase common stock (us-gaap PaymentsForRepurchaseOfCommonStock), or any equity (PaymentsForRepurchaseOfEquity) for a filer that tags only that.'),
   ('free_cash_flow',        'Free Cash Flow',             'currency', 'derived',      'higher_is_better', 'derived', 1, 'Operating cash flow less capex.'),
 
   -- Margins

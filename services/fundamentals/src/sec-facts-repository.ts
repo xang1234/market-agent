@@ -1710,6 +1710,8 @@ export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   income_tax_expense: "IncomeTaxExpenseBenefit",
   stock_based_compensation_expense: "AllocatedShareBasedCompensationExpense",
   stock_based_compensation: "ShareBasedCompensation",
+  dividends_paid: "PaymentsOfDividendsCommonStock",
+  share_repurchases: "PaymentsForRepurchaseOfCommonStock",
   long_term_debt_current: "LongTermDebtCurrent",
   long_term_debt_noncurrent: "LongTermDebtNoncurrent",
   convertible_debt_current: "ConvertibleDebtCurrent",
@@ -1739,13 +1741,17 @@ export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
 // (#731), and OCF (#743) or EPS (#875) a filer tags only for continuing
 // operations, certify too (operator, 2026-11-21), with the concept recorded in
 // quality_flags: productive assets may include purchased intangibles, and a
-// continuing-operations line excludes discontinued operations. Extraction reads
-// a filing that tags both as its reviewed concept (US_GAAP_TO_METRIC_KEY's order).
+// continuing-operations line excludes discontinued operations. So do dividends
+// and repurchases a filer tags for every class of equity instead of common
+// stock (#910). Extraction reads a filing that tags both as its reviewed
+// concept (US_GAAP_TO_METRIC_KEY's order).
 function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | null {
   if (metricKey === "capex" && concept === "PaymentsToAcquireProductiveAssets") return { kind: "productive_assets_capex", concept };
   if (metricKey === "operating_cash_flow" && concept === "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations") return { kind: "continuing_operations_ocf", concept };
   if (metricKey === "eps_basic" && concept === "IncomeLossFromContinuingOperationsPerBasicShare") return { kind: "continuing_operations_eps", concept };
   if (metricKey === "eps_diluted" && concept === "IncomeLossFromContinuingOperationsPerDilutedShare") return { kind: "continuing_operations_eps", concept };
+  if (metricKey === "dividends_paid" && concept === "PaymentsOfDividends") return { kind: "all_classes_dividends", concept };
+  if (metricKey === "share_repurchases" && concept === "PaymentsForRepurchaseOfEquity") return { kind: "all_equity_repurchases", concept };
   return null;
 }
 

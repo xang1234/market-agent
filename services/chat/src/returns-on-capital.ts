@@ -2,6 +2,7 @@
 // capital run below ROIC, the reinvestment payout and sustainable growth, from a company's filed 10-K
 // figures with exact arithmetic. Earlier years are found by end date. A figure that cannot be computed
 // says why. dossier.ts builds the section with its entry book and balance sums.
+import { figureLabel } from "../../financial-core/src/definitions.ts";
 import { endsStepsApart } from "../../financial-core/src/periods.ts";
 import {
   addRationals,
@@ -149,11 +150,13 @@ export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>
     : !payout.ok
       ? declined("Sustainable growth", { reason_code: payout.reason_code, why: "the reinvestment payout is not computed" })
       : { kind: "value", id: entry("Sustainable growth", latest.label, percent(multiplyRationals(roic.value, subtractRationals(ONE, payout.value)!)!), "percent", "ROIC × (1 − reinvestment payout)", [...roic.rows, ...payout.rows], roic.capital.sources) };
+  // A payout line filed in a concept scope (#731, #743, #910) is named, so the payout never reads as the reviewed lines'.
+  const scoped = payout.ok ? payout.rows.flatMap((row) => (row.concept_scopes?.length ? [figureLabel(row.metric_key, row.concept_scopes)!] : [])) : [];
   return {
     status: "ok",
     data: {
       period: latest.label,
-      basis: `NOPAT is ${NOPAT}; invested capital is ${CAPITAL}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date`,
+      basis: `NOPAT is ${NOPAT}; invested capital is ${CAPITAL}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date${scoped.length > 0 ? `; the reinvestment payout reads ${scoped.join(", ")}` : ""}`,
       nopat: nopatId,
       invested_capital: capitalId,
       returns: returnsSection,

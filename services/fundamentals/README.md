@@ -156,6 +156,13 @@ npm test         # contract + AAPL FY2024 income statement verification
   P/E names that scope in its label and a note. Per-share figures are never
   derived, so no EPS quarter is computed across filings. Issuers ingested
   before #875 gain these facts on the next `npm run backfill:sec-statements`.
+  Dividends paid and share repurchases are certified from
+  `PaymentsOfDividendsCommonStock` and `PaymentsForRepurchaseOfCommonStock`,
+  or from `PaymentsOfDividends` and `PaymentsForRepurchaseOfEquity` for a
+  filing that tags only those (AAPL and NVDA tag `PaymentsOfDividends`,
+  #910). Those cover every class of equity, so their facts carry an
+  `all_classes_dividends` or `all_equity_repurchases` inference, read as the
+  capex one is, later filings included.
   Net income is
   `NetIncomeLoss`, attributable to the parent. `ProfitLoss`, which adds
   noncontrolling interest, is `net_income_consolidated`, the denominator

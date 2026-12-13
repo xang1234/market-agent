@@ -1022,6 +1022,65 @@ test("cash flow extraction derives no quarter when the year-to-date values start
   );
 });
 
+// #910: MCD tags its dividends PaymentsOfDividendsCommonStock and AAPL PaymentsOfDividends, the line for every class of equity.
+test("dividends paid and share repurchases read the common stock line, or the line for every class of equity when only that is tagged", () => {
+  const year = (val: number) => ({ label: "", description: "", units: { USD: [{ ...value({ val, start: "2023-10-01", end: "2024-09-28" }), val_token: String(val) }] } });
+  const read = (tags: Record<string, number>) => {
+    const { statement, tokens } = extractStatementWithTokens({
+      subject: aaplIssuer,
+      facts: { cik: AAPL_CIK, entityName: "Payout Corp", facts: { "us-gaap": { NetCashProvidedByUsedInOperatingActivities: year(900), ...Object.fromEntries(Object.entries(tags).map(([concept, val]) => [concept, year(val)])) } } },
+      family: "cashflow",
+      fiscal_year: 2024,
+      fiscal_period: "FY",
+      source_id: SEC_SOURCE_ID,
+      as_of: RETRIEVED_AT,
+    });
+    return Object.fromEntries(["dividends_paid", "share_repurchases"].map((key) => [key, [statement.lines.find((line) => line.metric_key === key)?.value_num, tokens.get(key)?.concept]]));
+  };
+  assert.deepEqual(read({ PaymentsOfDividendsCommonStock: 150, PaymentsForRepurchaseOfCommonStock: 250 }), {
+    dividends_paid: [150, "PaymentsOfDividendsCommonStock"],
+    share_repurchases: [250, "PaymentsForRepurchaseOfCommonStock"],
+  });
+  assert.deepEqual(read({ PaymentsOfDividends: 160, PaymentsForRepurchaseOfEquity: 260 }), {
+    dividends_paid: [160, "PaymentsOfDividends"],
+    share_repurchases: [260, "PaymentsForRepurchaseOfEquity"],
+  });
+  assert.deepEqual(read({ PaymentsOfDividends: 160, PaymentsOfDividendsCommonStock: 150, PaymentsForRepurchaseOfEquity: 260, PaymentsForRepurchaseOfCommonStock: 250 }), {
+    dividends_paid: [150, "PaymentsOfDividendsCommonStock"],
+    share_repurchases: [250, "PaymentsForRepurchaseOfCommonStock"],
+  }, "a filing that tags both is read as common stock");
+});
+
+// Bluerock Homes Trust's FY2025 Q1 10-Q (0001410578-25-001149), real values: its dividends line runs to 2025-04-15,
+// a subsequent event's, and the quarter's own common stock line is not tagged.
+test("a payout line dated past the quarter is left out, and the quarter's cash flow statement still extracts", () => {
+  const filing = { accn: "0001410578-25-001149", fy: 2025, fp: "Q1", form: "10-Q", filed: "2025-05-09" };
+  const line = (start: string, end: string, val: number) => ({ ...value({ val, start, end, ...filing }), val_token: String(val) });
+  const concept = (values: SecConceptValue[]) => ({ label: "", description: "", units: { USD: values } });
+  const { statement, tokens } = extractStatementWithTokens({
+    subject: aaplIssuer,
+    facts: {
+      cik: 1903382,
+      entityName: "Bluerock Homes Trust, Inc.",
+      facts: {
+        "us-gaap": {
+          NetCashProvidedByUsedInOperatingActivities: concept([line("2024-01-01", "2024-03-31", 1_107_000), line("2025-01-01", "2025-03-31", 951_000)]),
+          PaymentsOfDividends: concept([line("2025-01-01", "2025-04-15", 3_058_000)]),
+          PaymentsOfDividendsCommonStock: concept([line("2024-01-01", "2024-03-31", 3_879_000)]),
+        },
+      },
+    },
+    family: "cashflow",
+    fiscal_year: 2025,
+    fiscal_period: "Q1",
+    source_id: SEC_SOURCE_ID,
+    as_of: RETRIEVED_AT,
+  });
+  assert.equal(statement.period_end, "2025-03-31");
+  assert.deepEqual(statement.lines.map((entry) => [entry.metric_key, entry.value_num]), [["operating_cash_flow", 951_000]]);
+  assert.equal(tokens.has("dividends_paid"), false);
+});
+
 test("balance sheet extraction reads the filing's own period-end instants as a point", () => {
   const q2 = nvdaStatement("balance", "Q2");
   assert.equal(q2.family, "balance");

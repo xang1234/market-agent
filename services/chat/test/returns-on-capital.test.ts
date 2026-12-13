@@ -99,6 +99,15 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
   assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
 });
 
+test("a payout line filed for every class of equity computes, and the basis names its scope (#910)", () => {
+  const scoped = replaced(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { concept_scopes: ["all_classes_dividends"] }), "share_repurchases", "2025-12-31", M(250), { concept_scopes: ["all_equity_repurchases"] });
+  const { data, value, markdown } = returnsOf(scoped);
+  assert.equal(data.payout.kind === "value" && value(data.payout.id).numeric_value, "50");
+  assert.equal(data.sustainable_growth.kind === "value" && value(data.sustainable_growth.id).numeric_value, "10");
+  assert.match(markdown, /; the reinvestment payout reads Dividends paid \(all classes, may include preferred and noncontrolling-interest dividends\), Share repurchases \(all equity, may include preferred stock\)\.$/mu);
+  assert.doesNotMatch(returnsOf(rows()).markdown, /the reinvestment payout reads/u);
+});
+
 test("returns on capital are the same whatever order the rows arrive in", () => {
   const facts = rows();
   const first = returnsOf(facts).markdown;

@@ -248,6 +248,8 @@ test("every metric key SEC ingestion maps to is listed here, so a new key is add
     "operating_cash_flow",
     "capex",
     "stock_based_compensation",
+    "dividends_paid",
+    "share_repurchases",
     "total_assets",
     "total_liabilities",
     "total_equity",
