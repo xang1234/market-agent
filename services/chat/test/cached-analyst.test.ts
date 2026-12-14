@@ -269,6 +269,19 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     ]);
     await ask(early, "What did NVDA say about its foundries?", false, { asOf: () => "2026-02-27T00:00:00.000Z" });
     assert.equal(results.early!.status, "not_on_file", "the 10-K's claims were written after that cutoff");
+
+    let padded: { status: string; query?: string; documents?: Array<{ title: string | null }> } | undefined;
+    const trimmedRouter = scripted([
+      () => ({ toolCalls: [call("search_filings", { company: "NVDA", query: " 10-K " })] }),
+      (request) => {
+        padded = JSON.parse(toolResult(request, "search_filings"));
+        return { text: "Found the 10-K filing." };
+      },
+    ]);
+    await ask(trimmedRouter, "Find NVDA's 10-K.", false);
+    assert.equal(padded?.status, "ok", "leading and trailing spaces in query are trimmed for title search");
+    assert.equal(padded?.query, "10-K");
+    assert.ok((padded?.documents?.length ?? 0) > 0);
   });
 
   await t.test("mixed-model fallback steps preserve per-model usage in answer_usage.by_model", async () => {

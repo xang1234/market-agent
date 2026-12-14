@@ -51,7 +51,7 @@ export function createSqlPeerSetResolver(db: FundamentalsQueryExecutor): PeerSet
                 and f.period_end is not null
                 and s.user_id is null
                 and ${known}
-              order by f.period_end desc, f.as_of desc, f.observed_at desc, f.fact_id
+              order by f.period_end desc, f.reported_at desc nulls last, coalesce(s.canonical_url, '') desc, f.fact_id
               limit 1
            ) revenue on true
           where peer.issuer_id <> primary_issuer.issuer_id

@@ -1246,6 +1246,7 @@ export type IssuerDocument = Readonly<{ document_id: string; source_id: string; 
 
 /** The issuer's documents (filings, releases, articles naming it up top) published by the cutoff, newest first, optionally by title. */
 export async function searchIssuerDocuments(db: QueryExecutor, read: IssuerRead & Readonly<{ query?: string; kinds?: ReadonlyArray<string>; limit?: number }>): Promise<IssuerDocument[]> {
+  const query = read.query?.trim() ?? "";
   const { rows } = await db.query<Omit<IssuerDocument, "published_at"> & { published_at: Date | null }>(
     `select distinct on (coalesce(d.published_at, d.created_at), d.document_id)
             d.document_id::text as document_id, d.source_id::text as source_id, d.kind::text as kind, d.title, d.published_at,
@@ -1264,7 +1265,7 @@ export async function searchIssuerDocuments(db: QueryExecutor, read: IssuerRead 
         and ($5::text[] is null or d.kind::text = any($5::text[]))
       order by coalesce(d.published_at, d.created_at) desc, d.document_id
       limit $6::int`,
-    [read.issuer_id, read.as_of, read.user_id, read.query === undefined ? null : likeEscaped(read.query), read.kinds ?? null, Math.min(read.limit ?? LIST_LIMIT, 50)],
+    [read.issuer_id, read.as_of, read.user_id, query === "" ? null : likeEscaped(query), read.kinds ?? null, Math.min(read.limit ?? LIST_LIMIT, 50)],
   );
   return rows.map((row) => ({ ...row, published_at: row.published_at === null ? null : iso(row.published_at) }));
 }

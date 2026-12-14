@@ -108,14 +108,14 @@ test("resolvePeers ranks peers by their latest annual revenue known at the cutof
      values ('sec_edgar', 'filing', 'primary', 'public', '2026-01-01T00:00:00Z', $1) returning source_id::text as id`,
     [userId],
   )).rows[0]!.id;
-  const [filing, privateFiling] = [await source(null), await source(user)];
-  const revenue = async (issuer: string, input: { fy: number; value: string; scale?: string; known: string; kind?: string; currency?: string; sourceId?: string }) => db.query(
+  const [filing, laterFiling, privateFiling] = [await source(null), await source(null), await source(user)];
+  const revenue = async (issuer: string, input: { fy: number; value: string; scale?: string; known: string; reportedAt?: string; kind?: string; currency?: string; sourceId?: string }) => db.query(
     `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_end, fiscal_year, fiscal_period, value_num, unit, currency, scale,
                         as_of, reported_at, observed_at, source_id, method, verification_status, freshness_class, coverage_level, confidence)
      select 'issuer', $1::uuid, m.metric_id, $2, make_date($3::int, 12, 31), $3::int, case when $2 = 'fiscal_y' then 'FY' else 'Q4' end,
-            $4::numeric, 'currency', $5, $6::numeric, $7::timestamptz, $7::timestamptz, $7::timestamptz, $8::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
+            $4::numeric, 'currency', $5, $6::numeric, $7::timestamptz, $8::timestamptz, $7::timestamptz, $9::uuid, 'reported', 'authoritative', 'filing_time', 'full', 1
        from metrics m where m.metric_key = 'revenue'`,
-    [issuer, input.kind ?? "fiscal_y", input.fy, input.value, input.currency ?? "USD", input.scale ?? "1", input.known, input.sourceId ?? filing],
+    [issuer, input.kind ?? "fiscal_y", input.fy, input.value, input.currency ?? "USD", input.scale ?? "1", input.known, input.reportedAt ?? input.known, input.sourceId ?? filing],
   );
   const known = "2026-03-01T00:00:00Z";
   const cutoff = "2026-09-01T00:00:00.000Z";
@@ -135,4 +135,14 @@ test("resolvePeers ranks peers by their latest annual revenue known at the cutof
     "D by its merged-away id's revenue, A and C tied at $50B by id, B's revenue filed after the cutoff unseen, and E with no USD revenue last");
   assert.deepEqual(await ids(), [PEER_B, peerD, PEER_A, peerC, peerE], "without a cutoff, B's latest annual revenue counts");
   assert.deepEqual((await resolver.resolvePeers(PRIMARY, { asOf: cutoff, limit: 2 })).map((peer) => peer.id), [peerD, PEER_A]);
+
+  // Same period-end from a newer filing wins even when an older filing was downloaded later (arrival-order invariance).
+  await revenue(PEER_B, { fy: 2025, value: "90000000000", known: "2026-03-20T00:00:00Z", reportedAt: "2026-03-20T00:00:00Z", sourceId: laterFiling });
+  assert.deepEqual(await ids(cutoff), [PEER_B, peerD, PEER_A, peerC, peerE]);
+  await db.query(
+    `update facts set as_of = '2026-03-30T00:00:00Z', observed_at = '2026-03-30T00:00:00Z'
+      where subject_id = $1::uuid and fiscal_year = 2025 and source_id = $2::uuid`,
+    [PEER_B, filing],
+  );
+  assert.deepEqual(await ids(cutoff), [PEER_B, peerD, PEER_A, peerC, peerE], "later download timestamp on an older filing does not override a newer reported_at");
 });

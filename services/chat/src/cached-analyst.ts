@@ -631,13 +631,14 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       });
     }),
     search_filings: forCompany(async (found, args) => {
-      const query = typeof args.query === "string" && args.query.trim() !== "" ? args.query : undefined;
+      const trimmed = typeof args.query === "string" ? args.query.trim() : "";
+      const query = trimmed !== "" ? trimmed : undefined;
       const limit = typeof args.limit === "number" ? args.limit : undefined;
       const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
       if (query !== undefined) {
         const [documents, matched] = await Promise.all([searchIssuerDocuments(db, { ...read, query }), searchFilingClaims(db, { ...read, query })]);
         if (documents.length + matched.length === 0) {
-          return json("not_on_file", { company: found.label, query, reason: "no stored filing title or extracted claim holds every query word; the filings' full text is not searched, so this says nothing of what they disclose" });
+          return json("not_on_file", { company: found.label, query, reason: "no stored filing title matches the query phrase and no extracted claim holds every query word; the filings' full text is not searched, so this says nothing of what they disclose" });
         }
         const quoted = quotable(found, matched, (predicate) => predicate);
         return json("ok", {
