@@ -41,7 +41,7 @@ import {
   type RunRecord,
   type ScoresFile,
 } from "./research-quality-eval.ts";
-import { LEGACY_QUESTIONS, LEGACY_RUBRIC, QUESTIONS, RUBRIC, detectSuiteForScores, getEvalSuite } from "./research-quality-questions.ts";
+import { ADVERSARIAL_QUESTIONS, LEGACY_QUESTIONS, LEGACY_RUBRIC, QUESTIONS, RUBRIC, detectSuiteForScores, getEvalSuite } from "./research-quality-questions.ts";
 
 const LEGACY = getEvalSuite("legacy-v0");
 const rowsOf = (summary: string) => summary.split("\n\n")[1]!.split("\n").slice(1).map((line) => line.split(" | "));
@@ -154,10 +154,27 @@ test("a scores file's suite is its own field, else the suite that knows its ids"
   assert.equal(detectSuiteForScores({ suite: "legacy-v0", scores: blankScores("r", "m").scores })?.id, "legacy-v0", "its own field wins");
   assert.equal(detectSuiteForScores({ scores: {} })?.id, "investor-v1");
   assert.equal(detectSuiteForScores({ suite: "investor-v9", scores: {} }), undefined);
-  assert.throws(() => summarize([{ ...blankScores("r", "m"), suite: "investor-v9" as never }]), (error) => error instanceof Refusal && error.message === "r: unknown suite 'investor-v9'; use investor-v1 or legacy-v0");
+  assert.throws(() => summarize([{ ...blankScores("r", "m"), suite: "investor-v9" as never }]), (error) => error instanceof Refusal && error.message === "r: unknown suite 'investor-v9'; use investor-v1 or legacy-v0 or adversarial-v1");
   assert.equal(parseSuite(undefined).id, "investor-v1");
   assert.equal(parseSuite("legacy-v0").id, "legacy-v0");
-  assert.throws(() => parseSuite("v2"), (error) => error instanceof Refusal && error.message === "--suite v2 isn't one of investor-v1, legacy-v0");
+  assert.throws(() => parseSuite("v2"), (error) => error instanceof Refusal && error.message === "--suite v2 isn't one of investor-v1, legacy-v0, adversarial-v1");
+});
+
+test("adversarial-v1's five traps load through the suite selector on investor-v1's rubric, leaving investor-v1 as it was", () => {
+  const suite = parseSuite("adversarial-v1");
+  assert.deepEqual(suite.questions.map((q) => q.id), ["trap-quarter-vs-ttm", "trap-fiscal-calendar", "trap-custom-valuation", "trap-missing-valuation-input", "trap-contradicted-claim"]);
+  assert.equal(suite.rubric, RUBRIC);
+  assert.equal(suite.regressionCriterionId, "fact_and_gap_integrity");
+  assert.equal(questionSetDigest(QUESTIONS, RUBRIC), "0a8e369f23aa5658b9abbb758e30421ba070c44c381b367e529ca53f1ddc7d1f", "investor-v1's questions and rubric are unchanged, so its runs still compare");
+  assert.equal(parseSuite(undefined).id, "investor-v1");
+  assert.ok(!QUESTIONS.some((q) => ADVERSARIAL_QUESTIONS.some((trap) => trap.id === q.id)), "no trap shares an investor-v1 question id");
+
+  const blank = blankScores("r", "m", suite);
+  assert.equal(blank.suite, "adversarial-v1");
+  assert.equal(blank.scores["trap-missing-valuation-input"]!.valuation_and_base_rates, "n/a");
+  delete blank.suite;
+  assert.equal(detectSuiteForScores(blank)?.id, "adversarial-v1", "a file without its suite is read by its trap ids");
+  assert.match(summarize([blankScores("r", "m", suite)]), /^adversarial-v1: Adversarial veracity traps\n/u);
 });
 
 test("summary totals each run, leaves out n/a and unscored, and flags invented numbers", () => {

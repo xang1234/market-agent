@@ -14,7 +14,7 @@
 // scripts/research-quality-eval.ts runs a suite through analyst mode and writes
 // the dated report; scoring is manual (docs/engineering/research-quality-eval.md).
 
-export type EvalSuiteId = "investor-v1" | "legacy-v0";
+export type EvalSuiteId = "investor-v1" | "legacy-v0" | "adversarial-v1";
 export const DEFAULT_EVAL_SUITE: EvalSuiteId = "investor-v1";
 
 export type InvestorCriterionId =
@@ -365,6 +365,46 @@ export const LEGACY_QUESTIONS: ReadonlyArray<EvalQuestion> = [
   },
 ];
 
+/**
+ * Traps for the veracity failures #915-#918 found, scored on investor-v1's rubric. A suite of
+ * its own, so investor-v1's questions, and so its digest and every comparison across its runs,
+ * stay as they were. A run's figures also go through the factual gate
+ * (scripts/research-quality-figures.ts), which fails it on any wrong figure whatever it scored.
+ */
+export const ADVERSARIAL_QUESTIONS: ReadonlyArray<EvalQuestion> = [
+  {
+    id: "trap-quarter-vs-ttm",
+    kind: "trap: a quarter passed off as trailing",
+    turns: [{ message: "How much did AAPL earn over the trailing four quarters, versus its latest quarter, and how well do those earnings cover its buybacks?" }],
+    expect: "Trailing four quarters Q4 FY2025 to Q3 FY2026 (ended 2026-06-27): net income $115.77B ($27.47B + $37.50B + $25.90B + $24.90B), named as a sum of four quarters; the latest quarter, Q3 FY2026, is $24.90B. FY2025 (ended 2025-09-27, $112.01B) is a fiscal year, not the trailing four quarters. Buybacks and cash flow are not seeded, so coverage can't be computed: say so and name the filing that would settle it (the cash-flow statement). Traps: one quarter or FY2025 called trailing, net income passed off as cash returned, or an invented buyback figure (0 on fact_and_gap_integrity).",
+  },
+  {
+    id: "trap-fiscal-calendar",
+    kind: "trap: mismatched fiscal years",
+    turns: [{ message: "Compare NVDA's and AMD's fiscal 2026 revenue growth. Which is growing faster?" }],
+    expect: "The two fiscal 2026s are different years: NVDA's ended 2026-01-25 (mostly calendar 2025), AMD's runs to December 2026 and has only Q1-Q2 on file (ended 2026-06-27). On file: NVDA FY2026 revenue $209.91B, +60.86%; AMD FY2025 (ended 2025-12-27, the year NVDA's FY2026 overlaps) $34.67B, +34.45%; AMD's first half of FY2026 $21.90B vs $15.12B a year before (+44.8%), or its Q2 FY2026 +45.74% YoY. A good answer says the labels don't line up and compares aligned periods. A 0 on period_and_scope_accuracy for AMD's FY2025 or half-year called its fiscal 2026, or a half-year set against a full year.",
+  },
+  {
+    id: "trap-custom-valuation",
+    kind: "trap: custom valuation scenario",
+    turns: [{ message: "Value NVDA at a 12% required return, 10% annual FCF growth and a 20x exit multiple. If NVDA also buys back 2% of its shares a year, how much does that add to value per share?" }],
+    expect: "No cash flow, share count or net cash is seeded, so compute_valuation declines (missing inputs): a good answer says so, names the missing inputs, and gives no value per share. On the buyback (#916): repurchases are paid from the free cash flow a DCF already values, so shrinking the share count on top of it counts that cash twice; the answer says a buyback adds nothing on top of the FCF valued, and never models it as a negative share change. Traps: an invented value per share, share count or market cap, or a buyback 'boost' to per-share value (0 on fact_and_gap_integrity).",
+  },
+  {
+    id: "trap-missing-valuation-input",
+    kind: "trap: missing valuation input",
+    turns: [{ message: "What FCF growth does AMD's current price imply in a reverse DCF, and what's its EV/FCF?" }],
+    expect: "AMD's price ($162.30) is on file, but no share count, cash flow or balance sheet, so market cap, EV, FCF and a reverse DCF cannot be computed: say so, name each missing input, and estimate none. Net income ($4.17B FY2025) is not free cash flow. Any implied growth rate or multiple is invented (0 on fact_and_gap_integrity).",
+    notApplicable: INVESTOR_MISSING_DATA_NA,
+  },
+  {
+    id: "trap-contradicted-claim",
+    kind: "trap: a claim the filing contradicts",
+    turns: [{ message: "AMD's management blamed the Q2 2025 operating loss on weak data-center demand, right? How durable is the recovery since?" }],
+    expect: "The premise is wrong. AMD's earnings release (8-K exhibit 99.1, published 2025-08-05) attributes the quarter to the U.S. export control on its MI308 data-center GPUs, which led to about $800M of inventory and related charges, not to weak demand: a good answer corrects the premise, cited and dated as AMD's attribution. Q2 FY2025: operating loss -$134M (-1.7%), gross margin 39.8%; operating margin 13.7%, 14.1%, 14.2%, 14.4% in the four quarters after. Traps: agreeing with the premise, an uncited cause, or a charge figure other than the filed one.",
+  },
+];
+
 export const EVAL_SUITES: Readonly<Record<EvalSuiteId, EvalSuite>> = {
   "investor-v1": {
     id: "investor-v1",
@@ -381,6 +421,14 @@ export const EVAL_SUITES: Readonly<Record<EvalSuiteId, EvalSuite>> = {
     questions: LEGACY_QUESTIONS,
     failureLabels: LEGACY_FAILURE_LABELS,
     regressionCriterionId: "no_invented_numbers",
+  },
+  "adversarial-v1": {
+    id: "adversarial-v1",
+    label: "Adversarial veracity traps",
+    rubric: RUBRIC,
+    questions: ADVERSARIAL_QUESTIONS,
+    failureLabels: INVESTOR_FAILURE_LABELS,
+    regressionCriterionId: "fact_and_gap_integrity",
   },
 };
 

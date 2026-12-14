@@ -134,21 +134,24 @@ const ON_FILE = `Use only the company data below. It is everything on file as of
 // The web arm's in its place: it has no data, so it searches.
 const ON_WEB = "Search the web for the figures you need, and name the source of each. When you cannot find something the question asks, say so plainly. Do not state a figure you did not find.";
 
-// Each arm's instructions per suite: legacy-v0's as decided for #781, investor-v1's the
-// app analyst's framing (services/chat/src/cached-analyst.ts INSTRUCTIONS) less its dossier
-// tags and tools. The web arm's say "find" where the bare arm's say "on file". None names
-// an eval, test, score or comparison, so the model answers as it would for anyone.
+// Each arm's instructions per suite: legacy-v0's as decided for #781, investor-v1's (and
+// adversarial-v1's, scored on its rubric) the app analyst's framing
+// (services/chat/src/cached-analyst.ts INSTRUCTIONS) less its dossier tags and tools. The web
+// arm's say "find" where the bare arm's say "on file". None names an eval, test, score or
+// comparison, so the model answers as it would for anyone.
+const INVESTOR = {
+  intro: (web: boolean) => [
+    "You are a buy-side equity analyst answering an individual investor deciding what to do with a stock, in chat.",
+    "Lead with a clear verdict and the trade-off behind it. When the question weighs two companies, say what has to be true to choose one over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
+    `Ground valuation in what the price implies against the company's own base rates, naming any input you would need that ${web ? "you cannot find" : "is not on file"}. Weigh earnings and capital quality from what ${web ? "you find" : "is on file"}, and name each signal that ${web ? "you cannot find" : "is not"}. Give the bull case, the bear case, and the concrete metric, margin or filing event that would break each.`,
+    `When companies' fiscal years or quarters end months apart, say so wherever you set their periods side by side. Keep the figures from ${web ? "your sources" : "the data"} apart from your own judgment, and label assumptions as yours.`,
+    web ? ON_WEB : ON_FILE,
+  ].join(" "),
+  reader: "investor",
+};
 const INSTRUCTIONS: Readonly<Record<EvalSuiteId, { intro: (web: boolean) => string; reader: string }>> = {
-  "investor-v1": {
-    intro: (web) => [
-      "You are a buy-side equity analyst answering an individual investor deciding what to do with a stock, in chat.",
-      "Lead with a clear verdict and the trade-off behind it. When the question weighs two companies, say what has to be true to choose one over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
-      `Ground valuation in what the price implies against the company's own base rates, naming any input you would need that ${web ? "you cannot find" : "is not on file"}. Weigh earnings and capital quality from what ${web ? "you find" : "is on file"}, and name each signal that ${web ? "you cannot find" : "is not"}. Give the bull case, the bear case, and the concrete metric, margin or filing event that would break each.`,
-      `When companies' fiscal years or quarters end months apart, say so wherever you set their periods side by side. Keep the figures from ${web ? "your sources" : "the data"} apart from your own judgment, and label assumptions as yours.`,
-      web ? ON_WEB : ON_FILE,
-    ].join(" "),
-    reader: "investor",
-  },
+  "investor-v1": INVESTOR,
+  "adversarial-v1": INVESTOR,
   "legacy-v0": {
     intro: (web) => `You are an equity research analyst at a long-only fund, answering a portfolio manager in chat. ${web ? ON_WEB : ON_FILE}`,
     reader: "portfolio manager",

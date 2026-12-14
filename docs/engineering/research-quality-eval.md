@@ -13,7 +13,7 @@ missing-data questions have one honest answer: "not on file".
 
 ## Suites
 
-`EVAL_SUITES` holds two suites. `run` takes `--suite <id>`, and `investor-v1` is the default.
+`EVAL_SUITES` holds three suites. `run` takes `--suite <id>`, and `investor-v1` is the default.
 
 - **`investor-v1`: investor decisions.** Ten questions an individual investor asks before acting. They cover
   valuation against base rates, an earnings-quality comparison, capital allocation, thesis kill-switches, the cause
@@ -38,6 +38,11 @@ missing-data questions have one honest answer: "not on file".
   `decision_useful` never rewarded a buy, sell or hold call (#201, #224). The suite is kept unchanged, so its
   question-set digest stays `2a1d31d1…` and its old blind runs still pair. Run it with `--suite legacy-v0` to compare
   against those runs.
+- **`adversarial-v1`: veracity traps (#915-#918).** Five questions scored on `investor-v1`'s rubric, each set
+  against one failure: a single quarter passed off as the trailing four quarters (AAPL), NVDA's and AMD's
+  different fiscal 2026s, a custom valuation scenario with a 2%/yr buyback, a reverse DCF for AMD with no share count
+  or cash flow on file, and a question built on a cause AMD's filing contradicts. A suite of its own, so
+  `investor-v1`'s question-set digest stays `0a8e369f…` and its runs still compare.
 
 Each question carries an `expect` note (what a good answer does, and the trap), so the scorer doesn't have to work it
 out from the data. A question can mark criteria `notApplicable`. Those are scored N/A and left out of totals. Both
@@ -250,7 +255,14 @@ compared by size, since its sign follows the operand order the labeller picks.
 
 The check writes `<run>.figures.json` beside the run, with each numeral's span, label and verdict per turn, and what it
 was checked against (`checkedAgainst.source`: `golden` or `sec-companyfacts`, with the data's digest and date). It
-prints one line per run with the counts, then each wrong figure with its sentence. After a change to the verdict
+prints one line per run, leading with its factual gate, then each wrong figure with its sentence.
+
+The factual gate is separate from the rubric (#915, #918). A figure the check finds `wrong` is a material factual
+error, and one fails the run whatever it scored: `factual_gate` is `FAIL` with `material_factual_errors: 1` even
+beside a 99/104 total. A `near` or `not_checkable` figure is no error. A turn the labeller could not label, or a run
+with no answer checked, fails it too, since nothing was checked to pass. `<run>.figures.json` saves
+`factual_gate`, `material_factual_errors`, `checked_turns` and `unlabelled_turns`, and `summary` lists each run's
+gate under its suite's table once any run of it has a figures file. After a change to the verdict
 code, run `node --experimental-strip-types scripts/research-quality-figures.ts rejudge <figures.json>...
 [--companyfacts <dir>]`. It judges the saved labels again without a model call, against the same kind of data the
 file was checked against, and it refuses a turn whose numerals the enumerator no longer finds in the same places. A
