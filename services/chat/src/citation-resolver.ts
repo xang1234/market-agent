@@ -23,10 +23,17 @@ export type CitationWarning = Readonly<{
   kind: "unknown_id" | "corrected" | "dropped_claim" | "unsealable";
   id: string;
   detail: string;
+  // An unknown id's tag, by its offset in the writer's Markdown.
+  at?: number;
 }>;
+
+// A figure in the writer's Markdown that a tag bound to its entry, at its offsets there.
+// "unit_changed": the writer's unit was not the entry's, so the corrected chip changed what the sentence states.
+export type BoundFigure = Readonly<{ start: number; end: number; id: string; correction: "none" | "same_unit" | "unit_changed" }>;
 
 export type ResolvedCitations = Readonly<{
   segments: ReadonlyArray<CitationSegment>;
+  figures: ReadonlyArray<BoundFigure>;
   provenance_fact_refs: ReadonlyArray<string>;
   fact_bindings: ReadonlyArray<FactBinding>;
   source_refs: ReadonlyArray<string>;
@@ -348,6 +355,7 @@ type Numeric = Extract<DossierEntry, { kind: "fact" | "derived" | "series" }>;
 /** The writer's Markdown with every dossier tag resolved into ref segments, and what its seal needs. */
 export function resolveDossierCitations(markdown: string, dossier: TurnDossier, options: ResolveOptions = {}): ResolvedCitations {
   const segments: CitationSegment[] = [];
+  const figures: BoundFigure[] = [];
   const warnings: CitationWarning[] = [];
   const facts = new Set<string>();
   const bindings = new Map<string, FactBinding>();
@@ -401,7 +409,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     const ids = match[0].match(TAG_ID)!;
     const known = ids.flatMap((id) => {
       const entry = dossier.entries.get(id);
-      if (entry === undefined) warnings.push({ kind: "unknown_id", id, detail: `the dossier holds no ${id}, so the tag was dropped` });
+      if (entry === undefined) warnings.push({ kind: "unknown_id", id, detail: `the dossier holds no ${id}, so the tag was dropped`, at: match.index });
       return entry === undefined ? [] : [entry];
     });
     const numeric = known.filter((entry): entry is Numeric => entry.kind !== "claim");
@@ -425,6 +433,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         const prefix = before.slice(0, inline.start);
         const tail = before.slice(inline.end);
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
+        figures.push({ start: at + inline.start, end: at + inline.end, id: inline.entry.id, correction: "none" });
         before = prefix;
         out.push(numericSegment(inline.entry, inline.written.token.trim()));
         if (inline.written.trail !== "") out.push({ type: "text", text: inline.written.trail });
@@ -439,6 +448,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
         if (!COMPATIBLE[owner.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
+        figures.push({ start: at + wrong.start, end: at + wrong.end, id: owner.id, correction: incompatibleNumericCorrection ? "unit_changed" : "same_unit" });
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
         const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
@@ -475,7 +485,12 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
         const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
         const holds = matchesAtTag(owner);
-        if (written) before = leadOf(before, written);
+        if (written) {
+          const start = at + leadOf(before, written).length;
+          const correction = holds ? "none" : COMPATIBLE[owner.unit].includes(written.kind) ? "same_unit" : "unit_changed";
+          figures.push({ start, end: start + written.token.length, id: owner.id, correction });
+          before = leadOf(before, written);
+        }
         const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
           if (!COMPATIBLE[owner.unit].includes(written.kind)) incompatibleNumericCorrection = written;
@@ -561,6 +576,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
 
   return {
     segments,
+    figures,
     provenance_fact_refs: [...facts],
     fact_bindings: [...bindings.values()],
     source_refs: [...sources],

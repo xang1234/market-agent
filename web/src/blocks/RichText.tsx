@@ -166,10 +166,12 @@ function Citation({ snapshotId, blockId, index, segment, number, quoted = false 
   number: number
   quoted?: boolean
 }): ReactElement {
-  // A citation with no quote of its own backs the clause before it, and names its source.
+  // A citation with no quote of its own links the clause before it to a filing excerpt on the
+  // same subject. Nothing checks that the excerpt supports the clause, so it says only that (#915).
   const inline = !segment.format
-  const title = quoted ? [segment.source_label, refSegmentText(segment)].filter(Boolean).join('\n') : inline ? segment.source_label : undefined
-  const spoken = quoted ? refSegmentText(segment) : inline ? segment.source_label : undefined
+  const label = inline && segment.ref_kind === 'claim' && segment.source_label ? `Related filing excerpt: ${segment.source_label}` : segment.source_label
+  const title = quoted ? [segment.source_label, refSegmentText(segment)].filter(Boolean).join('\n') : inline ? label : undefined
+  const spoken = quoted ? refSegmentText(segment) : inline ? label : undefined
   return (
     <span title={title || undefined}>
       <InspectableRef

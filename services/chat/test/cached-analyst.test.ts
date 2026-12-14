@@ -4,10 +4,10 @@
 // turn through the coordinator and the chat seal in strict mode.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
-import type { ControlledRouter, LlmChatRequest, LlmToolCall, LlmUsage } from "../../llm/src/router.ts";
+import { LlmProviderError, type ControlledRouter, type LlmChatRequest, type LlmToolCall, type LlmUsage } from "../../llm/src/router.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 import { cachedAnalystRunner, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
@@ -592,6 +592,91 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const restsOn = await nvdaInputsRestOn();
     assert.deepEqual([message.blocks[0]!.provenance_fact_refs, message.blocks[0]!.source_refs], [restsOn.operand_fact_ids, restsOn.source_ids]);
     assert.ok((message.blocks[0]!.tool_call_ids as string[]).includes(valuation.tool_call_id), "the seal rests on the rerun's logged call");
+  });
+
+  // A whole turn through the coordinator in strict mode: its events and the answer it saved, if any.
+  const strictTurn = async (st: TestContext, router: ControlledRouter, question: string) => {
+    const previous = process.env.CHAT_DATABASE_URL;
+    process.env.CHAT_DATABASE_URL = databaseUrl;
+    const runtime = await import("../src/local-runtime.ts");
+    st.after(async () => {
+      await runtime.closeLocalRuntimePoolForTests();
+      if (previous === undefined) delete process.env.CHAT_DATABASE_URL;
+      else process.env.CHAT_DATABASE_URL = previous;
+    });
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Audit')`, [threadId, USER_ID]);
+    const coordinator = createChatCoordinator({
+      analystAgent: agentOf(router, { researchScope: runtime.researchScope, logToolCalls: runtime.writeLocalToolCallLogs }),
+      persistAssistantMessage: runtime.persistAssistantMessage,
+      preResolveSubject: runtime.preResolveSubject,
+    });
+    const turnId = randomUUID();
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: question, liveProse: true });
+    await handle.completed;
+    const { rows } = await client.query<{ blocks: Array<Record<string, unknown>> }>(`select blocks from chat_messages where thread_id = $1::uuid and role = 'assistant'`, [threadId]);
+    return { events: handle.events, saved: rows[0] };
+  };
+  const refused = (events: ReadonlyArray<Record<string, unknown>>) => {
+    assert.equal(events.some((event) => event.type === "snapshot.sealed"), false, "nothing is sealed");
+    const error = events.find((event) => event.type === "turn.error");
+    assert.equal(error?.error_code, "snapshot_verification_failed");
+    return (error!.failures as Array<{ kind: string; figure: string }>).map((failure) => [failure.kind, failure.figure]);
+  };
+  // The #915 reproduction: NVDA's quarterly revenue tag labelled as AMD's trailing net income, and an untagged growth rate.
+  const mislabelled = (request: LlmChatRequest) => {
+    const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+    return { revenue, text: `**Verdict / Trade-off:** AMD trailing net income was ${revenue.value} [${revenue.tag}]. Revenue rose 999%.` };
+  };
+
+  await t.test("a #915 answer gets one repair on the cached prefix, and a repair that keeps its errors is refused in strict mode, nothing saved", async (st) => {
+    const router = scripted([(request) => ({ chunks: [mislabelled(request).text] }), (request) => ({ chunks: [mislabelled(request).text] })]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    const revenue = mislabelled(router.sent[0]!).revenue.value;
+    assert.deepEqual(refused(events), [["untagged_figure", "999%"], ["cross_company_tag", revenue], ["period_kind_mismatch", revenue]]);
+    assert.equal(saved, undefined, "no answer is saved");
+
+    assert.equal(router.sent.length, 2, "one repair, no more");
+    const [first, repair] = router.sent as [LlmChatRequest, LlmChatRequest];
+    assert.equal(system(repair), system(first), "the repair keeps the cached system prompt");
+    assert.deepEqual(repair.tools, first.tools);
+    assert.deepEqual(repair.messages.slice(0, first.messages.length), first.messages);
+    assert.deepEqual(repair.messages.at(-2), { role: "assistant", content: mislabelled(first).text }, "the draft it repairs");
+    const note = repair.messages.at(-1)!;
+    assert.equal(note.role, "user");
+    for (const said of ["999%", "gives it to AMD", "a trailing figure"]) assert.ok(note.content.includes(said), `the note names ${said}: ${note.content}`);
+    const streamed = events.filter((event) => event.type === "block.delta").map((event) => event.delta as { reset?: true });
+    assert.ok(streamed.some((delta) => delta.reset), "the failed draft is cleared from the stream before the repair");
+  });
+
+  await t.test("a repair that fixes the #915 answer seals, and the saved answer is the repaired one", async (st) => {
+    const router = scripted([
+      (request) => ({ text: mislabelled(request).text }),
+      (request) => {
+        const { revenue } = mislabelled(request);
+        return { text: `**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenue.value} [${revenue.tag}].` };
+      },
+    ]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    assert.deepEqual(events.filter((event) => event.type === "turn.error"), []);
+    assert.equal((events.find((event) => event.type === "snapshot.sealed")?.verification as { ok?: boolean } | undefined)?.ok, true);
+    assert.ok(saved);
+    assert.match(prose(saved.blocks[0]!), /^\*\*Verdict \/ Trade-off:\*\* NVDA's latest quarterly revenue was \$[\d.]+B\.$/u);
+    assert.equal((events.find((event) => event.type === "turn.completed")?.answer_usage as { llm_calls?: number } | undefined)?.llm_calls, 2);
+  });
+
+  await t.test("an untagged value per share beside a valuation rerun is refused in strict mode, even when the repair call fails (#918)", async (st) => {
+    const router = scripted([
+      () => ({ toolCalls: [call("compute_valuation", RERUN)] }),
+      () => ({ text: `${RERUN_LEAD} $999.99 per share.` }),
+      () => {
+        throw new LlmProviderError("provider_failed", "the repair call failed");
+      },
+    ]);
+    const { events, saved } = await strictTurn(st, router, "Run NVDA at 12% required return, 10% growth and a 20x exit.");
+    assert.deepEqual(refused(events), [["untagged_figure", "$999.99"]], "the scenario's inputs are the question's and the tool call's, so only the value is flagged");
+    assert.equal(saved, undefined);
+    assert.equal(router.sent.length, 3);
   });
 
   await t.test("get_price_performance deduplicates duplicate company requests, and an expired turn deadline hands off cleanly", async () => {
