@@ -453,8 +453,15 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
   let consolidatedDropped = false;
   // Walk the MAPPING in declared order (not the response): this fixes the
   // collision policy at code-defined priority. First-mapped concept that
-  // has a matching value wins.
-  for (const [conceptName, metricKey] of Object.entries(US_GAAP_TO_METRIC_KEY)) {
+  // has a matching value wins. Resolve core lines first, then prior drop-alone
+  // lines (payouts and consolidated net income), and newly added optional lines
+  // (interest and D&A) last so an off-period optional line never anchors the
+  // statement period ahead of an existing line.
+  const entries = Object.entries(US_GAAP_TO_METRIC_KEY);
+  const tier = (key: string) =>
+    NEW_OPTIONAL_KEYS.has(key) ? 2 : LEFT_OUT_ALONE.has(key) || key === "net_income_consolidated" ? 1 : 0;
+  const ordered = [0, 1, 2].flatMap((rank) => entries.filter(([, key]) => tier(key) === rank));
+  for (const [conceptName, metricKey] of ordered) {
     if (!familyKeys.has(metricKey)) continue;
     if (seenKeys.has(metricKey)) continue;
     const concept = usGaap[conceptName];
@@ -918,7 +925,8 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
 );
 
 const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "depreciation_and_amortization", "dividends_paid", "share_repurchases"]);
-const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", "depreciation_and_amortization", "interest_expense"]);
+const NEW_OPTIONAL_KEYS: ReadonlySet<string> = new Set(["depreciation_and_amortization", "interest_expense"]);
+const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", ...NEW_OPTIONAL_KEYS]);
 export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "total_assets",
   "total_liabilities",

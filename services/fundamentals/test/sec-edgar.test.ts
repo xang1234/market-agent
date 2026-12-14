@@ -1134,6 +1134,26 @@ test("an interest or D&A line whose period disagrees with its statement's is lef
   assert.deepEqual(income.lines.map((line) => line.metric_key), ["revenue"]);
   const cashflow = extractLines("cashflow", { DepreciationDepletionAndAmortization: off }).statement;
   assert.deepEqual(cashflow.lines.map((line) => line.metric_key), ["operating_cash_flow"]);
+
+  // Sparse statements without an earlier revenue or OCF anchor: existing lines set the period first,
+  // so off-period interest never breaks a lone NetIncomeLoss and off-period D&A never displaces a lone dividend.
+  const sparse = (family: "income" | "cashflow", concepts: Record<string, SecConceptValue[]>) => extractStatement({
+    subject: aaplIssuer,
+    facts: { cik: 320193, entityName: "Apple Inc.", facts: { "us-gaap": Object.fromEntries(Object.entries(concepts).map(([name, values]) => [name, { label: "", description: "", units: { USD: values } }])) } },
+    family,
+    fiscal_year: 2024,
+    fiscal_period: "FY",
+    source_id: SEC_SOURCE_ID,
+    as_of: "2024-11-01T20:30:00.000Z",
+  });
+  const sparseIncome = sparse("income", { InterestExpense: off, NetIncomeLoss: [fy2024(93_736_000_000)] });
+  assert.equal(sparseIncome.period_start, "2023-10-01");
+  assert.equal(sparseIncome.period_end, "2024-09-28");
+  assert.deepEqual(sparseIncome.lines.map((line) => line.metric_key), ["net_income", "net_income_consolidated"]);
+  const sparseCashflow = sparse("cashflow", { DepreciationDepletionAndAmortization: off, PaymentsOfDividends: [fy2024(15_234_000_000)] });
+  assert.equal(sparseCashflow.period_start, "2023-10-01");
+  assert.equal(sparseCashflow.period_end, "2024-09-28");
+  assert.deepEqual(sparseCashflow.lines.map((line) => line.metric_key), ["dividends_paid"]);
 });
 
 test("balance sheet extraction reads the filing's own period-end instants as a point", () => {

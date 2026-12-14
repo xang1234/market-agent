@@ -124,10 +124,14 @@ test("the section renders every figure tagged, and the same facts in any arrival
   const { markdown } = bridgesOf(rows());
   const section = markdown.slice(markdown.indexOf("### Financial bridges"), markdown.indexOf("\n\n", markdown.indexOf("### Financial bridges")));
   assert.match(section, /^- Operating income change, FY2023 to FY2025: \$175\.00M \[D\d+\] = revenue growth at the prior operating margin \$100\.00M \[D\d+\] \+ gross margin change \$60\.00M \[D\d+\] \+ opex\/revenue change \$15\.00M \[D\d+\]$/mu);
-  assert.match(section, /^- Diluted EPS change, FY2023 to FY2025: 87\.50% \[D\d+\] = operating income 87\.50% \[D\d+\] × below-operating items \(tax, interest, other\) -20\.00% \[D\d+\] × diluted share count 25\.00% \[D\d+\]; of the log change, 100\.00% \[D\d+\], -35\.50% \[D\d+\], 35\.50% \[D\d+\]; FY2025 interest expense \$12\.00M \[F\d+\]$/mu);
+  assert.match(section, /^- Diluted EPS change, FY2023 to FY2025: 87\.50% \[D\d+\]; 1 \+ change = \(1 \+ operating income 87\.50% \[D\d+\]\) × \(1 \+ below-operating items \(tax, interest, other\) -20\.00% \[D\d+\]\) × \(1 \+ diluted share count 25\.00% \[D\d+\]\); of the log change, 100\.00% \[D\d+\], -35\.50% \[D\d+\], 35\.50% \[D\d+\]; FY2025 interest expense \$12\.00M \[F\d+\]$/mu);
   assert.match(section, /^- Free cash flow, FY2025: \$340\.00M \[D\d+\] = consolidated net income \$310\.00M \[F\d+\] \+ D&A \$50\.00M \[F\d+\] \+ SBC \$30\.00M \[F\d+\] \+ working capital and other \$30\.00M \[D\d+\] − capex \$80\.00M \[F\d+\]$/mu);
   assert.ok(Buffer.byteLength(section) < 1200, `${Buffer.byteLength(section)} bytes`);
   assert.equal(bridgesOf([...rows()].reverse()).markdown, markdown);
+
+  // When EPS and operating income both grow 20% with unchanged conversion and shares, the equation compounds (1 + 20%) × (1 + 0%) × (1 + 0%), never 20% = 20% × 0% × 0%.
+  const flatShares = bridgesOf(rows({ ...LATEST, operating_income: M(240), eps_diluted: "1.92", weighted_average_diluted_shares: M(100) })).markdown;
+  assert.match(flatShares, /^- Diluted EPS change, FY2023 to FY2025: 20\.00% \[D\d+\]; 1 \+ change = \(1 \+ operating income 20\.00% \[D\d+\]\) × \(1 \+ below-operating items \(tax, interest, other\) 0\.00% \[D\d+\]\) × \(1 \+ diluted share count 0\.00% \[D\d+\]\)/mu);
 });
 
 test("the dossier loader reads every metric the bridges use", () => {

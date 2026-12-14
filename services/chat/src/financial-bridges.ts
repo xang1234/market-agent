@@ -186,7 +186,7 @@ function logShares(total: ExactRational, factors: Triple<ExactRational>): Triple
 
 /** The section as the writer reads it: each value with its tag, each bridge not formed with its reason. */
 export function financialBridgesMarkdown(data: FinancialBridges, named: (id: string) => string, tagged: (id: string) => string | null): string[] {
-  const out = ["### Financial bridges (exact: parts sum, and EPS factors multiply, to the change)"];
+  const out = ["### Financial bridges (exact: parts sum, and EPS factors compound as 1 + change)"];
   const { operating_income: oi, eps, fcf } = data;
   out.push(oi.kind === "declined"
     ? `- ${oi.text}`
@@ -195,7 +195,7 @@ export function financialBridgesMarkdown(data: FinancialBridges, named: (id: str
   else {
     const logs = eps.log_shares === null ? "; EPS did not move, so there is no log change to share out" : `; of the log change, ${eps.log_shares.map(tagged).join(", ")}`;
     const interest = eps.interest === null ? "" : `; ${eps.interest.name} ${tagged(eps.interest.id)}`;
-    out.push(`- ${named(eps.change)} = operating income ${tagged(eps.operating_income)} × below-operating items (tax, interest, other) ${tagged(eps.below_operating)} × diluted share count ${tagged(eps.shares)}${logs}${interest}`);
+    out.push(`- ${named(eps.change)}; 1 + change = (1 + operating income ${tagged(eps.operating_income)}) × (1 + below-operating items (tax, interest, other) ${tagged(eps.below_operating)}) × (1 + diluted share count ${tagged(eps.shares)})${logs}${interest}`);
   }
   if (fcf.kind === "declined") out.push(`- ${fcf.text}`);
   else out.push(`- ${named(fcf.fcf)} = ${fcf.terms.map((term, at) => `${at === 0 ? "" : term.sign === 1 ? "+ " : "− "}${term.name} ${tagged(term.id)}`).join(" ")}`);
