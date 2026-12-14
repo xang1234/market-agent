@@ -7,7 +7,7 @@ import test from "node:test";
 
 import { enumerateNumerals, type Operand } from "../services/financial-core/src/figure-check.ts";
 import { GOLDEN_COMPANIES, goldenDailyBars } from "../services/chat/test/golden/dataset.ts";
-import { questionSetDigest, type RunRecord } from "./research-quality-eval.ts";
+import { blankScores, questionSetDigest, readFactualGates, summarize, type RunRecord } from "./research-quality-eval.ts";
 import { Refusal } from "./research-quality-eval.ts";
 import {
   LABELS_SCHEMA,
@@ -191,7 +191,7 @@ test("a run's completed turns are rendered, labelled and judged; a skipped numer
   assert.deepEqual(turn!.numerals.map((n) => [n.text, n.verdict]), [["4", null], ["2026", null], ["$62.1B", "matched"], ["75.1%", "wrong"], ["$30B", "not_checkable"]]);
   assert.equal(turn!.numerals[4]!.reason, "the labeller skipped it");
   const lines = summaryLines(file);
-  assert.equal(lines[0], "2026-11-25T000000: figures 3, matched 1, derived_ok 0, near 0, wrong 1, not_checkable 1");
+  assert.equal(lines[0], "2026-11-25T000000: factual_gate FAIL (1 material factual error); figures 3, matched 1, derived_ok 0, near 0, wrong 1, not_checkable 1");
   assert.equal(lines[1], "  wrong single-latest-quarter turn 1: 75.1% (data: 74.3961): Gross margin was 75.1% and free cash flow $30B.");
 });
 
@@ -200,12 +200,49 @@ test("a turn that didn't complete isn't checked, and a labeller failure leaves e
     { message: "a", outcome: "timeout", blocks: [], answeredBy: null },
   ]), async () => assert.fail("nothing to label"));
   assert.deepEqual(file.turns, []);
+  assert.deepEqual([file.factual_gate, file.material_factual_errors], ["FAIL", 0], "a run with no answer checked passes nothing");
+  assert.match(summaryLines(file)[0]!, /factual_gate FAIL \(0 material factual errors; no answer checked\)/u);
   const failed = await checkRun(runWith([
     { message: "a", outcome: "completed", blocks: text("Revenue was $62.1B."), answeredBy: "m" },
   ]), anthropicLabeller(async () => ({ ok: true, model: "claude-opus-5-5", content: [], text: "{\"labels\": [", stopReason: "max_tokens", usage: { input_tokens: 1, output_tokens: 1 } })));
   assert.deepEqual(failed.totals, { figures: 1, matched: 0, derived_ok: 0, near: 0, wrong: 0, not_checkable: 1 });
   assert.equal(failed.turns[0]!.labeller.error, "unreadable labels (stop reason max_tokens)");
-  assert.match(summaryLines(failed)[0]!, /\(1 turns not labelled\)$/u);
+  assert.deepEqual([failed.factual_gate, failed.material_factual_errors, failed.unlabelled_turns], ["FAIL", 0, 1], "figures nobody checked never pass");
+  assert.match(summaryLines(failed)[0]!, /factual_gate FAIL \(0 material factual errors; 1 of 1 turns not labelled\)/u);
+});
+
+test("one wrong figure fails the factual gate of a run that scored 99/104, and a run with none passes, whatever the totals (#915, #918)", async () => {
+  const label: Labeller = async () => ({ ok: true, labels: { labels: ["n1", "n2"], figures: [reported("n3", ref("NVDA", "revenue", 2026, "Q4"))] } });
+  const checked = async (run: string, revenue: string) => ({
+    ...(await checkRun(runWith([{ message: "a", outcome: "completed", blocks: text(`NVDA's Q4 FY2026 revenue was ${revenue}.`), answeredBy: "m" }]), label)),
+    run,
+  });
+  // $62.1B is on file; $62.3B is two units of its last digit off, a misstatement.
+  const [misstated, clean] = [await checked("2026-12-14T000001", "$62.3B"), await checked("2026-12-14T000002", "$62.1B")];
+  assert.deepEqual([misstated.factual_gate, misstated.material_factual_errors, clean.factual_gate, clean.material_factual_errors], ["FAIL", 1, "PASS", 0]);
+  assert.match(summaryLines(misstated)[0]!, /^2026-12-14T000001: factual_gate FAIL \(1 material factual error\); /u);
+  assert.match(summaryLines(clean)[0]!, /^2026-12-14T000002: factual_gate PASS \(0 material factual errors\); /u);
+
+  // Both runs scored 99 of 104: every cell 2 but five at 1.
+  const scored = (run: string) => {
+    const file = blankScores(run, "anthropic/claude-sonnet-5-5");
+    let ones = 5;
+    for (const cells of Object.values(file.scores)) {
+      for (const [id, score] of Object.entries(cells)) if (score === null) (cells as Record<string, unknown>)[id] = ones-- > 0 ? 1 : 2;
+    }
+    return file;
+  };
+  const dir = await mkdtemp(join(tmpdir(), "eval-gate-"));
+  for (const file of [misstated, clean]) writeFileSync(join(dir, `${file.run}.figures.json`), JSON.stringify(file));
+  const files = [scored(misstated.run), scored(clean.run), scored("2026-12-14T000003")];
+  const summary = summarize(files, new Map(), readFactualGates(dir, files));
+  assert.deepEqual(summary.split("\n").filter((line) => line.startsWith("2026-12-14T")).map((line) => line.split(" | ")[2]), ["99/104", "99/104", "99/104"]);
+  assert.ok(summary.endsWith([
+    "factual_gate (any figure the figure check finds wrong fails a run, whatever its total):",
+    "  2026-12-14T000001 FAIL (1 material factual error)",
+    "  2026-12-14T000002 PASS (0 material factual errors)",
+    "  2026-12-14T000003 not checked (no figures file)",
+  ].join("\n")), summary);
 });
 
 test("a checked run is judged again from its saved labels, and refused when its numerals moved", async () => {
