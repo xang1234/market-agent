@@ -40,7 +40,7 @@ import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./m
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
-import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
+import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
 type IsoDate = string;
 
@@ -107,6 +107,9 @@ export type DerivedEntry = Readonly<{
   concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
   series_refs?: ReadonlyArray<string>;
 }>;
+
+/** What a derived value rests on: its operand facts, their bindings, and its sources. */
+export type DerivedProvenance = Pick<DerivedEntry, "operand_fact_ids" | "source_ids" | "bindings" | "concept_scopes">;
 
 export type LabelFigure = Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>;
 
@@ -317,13 +320,17 @@ export type PeriodMetric = (typeof PERIOD_METRICS)[number];
 /** One quarter or fiscal year: each metric's entry id. */
 export type PeriodRow = Readonly<{ period: string; period_end: IsoDate; values: Readonly<Partial<Record<PeriodMetric, string>>> }>;
 
-export const VALUATION_METRICS = ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "pe"] as const;
+export const VALUATION_METRICS = ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "ev_to_revenue", "pe"] as const;
 export type ValuationMetric = (typeof VALUATION_METRICS)[number];
 
 export type ValuationData = Readonly<{
   values: Readonly<Partial<Record<ValuationMetric, string>>>;
   // The inputs compute_valuation reruns the model on; null when one is not on file.
   inputs: ValuationInputsText | null;
+  // What the inputs rest on, carried by every figure compute_valuation tags; present with the inputs.
+  provenance?: DerivedProvenance;
+  // The same inputs plus the revenue fact that picks the base-rate bucket; carried by base_rate_tag.
+  base_rate_provenance?: DerivedProvenance;
   reverse_dcf: ReverseDcfSection;
   // Warnings that a multiple shown may mislead (multiple-flags.ts); none when no price is shown, so no multiple is.
   flags: ReadonlyArray<MultipleFlag>;
@@ -490,6 +497,16 @@ export function factBinding(row: FactRow): FactBinding {
   };
 }
 
+function derivedProvenance(operands: ReadonlyArray<FactRow>, sources: ReadonlyArray<string> = []): DerivedProvenance {
+  const scopes = conceptScopesOf(operands);
+  return {
+    operand_fact_ids: operands.map((row) => row.fact_id),
+    source_ids: [...new Set([...operands.map((row) => row.source_id), ...sources])],
+    bindings: operands.map(factBinding),
+    ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
+  };
+}
+
 /** A fact's period as the dossier names it: Q4 FY2026, FY2026, or the date it is at. */
 export function periodLabel(row: Pick<FactRow, "period_kind" | "fiscal_year" | "fiscal_period" | "period_start" | "period_end">): string {
   if (row.period_kind === "fiscal_q" && row.fiscal_year !== null && row.fiscal_period) return `${row.fiscal_period} FY${row.fiscal_year}`;
@@ -541,20 +558,16 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         ...(row.currency ? { currency: row.currency } : {}),
       });
     },
-    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) => {
-      const scopes = conceptScopesOf(input.operands);
-      return add({
+    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) =>
+      add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
         value_text: displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
         primary_fact_id: input.primary?.fact_id ?? null,
-        operand_fact_ids: input.operands.map((row) => row.fact_id),
-        source_ids: [...new Set([...input.operands.map((row) => row.source_id), ...(input.sources ?? [])])],
-        bindings: input.operands.map(factBinding),
+        ...derivedProvenance(input.operands, input.sources),
         ...(input.label_figures ? { label_figures: input.label_figures } : {}),
-        ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
-      });
-    },
+      }),
+    derivedEntry: (entry: Unnumbered<DerivedEntry>) => add(entry),
     spread: (input: { company: Company; label: string; period: string; value: ExactRational; unit: DossierUnit; formula: string; operands: ReadonlyArray<NumericEntry> }) => {
       const seriesRefs = input.operands.flatMap((entry) => (entry.kind === "series" ? [entry.series_ref] : []));
       const scopes = [...new Set(input.operands.flatMap((entry) => (entry.kind === "derived" ? entry.concept_scopes ?? [] : [])))];
@@ -592,14 +605,15 @@ export function buildTurnDossier(input: Readonly<{ as_of: string; companies: Rea
 export type ClaimAddition = Readonly<{ row: ClaimRow; company: Company; category: string }>;
 
 /**
- * The dossier with more companies, claims and price series added mid-turn, each numbered after
- * the entries it already holds, so no id the writer was shown changes. A fact, claim or series
- * it holds keeps its id. Returns the ids of the claims and series added, in the order given.
+ * The dossier with more companies, claims, price series and derived values added mid-turn, each
+ * numbered after the entries it already holds, so no id the writer was shown changes. A fact,
+ * claim or series it holds keeps its id. Returns the ids of the claims, series and derived values
+ * added, in the order given.
  */
 export function extendTurnDossier(
   prior: TurnDossier,
-  more: Readonly<{ companies?: ReadonlyArray<CompanyRead>; claims?: ReadonlyArray<ClaimAddition>; series?: ReadonlyArray<Unnumbered<SeriesEntry>> }>,
-): { dossier: TurnDossier; claims: string[]; series: string[] } {
+  more: Readonly<{ companies?: ReadonlyArray<CompanyRead>; claims?: ReadonlyArray<ClaimAddition>; series?: ReadonlyArray<Unnumbered<SeriesEntry>>; derived?: ReadonlyArray<Unnumbered<DerivedEntry>> }>,
+): { dossier: TurnDossier; claims: string[]; series: string[]; derived: string[] } {
   const book = entryBook(prior.entries);
   const reads = more.companies ?? [];
   const charts = reads.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : []));
@@ -607,6 +621,7 @@ export function extendTurnDossier(
   const comparison = comparisonSection(companies, prior.comparison, book);
   const claims = (more.claims ?? []).map(({ row, company, category }) => book.claim(row, company, category));
   const series = (more.series ?? []).map(book.series);
+  const derived = (more.derived ?? []).map(book.derivedEntry);
   return {
     dossier: {
       as_of: prior.as_of,
@@ -617,6 +632,7 @@ export function extendTurnDossier(
     },
     claims,
     series,
+    derived,
   };
 }
 
@@ -1101,6 +1117,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const capex = facts?.get("capex");
   const fcfScopes = conceptScopesOf([ocf, capex]);
   const operating = facts?.get("operating_income");
+  const revenue = facts?.get("revenue");
 
   if (shareRow !== null && shares !== null) {
     values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow] });
@@ -1146,6 +1163,14 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
           values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow, ...balanceRows, operating], period, evSources);
         } else {
           notes.push(`EV / ${latest!.label} operating income is not shown: operating income is not in ${priceCurrency}.`);
+        }
+      }
+      // Computes when FCF is at or below zero, where EV/FCF does not.
+      if (revenue && rationalSign(rational(revenue.value)!) > 0) {
+        if (sameCurrency([revenue], priceCurrency)) {
+          values.ev_to_revenue = plain(`EV / ${latest!.label} revenue`, div(ev, rational(revenue.value))!, "multiple", "enterprise value / revenue", [shareRow, ...balanceRows, revenue], period, evSources);
+        } else {
+          notes.push(`EV / ${latest!.label} revenue is not shown: revenue is not in ${priceCurrency}.`);
         }
       }
     } else if (cash && debt) {
@@ -1200,7 +1225,6 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), flags, notes } };
   }
 
-  const revenue = facts?.get("revenue");
   const reportingCurrency = ocf?.currency?.trim().toUpperCase() ?? "";
   const fcfOperandsMatch = ocf && capex && revenue && sameCurrency([ocf, capex, revenue, ...balanceRows], reportingCurrency);
   const inputs: ValuationInputsText | null = latest && ocf && capex && netCash !== null && revenue && fcfOperandsMatch
@@ -1216,6 +1240,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       price_date: price.trade_date,
       currency: priceCurrency,
       reporting_currency: reportingCurrency,
+      frozen: price.frozen === true,
     }
     : null;
   if (inputs === null) {
@@ -1229,7 +1254,18 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
-  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), flags, notes } };
+  return {
+    status: "ok",
+    data: {
+      values,
+      inputs,
+      provenance: derivedProvenance(operands, evSources),
+      base_rate_provenance: derivedProvenance([...operands, revenue!], evSources),
+      reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources),
+      flags,
+      notes,
+    },
+  };
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {
@@ -1240,15 +1276,20 @@ function reverseDcfSection(result: ReverseDcf, years: ReadonlyArray<Period>, com
   if (result.kind === "declined") return declined(result.reason_code ?? result.outcome, result.text);
   const entry = (label: string, value: ExactRational, unit: DossierUnit, formula: string) =>
     book.derived({ company, label, period: `at the ${result.inputs.price_date} price`, value, unit, formula, primary: null, operands, sources });
+  const rate = result.base_rate;
   return {
     kind: "value",
     required_return: REQUIRED_RETURN,
     todays_multiple: entry("Today's EV / FCF (reverse DCF)", result.todays_multiple, "multiple", "(price × shares − net cash) / free cash flow"),
     required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price"),
-    base_rate: result.base_rate.kind === "value"
-      ? book.derived({ company, label: `Share of ${result.base_rate.n} five-year windows (${result.base_rate.bucket}) whose FCF grew at least ${result.base_rate.growth} a year`, period: "SEC filers' history", value: percentOf(rational(String(result.base_rate.at_or_above))!, rational(String(result.base_rate.n))!)!, unit: "percent", formula: `${result.base_rate.at_or_above} of ${result.base_rate.n} windows`, primary: null, operands: [] })
+    base_rate: rate.kind === "value"
+      ? book.derived({
+        company, label: `Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year`, period: `SEC filers' history, ${rate.archive_date} archive`,
+        value: percentOf(rational(String(rate.at_or_above))!, rational(String(rate.n))!)!, unit: "percent",
+        formula: `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, primary: null, operands: [],
+      })
       : null,
-    base_rate_note: result.base_rate.kind === "value" ? `${result.base_rate.at_or_above} of ${result.base_rate.n} five-year windows at this revenue scale grew FCF at least that fast` : result.base_rate.text,
+    base_rate_note: rate.kind === "value" ? `${rate.at_or_above} of ${rate.n} five-year windows at this revenue scale grew FCF at least that fast (${baseRateDisclosure(rate)})` : rate.text,
     ...reverseDcfChecks(result, years, { book, company, operands, sources }),
   };
 }
@@ -1482,7 +1523,7 @@ const YEAR_COMPARED: ReadonlyArray<readonly [PeriodMetric, string]> = [
 ];
 const QUARTER_COMPARED: ReadonlyArray<readonly [PeriodMetric, string]> = [["revenue", "revenue"], ["revenue_growth_yoy", "revenue YoY"], ["gross_margin", "gross margin"], ["operating_margin", "operating margin"]];
 const VALUE_COMPARED: ReadonlyArray<readonly [name: string, pick: Picker, named?: true]> = [
-  ["Market cap", valued("market_cap")], ["Enterprise value", valued("enterprise_value")], ["EV/FCF", valued("ev_to_fcf")], ["EV/EBIT", valued("ev_to_ebit")], ["P/E", valued("pe")],
+  ["Market cap", valued("market_cap")], ["Enterprise value", valued("enterprise_value")], ["EV/FCF", valued("ev_to_fcf")], ["EV/EBIT", valued("ev_to_ebit")], ["EV/Revenue", valued("ev_to_revenue")], ["P/E", valued("pe")],
   ["Reverse DCF implied FCF growth", reversed("required_growth")], ["Historical windows meeting implied growth", reversed("base_rate"), true],
   ["YTD return", performed("ytd_return")], ["1Y return", performed("one_year_return")],
 ];
@@ -1502,6 +1543,7 @@ const SPREADS: ReadonlyArray<readonly [name: string, scope: string | null, unit:
   ["Operating margin spread", "latest quarter", "percentage_points", quarterly("operating_margin")],
   ["EV/FCF spread", null, "multiple", valued("ev_to_fcf")],
   ["EV/EBIT spread", null, "multiple", valued("ev_to_ebit")],
+  ["EV/Revenue spread", null, "multiple", valued("ev_to_revenue")],
   ["P/E spread", null, "multiple", valued("pe")],
   ["YTD return spread", null, "percentage_points", performed("ytd_return")],
 ];

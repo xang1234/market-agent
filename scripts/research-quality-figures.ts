@@ -7,8 +7,8 @@
 //
 //   node --experimental-strip-types scripts/research-quality-figures.ts check <run.json>... [--companyfacts <dir>]
 //
-// Writes <run>.figures.json beside each run and prints one line per run, then each wrong
-// figure with its sentence.
+// Writes <run>.figures.json beside each run, with its factual gate, and prints one line per
+// run leading with that gate, then each wrong figure with its sentence.
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -46,7 +46,7 @@ import {
   type SecCompanyFacts,
 } from "../services/fundamentals/src/sec-edgar.ts";
 import { callMessages, type CallMessages, type Usage } from "./research-quality-bare.ts";
-import { ROOT, Refusal, datasetRevision, renderBlock, runCli, type RunRecord } from "./research-quality-eval.ts";
+import { ROOT, Refusal, datasetRevision, factualGate, gateText, renderBlock, runCli, type FactualGate, type RunRecord } from "./research-quality-eval.ts";
 import { readRun } from "./research-quality-pairs.ts";
 
 // --- numerals ----------------------------------------------------------------------
@@ -367,7 +367,8 @@ export type Labeller = (input: TurnInput) => Promise<LabelResult>;
 export type CheckedNumeral = Pick<Numeral, "id" | "text" | "start" | "end"> & { label: "label" | LabelledFigure | null; verdict: Verdict["kind"] | null; expected?: number; reason?: string };
 export type CheckedTurn = { question: string; turn: number; message: string; text: string; labeller: { error?: string; usage?: Usage; stopReason?: string | null }; numerals: CheckedNumeral[] };
 export type Tally = Record<Verdict["kind"], number> & { figures: number };
-export type FiguresFile = { run: string; checkedAgainst: CheckedAgainst; labeller: typeof LABELLER; totals: Tally; turns: CheckedTurn[] };
+// The factual gate's fields (research-quality-eval.ts factualGate) are absent from a file saved before it.
+export type FiguresFile = { run: string; checkedAgainst: CheckedAgainst; labeller: typeof LABELLER; totals: Tally; turns: CheckedTurn[] } & Partial<FactualGate>;
 
 // A label wins over a figure for an id listed as both; an id listed as neither is a
 // figure the labeller skipped, so it counts as not checkable, never dropped.
@@ -429,14 +430,14 @@ export async function checkRun(record: RunRecord, label: Labeller, dataset: Data
     return [{ input: { questionId: question.id, turn: i + 1, messages: question.turns.slice(0, i + 1).map((t) => t.message), text, numerals: enumerateNumerals(text) }, message: turn.message }];
   }));
   const turns = await inPool(inputs, 4, async ({ input, message }) => checkTurn(input, await label(input), message, dataset.valueOf));
-  return { run: record.run, checkedAgainst: dataset.checkedAgainst(), labeller: LABELLER, totals: tally(turns), turns };
+  const totals = tally(turns);
+  return { run: record.run, checkedAgainst: dataset.checkedAgainst(), labeller: LABELLER, totals, ...factualGate({ totals, turns }), turns };
 }
 
 export function summaryLines(file: FiguresFile): string[] {
   const { figures, matched, derived_ok, near, wrong, not_checkable } = file.totals;
-  const failed = file.turns.filter((turn) => turn.labeller.error !== undefined);
   return [
-    `${file.run}: figures ${figures}, matched ${matched}, derived_ok ${derived_ok}, near ${near}, wrong ${wrong}, not_checkable ${not_checkable}${failed.length > 0 ? ` (${failed.length} turns not labelled)` : ""}`,
+    `${file.run}: factual_gate ${gateText(factualGate(file))}; figures ${figures}, matched ${matched}, derived_ok ${derived_ok}, near ${near}, wrong ${wrong}, not_checkable ${not_checkable}`,
     ...file.turns.flatMap((turn) => turn.numerals.filter((n) => n.verdict === "wrong").map((n) =>
       `  wrong ${turn.question} turn ${turn.turn}: ${n.text} (data: ${n.expected === undefined ? "?" : Number(n.expected.toPrecision(6))}${n.reason ? `, ${n.reason}` : ""}): ${sentenceAt(turn.text, n.start, n.end)}`)),
   ];
@@ -475,7 +476,8 @@ export function rejudge(file: FiguresFile, dataset: Dataset = GOLDEN): FiguresFi
     };
     return checkTurn({ questionId: turn.question, turn: turn.turn, messages: [], text: turn.text, numerals }, result, turn.message, dataset.valueOf);
   });
-  return { ...file, checkedAgainst, totals: tally(turns), turns };
+  const totals = tally(turns);
+  return { ...file, checkedAgainst, totals, ...factualGate({ totals, turns }), turns };
 }
 
 // --- the labeller ----------------------------------------------------------------------

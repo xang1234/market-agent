@@ -839,6 +839,7 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
         kind: "price_observation",
         as_filed_on: localDateOf(Date.parse(selected.observation.observed_at), listing.timezone),
         currency: selected.observation.currency,
+        ...(frozenPrices ? { frozen: true } : {}),
       },
     };
   }

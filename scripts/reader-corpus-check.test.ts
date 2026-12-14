@@ -38,6 +38,11 @@ test("the figure check's numeral reader and its hedge words are registered, and 
   assert.deepEqual(missingExpectations(["services/financial-core/src/figure-check.ts"]), [], "a verdict-only change reads no prose");
 });
 
+test("the chat answer's figure audit is registered with its saved-answer corpus (#915)", () => {
+  assert.match(missingExpectations(["services/chat/src/prose-audit.ts"])[0]!, /prose-audit\.ts changed but its corpus did not\..*prose-audit-corpus\.txt/u);
+  assert.deepEqual(missingExpectations(["services/chat/src/prose-audit.ts", "services/chat/test/prose-audit-corpus.txt"]), []);
+});
+
 test("every reader and expected file the check names exists", () => {
   for (const [reader, corpus] of Object.entries(READER_CORPUS)) {
     assert.ok(existsSync(join(REPO_ROOT, reader)), reader);
