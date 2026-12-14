@@ -644,6 +644,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
         company, book,
         years: facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [],
         basis: splitBasis(read, asOf),
+        splits: read.splits,
         revenue_growth: annual.status === "ok" ? annual.data[0]?.values.revenue_growth_yoy : undefined,
         required_growth: reverse?.kind === "value" ? reverse.required_growth : undefined,
       })
@@ -1471,6 +1472,7 @@ type ConsensusContext = Readonly<{
   book: Book;
   years: ReadonlyArray<Period>;
   basis: SplitBasis;
+  splits: CompanyRead["splits"];
   revenue_growth: string | undefined;
   required_growth: string | undefined;
 }>;
@@ -1480,6 +1482,7 @@ function consensusSection(captures: ReadonlyArray<ConsensusRow>, context: Consen
   const rows = [...captures].sort(newestCapture);
   const latest = rows[0]?.captured_on;
   if (latest === undefined) return { status: "not_on_file" };
+  const splits = context.splits?.status === "ok" && splitHistoryCovers(context.splits.checked_at, latest, context.basis.zone) ? context.splits.splits : null;
   const named = (id: string) => {
     const entry = book.entries.get(id) as DerivedEntry;
     return `${entry.label}, ${entry.period}: ${entry.value_text} [${id}]`;
@@ -1487,16 +1490,24 @@ function consensusSection(captures: ReadonlyArray<ConsensusRow>, context: Consen
   const windows = CONSENSUS_CHANGE_DAYS.map((days) => {
     const to = shiftDate(latest, -days);
     const from = shiftDate(to, -CONSENSUS_BASELINE_DAYS);
-    return { days, from, to, day: rows.find((row) => row.captured_on <= to && row.captured_on >= from)?.captured_on };
+    return { days, from, to, captured: rows.some((row) => row.captured_on <= to && row.captured_on >= from) };
   });
-  const change = (row: ConsensusRow, value: ExactRational, day: IsoDate): string => {
-    const then = rows.filter((other) => other.captured_on === day && other.field_key === row.field_key && other.source_id === row.source_id);
+  const change = (row: ConsensusRow, value: ExactRational, from: IsoDate, to: IsoDate): string => {
+    const own = rows.filter((other) => other.field_key === row.field_key && other.source_id === row.source_id);
+    const day = own.find((other) => other.captured_on <= to && other.captured_on >= from)?.captured_on;
+    if (day === undefined) return `not shown: none captured from ${from} to ${to}`;
+    const then = own.filter((other) => other.captured_on === day);
     const prior = then.length === 1 ? consensusValue(then[0]!) : null;
     if (prior === null) return `not shown: no single figure was captured on ${day}`;
     if (ROLLING_FIELDS.has(row.field_key) && (row.fiscal_period === null || row.fiscal_period !== then[0]!.fiscal_period)) {
       return row.fiscal_period !== null && then[0]!.fiscal_period !== null
         ? `not shown: on ${day} it covered ${then[0]!.fiscal_period}`
         : "not shown: the fiscal period it covers is not named on both captures";
+    }
+    // Each capture is on its own day's share count, and Finviz does not say when it restates for a split, so a split on either day counts.
+    if (CONSENSUS_CHANGE_UNITS[row.unit] === "per_share") {
+      if (splits === null) return `not shown: the split history is not verified through ${latest}`;
+      if (splits.some((split) => split.execution_date >= day && split.execution_date <= latest)) return `not shown: a stock split executed from ${day} to ${latest}`;
     }
     const id = book.derived({
       company, label: `Change in analyst consensus: ${consensusLabel(row)}`, period: `captured ${day} to ${latest}`,
@@ -1512,11 +1523,11 @@ function consensusSection(captures: ReadonlyArray<ConsensusRow>, context: Consen
       company, label: `Analyst consensus: ${consensusLabel(row)}`, period: `captured ${row.captured_on}`,
       value, unit: CONSENSUS_UNITS[row.unit] ?? "number", formula: `attributed consensus as captured (${row.field_key}); never a model input`, primary: null, operands: [], sources: [row.source_id],
     });
-    const changes = windows.flatMap(({ days, day }) => (day === undefined ? [] : [`${days}-day change ${change(row, value, day)}`]));
+    const changes = windows.flatMap(({ days, from, to, captured }) => (captured ? [`${days}-day change ${change(row, value, from, to)}`] : []));
     return [{ row, value, id, line: [named(id), ...changes].join("; ") }];
   });
   if (shown.length === 0) return { status: "not_on_file" };
-  const gaps = windows.filter(({ day }) => day === undefined).map(({ days, from, to }) => `No ${days}-day change: no capture on file from ${from} to ${to}.`);
+  const gaps = windows.filter(({ captured }) => !captured).map(({ days, from, to }) => `No ${days}-day change: no capture on file from ${from} to ${to}.`);
   return { status: "ok", data: { lines: [...shown.map(({ line }) => line), ...gaps], growth: growthLines(shown.filter(({ row }) => GROWTH_FIELDS.has(row.field_key)), context, named) } };
 }
 
@@ -1533,9 +1544,13 @@ function growthLines(
   const [now, then] = [latest?.facts.get("eps_diluted"), prior?.facts.get("eps_diluted")];
   const [nowEps, thenEps] = [now, then].map((row) => (row === undefined ? null : basis.restateFact(row, "per_share")));
   const sameCurrency = (now?.currency ?? "").trim().toUpperCase() === (then?.currency ?? "").trim().toUpperCase();
-  const growth = nowEps?.status === "ok" && thenEps?.status === "ok" && sameCurrency ? growthPercent(nowEps.value, thenEps.value) : null;
+  // Diluted EPS filed for continuing operations (#875) grows only against the same scope, and names it.
+  const [nowScopes, thenScopes] = [conceptScopesOf([now]), conceptScopesOf([then])];
+  const epsName = (scopes: ReadonlyArray<string>) => (scopes.length > 0 ? figureLabel("eps_diluted", scopes)! : "diluted EPS");
+  const sameScope = nowScopes.join() === thenScopes.join();
+  const growth = nowEps?.status === "ok" && thenEps?.status === "ok" && sameCurrency && sameScope ? growthPercent(nowEps.value, thenEps.value) : null;
   const eps = growth === null ? undefined : book.derived({
-    company, label: `Diluted EPS growth vs ${prior!.label}`, period: latest!.label, period_end: latest!.end, value: growth, unit: "percent",
+    company, label: `${nowScopes.length > 0 ? epsName(nowScopes) : "Diluted EPS"} growth vs ${prior!.label}`, period: latest!.label, period_end: latest!.end, value: growth, unit: "percent",
     formula: "(diluted EPS − diluted EPS a year earlier) / diluted EPS a year earlier, both on the cutoff's split basis, matched by period end", primary: now!, operands: [now!, then!],
   });
   const lines = [
@@ -1543,14 +1558,18 @@ function growthLines(
     ...consensus.map(({ id }) => `Attributed consensus: ${named(id)}`),
     ...(required_growth === undefined ? [] : [`Required by the price: ${named(required_growth)}`]),
   ];
-  if (growth === null) return [...lines, "No gap to consensus: diluted EPS growth for the latest fiscal year is not on file on one split basis."];
+  if (growth === null) {
+    return [...lines, now !== undefined && then !== undefined && !sameScope
+      ? `No gap to consensus: ${latest!.label} ${epsName(nowScopes)} and ${prior!.label} ${epsName(thenScopes)} are not on one scope.`
+      : "No gap to consensus: diluted EPS growth for the latest fiscal year is not on file on one split basis."];
+  }
   const nextYear = now!.fiscal_year === null ? null : `FY${now!.fiscal_year + 1}`;
   const next = consensus.find(({ row }) => nextYear !== null && row.fiscal_period === nextYear);
   if (next === undefined) return [...lines, `No gap to consensus: no consensus EPS growth on file names the fiscal year after ${latest!.label}.`];
   const gap = book.derived({
-    company, label: `Attributed consensus EPS growth for ${nextYear} minus reported diluted EPS growth for ${latest!.label}`, period: `consensus captured ${next.row.captured_on}`,
+    company, label: `Attributed consensus EPS growth for ${nextYear} minus reported ${epsName(nowScopes)} growth for ${latest!.label}`, period: `consensus captured ${next.row.captured_on}`,
     value: subtractRationals(next.value, growth)!, unit: "percentage_points",
-    formula: `${next.row.raw_label} (${next.row.field_key}, as captured; Finviz does not state its EPS basis) − diluted EPS growth vs ${prior!.label}`,
+    formula: `${next.row.raw_label} (${next.row.field_key}, as captured; Finviz does not state its EPS basis) − ${epsName(nowScopes)} growth vs ${prior!.label}`,
     primary: null, operands: [now!, then!], sources: [next.row.source_id],
   });
   return [...lines, `Gap: ${named(gap)}`];
