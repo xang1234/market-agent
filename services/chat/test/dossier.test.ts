@@ -4,12 +4,16 @@ import test from "node:test";
 import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { stableUuid } from "../src/chat-ids.ts";
+import { baseRateTableAsOf } from "../src/valuation-tool.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
 const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
 
-const PRICE = ok({ value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+const BAR = { value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" };
+const PRICE = ok(BAR);
+// The golden dataset's read of the same bar, in a frozen data mode: its base rates read the pinned table, though its archive (2026-11-24) is after AS_OF (#917).
+const FROZEN_PRICE = ok({ ...BAR, frozen: true });
 const SPLITS_NONE = { status: "ok" as const, listing_id: LISTING, timezone: "America/New_York", checked_at: "2026-09-01T12:00:00.000Z", splits: [] };
 
 test("each quarter's margins are exact, and its year-over-year growth is matched by end date, not by fiscal label", () => {
@@ -104,7 +108,9 @@ test("valuation multiples and the reverse DCF come from the price, split-restate
   assert.equal(reverse_dcf.kind, "value");
   assert.equal(entry(dossier, reverse_dcf.todays_multiple).value_text, "53.79x");
   assert.match(entry(dossier, reverse_dcf.required_growth).value_text, /^\d+\.\d\d%$/u);
-  assert.match(reverse_dcf.base_rate_note ?? "", /^\d+ of \d+ five-year windows at this revenue scale grew FCF at least that fast$/u);
+  // A live turn dated before the earliest base-rate archive reads no table.
+  assert.equal(reverse_dcf.base_rate, null);
+  assert.equal(reverse_dcf.base_rate_note, "No base-rate table comes from an SEC archive dated on or before 2026-08-31.");
 });
 
 test("a split after the share count was filed restates shares and EPS; without verified split history, share-based multiples decline", () => {
@@ -999,8 +1005,9 @@ test("10-K claims and earnings-release commentary are listed apart, each line na
 });
 
 test("a comparison keeps each company's FCF definition and growth hurdle in its cells, and spreads FCF multiples only on one definition", () => {
-  const halfPrice = ok({ value: "89.20", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
-  const mixed = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS])), peerRead("PEER", 100n, undefined, halfPrice)] });
+  // Frozen reads, so each company has a base rate to compare.
+  const halfPrice = ok({ ...BAR, value: "89.20", frozen: true });
+  const mixed = buildTurnDossier({ as_of: AS_OF, companies: [peerRead("ACME", 100n, continuingOcf([...QUARTERS, ...YEARS]), FROZEN_PRICE), peerRead("PEER", 100n, undefined, halfPrice)] });
   const labels = mixed.comparison!.spreads[0]!.ids.map((id) => derived(mixed, id).label);
   assert.ok(!labels.some((label) => label.startsWith("EV/FCF spread")), "continuing-operations FCF against FCF gives no EV/FCF spread");
   assert.ok(labels.some((label) => label.startsWith("EV/EBIT spread")));
@@ -1276,7 +1283,7 @@ test("short-term borrowings at the figure of current debt and leases that hold c
   assert.equal(derived(atOneFigure, faceYearOf(atOneFigure).total_debt).numeric_value, SHAPES.COST.debt);
 });
 
-// #905: what the reverse DCF's price leans on.
+// #905: what the reverse DCF's price leans on. The implied margin reads the base-rate table, so these run as the frozen golden turn.
 const reverseOf = (dossier: TurnDossier) => {
   const valuation = dossier.companies[0]!.valuation;
   assert.ok(valuation.status === "ok" && valuation.data.reverse_dcf.kind === "value");
@@ -1294,7 +1301,7 @@ const HISTORY: FactRow[] = [
 ];
 
 test("the reverse DCF shows where value sits at the required growth, the growth at the exit 25% either side, and the implied FCF margin against the margins on file", () => {
-  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY], { price: PRICE, splits: SPLITS_NONE })] });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY], { price: FROZEN_PRICE, splits: SPLITS_NONE })] });
   const reverse = reverseOf(dossier);
   assert.ok(reverse.value_shares.kind === "value");
   const shares = [reverse.value_shares.exit, reverse.value_shares.cash_flows, reverse.value_shares.net_cash].map((id) => derived(dossier, id));
@@ -1320,7 +1327,7 @@ test("the reverse DCF shows where value sits at the required growth, the growth 
   for (const line of [
     /^- Where value per share sits at the required growth: year-5 exit value 90\.53% \[D\d+\], five years' FCF 8\.73% \[D\d+\], net cash 0\.74% \[D\d+\]$/mu,
     /^- FCF growth the price requires with the exit multiple 25% either side of today's: exit at 40\.34x \[D\d+\]: 13\.99% \[D\d+\]; exit at 67\.24x \[D\d+\]: 3\.51% \[D\d+\]$/mu,
-    /^- Median five-year revenue growth of 650 windows \(revenue_50B_plus\), a year, SEC filers' history: 3\.55% \[D\d+\]$/mu,
+    /^- Median five-year revenue growth of 650 windows \(revenue_50B_plus\), a year, SEC filers' history, 2026-11-24 archive: 3\.55% \[D\d+\] \(table [0-9a-f]{12} from the 2026-11-24 SEC archive; pinned for the frozen golden dataset, .*\)$/mu,
     /^- Year-5 FCF margin the price requires \(.*\), at the 2026-08-31 price: 49\.35% \[D\d+\]$/mu,
     /^- Lowest FCF margin of the 3 fiscal years with FCF on file, FY2024: 25\.00% \[D\d+\]$/mu,
     /^- Median FCF margin of the 3 fiscal years with FCF on file, FY2024 to FY2026: 35\.38% \[D\d+\]$/mu,
@@ -1330,27 +1337,27 @@ test("the reverse DCF shows where value sits at the required growth, the growth 
   // The years are read by end date, so any arrival order gives the same entries and ids.
   const rows = [...QUARTERS, ...YEARS, ...HISTORY];
   for (const order of [[...rows].reverse(), [...rows].sort((a, b) => a.fact_id.localeCompare(b.fact_id))]) {
-    assert.equal(renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(order, { price: PRICE, splits: SPLITS_NONE })] })), markdown);
+    assert.equal(renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(order, { price: FROZEN_PRICE, splits: SPLITS_NONE })] })), markdown);
   }
 });
 
 test("a year on file above the implied margin clears the flag, and an even count of years takes the mean of the middle two", () => {
   const richer = HISTORY.map((row) => (row.metric_key === "operating_cash_flow" && row.period_end === "2024-01-28" ? { ...row, value: "65000000000" } : row));
-  const above = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...richer], { price: PRICE, splits: SPLITS_NONE })] });
+  const above = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...richer], { price: FROZEN_PRICE, splits: SPLITS_NONE })] });
   const reverse = reverseOf(above);
   assert.ok(reverse.implied_fcf_margin.kind === "value" && reverse.fcf_margin_history.kind === "value");
   assert.equal(reverse.implied_fcf_margin.above_history, false);
   assert.deepEqual([derived(above, reverse.fcf_margin_history.high).period, derived(above, reverse.fcf_margin_history.high).value_text], ["FY2024", "60.00%"]);
   assert.match(renderDossierMarkdown(above), /^- The year-5 FCF margin the price requires is not above the highest FCF margin on file\.$/mu);
 
-  const two = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY.filter((row) => row.period_end !== "2024-01-28")], { price: PRICE, splits: SPLITS_NONE })] });
+  const two = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY.filter((row) => row.period_end !== "2024-01-28")], { price: FROZEN_PRICE, splits: SPLITS_NONE })] });
   const pair = reverseOf(two);
   assert.ok(pair.fcf_margin_history.kind === "value");
   // (40% + 46/130) / 2
   assert.equal(derived(two, pair.fcf_margin_history.median).numeric_value, "37.6923076923");
 
   // One year on file is one entry, shown once.
-  const one = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: PRICE, splits: SPLITS_NONE })] });
+  const one = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS], { price: FROZEN_PRICE, splits: SPLITS_NONE })] });
   const single = reverseOf(one);
   assert.ok(single.fcf_margin_history.kind === "value");
   assert.equal(new Set([single.fcf_margin_history.low, single.fcf_margin_history.median, single.fcf_margin_history.high]).size, 1);
@@ -1359,7 +1366,7 @@ test("a year on file above the implied margin clears the flag, and an even count
 
 test("an implied margin with no bucket and no FCF margin on file each decline in words, and no flag is raised", () => {
   // Revenue of zero: no base-rate bucket holds it, and no year has positive revenue to divide by.
-  const zero = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS.map((row) => (row.metric_key === "revenue" && row.period_end === "2026-01-25" ? { ...row, value: "0" } : row))], { price: PRICE, splits: SPLITS_NONE })] });
+  const zero = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS.map((row) => (row.metric_key === "revenue" && row.period_end === "2026-01-25" ? { ...row, value: "0" } : row))], { price: FROZEN_PRICE, splits: SPLITS_NONE })] });
   const reverse = reverseOf(zero);
   assert.deepEqual(reverse.implied_fcf_margin, { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
   assert.deepEqual(reverse.fcf_margin_history, { kind: "declined", reason_code: "missing_input", text: "No fiscal year on file has operating cash flow, capex and positive revenue in one currency on the latest year's FCF scope." });
@@ -1367,6 +1374,49 @@ test("an implied margin with no bucket and no FCF margin on file each decline in
   assert.match(markdown, /^- Year-5 FCF margin the price requires: not computed\. No base-rate bucket holds this revenue\.$/mu);
   assert.match(markdown, /^- FCF margin on file: No fiscal year on file has operating cash flow/mu);
   assert.doesNotMatch(markdown, /highest FCF margin on file\.$/mu);
+});
+
+test("a live turn before the earliest base-rate archive declines the base rate and implied margin by its date and keeps the growth the price requires; a frozen turn names the pinned table", () => {
+  const read = (price: typeof PRICE) => buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...HISTORY], { price, splits: SPLITS_NONE })] });
+  const live = renderDossierMarkdown(read(PRICE));
+  const byCutoff = "No base-rate table comes from an SEC archive dated on or before 2026-08-31.";
+  assert.match(live, /^- FCF growth the price requires \(5 years, exit at today's multiple, 10% return\), at the 2026-08-31 price: \d+\.\d\d% \[D\d+\]$/mu);
+  assert.match(live, /^- FCF growth the price requires with the exit multiple 25% either side of today's: exit at 40\.34x \[D\d+\]: 13\.99% \[D\d+\]; exit at 67\.24x \[D\d+\]: 3\.51% \[D\d+\]$/mu);
+  assert.ok(live.includes(`\n- Base rate: ${byCutoff}\n`), live);
+  assert.ok(live.includes(`\n- Year-5 FCF margin the price requires: not computed. ${byCutoff}\n`), live);
+
+  const frozen = read(FROZEN_PRICE);
+  const choice = baseRateTableAsOf({ call_date: "2026-08-31", frozen: true });
+  assert.ok(choice.kind === "table" && choice.pinned_after_cutoff);
+  const pinned = choice.table;
+  const { fcf, revenue } = pinned.buckets.find((bucket) => bucket.id === "revenue_50B_plus")!.metrics;
+  const labels = {
+    non_positive_base: "non-positive start",
+    ended_early: "stopped filing before year 5",
+    missing_end: "missing end",
+    incompatible_definition: "incompatible definition",
+    mismatched_period: "mismatched period",
+    missing_shares: "missing shares",
+  } as const;
+  const disclosure = (counts: typeof fcf) => {
+    const excluded = Object.values(counts.outcomes).reduce((a, b) => a + b, 0);
+    const parts = (Object.keys(labels) as Array<keyof typeof labels>).flatMap((key) => (counts.outcomes[key] > 0 ? [`${counts.outcomes[key]} ${labels[key]}`] : []));
+    return `table ${pinned.table_sha256.slice(0, 12)} from the 2026-11-24 SEC archive; pinned for the frozen golden dataset, though its archive is dated after this turn; `
+      + `5-year windows starting FY2003 to FY2020, which overlap; ${excluded} more excluded (${parts.join(", ")}); ${counts.non_positive_end} ended at or below zero, counted at -100%`;
+  };
+  const markdown = renderDossierMarkdown(frozen);
+  const reverse = reverseOf(frozen);
+  const base = derived(frozen, reverse.base_rate!);
+  assert.ok(markdown.includes(`\n- Base rate: ${reverse.base_rate_note}: ${base.value_text} [${base.id}]\n`), markdown);
+  assert.match(reverse.base_rate_note!, /^\d+ of \d+ five-year windows at this revenue scale grew FCF at least that fast \(/u);
+  assert.ok(reverse.base_rate_note!.endsWith(`(${disclosure(fcf)})`), reverse.base_rate_note!);
+  assert.equal(base.period, "SEC filers' history, 2026-11-24 archive");
+  assert.ok(base.formula.endsWith(`windows in base-rate table ${pinned.table_sha256}; ${disclosure(fcf)}`), base.formula);
+  assert.ok(reverse.implied_fcf_margin.kind === "value");
+  const growth = derived(frozen, reverse.implied_fcf_margin.revenue_growth);
+  assert.ok(markdown.includes(`, SEC filers' history, 2026-11-24 archive: ${growth.value_text} [${growth.id}] (${disclosure(revenue)})\n`), markdown);
+  assert.ok(growth.formula.endsWith(`base-rate table ${pinned.table_sha256}'s five-year revenue growths for windows that began at this revenue; ${disclosure(revenue)}`), growth.formula);
+  assert.notEqual(fcf.outcomes.ended_early, revenue.outcomes.ended_early, "each figure states its own metric's windows");
 });
 
 test("a sub-cent price under heavy net debt can leave value at the required growth below zero, and the split declines rather than dividing by it", () => {

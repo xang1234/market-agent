@@ -1036,6 +1036,23 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(staleSplitRead.status, "declined");
     assert.equal(staleSplitRead.reason_code, "split_history_stale");
 
+    // A price observation read in a frozen data mode says so, as a bar does: its turn's base rates read the pinned table (#917).
+    const observedInstrument = randomUUID();
+    const observedListing = randomUUID();
+    await client.query(`insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1::uuid, $2::uuid, 'common_stock', 'class_h')`, [observedInstrument, NVDA]);
+    await client.query(`insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone) values ($1::uuid, $2::uuid, 'XNAS', 'NVDQ', 'USD', 'America/New_York')`, [observedListing, observedInstrument]);
+    await client.query(`insert into listing_split_coverage (listing_id, checked_at, source_id) values ($1::uuid, '2026-08-31T21:00:00Z'::timestamptz, '00000000-0000-4000-a000-000000000009'::uuid)`, [observedListing]);
+    await client.query(
+      `insert into price_observations (listing_id, source_id, kind, price_text, currency, observed_at, known_at, fetched_at, body_sha256)
+       values ($1::uuid, '00000000-0000-4000-a000-000000000009'::uuid, 'session_close', '100.00', 'USD', '2026-08-31T20:00:00Z', '2026-08-31T20:05:00Z', $2::timestamptz, repeat('e', 64))`,
+      [observedListing, GOLDEN_AS_OF],
+    );
+    for (const frozenPrices of [false, true]) {
+      const observed = await loadLatestPrice(client, { issuer_id: NVDA, as_of: GOLDEN_AS_OF, user_id: USER_ID, listing_id: observedListing }, { id: observedListing, label: "NVDQ", timezone: "America/New_York" }, frozenPrices);
+      assert.equal(observed.status, "ok");
+      assert.deepEqual([observed.data.kind, observed.data.frozen], ["price_observation", frozenPrices ? true : undefined]);
+    }
+
     // 4. Cached Monday daily bar stamped at Sunday 21:00 EST (02:00Z Monday) resolves to Monday 2026-12-07,
     //    while a forming Tuesday 02:00Z bar is ignored before Tuesday's close.
     const overnightInstrument = randomUUID();

@@ -7,7 +7,7 @@ import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import type { Book, Company, FactRow } from "./dossier.ts";
-import type { ReverseDcf } from "./valuation-tool.ts";
+import { baseRateDisclosure, type ReverseDcf } from "./valuation-tool.ts";
 
 type Declined = Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
@@ -16,8 +16,9 @@ export type ReverseDcfChecks = Readonly<{
   value_shares: Readonly<{ kind: "value"; exit: string; cash_flows: string; net_cash: string }> | Declined;
   // Entry ids: the exit at 0.75× and at 1.25× today's multiple, and the growth the price requires there.
   exit_sensitivity: ReadonlyArray<Readonly<{ kind: "value"; exit_multiple: string; required_growth: string }> | (Declined & Readonly<{ exit_multiple: string }>)>;
-  // Entry ids: the margin and the median revenue growth it assumes. above_history: whether the margin is above the highest FCF margin on file; null when none is on file.
-  implied_fcf_margin: Readonly<{ kind: "value"; margin: string; revenue_growth: string; above_history: boolean | null }> | Declined;
+  // Entry ids: the margin and the median revenue growth it assumes, with the base-rate table that median is read from.
+  // above_history: whether the margin is above the highest FCF margin on file; null when none is on file.
+  implied_fcf_margin: Readonly<{ kind: "value"; margin: string; revenue_growth: string; table_note: string; above_history: boolean | null }> | Declined;
   fcf_margin_history: Readonly<{ kind: "value"; low: string; median: string; high: string }> | Declined;
 }>;
 
@@ -67,9 +68,10 @@ export function reverseDcfChecks(result: Extract<ReverseDcf, { kind: "value" }>,
     : {
       kind: "value",
       revenue_growth: book.derived({
-        company, label: `Median five-year revenue growth of ${implied.n} windows (${implied.bucket}), a year`, period: "SEC filers' history", value: percent(implied.revenue_growth), unit: "percent",
-        formula: `the nearest-rank median of the base-rate table's five-year revenue growths for windows that began at this revenue`, primary: null, operands: [],
+        company, label: `Median five-year revenue growth of ${implied.n} windows (${implied.bucket}), a year`, period: `SEC filers' history, ${implied.archive_date} archive`, value: percent(implied.revenue_growth), unit: "percent",
+        formula: `the nearest-rank median of base-rate table ${implied.table_sha256}'s five-year revenue growths for windows that began at this revenue; ${baseRateDisclosure(implied)}`, primary: null, operands: [],
       }),
+      table_note: baseRateDisclosure(implied),
       margin: priced(
         "Year-5 FCF margin the price requires (FCF at the required growth; revenue at the median five-year revenue growth of filers at this revenue scale)",
         implied.margin,
@@ -151,7 +153,7 @@ export function reverseDcfCheckLines(checks: ReverseDcfChecks, named: (id: strin
       ? `- Where value per share sits at the required growth: year-5 exit value ${tagged(shares.exit)}, five years' FCF ${tagged(shares.cash_flows)}, net cash ${tagged(shares.net_cash)}`
       : `- Where value per share sits at the required growth: ${shares.text}`,
     `- FCF growth the price requires with the exit multiple 25% either side of today's: ${checks.exit_sensitivity.map((moved) => `exit at ${tagged(moved.exit_multiple)}: ${moved.kind === "value" ? tagged(moved.required_growth) : moved.text}`).join("; ")}`,
-    ...(implied.kind === "value" ? [`- ${named(implied.revenue_growth)}`, `- ${named(implied.margin)}`] : [`- Year-5 FCF margin the price requires: not computed. ${implied.text}`]),
+    ...(implied.kind === "value" ? [`- ${named(implied.revenue_growth)} (${implied.table_note})`, `- ${named(implied.margin)}`] : [`- Year-5 FCF margin the price requires: not computed. ${implied.text}`]),
     ...(history.kind === "value" ? [...new Set([history.low, history.median, history.high])].map((id) => `- ${named(id)}`) : [`- FCF margin on file: ${history.text}`]),
     ...(implied.kind === "value" && implied.above_history !== null
       ? [`- The year-5 FCF margin the price requires is ${implied.above_history ? "above" : "not above"} the highest FCF margin on file.`]

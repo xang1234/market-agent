@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { readdirSync, readFileSync } from "node:fs";
 import test from "node:test";
 import { canonicalDecimalString, parseFinancialDecimal } from "../src/exact-decimal.ts";
-import { growthBaseRate, MIN_BASE_RATE_WINDOWS, parseGrowthBaseRates, type GrowthBaseRates } from "../src/growth-base-rates.ts";
+import { growthBaseRate, growthBaseRatesAsOf, MIN_BASE_RATE_WINDOWS, parseGrowthBaseRates, type GrowthBaseRates } from "../src/growth-base-rates.ts";
 import { rationalFromDecimal, roundRational, type ExactRational } from "../src/rational.ts";
 
 function exact(text: string): ExactRational {
@@ -24,10 +24,10 @@ const bucket = (id: string, min: string, max: string | null, points: ReadonlyArr
 // 0.0000, 0.0010, ... : MIN_BASE_RATE_WINDOWS points, a tenth of a point apart.
 const ladder = Array.from({ length: MIN_BASE_RATE_WINDOWS }, (_, index) => (index / 1000).toFixed(4));
 
-function table(buckets: ReadonlyArray<ReturnType<typeof bucket>>): GrowthBaseRates {
+function table(buckets: ReadonlyArray<ReturnType<typeof bucket>>, date = "2026-11-24"): GrowthBaseRates {
   const parsed = parseGrowthBaseRates(JSON.stringify({
     version: "growth_base_rates.v1",
-    archive: { file: "companyfacts-2026-11-24.zip", date: "2026-11-24", sha256: "a".repeat(64) },
+    archive: { file: `companyfacts-${date}.zip`, date, sha256: "a".repeat(64) },
     horizon_years: 5, start_years: { first: 2009, last: 2020 }, filers_read: 1, unbucketed: {}, buckets,
   }));
   assert.ok(parsed);
@@ -93,5 +93,36 @@ test("every committed table parses and is named by its text's sha256, CURRENT na
   const table = parseGrowthBaseRates(readFileSync(new URL(`${current}.json`, directory), "utf8"))!;
   for (const entry of table.buckets) {
     for (const metric of ["fcf", "fcf_per_share"] as const) assert.ok(entry.metrics[metric].points.length >= MIN_BASE_RATE_WINDOWS, `${entry.id} ${metric}`);
+  }
+});
+
+test("a cutoff reads the newest table archived on or before it, whatever order the tables come in, and none before the earliest", () => {
+  const june = table([bucket("only", "0", null, ladder)], "2026-06-01");
+  const november = table([bucket("only", "0", null, ladder)], "2026-11-24");
+  // Two tables of one archive date: the lower table hash is read.
+  const twin = table([bucket("only", "0", null, ladder.slice(1))], "2026-11-24");
+  const [low] = [november, twin].sort((a, b) => a.table_sha256.localeCompare(b.table_sha256));
+  const tables = [june, november, twin];
+  for (const order of [tables, [...tables].reverse(), [twin, june, november]]) {
+    const read = (cutoff: string) => growthBaseRatesAsOf(cutoff, { tables: order, current: november.table_sha256 });
+    assert.equal(read("2026-05-31"), null);
+    assert.deepEqual(read("2026-06-01"), { table: june, pinned_after_cutoff: false });
+    assert.deepEqual(read("2026-11-23"), { table: june, pinned_after_cutoff: false });
+    assert.deepEqual(read("2026-11-24"), { table: low, pinned_after_cutoff: false });
+    assert.deepEqual(read("2026-12-14"), { table: low, pinned_after_cutoff: false });
+  }
+});
+
+test("only a frozen golden turn may read the pinned table newer than its cutoff, and moving CURRENT never moves a lookup by an earlier cutoff", () => {
+  const june = table([bucket("only", "0", null, ladder)], "2026-06-01");
+  const november = table([bucket("only", "0", null, ladder)], "2026-11-24");
+  const tables = [june, november];
+  assert.equal(growthBaseRatesAsOf("2026-05-31", { tables, current: november.table_sha256 }), null);
+  assert.deepEqual(growthBaseRatesAsOf("2026-05-31", { tables, current: november.table_sha256, allowNewerFallback: true }), { table: november, pinned_after_cutoff: true });
+  assert.equal(growthBaseRatesAsOf("2026-05-31", { tables, current: "f".repeat(64), allowNewerFallback: true }), null, "a CURRENT naming no table pins nothing");
+  for (const current of [june.table_sha256, november.table_sha256]) {
+    for (const allowNewerFallback of [false, true]) {
+      assert.deepEqual(growthBaseRatesAsOf("2026-07-01", { tables, current, allowNewerFallback }), { table: june, pinned_after_cutoff: false });
+    }
   }
 });

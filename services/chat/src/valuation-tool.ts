@@ -4,10 +4,20 @@
 // (financial-core/valuation-model.ts) in exact rationals; an input that is not
 // on file, or a model outcome, is a typed decline that shows no number.
 
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 
 import { parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
-import { BASE_RATE_POINT_PLACES, growthBaseRate, parseGrowthBaseRates, type GrowthBaseRates } from "../../financial-core/src/growth-base-rates.ts";
+import {
+  BASE_RATE_OUTCOMES,
+  BASE_RATE_POINT_PLACES,
+  growthBaseRate,
+  growthBaseRatesAsOf,
+  newestArchiveFirst,
+  parseGrowthBaseRates,
+  type BaseRate,
+  type BaseRateOutcome,
+  type GrowthBaseRates,
+} from "../../financial-core/src/growth-base-rates.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { requiredGrowth, todaysMultiple, valuePerShare, type ValuationInputs, type ValueParts } from "../../financial-core/src/valuation-model.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
@@ -29,11 +39,36 @@ export type ValuationInputsText = Readonly<{
   price_date: string;
   currency: string;
   reporting_currency: string;
+  // A frozen data mode's turn (the golden dataset): its base rates may read the pinned table, though newer than call_date.
+  frozen: boolean;
 }>;
 
+// The table a base rate read, and the windows behind its count.
+export type BaseRateProvenance = Readonly<{
+  table_sha256: string;
+  archive_date: string;
+  start_years: Readonly<{ first: number; last: number }>;
+  horizon_years: number;
+  // Windows at this revenue scale whose filer stopped filing before the last year: not counted in n.
+  ended_early: number;
+  // Total windows at this revenue scale excluded from n across all outcome categories.
+  excluded: number;
+  // Per-reason counts of windows excluded from n.
+  outcomes: Readonly<Record<BaseRateOutcome, number>>;
+  // Of the n, the windows that ended at or below zero, counted at -100%.
+  non_positive_end: number;
+  // A filer starts a window in each start year, so its windows share years.
+  overlapping_windows: true;
+  // The archive is dated after call_date: a frozen golden turn reads the pinned table.
+  pinned_after_cutoff?: true;
+}>;
+
+type TableDecline = Readonly<{ kind: "declined"; reason_code: "no_table" | "no_table_by_cutoff"; text: string }>;
+type TableAsOf = Readonly<{ kind: "table"; table: GrowthBaseRates; pinned_after_cutoff: boolean }> | TableDecline;
+
 export type BaseRateResult =
-  | Readonly<{ kind: "value"; bucket: string; n: number; at_or_above: number; growth: string }>
-  | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | "no_table"; text: string }>;
+  | (Readonly<{ kind: "value"; bucket: string; n: number; at_or_above: number; growth: string }> & BaseRateProvenance)
+  | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | TableDecline["reason_code"]; text: string }>;
 
 // The growth the price requires with the exit multiple moved off today's.
 export type ExitSensitivity =
@@ -42,8 +77,8 @@ export type ExitSensitivity =
 
 // Year-5 FCF at the required growth over year-5 revenue at the median five-year revenue growth of filers at this revenue scale.
 export type ImpliedFcfMargin =
-  | Readonly<{ kind: "value"; margin: ExactRational; revenue_growth: ExactRational; bucket: string; n: number }>
-  | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | "no_table" | "numeric_limit_exceeded"; text: string }>;
+  | (Readonly<{ kind: "value"; margin: ExactRational; revenue_growth: ExactRational; bucket: string; n: number }> & BaseRateProvenance)
+  | Readonly<{ kind: "declined"; reason_code: "no_bucket" | "thin_bucket" | TableDecline["reason_code"] | "numeric_limit_exceeded"; text: string }>;
 
 export type ReverseDcf =
   | Readonly<{
@@ -83,28 +118,75 @@ function modelInputs(text: ValuationInputsText, requiredReturn: ExactRational): 
   };
 }
 
-let tables: GrowthBaseRates | null | undefined;
+type GrowthBaseRateArchive = Readonly<{ tables: ReadonlyArray<GrowthBaseRates>; current: string }>;
+let committed: GrowthBaseRateArchive | undefined;
 
-/** The base-rate table data/growth-base-rates/CURRENT names, read once; null when it does not parse. */
-export function currentGrowthBaseRates(): GrowthBaseRates | null {
-  if (tables === undefined) {
+/** Every table in financial-core's data/growth-base-rates/ that parses, newest archive first, and the one CURRENT names; read once. */
+export function committedGrowthBaseRates(): GrowthBaseRateArchive {
+  if (committed === undefined) {
     const directory = new URL("../../financial-core/data/growth-base-rates/", import.meta.url);
-    const name = readFileSync(new URL("CURRENT", directory), "utf8").trim();
-    tables = parseGrowthBaseRates(readFileSync(new URL(`${name}.json`, directory), "utf8"));
+    committed = {
+      tables: readdirSync(directory).filter((name) => name.endsWith(".json"))
+        .map((name) => parseGrowthBaseRates(readFileSync(new URL(name, directory), "utf8")))
+        .filter((table): table is GrowthBaseRates => table !== null)
+        .sort(newestArchiveFirst),
+      current: readFileSync(new URL("CURRENT", directory), "utf8").trim(),
+    };
   }
-  return tables;
+  return committed;
+}
+
+/** The base-rate table a valuation dated `call_date` reads (growthBaseRatesAsOf), or why it reads none. */
+export function baseRateTableAsOf(inputs: Pick<ValuationInputsText, "call_date" | "frozen">, archive = committedGrowthBaseRates()): TableAsOf {
+  const found = growthBaseRatesAsOf(inputs.call_date, { ...archive, allowNewerFallback: inputs.frozen });
+  if (found) return { kind: "table", ...found };
+  return archive.tables.length === 0
+    ? { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." }
+    : { kind: "declined", reason_code: "no_table_by_cutoff", text: `No base-rate table comes from an SEC archive dated on or before ${inputs.call_date}.` };
+}
+
+const EXCLUSION_LABELS: Readonly<Record<BaseRateOutcome, (horizon: number) => string>> = {
+  non_positive_base: () => "non-positive start",
+  ended_early: (horizon) => `stopped filing before year ${horizon}`,
+  missing_end: () => "missing end",
+  incompatible_definition: () => "incompatible definition",
+  mismatched_period: () => "mismatched period",
+  missing_shares: () => "missing shares",
+};
+
+function provenance(source: Extract<TableAsOf, { kind: "table" }>, rate: Extract<BaseRate, { kind: "value" }>): BaseRateProvenance {
+  const { table } = source;
+  const excluded = BASE_RATE_OUTCOMES.reduce((sum, key) => sum + rate.outcomes[key], 0);
+  return {
+    table_sha256: table.table_sha256, archive_date: table.archive.date, start_years: table.start_years, horizon_years: table.horizon_years,
+    ended_early: rate.outcomes.ended_early, excluded, outcomes: rate.outcomes, non_positive_end: rate.non_positive_end, overlapping_windows: true,
+    ...(source.pinned_after_cutoff ? { pinned_after_cutoff: true as const } : {}),
+  };
+}
+
+/** The provenance as the dossier states it beside a base-rate figure. */
+export function baseRateDisclosure(source: BaseRateProvenance): string {
+  const breakdown = BASE_RATE_OUTCOMES.flatMap((key) => (source.outcomes[key] > 0 ? [`${source.outcomes[key]} ${EXCLUSION_LABELS[key](source.horizon_years)}`] : []));
+  const exclusions = source.excluded === 0 ? "0 more excluded" : `${source.excluded} more excluded (${breakdown.join(", ")})`;
+  return [
+    `table ${source.table_sha256.slice(0, 12)} from the ${source.archive_date} SEC archive`,
+    ...(source.pinned_after_cutoff ? ["pinned for the frozen golden dataset, though its archive is dated after this turn"] : []),
+    `${source.horizon_years}-year windows starting FY${source.start_years.first} to FY${source.start_years.last}, which overlap`,
+    exclusions,
+    `${source.non_positive_end} ended at or below zero, counted at -100%`,
+  ].join("; ");
 }
 
 /** Of the five-year windows that began at this revenue, how many grew free cash flow at least `growth` a year. */
-export function fcfBaseRate(revenue: ExactRational, growth: ExactRational, table = currentGrowthBaseRates()): BaseRateResult {
-  if (table === null) return { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." };
+export function fcfBaseRate(revenue: ExactRational, growth: ExactRational, source: TableAsOf): BaseRateResult {
+  if (source.kind === "declined") return source;
   // The table's points are stored to four places, so a growth is set against them rounded to the same.
   const rounded = rationalFromDecimal(roundRational(growth, BASE_RATE_POINT_PLACES))!;
-  const rate = growthBaseRate(table, "fcf", revenue, rounded);
+  const rate = growthBaseRate(source.table, "fcf", revenue, rounded);
   if (rate.kind === "outcome") {
     return { kind: "declined", reason_code: rate.outcome, text: rate.outcome === "no_bucket" ? "No base-rate bucket holds this revenue." : `Too few five-year windows at this revenue scale (${rate.n}) for a base rate.` };
   }
-  return { kind: "value", bucket: rate.bucket.id, n: rate.n, at_or_above: rate.at_or_above, growth: percent(rounded, 2) };
+  return { kind: "value", bucket: rate.bucket.id, n: rate.n, at_or_above: rate.at_or_above, growth: percent(rounded, 2), ...provenance(source, rate) };
 }
 
 /** Today's multiple and the five-year FCF growth the price requires when the exit is at it. */
@@ -125,16 +207,17 @@ export function reverseDcf(text: ValuationInputsText, options: Readonly<{ requir
       : { kind: "value", scale, exit_multiple: exit, required_growth: moved.growth };
   });
   const revenue = exact(text.revenue)!;
+  const table = baseRateTableAsOf(text);
   return {
-    kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(revenue, growth.growth),
-    parts: atSolved.parts, exit_sensitivity: exitSensitivity, implied_fcf_margin: impliedFcfMargin(inputs.free_cash_flow, revenue, growth.growth),
+    kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(revenue, growth.growth, table),
+    parts: atSolved.parts, exit_sensitivity: exitSensitivity, implied_fcf_margin: impliedFcfMargin(inputs.free_cash_flow, revenue, growth.growth, table),
   };
 }
 
 /** F0·(1+g)^5 / (R0·(1+m)^5), m the median five-year revenue growth of the windows that began at this revenue. */
-export function impliedFcfMargin(freeCashFlow: ExactRational, revenue: ExactRational, growth: ExactRational, table = currentGrowthBaseRates()): ImpliedFcfMargin {
-  if (table === null) return { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." };
-  const rate = growthBaseRate(table, "revenue", revenue, ZERO);
+export function impliedFcfMargin(freeCashFlow: ExactRational, revenue: ExactRational, growth: ExactRational, source: TableAsOf): ImpliedFcfMargin {
+  if (source.kind === "declined") return source;
+  const rate = growthBaseRate(source.table, "revenue", revenue, ZERO);
   if (rate.kind === "outcome") {
     return { kind: "declined", reason_code: rate.outcome, text: rate.outcome === "no_bucket" ? "No base-rate bucket holds this revenue." : `Too few five-year revenue windows at this revenue scale (${rate.n}) for a median.` };
   }
@@ -149,7 +232,7 @@ export function impliedFcfMargin(freeCashFlow: ExactRational, revenue: ExactRati
   const sales = grown(revenue, rate.p50);
   const margin = fcf && sales && divideRationals(fcf, sales);
   return margin
-    ? { kind: "value", margin, revenue_growth: rate.p50, bucket: rate.bucket.id, n: rate.n }
+    ? { kind: "value", margin, revenue_growth: rate.p50, bucket: rate.bucket.id, n: rate.n, ...provenance(source, rate) }
     : { kind: "declined", reason_code: "numeric_limit_exceeded", text: "The calculation exceeds the exact-arithmetic limits, so no number is shown." };
 }
 
@@ -257,11 +340,12 @@ function companyValuation(
   const today = todaysMultiple(inputs);
   if (today.kind === "outcome") return { ...named, status: "declined", reason_code: today.outcome, text: today.text };
   const revenue = exact(text.revenue)!;
+  const table = baseRateTableAsOf(text);
   const solve = (exit: ExactRational) => {
     const growth = requiredGrowth(inputs, { share_change: settings.shareChange, exit_multiple: exit });
     return growth.kind === "outcome"
       ? { status: "declined" as const, reason_code: growth.outcome, text: growth.text }
-      : { required_growth: percent(growth.growth, 1), base_rate: fcfBaseRate(revenue, growth.growth) };
+      : { required_growth: percent(growth.growth, 1), base_rate: fcfBaseRate(revenue, growth.growth, table) };
   };
   const fmtMoney = (amount: string) => (text.currency.toUpperCase() === "USD" ? `$${amount}` : `${amount} ${text.currency.toUpperCase()}`);
   const cells = settings.growths.map((growth) => settings.exits.map((exit): Cell => {
