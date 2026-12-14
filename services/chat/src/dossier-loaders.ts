@@ -27,6 +27,8 @@ import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
   buildTurnDossier,
+  CONSENSUS_BASELINE_DAYS,
+  CONSENSUS_CHANGE_DAYS,
   rational,
   type BalanceComponentPresence,
   type BalanceFaceRead,
@@ -54,6 +56,7 @@ const DAY_MS = 86_400_000;
 const INSIDER_MATERIAL_USD = 100_000;
 const LOOKBACK_DAYS = 365;
 export const CONSENSUS_DAYS = 7;
+const CONSENSUS_HISTORY_DAYS = CONSENSUS_DAYS + Math.max(...CONSENSUS_CHANGE_DAYS) + CONSENSUS_BASELINE_DAYS;
 const LIST_LIMIT = 20;
 const HOLDERS_SHOWN = 10;
 const EXPLAINED_QUARTERS = 8;
@@ -1220,24 +1223,23 @@ async function loadFilingClaims(db: QueryExecutor, read: IssuerRead, quarters: P
   return [...filed, ...explained];
 }
 
-/** The latest analyst consensus capture within 7 days before the cutoff, retrieved by it. */
+/**
+ * Analyst consensus captures retrieved by the cutoff, back far enough for the 90-day change of
+ * a capture CONSENSUS_DAYS old, newest first; none unless the latest is within CONSENSUS_DAYS.
+ */
 export async function loadIssuerConsensus(db: QueryExecutor, read: IssuerRead): Promise<ConsensusRow[]> {
   const { rows } = await db.query<ConsensusRow>(
-    `with visible as (
-       select c.* from consensus_captures c join sources s on s.source_id = c.source_id
-        where c.issuer_id = any(issuer_family_ids($1::uuid))
-          and c.captured_on <= $3::date and c.captured_on >= $4::date
-          and c.retrieved_at <= $2::timestamptz
-          and (s.user_id is null or s.user_id = $5::uuid)
-     )
-     select capture_id::text as capture_id, field_key, raw_label, raw_value, unit, captured_on::text as captured_on,
-            source_id::text as source_id, fiscal_period
-       from visible
-      where captured_on = (select max(captured_on) from visible)
-      order by field_key, source_id`,
-    [read.issuer_id, read.as_of, utcDate(read.as_of), daysBefore(read.as_of, CONSENSUS_DAYS), read.user_id],
+    `select c.capture_id::text as capture_id, c.field_key, c.raw_label, c.raw_value, c.unit, c.captured_on::text as captured_on,
+            c.source_id::text as source_id, c.fiscal_period
+       from consensus_captures c join sources s on s.source_id = c.source_id
+      where c.issuer_id = any(issuer_family_ids($1::uuid))
+        and c.captured_on <= $3::date and c.captured_on >= $4::date
+        and c.retrieved_at <= $2::timestamptz
+        and (s.user_id is null or s.user_id = $5::uuid)
+      order by c.captured_on desc, c.field_key, c.source_id, c.capture_id`,
+    [read.issuer_id, read.as_of, utcDate(read.as_of), daysBefore(read.as_of, CONSENSUS_HISTORY_DAYS), read.user_id],
   );
-  return rows;
+  return rows.length > 0 && rows[0]!.captured_on >= daysBefore(read.as_of, CONSENSUS_DAYS) ? rows : [];
 }
 
 export type IssuerDocument = Readonly<{ document_id: string; source_id: string; kind: string; title: string | null; published_at: string | null; accession: string | null; url: string | null }>;

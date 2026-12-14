@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type ConsensusRow, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
@@ -185,14 +185,86 @@ test("segments show each one's revenue and its share of the company's revenue fo
   assert.match(renderDossierMarkdown(annualSameDate), /\n### Segments, Q2 FY2027 \(only period on file; no prior segment history\)\n/u, "an annual row on the same date does not supply prior quarterly history");
 });
 
+const CONSENSUS_SOURCE = stableUuid("dossier-test:consensus-source");
+const UNITS: Readonly<Record<string, string>> = { eps_next_q: "usd_per_share", eps_next_y: "usd_per_share", target_price: "usd", recommendation_mean: "recommendation_1_to_5" };
+const capture = (day: string, field: string, raw: string, fiscalPeriod: string | null = null): ConsensusRow => ({
+  capture_id: stableUuid(`dossier-test:capture:${day}:${field}`), field_key: field, raw_label: field, raw_value: raw, unit: UNITS[field] ?? "percent",
+  captured_on: day, source_id: CONSENSUS_SOURCE, fiscal_period: fiscalPeriod,
+});
+const labelled = (dossier: TurnDossier, label: string) => [...dossier.entries.values()].filter((value) => value.kind === "derived" && value.label === label) as DerivedEntry[];
+
 test("a consensus capture with no number is left out, never read as zero, and a rating reads as a plain number", () => {
-  const capture = (field: string, raw: string, unit: string) => ({ capture_id: field, field_key: field, raw_label: field, raw_value: raw, unit, captured_on: "2026-08-28", source_id: SOURCE, fiscal_period: null });
-  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share"), capture("recommendation_mean", "1.80", "recommendation_1_to_5")]) })] });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("2026-08-28", "eps_next_y", "-"), capture("2026-08-28", "recommendation_mean", "1.80")]) })] });
+  assert.equal(dossier.companies[0]!.consensus.status, "ok");
+  assert.match(renderDossierMarkdown(dossier), /\n- Analyst consensus: recommendation_mean, captured 2026-08-28: 1\.80 \[D\d+\]\n- No 30-day change: no capture on file from 2026-07-19 to 2026-07-29\.\n- No 60-day change: .*\n- No 90-day change: no capture on file from 2026-05-20 to 2026-05-30\.\n/u);
+  assert.equal(labelled(dossier, "Analyst consensus: eps_next_y").length, 0);
+  const none = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("2026-08-28", "eps_next_y", "-")]) })] });
+  assert.equal(none.companies[0]!.consensus.status, "not_on_file");
+});
+
+test("each consensus field changes against the latest capture at or before 30, 60 and 90 days earlier, in its own unit, and a missing window or rolled period is named, never read as zero", () => {
+  const captures = [
+    capture("2026-08-28", "eps_next_y", "$5.10", "FY2027"), capture("2026-08-28", "eps_growth_next_5y", "25.5%"), capture("2026-08-28", "target_price", "200"),
+    capture("2026-08-28", "recommendation_mean", "1.80"), capture("2026-08-28", "eps_next_q", "1.30"),
+    // Inside 30 days of the latest, so no 30-day change reads it.
+    capture("2026-07-31", "eps_growth_next_5y", "99%"),
+    capture("2026-07-27", "eps_next_y", "4.90", "FY2027"), capture("2026-07-27", "eps_growth_next_5y", "22%"), capture("2026-07-27", "target_price", "190.50"),
+    capture("2026-07-27", "recommendation_mean", "2.00"), capture("2026-07-27", "eps_next_q", "1.20"),
+    // Nothing from 2026-06-19 to 2026-06-29, so no 60-day change.
+    capture("2026-05-30", "eps_next_y", "4.00", "FY2026"), capture("2026-05-30", "eps_growth_next_5y", "20%"), capture("2026-05-30", "target_price", "-"),
+  ];
+  const build = (rows: ReadonlyArray<ConsensusRow>) => buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok(rows) })] });
+  const dossier = build(captures);
+  const change = (label: string) => labelled(dossier, `Change in analyst consensus: ${label}`).map(({ numeric_value, unit, value_text, period }) => ({ numeric_value, unit, value_text, period }));
+  assert.deepEqual(change("eps_next_y (FY2027)"), [{ numeric_value: "0.2", unit: "per_share", value_text: "$0.20", period: "captured 2026-07-27 to 2026-08-28" }]);
+  assert.deepEqual(change("eps_growth_next_5y"), [
+    { numeric_value: "3.5", unit: "percentage_points", value_text: "3.50 pp", period: "captured 2026-07-27 to 2026-08-28" },
+    { numeric_value: "5.5", unit: "percentage_points", value_text: "5.50 pp", period: "captured 2026-05-30 to 2026-08-28" },
+  ]);
+  assert.deepEqual(change("target_price"), [{ numeric_value: "9.5", unit: "per_share", value_text: "$9.50", period: "captured 2026-07-27 to 2026-08-28" }]);
+  assert.deepEqual(change("recommendation_mean"), [{ numeric_value: "-0.2", unit: "number", value_text: "-0.20", period: "captured 2026-07-27 to 2026-08-28" }]);
+  assert.deepEqual(change("eps_next_q"), [], "a rolling field with no fiscal period named on either capture is not compared");
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /\n- Analyst consensus: eps_next_y \(FY2027\), captured 2026-08-28: \$5\.10 \[D\d+\]; 30-day change since 2026-07-27: \$0\.20 \[D\d+\]; 90-day change not shown: on 2026-05-30 it covered FY2026\n/u);
+  assert.match(markdown, /- Analyst consensus: target_price, captured 2026-08-28: \$200 \[D\d+\]; 30-day change since 2026-07-27: \$9\.50 \[D\d+\]; 90-day change not shown: no single figure was captured on 2026-05-30\n/u);
+  assert.match(markdown, /- Analyst consensus: eps_next_q, captured 2026-08-28: \$1\.30 \[D\d+\]; 30-day change not shown: the fiscal period it covers is not named on both captures; 90-day change not shown: no single figure was captured on 2026-05-30\n/u);
+  assert.match(markdown, /\n- No 60-day change: no capture on file from 2026-06-19 to 2026-06-29\.\n/u);
+  assert.doesNotMatch(markdown, /99\.00%|0\.00 pp/u);
+  assert.equal(renderDossierMarkdown(build([...captures].reverse())), markdown, "the same captures in any order read the same");
+});
+
+test("reported, consensus and required growth sit side by side, with the consensus gap only for the fiscal year after the latest reported", () => {
+  const facts = [...QUARTERS, ...YEARS, fact("eps_diluted", "fiscal_y", "2025-01-26", "2.50", { period_start: "2024-01-28", fiscal_year: 2025, fiscal_period: "FY" })];
+  const growth = [capture("2026-08-28", "eps_growth_this_y", "45%", "FY2027"), capture("2026-08-28", "eps_growth_next_y", "20%", "FY2028"), capture("2026-08-28", "eps_growth_next_5y", "25.5%")];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(facts, { price: PRICE, splits: SPLITS_NONE, consensus: ok(growth) })] });
   const section = dossier.companies[0]!.consensus;
   assert.equal(section.status, "ok");
-  assert.deepEqual(section.data.map((id) => entry(dossier, id).value_text), ["1.80"]);
-  const none = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { consensus: ok([capture("eps_next_y", "-", "usd_per_share")]) })] });
-  assert.equal(none.companies[0]!.consensus.status, "not_on_file");
+  // FY2026 diluted EPS $4.00 against FY2025's $2.50 is 60% growth; consensus has FY2027 at 45%.
+  const [eps] = labelled(dossier, "Diluted EPS growth vs FY2025");
+  assert.equal(eps!.numeric_value, "60");
+  const [gap] = labelled(dossier, "Attributed consensus EPS growth for FY2027 minus reported diluted EPS growth for FY2026");
+  assert.deepEqual({ value: gap!.numeric_value, unit: gap!.unit, text: gap!.value_text }, { value: "-15", unit: "percentage_points", text: "-15.00 pp" });
+  assert.deepEqual(gap!.operand_fact_ids, eps!.operand_fact_ids);
+  assert.ok(gap!.source_ids.includes(CONSENSUS_SOURCE));
+  const lines = section.data.growth.map((line) => line.replace(/\[D\d+\]/gu, "[D]"));
+  assert.deepEqual(lines.filter((line) => !line.startsWith("Required by the price")), [
+    "Reported: Revenue growth vs FY2025, FY2026: 53.85% [D]",
+    "Reported: Diluted EPS growth vs FY2025, FY2026: 60.00% [D]",
+    "Attributed consensus: Analyst consensus: eps_growth_next_5y, captured 2026-08-28: 25.50% [D]",
+    "Attributed consensus: Analyst consensus: eps_growth_next_y (FY2028), captured 2026-08-28: 20.00% [D]",
+    "Attributed consensus: Analyst consensus: eps_growth_this_y (FY2027), captured 2026-08-28: 45.00% [D]",
+    "Gap: Attributed consensus EPS growth for FY2027 minus reported diluted EPS growth for FY2026, consensus captured 2026-08-28: -15.00 pp [D]",
+  ]);
+  assert.match(lines.find((line) => line.startsWith("Required by the price")) ?? "", /^Required by the price: FCF growth the price requires .*: -?\d+\.\d\d% \[D\]$/u);
+  assert.match(renderDossierMarkdown(dossier), /\n### Growth: reported, attributed consensus, and required by the price\n- Reported: Revenue growth/u);
+
+  const growthOf = (read: Partial<CompanyRead>) => {
+    const built = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(facts, { price: PRICE, splits: SPLITS_NONE, ...read })] }).companies[0]!.consensus;
+    return built.status === "ok" ? built.data.growth.at(-1) : built.status;
+  };
+  assert.equal(growthOf({ consensus: ok([capture("2026-08-28", "eps_growth_this_y", "45%")]) }), "No gap to consensus: no consensus EPS growth on file names the fiscal year after FY2026.");
+  assert.equal(growthOf({ splits: null, consensus: ok(growth) }), "No gap to consensus: diluted EPS growth for the latest fiscal year is not on file on one split basis.");
+  assert.equal(growthOf({ consensus: ok([capture("2026-08-28", "target_price", "200")]) }), undefined, "no consensus growth field, no growth block");
 });
 
 test("a dossier extended mid-turn numbers on after its entries, and an entry it holds keeps its id", () => {
