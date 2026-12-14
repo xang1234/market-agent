@@ -164,8 +164,8 @@ export type ValuationRequest = Readonly<{
   exit_multiples?: ReadonlyArray<number | string>;
   // Annual, as a fraction: 0.1 is 10%.
   required_return?: number | string;
-  // Net annual dilution as a fraction, compounded over 5 years: 0.02 is 2%/yr. Never negative:
-  // buybacks are paid from the free cash flow already valued (ADR 0006).
+  // Annual gross share dilution from issuance as a fraction, compounded over 5 years: 0.02 is 2%/yr.
+  // Exclude buybacks (never net them against issuance, never negative): they are paid from the FCF already valued (ADR 0006).
   share_change?: number | string;
   growth_rates?: ReadonlyArray<number | string>;
 }>;
@@ -220,8 +220,8 @@ export function computeValuation(dossier: TurnDossier, request: ValuationRequest
   const exits = (request.exit_multiples ?? DEFAULT_EXIT_MULTIPLES).map(decimalArgument);
   const growths = (request.growth_rates ?? DEFAULT_GROWTH_RATES).map(decimalArgument);
   if (requiredReturn === null || rationalSign(requiredReturn) <= 0) return invalid("required_return must be a decimal above 0, such as 0.1 for 10%");
-  if (shareChange === null) return invalid("share_change must be an annual decimal of 0 or more, such as 0.02 for 2%/yr net dilution");
-  if (rationalSign(shareChange) < 0) return invalid("share_change cannot be negative: share repurchases are paid from the free cash flow already valued, so shrinking the share count counts that cash twice. Use 0, or a positive annual decimal for net dilution such as stock-based compensation (0.02 is 2%/yr).");
+  if (shareChange === null) return invalid("share_change must be an annual decimal of 0 or more for gross share dilution from issuance before buybacks, such as 0.02 for 2%/yr");
+  if (rationalSign(shareChange) < 0) return invalid("share_change cannot be negative: share repurchases are paid from the free cash flow already valued, so shrinking the share count counts that cash twice. Use 0, or a positive annual decimal for gross share dilution from issuance (such as stock-based compensation) without subtracting buybacks (0.02 is 2%/yr).");
   if (exits.length === 0 || exits.length > MAX_POINTS || exits.some((value) => value === null || rationalSign(value) <= 0)) return invalid(`exit_multiples must be 1 to ${MAX_POINTS} numbers above 0`);
   if (growths.length === 0 || growths.length > MAX_POINTS || growths.some((value) => value === null || compareRationals(value, exact("-1")!) <= 0)) return invalid(`growth_rates must be 1 to ${MAX_POINTS} decimals above -1`);
   const settings = { requiredReturn, shareChange, exits: exits as ExactRational[], growths: growths as ExactRational[] };

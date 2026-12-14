@@ -114,6 +114,8 @@ test("a negative share change is refused, since buybacks are paid from the free 
     const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change });
     assert.equal(result.status, "invalid_arguments");
     assert.match(result.reason, /free cash flow already valued/u);
+    assert.match(result.reason, /without subtracting buybacks/u);
+    assert.doesNotMatch(result.reason, /\bnet\s+dilution\b/iu);
   }
   const cell = (share_change: number) => {
     const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change });
