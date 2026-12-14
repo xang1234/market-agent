@@ -1081,6 +1081,81 @@ test("a payout line dated past the quarter is left out, and the quarter's cash f
   assert.equal(tokens.has("dividends_paid"), false);
 });
 
+function extractLines(family: "income" | "cashflow", concepts: Record<string, SecConceptValue[]>) {
+  const anchor = family === "income" ? "Revenues" : "NetCashProvidedByUsedInOperatingActivities";
+  const byConcept = { [anchor]: [value({ val: 1000, start: "2023-10-01", end: "2024-09-28" })], ...concepts };
+  const usGaap = Object.fromEntries(Object.entries(byConcept).map(([concept, values]) => [concept, { label: "", description: "", units: { USD: values.map((v) => ({ ...v, val_token: String(v.val) })) } }]));
+  return extractStatementWithTokens({
+    subject: aaplIssuer,
+    facts: { cik: AAPL_CIK, entityName: "Line Corp", facts: { "us-gaap": usGaap } },
+    family,
+    fiscal_year: 2024,
+    fiscal_period: "FY",
+    source_id: SEC_SOURCE_ID,
+    as_of: RETRIEVED_AT,
+  });
+}
+
+const fy2024 = (val: number) => value({ val, start: "2023-10-01", end: "2024-09-28" });
+
+test("interest expense reads InterestExpense, or the nonoperating line when only that is tagged, and D&A the cash flow add-back", () => {
+  const read = (family: "income" | "cashflow", key: string, tags: Record<string, number>) => {
+    const { statement, tokens } = extractLines(family, Object.fromEntries(Object.entries(tags).map(([concept, val]) => [concept, [fy2024(val)]])));
+    return [statement.lines.find((line) => line.metric_key === key)?.value_num, tokens.get(key)?.concept];
+  };
+  assert.deepEqual(read("income", "interest_expense", { InterestExpense: 70 }), [70, "InterestExpense"]);
+  assert.deepEqual(read("income", "interest_expense", { InterestExpenseNonoperating: 65 }), [65, "InterestExpenseNonoperating"]);
+  assert.deepEqual(read("income", "interest_expense", { InterestExpenseNonoperating: 65, InterestExpense: 70 }), [70, "InterestExpense"], "a filing that tags both is read as the total");
+  assert.deepEqual(read("cashflow", "depreciation_and_amortization", { DepreciationDepletionAndAmortization: 110 }), [110, "DepreciationDepletionAndAmortization"]);
+});
+
+const orders = <T>(items: ReadonlyArray<T>): T[][] =>
+  items.length <= 1 ? [[...items]] : items.flatMap((item, at) => orders([...items.slice(0, at), ...items.slice(at + 1)]).map((rest) => [item, ...rest]));
+
+test("interest and D&A read the same figures and tokens whatever order companyfacts lists their values and concepts in", () => {
+  // The FY2024 10-K's own year and a comparative year, and the FY2025 10-K's restatement of FY2024.
+  const filed = (val: number) => [fy2024(val), value({ val: val - 5, start: "2022-09-25", end: "2023-09-30" }), value({ val: val + 1, start: "2023-10-01", end: "2024-09-28", fy: 2025, accn: "0000320193-25-000079", filed: "2025-10-31" })];
+  const read = (family: "income" | "cashflow", concepts: Array<[string, SecConceptValue[]]>) => {
+    const { statement, tokens } = extractLines(family, Object.fromEntries(concepts));
+    return JSON.stringify([statement.period_start, statement.period_end, statement.lines, [...tokens].sort(([a], [b]) => a.localeCompare(b))]);
+  };
+  const interest = orders(filed(70)).flatMap((values) => orders(filed(65)).flatMap((nonoperating) =>
+    [read("income", [["InterestExpense", values], ["InterestExpenseNonoperating", nonoperating]]), read("income", [["InterestExpenseNonoperating", nonoperating], ["InterestExpense", values]])]));
+  assert.equal(new Set(interest).size, 1);
+  assert.match(interest[0]!, /"metric_key":"interest_expense","value_num":70,/u);
+  const da = orders(filed(110)).map((values) => read("cashflow", [["DepreciationDepletionAndAmortization", values]]));
+  assert.equal(new Set(da).size, 1);
+  assert.match(da[0]!, /"metric_key":"depreciation_and_amortization","value_num":110,/u);
+});
+
+test("an interest or D&A line whose period disagrees with its statement's is left out alone, and the statement still extracts", () => {
+  const off = [value({ val: 70, start: "2023-09-24", end: "2024-09-28" })];
+  const income = extractLines("income", { InterestExpense: off }).statement;
+  assert.deepEqual(income.lines.map((line) => line.metric_key), ["revenue"]);
+  const cashflow = extractLines("cashflow", { DepreciationDepletionAndAmortization: off }).statement;
+  assert.deepEqual(cashflow.lines.map((line) => line.metric_key), ["operating_cash_flow"]);
+
+  // Sparse statements without an earlier revenue or OCF anchor: existing lines set the period first,
+  // so off-period interest never breaks a lone NetIncomeLoss and off-period D&A never displaces a lone dividend.
+  const sparse = (family: "income" | "cashflow", concepts: Record<string, SecConceptValue[]>) => extractStatement({
+    subject: aaplIssuer,
+    facts: { cik: 320193, entityName: "Apple Inc.", facts: { "us-gaap": Object.fromEntries(Object.entries(concepts).map(([name, values]) => [name, { label: "", description: "", units: { USD: values } }])) } },
+    family,
+    fiscal_year: 2024,
+    fiscal_period: "FY",
+    source_id: SEC_SOURCE_ID,
+    as_of: "2024-11-01T20:30:00.000Z",
+  });
+  const sparseIncome = sparse("income", { InterestExpense: off, NetIncomeLoss: [fy2024(93_736_000_000)] });
+  assert.equal(sparseIncome.period_start, "2023-10-01");
+  assert.equal(sparseIncome.period_end, "2024-09-28");
+  assert.deepEqual(sparseIncome.lines.map((line) => line.metric_key), ["net_income", "net_income_consolidated"]);
+  const sparseCashflow = sparse("cashflow", { DepreciationDepletionAndAmortization: off, PaymentsOfDividends: [fy2024(15_234_000_000)] });
+  assert.equal(sparseCashflow.period_start, "2023-10-01");
+  assert.equal(sparseCashflow.period_end, "2024-09-28");
+  assert.deepEqual(sparseCashflow.lines.map((line) => line.metric_key), ["dividends_paid"]);
+});
+
 test("balance sheet extraction reads the filing's own period-end instants as a point", () => {
   const q2 = nvdaStatement("balance", "Q2");
   assert.equal(q2.family, "balance");

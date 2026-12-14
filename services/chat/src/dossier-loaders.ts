@@ -66,6 +66,7 @@ export const DOSSIER_METRICS = [
   "revenue", "gross_profit", "operating_income", "net_income", "net_income_consolidated", "operating_cash_flow", "capex",
   "stock_based_compensation", "stock_based_compensation_expense", "eps_diluted", "weighted_average_diluted_shares", "shares_outstanding",
   "income_tax_expense", "pretax_income", "pretax_income_before_equity_method", "total_equity", "dividends_paid", "share_repurchases",
+  "interest_expense", "depreciation_and_amortization",
   ...BALANCE_COMPONENTS.map((component) => component.metric_key), "total_debt",
 ];
 
@@ -841,6 +842,7 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
         kind: "price_observation",
         as_filed_on: localDateOf(Date.parse(selected.observation.observed_at), listing.timezone),
         currency: selected.observation.currency,
+        ...(frozenPrices ? { frozen: true } : {}),
       },
     };
   }
