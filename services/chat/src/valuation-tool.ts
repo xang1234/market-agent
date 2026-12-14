@@ -6,7 +6,7 @@
 
 import { readdirSync, readFileSync } from "node:fs";
 
-import { parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
 import {
   BASE_RATE_OUTCOMES,
   BASE_RATE_POINT_PLACES,
@@ -240,6 +240,7 @@ export function impliedFcfMargin(freeCashFlow: ExactRational, revenue: ExactRati
 // The tool
 
 export const VALUATION_TOOL = "compute_valuation";
+export const VALUATION_MODEL_VERSION = "valuation_model.v1";
 
 export type ValuationRequest = Readonly<{
   tickers_or_issuers: ReadonlyArray<string>;
@@ -254,7 +255,14 @@ export type ValuationRequest = Readonly<{
 }>;
 
 type Declined = Readonly<{ status: "declined"; reason_code: string; text: string }>;
-type Cell = Readonly<{ value_per_share: string; margin_of_safety: string | null }> | Readonly<{ declined: string }>;
+// Each `_exact` is the exact decimal of the figure shown beside it (a percent as its percent number), rounded to 10 places.
+export type ScenarioBaseRate =
+  | Extract<BaseRateResult, { kind: "declined" }>
+  | (Extract<BaseRateResult, { kind: "value" }> & Readonly<{ share: string; share_exact: string }>);
+export type Scenario = Readonly<{ required_growth: string; required_growth_exact: string; base_rate: ScenarioBaseRate }>;
+export type Cell =
+  | Readonly<{ value_per_share: string; value_per_share_exact: string; margin_of_safety: string | null; margin_of_safety_exact: string | null }>
+  | Readonly<{ declined: string }>;
 
 export type CompanyValuation =
   | Readonly<{
@@ -262,15 +270,18 @@ export type CompanyValuation =
     company: string;
     issuer_id: string;
     status: "ok";
+    model_version: typeof VALUATION_MODEL_VERSION;
     price: string;
     price_date: string;
     required_return: string;
     share_change: string;
     share_change_basis: "annual";
     todays_multiple: string;
-    at_todays_multiple: Readonly<{ required_growth: string; base_rate: BaseRateResult }> | Declined;
-    at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string; required_growth: string; base_rate: BaseRateResult } | (Declined & { exit_multiple: string })>>;
+    at_todays_multiple: Scenario | Declined;
+    at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string }> & (Scenario | Declined)>;
     sensitivity: Readonly<{ growth_rates: ReadonlyArray<string>; exit_multiples: ReadonlyArray<string>; cells: ReadonlyArray<ReadonlyArray<Cell>> }>;
+    // What the model ran on, so the result can be run again.
+    inputs: ValuationInputsText;
   }>
   | (Declined & Readonly<{ query: string; company?: string; issuer_id?: string }>);
 
@@ -341,11 +352,14 @@ function companyValuation(
   if (today.kind === "outcome") return { ...named, status: "declined", reason_code: today.outcome, text: today.text };
   const revenue = exact(text.revenue)!;
   const table = baseRateTableAsOf(text);
-  const solve = (exit: ExactRational) => {
+  const solve = (exit: ExactRational): Scenario | Declined => {
     const growth = requiredGrowth(inputs, { share_change: settings.shareChange, exit_multiple: exit });
-    return growth.kind === "outcome"
-      ? { status: "declined" as const, reason_code: growth.outcome, text: growth.text }
-      : { required_growth: percent(growth.growth, 1), base_rate: fcfBaseRate(revenue, growth.growth, table) };
+    if (growth.kind === "outcome") return { status: "declined", reason_code: growth.outcome, text: growth.text };
+    return {
+      required_growth: percent(growth.growth, 1),
+      required_growth_exact: exactText(multiplyRationals(growth.growth, HUNDRED)!),
+      base_rate: withShare(fcfBaseRate(revenue, growth.growth, table)),
+    };
   };
   const fmtMoney = (amount: string) => (text.currency.toUpperCase() === "USD" ? `$${amount}` : `${amount} ${text.currency.toUpperCase()}`);
   const cells = settings.growths.map((growth) => settings.exits.map((exit): Cell => {
@@ -353,11 +367,17 @@ function companyValuation(
     if (value.kind === "outcome") return { declined: value.text };
     // Margin of safety: how far the price sits below the value, as a share of the value.
     const margin = rationalSign(value.value) > 0 ? multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, value.value)!, HUNDRED) : null;
-    return { value_per_share: fmtMoney(value.text), margin_of_safety: margin === null ? null : percent(margin, 1, true) };
+    return {
+      value_per_share: fmtMoney(value.text),
+      value_per_share_exact: exactText(value.value),
+      margin_of_safety: margin === null ? null : percent(margin, 1, true),
+      margin_of_safety_exact: margin === null ? null : exactText(margin),
+    };
   }));
   return {
     ...named,
     status: "ok",
+    model_version: VALUATION_MODEL_VERSION,
     price: fmtMoney(fixed(roundRational(inputs.price, 2), 2)),
     price_date: text.price_date,
     required_return: percent(multiplyRationals(settings.requiredReturn, HUNDRED)!, 2, true),
@@ -371,7 +391,17 @@ function companyValuation(
       exit_multiples: settings.exits.map((exit) => `${fixed(roundRational(exit, 2), 2)}x`),
       cells,
     },
+    inputs: text,
   };
+}
+
+const exactText = (value: ExactRational) => canonicalDecimalString(roundRational(value, 10));
+
+// The share of windows a base rate counts, as a percent: the figure its [D#] tag backs.
+function withShare(rate: BaseRateResult): ScenarioBaseRate {
+  if (rate.kind === "declined") return rate;
+  const share = multiplyRationals(divideRationals(exact(String(rate.at_or_above))!, exact(String(rate.n))!)!, HUNDRED)!;
+  return { ...rate, share: percent(share, 2, true), share_exact: exactText(share) };
 }
 
 // A fraction as a percent ("12.3%"), or a percent number as itself when `already` says it is one.

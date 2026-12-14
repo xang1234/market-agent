@@ -33,7 +33,7 @@ import {
   type DroppedClaims,
 } from "./coordinator.ts";
 import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
-import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
+import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type TurnDossier, type Unnumbered } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
   CATALYST_LOOKBACK_DAYS,
@@ -56,7 +56,7 @@ import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
-import { computeValuation, VALUATION_TOOL, type ValuationRequest } from "./valuation-tool.ts";
+import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -94,8 +94,8 @@ const DOSSIER_TOOL = "load_company_dossier";
 
 type Block = Record<string, unknown>;
 type Named = Readonly<{ issuer_id: string; label: string; listing_id?: string }>;
-// A tool's answer to the model, and the status its logged call keeps.
-type ToolAnswer = Readonly<{ status: string; content: string }>;
+// A tool's answer to the model, and the status its logged call keeps; `logged`, when given, is the whole result the log hashes.
+type ToolAnswer = Readonly<{ status: string; content: string; logged?: JsonObject }>;
 const ERROR_STATUSES = new Set(["invalid_arguments", "not_found", "read_failed", "limit"]);
 
 function raceSignal<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
@@ -205,7 +205,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
         checkSignal(signal);
         const answer = await raceSignal(signal, turn.run(call));
-        return { value: { content: answer.content, ...(ERROR_STATUSES.has(answer.status) ? { isError: true } : {}) }, status: answer.status, result: { status: answer.status } };
+        return { value: { content: answer.content, ...(ERROR_STATUSES.has(answer.status) ? { isError: true } : {}) }, status: answer.status, result: answer.logged ?? { status: answer.status } };
       }),
       request: {
         messages: [
@@ -372,6 +372,7 @@ const INSTRUCTIONS = [
   "Fact integrity:",
   "- Never invent a figure, date or claim. Every number comes from the dossier or a tool result.",
   "- Put the dossier tag right after every figure you cite: `$62.1B [F1]`, `74.4% [D4]`, `+5.8% [P1]`. Write the figure as the dossier shows it, rounded no further than one decimal place.",
+  "- A valuation rerun returns a tag beside each figure it computes (required_growth_tag, base_rate_tag, value_per_share_tag, margin_of_safety_tag). Cite every scenario figure from a rerun with its own tag, as the rerun shows it: `$93.21 per share [D12]`.",
   "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when the claim's exact wording or figure matters. Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
@@ -484,6 +485,62 @@ function companyIn(dossier: TurnDossier, name: unknown): CompanyDossier | undefi
 
 const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entry.profile.data.ticker : null) ?? entry.company;
 
+// Each figure a valuation rerun shows becomes a [D#] entry on the facts and sources its company's inputs rest on,
+// its tag set beside it. The walk runs twice in one order: once to collect the entries, once to place the ids they get.
+export function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult, { status: "ok" }>): { dossier: TurnDossier; result: JsonObject } {
+  const walk = (tag: (entry: Unnumbered<DerivedEntry>) => string) => result.companies.map((company) => {
+    const held = companyIn(dossier, company.issuer_id);
+    const provenance = held?.valuation.status === "ok" ? held.valuation.data.provenance : undefined;
+    if (company.status !== "ok" || provenance === undefined) return company;
+    const baseRateProvenance = held?.valuation.status === "ok" ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
+    const period = `at the ${company.price_date} price`;
+    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
+    const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
+      kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
+      formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
+    });
+    const scenario = (row: Scenario | Readonly<{ status: "declined" }>, exit: string) => {
+      if ("status" in row) return row;
+      const rate = row.base_rate;
+      return {
+        ...row,
+        required_growth_tag: entry(`FCF growth the price requires (exit at ${exit}, ${assumptions})`, period, row.required_growth, row.required_growth_exact, "percent", "growth g where value per share at g equals the price"),
+        ...(rate.kind === "value"
+          ? { base_rate_tag: entry(`Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year (exit at ${exit}, ${assumptions})`, `SEC filers' history, ${rate.archive_date} archive`, rate.share, rate.share_exact, "percent", `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, baseRateProvenance) }
+          : {}),
+      };
+    };
+    const { growth_rates: growths, exit_multiples: exits } = company.sensitivity;
+    return {
+      ...company,
+      at_todays_multiple: scenario(company.at_todays_multiple, `today's ${company.todays_multiple}`),
+      at_exit_multiples: company.at_exit_multiples.map((row) => scenario(row, row.exit_multiple)),
+      sensitivity: {
+        ...company.sensitivity,
+        cells: company.sensitivity.cells.map((row, g) => row.map((cell, x) => {
+          if ("declined" in cell) return cell;
+          const at = `at ${growths[g]} FCF growth a year and a ${exits[x]} exit (${assumptions})`;
+          return {
+            ...cell,
+            value_per_share_tag: entry(`Value per share ${at}`, period, cell.value_per_share, cell.value_per_share_exact, "per_share", "five years of FCF per share grown at g and a year-5 exit at the multiple, discounted at the required return, plus net cash per share"),
+            ...(cell.margin_of_safety !== null && cell.margin_of_safety_exact !== null
+              ? { margin_of_safety_tag: entry(`Margin of safety ${at}`, period, cell.margin_of_safety, cell.margin_of_safety_exact, "percent", "(value per share − price) / value per share") }
+              : {}),
+          };
+        })),
+      },
+    };
+  });
+  const entries: Array<Unnumbered<DerivedEntry>> = [];
+  walk((entry) => {
+    entries.push(entry);
+    return "";
+  });
+  const extended = extendTurnDossier(dossier, { derived: entries });
+  const ids = extended.derived.values();
+  return { dossier: extended.dossier, result: { ...result, companies: walk(() => ids.next().value!) } as unknown as JsonObject };
+}
+
 // The turn's tools over its live dossier. Each addition is merged in one synchronous step after its
 // reads, onto the dossier as it is then, so calls running side by side never number an id twice.
 function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState, signal: AbortSignal) {
@@ -567,7 +624,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
     [VALUATION_TOOL]: async (args) => {
       const result = computeValuation(live, args as unknown as ValuationRequest);
-      return json(result.status, result as unknown as JsonObject);
+      if (result.status !== "ok") return json(result.status, result as unknown as JsonObject);
+      const tagged = tagValuation(live, result);
+      live = tagged.dossier;
+      // Log the deterministic computeValuation payload (without ephemeral [D#] tag numbers)
+      // so identical reruns in one turn hash identically while any cell or input change alters the hash.
+      return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: result as unknown as JsonObject };
     },
     get_company_dossier: forCompany(async (found) => {
       const held = companyIn(live, found.issuer_id);
