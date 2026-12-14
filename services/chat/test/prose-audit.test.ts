@@ -16,7 +16,7 @@ import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type Dossie
 import { loadIssuerEvents, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { auditAnswerProse, knownFigures } from "../src/prose-audit.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
-import { companyRead, QUARTERS, YEARS } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, QUARTERS, YEARS, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 const UPDATE = process.env.UPDATE_READER_CORPUS === "1";
@@ -101,9 +101,35 @@ test("the #915 reproduction fails on its company, its period and its untagged fi
 
 test("a figure beside a tag the dossier does not hold fails; a corrected figure in its entry's unit passes, one in another unit fails", () => {
   assert.deepEqual(kinds("Revenue was $62.1B [F999]."), [["unknown_tag", "$62.1B"]]);
+  assert.deepEqual(kinds("Revenue was $91.3B [F999]. Net income was $91.3B."), [["unknown_tag", "$91.3B"], ["untagged_figure", "$91.3B"]], "an unknown tag does not suppress a separate untagged occurrence of the same number");
   assert.deepEqual(kinds("Revenue was strong [F999]."), [], "a dropped tag with no figure before it states nothing");
   assert.deepEqual(kinds(`Revenue was $71.4B [${quarterRevenue.id}].`), [], "the resolver shows the dossier's value in its place");
   assert.deepEqual(kinds(`Revenue was 71.4% [${quarterRevenue.id}].`), [["unit_changed", "71.4%"]]);
+});
+
+test("bare tags, derived quarterly/annual figures, and two-company spreads are audited accurately", () => {
+  // A bare tag without a preceding written figure still binds and is audited for company and period mismatches.
+  assert.deepEqual(kinds(`AMD trailing net income was [${quarterRevenue.id}].`), [
+    ["cross_company_tag", quarterRevenue.value_text],
+    ["period_kind_mismatch", quarterRevenue.value_text],
+  ]);
+
+  // Derived quarterly/annual entries (e.g. quarterly free cash flow) also catch period mismatches.
+  const quarterFcf = entry((held) => held.kind === "derived" && held.label === "Free cash flow" && /^Q[1-4] FY\d{4}$/u.test(held.period));
+  assert.deepEqual(kinds(`NVDA trailing four-quarter FCF was ${quarterFcf.value_text} [${quarterFcf.id}].`), [
+    ["period_kind_mismatch", quarterFcf.value_text],
+  ]);
+
+  // A comparison spread ("ACME vs PEER") belongs to either party, not to an unrelated third company.
+  const [acme, peer] = ["e6666666-6666-4666-8666-666666666666", "e7777777-7777-4777-8777-777777777777"];
+  const chart = ytdChart([acme, peer].map((series_ref) => ({ series_ref, baseline_date: "2025-12-31", end_date: "2026-08-31", adjustment_basis: "split_adjusted" })));
+  const comparison = buildTurnDossier({ as_of: AS_OF, companies: [ytdCompany("ACME", acme, "12.5", [chart]), ytdCompany("PEER", peer, "5", [])] });
+  const spread = [...comparison.entries.values()].find((held) => held.kind === "derived" && held.label.startsWith("YTD return spread"))!;
+  const cmpKnown = knownFigures([renderDossierMarkdown(comparison)]);
+  const cmpKinds = (markdown: string) => auditAnswerProse({ markdown, dossier: comparison, resolved: resolveDossierCitations(markdown, comparison), known: cmpKnown }).map((failure) => [failure.kind, failure.figure]);
+  assert.deepEqual(cmpKinds(`ACME leads PEER by 7.50 pp [${spread.id}] this year.`), []);
+  assert.deepEqual(cmpKinds(`PEER lags ACME by 7.50 pp [${spread.id}] this year.`), []);
+  assert.deepEqual(cmpKinds(`INTC's spread was 7.50 pp [${spread.id}] this year.`), [["cross_company_tag", "7.50 pp"]]);
 });
 
 // ---------------------------------------------------------------------------

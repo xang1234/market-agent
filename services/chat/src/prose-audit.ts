@@ -187,9 +187,11 @@ export function auditAnswerProse({ markdown, dossier, resolved, known }: AuditIn
 
   // A figure right before a tag the dossier does not hold: the writer cited a source that is not there.
   const unknownAt = Map.groupBy(resolved.warnings.filter((warning) => warning.kind === "unknown_id" && warning.at !== undefined), (warning) => warning.at!);
+  const unknownStarts = new Set<number>();
   for (const [at, unknown] of unknownAt) {
     const stated = numerals.findLast((numeral) => numeral.end <= at);
     if (stated && material(stated) && !bound(stated) && EMPHASIS_ONLY.test(markdown.slice(stated.end, at))) {
+      unknownStarts.add(stated.start);
       failures.push({ kind: "unknown_tag", figure: stated.text, detail: `${stated.text} is cited as [${unknown.map((warning) => warning.id).join(", ")}], which no dossier entry or tool result holds.` });
     }
   }
@@ -207,36 +209,56 @@ export function auditAnswerProse({ markdown, dossier, resolved, known }: AuditIn
   };
   for (const numeral of numerals) {
     if (!material(numeral) || bound(numeral) || isKnown(numeral, known) || !asserted(numeral)) continue;
-    if (failures.some((failure) => failure.kind === "unknown_tag" && failure.figure === numeral.text)) continue;
+    if (unknownStarts.has(numeral.start)) continue;
     failures.push({ kind: "untagged_figure", figure: numeral.text, detail: `${numeral.text} in "${sentenceOf(numeral)}" has no tag, and no dossier entry or tool result states it.` });
   }
 
   const companies = companiesOf(dossier);
   const tickerOf = (issuerId: string) => companies.find((company) => company.issuer_id === issuerId)?.ticker ?? issuerId;
+  const spreadOwnersOf = (entry: Numeric): ReadonlySet<string> | null => {
+    if (!/ vs\.? /u.test(entry.company)) return null;
+    const parties = entry.company.split(/ vs\.? /u).map((part) => part.trim());
+    return new Set([
+      ...parties,
+      ...parties.flatMap((part) => companies.filter((company) => company.ticker === part || company.names.some((re) => {
+        re.lastIndex = 0;
+        return re.test(part);
+      })).map((company) => company.issuer_id)),
+    ]);
+  };
   let previousEnd = 0;
+  let previousStart = -1;
+  let sharedAfterLast = 0;
   for (const figure of [...resolved.figures].sort((a, b) => a.start - b.start)) {
-    const afterLast = previousEnd;
+    const afterLast = figure.start === previousStart ? sharedAfterLast : previousEnd;
+    sharedAfterLast = afterLast;
+    previousStart = figure.start;
     const entry = dossier.entries.get(figure.id) as Numeric | undefined;
     const lineStart = markdown.lastIndexOf("\n", figure.start - 1) + 1;
-    const phrase = markdown.slice(Math.max(previousEnd, lineStart), figure.start).replace(TAGS, " ");
-    previousEnd = figure.end;
-    const text = markdown.slice(figure.start, figure.end).trim();
+    const phrase = markdown.slice(Math.max(afterLast, lineStart), figure.start).replace(TAGS, " ");
+    previousEnd = Math.max(previousEnd, figure.end);
+    const rawText = markdown.slice(figure.start, figure.end).trim();
     if (entry === undefined) continue;
+    const text = rawText.startsWith("[") ? entry.value_text : rawText;
     // The clause right before the figure, after the line's bold lead ("**Trailing four quarters.**").
     const lead = LEAD_LABEL.exec(markdown.slice(lineStart, figure.start))?.[1] ?? "";
     const clause = markdown.slice(Math.max(afterLast, startBefore(clauses, figure.start)), figure.start).replace(TAGS, " ");
     const cited = `${text} [${figure.id}] is ${tickerOf(entry.issuer_id)}'s ${entry.label} (${entry.period})`;
     if (figure.correction === "unit_changed") failures.push({ kind: "unit_changed", figure: text, detail: `${cited}, ${entry.value_text}; ${text} is not in its unit.` });
-    // A spread between two companies ("NVDA vs AMD") belongs to both.
-    if (/ vs\.? /u.test(entry.label)) continue;
+    // A spread between two companies ("NVDA vs AMD") belongs to both parties, not to an unrelated third company.
+    const spreadOwners = spreadOwnersOf(entry);
     const owner = ownerNamed(phrase, companies);
-    if (owner !== null && owner !== entry.issuer_id) {
+    if (owner !== null && (spreadOwners ? !spreadOwners.has(owner) : owner !== entry.issuer_id)) {
       failures.push({ kind: "cross_company_tag", figure: text, detail: `${cited}, but the sentence gives it to ${tickerOf(owner)}.` });
     }
-    if (entry.kind !== "fact") continue;
-    const kind = entry.binding.period_kind;
+    const kind = entry.kind === "fact"
+      ? entry.binding.period_kind
+      : entry.kind === "derived"
+        ? (/^Q[1-4] FY\d{4}$/u.test(entry.period) ? "fiscal_q" : /^FY\d{4}$/u.test(entry.period) ? "fiscal_y" : null)
+        : null;
+    if (kind !== "fiscal_q" && kind !== "fiscal_y") continue;
     const words = `${lead} ${clause}`;
-    const said = kind === "fiscal_q" ? lastPeriodWord(words, ["trailing", "quarter", "annual"]) : kind === "fiscal_y" ? lastPeriodWord(words, ["quarter", "quarterly", "annual", "label"]) : null;
+    const said = kind === "fiscal_q" ? lastPeriodWord(words, ["trailing", "quarter", "annual"]) : lastPeriodWord(words, ["quarter", "quarterly", "annual", "label"]);
     if ((kind === "fiscal_q" && (said === "trailing" || said === "annual")) || (kind === "fiscal_y" && (said === "quarter" || said === "quarterly"))) {
       failures.push({ kind: "period_kind_mismatch", figure: text, detail: `${cited}, a ${kind === "fiscal_q" ? "single quarter" : "full fiscal year"}, but the sentence calls it ${said === "quarter" || said === "quarterly" ? "a quarter's" : said === "trailing" ? "a trailing figure" : "a full year's"}.` });
     }

@@ -267,7 +267,11 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const charted = chartSeriesRefs(charts);
   const namedIssuerIds = new Set(companies.named.map((company) => company.issuer_id));
   const blocksOf = (dropped?: DroppedClaims) => {
-    const prose = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls }).block;
+    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
+    if (dropped === undefined && built.warnings.length > 0) {
+      console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
+    }
+    const prose = built.block;
     // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
     const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
       const s = segment as Record<string, unknown>;

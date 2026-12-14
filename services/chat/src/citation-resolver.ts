@@ -477,6 +477,7 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
             return entry ? [entry] : [];
           });
           if (owner === undefined) continue;
+          figures.push({ start: match.index, end: after, id: owner.id, correction: "none" });
           if (out.length > 0) out.push({ type: "text", text: " " });
           out.push(numericSegment(owner, owner.value_text));
           rest.forEach(provenance);
@@ -490,6 +491,8 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
           const correction = holds ? "none" : COMPATIBLE[owner.unit].includes(written.kind) ? "same_unit" : "unit_changed";
           figures.push({ start, end: start + written.token.length, id: owner.id, correction });
           before = leadOf(before, written);
+        } else {
+          figures.push({ start: match.index, end: after, id: owner.id, correction: "none" });
         }
         const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
