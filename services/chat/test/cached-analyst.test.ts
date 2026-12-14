@@ -63,7 +63,7 @@ const quoted = (text: string, start: string): string => {
 const RERUN = { tickers_or_issuers: ["NVDA"], growth_rates: [0.1], exit_multiples: [20], required_return: 0.12 };
 const RERUN_LEAD = "At 12% required return, 10% growth and 20x exit the model gives";
 type RerunCell = { value_per_share: string; value_per_share_tag: string; margin_of_safety_tag: string };
-type RerunScenario = { required_growth_tag: string; base_rate: { kind: string; share?: string }; base_rate_tag?: string };
+type RerunScenario = { required_growth_tag: string; base_rate: { kind: string; share?: string }; base_rate_tag?: string; terminal_growth: string; terminal_growth_tag: string };
 type Rerun = { companies: Array<{ todays_multiple: string; at_todays_multiple: RerunScenario; at_exit_multiples: Array<RerunScenario>; sensitivity: { cells: RerunCell[][] } }> };
 const rerunCell = (result: unknown) => (result as Rerun).companies[0]!.sensitivity.cells[0]![0]!;
 const misstatedRerun = (args: Record<string, unknown> = RERUN) => scripted([
@@ -74,7 +74,7 @@ const misstatedRerun = (args: Record<string, unknown> = RERUN) => scripted([
 const figurePaths = (value: unknown, path: ReadonlyArray<string> = []): string[][] =>
   typeof value !== "object" || value === null
     ? []
-    : Object.entries(value).flatMap(([key, item]) => (/^(?:required_growth|value_per_share|margin_of_safety|share)(?:_exact)?$/u.test(key) && typeof item === "string" ? [[...path, key]] : figurePaths(item, [...path, key])));
+    : Object.entries(value).flatMap(([key, item]) => (/^(?:required_growth|terminal_growth|value_per_share|margin_of_safety|share)(?:_exact)?$/u.test(key) && typeof item === "string" ? [[...path, key]] : figurePaths(item, [...path, key])));
 const withFigure = (result: JsonObject, path: ReadonlyArray<string>, text: string): JsonObject => {
   const copy = structuredClone(result);
   const parent = path.slice(0, -1).reduce<Record<string, unknown>>((at, key) => at[key] as Record<string, unknown>, copy);
@@ -155,6 +155,13 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(request!.maxTokens, 8192);
     assert.deepEqual(request!.tools!.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
     assert.match(system(request!), /Verdict \/ Trade-off[\s\S]*# Company dossier, as of/u, "the instructions lead, then the dossier");
+    const instructions = system(request!).split("# Company dossier")[0]!;
+    for (const [rule, why] of [
+      [/On an investment, valuation or comparison question, lead with a clear \*\*Verdict \/ Trade-off\*\*/u, "the buy-side verdict stays for investment questions"],
+      [/A pure factual lookup .*gets a direct answer with cited figures: no \*\*Verdict \/ Trade-off\*\* and no bull or bear case\./u, "a factual lookup skips the forced verdict"],
+      [/leave a multiple or the reverse DCF uncomputed, abstain from a valuation call: name each missing input, never estimate the multiple or treat net income as FCF/u, "missing valuation inputs abstain"],
+      [/cite at least one active warning on file: .*implied perpetual growth above the 4% long-run cap.*a 10-K risk claim, or a guidance miss\./u, "an active warning, risk or miss is cited"],
+    ] as const) assert.match(instructions, rule, why);
     assert.deepEqual(request!.messages.map((message) => message.role), ["system", "user"]);
 
     assert.equal(result.blocks[0]!.kind, "rich_text", "the prose comes first");
@@ -276,7 +283,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const shown = JSON.parse(toolResult(router.sent[1]!, "compute_valuation")) as JsonObject;
     const nvda = (shown as unknown as Rerun).companies[0]!;
     const cell = rerunCell(shown);
-    for (const tag of [nvda.at_todays_multiple.required_growth_tag, nvda.at_todays_multiple.base_rate_tag!, nvda.at_exit_multiples[0]!.required_growth_tag, cell.value_per_share_tag, cell.margin_of_safety_tag]) {
+    for (const tag of [nvda.at_todays_multiple.required_growth_tag, nvda.at_todays_multiple.base_rate_tag!, nvda.at_todays_multiple.terminal_growth_tag, nvda.at_exit_multiples[0]!.required_growth_tag, nvda.at_exit_multiples[0]!.terminal_growth_tag, cell.value_per_share_tag, cell.margin_of_safety_tag]) {
       assert.match(tag, /^D\d+$/u);
     }
     assert.equal(prose(result.blocks[0]!), `${RERUN_LEAD} ${cell.value_per_share} per share.`, "the cell's value replaces the misstated one");
@@ -353,6 +360,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(baseRateEntry.operand_fact_ids.includes(revenueFact.fact_id));
     assert.ok(baseRateEntry.source_ids.includes(revenueFact.source_id));
     assert.ok(baseRateEntry.bindings.some((binding) => binding.fact_id === revenueFact.fact_id));
+
+    // terminal_growth_tag names its exit, required return and formula, and rests on the inputs' facts and sources.
+    // 20x at 12%: (0.12 × 20 − 1) / 21 = 1.4 / 21 = 6.67%, above the 4% cap.
+    const terminal = taggedResult.dossier.entries.get(taggedNvda.at_exit_multiples[0]!.terminal_growth_tag);
+    assert.ok(terminal?.kind === "derived");
+    assert.deepEqual([terminal.label, terminal.value_text, terminal.numeric_value], ["Perpetual FCF growth the exit multiple implies (exit at 20.00x, 12.00% required return)", "6.67%", "6.6666666667"]);
+    assert.equal(terminal.formula, "valuation_model.v1: g = (r × X − 1) / (X + 1), X the 20.00x exit multiple and r the 12.00% required return: X = (1 + g) / (r − g) solved for g");
+    assert.deepEqual([terminal.operand_fact_ids, terminal.source_ids], [valuationOnly.operand_fact_ids, valuationOnly.source_ids]);
 
     // Full strict-mode coordinator turn citing at_todays_multiple.base_rate_tag.
     const threadId = randomUUID();

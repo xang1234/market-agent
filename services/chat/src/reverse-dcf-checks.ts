@@ -1,13 +1,14 @@
 // What the reverse DCF's price leans on (#905), as dossier entries: how much of the value per share
 // at the required growth sits in each of the model's three terms, the growth required with the exit
-// multiple 25% either side of today's, and the year-5 FCF margin the price requires beside the FCF
-// margins on file. Each is a property of the price, never a forecast (ADR 0005, ADR 0006).
+// multiple 25% either side of today's, the perpetual growth today's multiple implies, and the year-5
+// FCF margin the price requires beside the FCF margins on file. Each is a property of the price,
+// never a forecast (ADR 0005, ADR 0006).
 
 import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import type { Book, Company, FactRow } from "./dossier.ts";
-import { baseRateDisclosure, type ReverseDcf } from "./valuation-tool.ts";
+import { baseRateDisclosure, terminalGrowthStanding, type ReverseDcf } from "./valuation-tool.ts";
 
 type Declined = Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
@@ -16,6 +17,8 @@ export type ReverseDcfChecks = Readonly<{
   value_shares: Readonly<{ kind: "value"; exit: string; cash_flows: string; net_cash: string }> | Declined;
   // Entry ids: the exit at 0.75× and at 1.25× today's multiple, and the growth the price requires there.
   exit_sensitivity: ReadonlyArray<Readonly<{ kind: "value"; exit_multiple: string; required_growth: string }> | (Declined & Readonly<{ exit_multiple: string }>)>;
+  // Entry id: the perpetual FCF growth today's multiple implies at the 10% return, and where it stands against the 4% cap and that return.
+  terminal_growth: Readonly<{ kind: "value"; growth: string; above_long_run_cap: boolean; at_or_above_required_return: boolean }> | Declined;
   // Entry ids: the margin and the median revenue growth it assumes, with the base-rate table that median is read from.
   // above_history: whether the margin is above the highest FCF margin on file; null when none is on file.
   implied_fcf_margin: Readonly<{ kind: "value"; margin: string; revenue_growth: string; table_note: string; above_history: boolean | null }> | Declined;
@@ -58,6 +61,17 @@ export function reverseDcfChecks(result: Extract<ReverseDcf, { kind: "value" }>,
       };
   });
 
+  const terminal = result.terminal_growth;
+  const terminalGrowth: ReverseDcfChecks["terminal_growth"] = terminal.kind === "declined"
+    ? terminal
+    : {
+      kind: "value",
+      growth: priced("Perpetual FCF growth today's multiple implies (Gordon growth at a 10% return)", terminal.growth,
+        "g = (r × X − 1) / (X + 1), X today's EV / FCF and r the 10% required return: X = (1 + g) / (r − g) solved for g"),
+      above_long_run_cap: terminal.above_long_run_cap,
+      at_or_above_required_return: terminal.at_or_above_required_return,
+    };
+
   // The margins are read before any entry is numbered, so the entries number in the order the dossier shows them.
   const margins = fcfMargins(years);
   const highest = margins.reduce<Margin | null>((best, entry) => (best === null || compareRationals(entry.margin, best.margin) > 0 ? entry : best), null);
@@ -84,6 +98,7 @@ export function reverseDcfChecks(result: Extract<ReverseDcf, { kind: "value" }>,
   return {
     value_shares: valueShares,
     exit_sensitivity: exitSensitivity,
+    terminal_growth: terminalGrowth,
     implied_fcf_margin: impliedMargin,
     fcf_margin_history: marginHistory(margins, book, company),
   };
@@ -146,6 +161,7 @@ function exact(text: string): ExactRational | null {
 /** The checks as dossier lines, each value with its tag. */
 export function reverseDcfCheckLines(checks: ReverseDcfChecks, named: (id: string) => string, tagged: (id: string) => string | null): string[] {
   const shares = checks.value_shares;
+  const terminal = checks.terminal_growth;
   const implied = checks.implied_fcf_margin;
   const history = checks.fcf_margin_history;
   return [
@@ -153,6 +169,7 @@ export function reverseDcfCheckLines(checks: ReverseDcfChecks, named: (id: strin
       ? `- Where value per share sits at the required growth: year-5 exit value ${tagged(shares.exit)}, five years' FCF ${tagged(shares.cash_flows)}, net cash ${tagged(shares.net_cash)}`
       : `- Where value per share sits at the required growth: ${shares.text}`,
     `- FCF growth the price requires with the exit multiple 25% either side of today's: ${checks.exit_sensitivity.map((moved) => `exit at ${tagged(moved.exit_multiple)}: ${moved.kind === "value" ? tagged(moved.required_growth) : moved.text}`).join("; ")}`,
+    terminal.kind === "value" ? `- ${named(terminal.growth)}, ${terminalGrowthStanding(terminal, "10%")}.` : `- Perpetual FCF growth today's multiple implies: not computed. ${terminal.text}`,
     ...(implied.kind === "value" ? [`- ${named(implied.revenue_growth)} (${implied.table_note})`, `- ${named(implied.margin)}`] : [`- Year-5 FCF margin the price requires: not computed. ${implied.text}`]),
     ...(history.kind === "value" ? [...new Set([history.low, history.median, history.high])].map((id) => `- ${named(id)}`) : [`- FCF margin on file: ${history.text}`]),
     ...(implied.kind === "value" && implied.above_history !== null

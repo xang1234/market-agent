@@ -319,7 +319,7 @@ export type PeriodMetric = (typeof PERIOD_METRICS)[number];
 /** One quarter or fiscal year: each metric's entry id. */
 export type PeriodRow = Readonly<{ period: string; period_end: IsoDate; values: Readonly<Partial<Record<PeriodMetric, string>>> }>;
 
-export const VALUATION_METRICS = ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "pe"] as const;
+export const VALUATION_METRICS = ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "ev_to_revenue", "pe"] as const;
 export type ValuationMetric = (typeof VALUATION_METRICS)[number];
 
 export type ValuationData = Readonly<{
@@ -1106,6 +1106,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const capex = facts?.get("capex");
   const fcfScopes = conceptScopesOf([ocf, capex]);
   const operating = facts?.get("operating_income");
+  const revenue = facts?.get("revenue");
 
   if (shareRow !== null && shares !== null) {
     values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow] });
@@ -1151,6 +1152,14 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
           values.ev_to_ebit = plain(`EV / ${latest!.label} operating income`, div(ev, rational(operating.value))!, "multiple", "enterprise value / operating income", [shareRow, ...balanceRows, operating], period, evSources);
         } else {
           notes.push(`EV / ${latest!.label} operating income is not shown: operating income is not in ${priceCurrency}.`);
+        }
+      }
+      // Computes when FCF is at or below zero, where EV/FCF does not.
+      if (revenue && rationalSign(rational(revenue.value)!) > 0) {
+        if (sameCurrency([revenue], priceCurrency)) {
+          values.ev_to_revenue = plain(`EV / ${latest!.label} revenue`, div(ev, rational(revenue.value))!, "multiple", "enterprise value / revenue", [shareRow, ...balanceRows, revenue], period, evSources);
+        } else {
+          notes.push(`EV / ${latest!.label} revenue is not shown: revenue is not in ${priceCurrency}.`);
         }
       }
     } else if (cash && debt) {
@@ -1205,7 +1214,6 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), flags, notes } };
   }
 
-  const revenue = facts?.get("revenue");
   const reportingCurrency = ocf?.currency?.trim().toUpperCase() ?? "";
   const fcfOperandsMatch = ocf && capex && revenue && sameCurrency([ocf, capex, revenue, ...balanceRows], reportingCurrency);
   const inputs: ValuationInputsText | null = latest && ocf && capex && netCash !== null && revenue && fcfOperandsMatch
@@ -1504,7 +1512,7 @@ const YEAR_COMPARED: ReadonlyArray<readonly [PeriodMetric, string]> = [
 ];
 const QUARTER_COMPARED: ReadonlyArray<readonly [PeriodMetric, string]> = [["revenue", "revenue"], ["revenue_growth_yoy", "revenue YoY"], ["gross_margin", "gross margin"], ["operating_margin", "operating margin"]];
 const VALUE_COMPARED: ReadonlyArray<readonly [name: string, pick: Picker, named?: true]> = [
-  ["Market cap", valued("market_cap")], ["Enterprise value", valued("enterprise_value")], ["EV/FCF", valued("ev_to_fcf")], ["EV/EBIT", valued("ev_to_ebit")], ["P/E", valued("pe")],
+  ["Market cap", valued("market_cap")], ["Enterprise value", valued("enterprise_value")], ["EV/FCF", valued("ev_to_fcf")], ["EV/EBIT", valued("ev_to_ebit")], ["EV/Revenue", valued("ev_to_revenue")], ["P/E", valued("pe")],
   ["Reverse DCF implied FCF growth", reversed("required_growth")], ["Historical windows meeting implied growth", reversed("base_rate"), true],
   ["YTD return", performed("ytd_return")], ["1Y return", performed("one_year_return")],
 ];
@@ -1524,6 +1532,7 @@ const SPREADS: ReadonlyArray<readonly [name: string, scope: string | null, unit:
   ["Operating margin spread", "latest quarter", "percentage_points", quarterly("operating_margin")],
   ["EV/FCF spread", null, "multiple", valued("ev_to_fcf")],
   ["EV/EBIT spread", null, "multiple", valued("ev_to_ebit")],
+  ["EV/Revenue spread", null, "multiple", valued("ev_to_revenue")],
   ["P/E spread", null, "multiple", valued("pe")],
   ["YTD return spread", null, "percentage_points", performed("ytd_return")],
 ];

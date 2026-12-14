@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, decimalText, extendTurnDossier, rational, renderDossierMarkdown, type BalanceFaceRead, type BalanceLineAbsence, type CompanyRead, type DerivedEntry, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
+import { divideRationals } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { baseRateTableAsOf } from "../src/valuation-tool.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
@@ -1205,7 +1206,7 @@ const debtCertified = (why: string, faces?: CompanyRead["balance_faces"]) => {
   assert.equal(derived(dossier, faceYearOf(dossier).total_debt).numeric_value, SHAPES.COST.debt, why);
   assert.equal(derived(dossier, faceYearOf(dossier).net_cash).numeric_value, SHAPES.COST.net_cash, why);
   const valuation = dossier.companies[0]!.valuation;
-  assert.ok(valuation.status === "ok" && valuation.data.values.enterprise_value !== undefined && valuation.data.reverse_dcf.kind === "value", why);
+  assert.ok(valuation.status === "ok" && valuation.data.values.enterprise_value !== undefined && valuation.data.values.ev_to_revenue !== undefined && valuation.data.reverse_dcf.kind === "value", why);
 };
 const debtWithheld = (why: string, faces: CompanyRead["balance_faces"], text?: string) => {
   const dossier = faceDossier(faces);
@@ -1214,7 +1215,7 @@ const debtWithheld = (why: string, faces: CompanyRead["balance_faces"], text?: s
   assert.ok(year.cash !== undefined, `${why}: the cash side is not gated`);
   const valuation = dossier.companies[0]!.valuation;
   assert.equal(valuation.status, "ok");
-  assert.deepEqual([valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.values.ev_to_ebit, valuation.data.inputs], [undefined, undefined, undefined, null], why);
+  assert.deepEqual([valuation.data.values.enterprise_value, valuation.data.values.ev_to_fcf, valuation.data.values.ev_to_ebit, valuation.data.values.ev_to_revenue, valuation.data.inputs], [undefined, undefined, undefined, undefined, null], why);
   for (const metric of ["price", "shares", "market_cap", "pe"] as const) assert.ok(valuation.data.values[metric] !== undefined, `${why}: ${metric} does not rest on debt`);
   if (text === undefined) return;
   assert.deepEqual(valuation.data.reverse_dcf, { kind: "declined", reason_code: "absence_unverified", text: `The reverse DCF is not computed: ${text}.` }, why);
@@ -1426,4 +1427,85 @@ test("a sub-cent price under heavy net debt can leave value at the required grow
   const reverse = reverseOf(dossier);
   assert.deepEqual(reverse.value_shares, { kind: "declined", reason_code: "non_positive_base", text: "Value per share at the required growth is not positive, so it is not split." });
   assert.match(renderDossierMarkdown(dossier), /^- Where value per share sits at the required growth: Value per share at the required growth is not positive, so it is not split\.$/mu);
+});
+
+// The latest fiscal year's valuation on the rows given, at the 2026-08-31 price unless another is given.
+const valuationOn = (rows: ReadonlyArray<FactRow>, read: Partial<CompanyRead> = {}) => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, ...read })] });
+  const valuation = dossier.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  return { dossier, data: valuation.data };
+};
+const ROWS = [...QUARTERS, ...YEARS];
+const withCapex = (value: string) => ROWS.map((row) => (row.metric_key === "capex" && row.period_kind === "fiscal_y" ? { ...row, value } : row));
+
+test("the reverse DCF shows the perpetual FCF growth today's multiple implies, on today's multiple's facts and sources, and whether it is above the 4% long-run cap", () => {
+  const { dossier, data } = valuationOn(ROWS);
+  assert.ok(data.reverse_dcf.kind === "value" && data.reverse_dcf.terminal_growth.kind === "value");
+  const growth = derived(dossier, data.reverse_dcf.terminal_growth.growth);
+  const multiple = derived(dossier, data.reverse_dcf.todays_multiple);
+  // X = $4,303.12B / $80B = 53.789, so g = (0.1 × 53.789 − 1) / 54.789 = 437.89 / 54.789 percent.
+  assert.deepEqual([growth.numeric_value, growth.value_text, growth.unit], [decimalText(divideRationals(rational("437.89")!, rational("54.789")!)!), "7.99%", "percent"]);
+  assert.deepEqual([growth.operand_fact_ids, growth.source_ids], [multiple.operand_fact_ids, multiple.source_ids], "it rests on today's multiple's facts and the price");
+  assert.match(growth.formula, /^g = \(r × X − 1\) \/ \(X \+ 1\), X today's EV \/ FCF and r the 10% required return/u);
+  assert.equal(data.reverse_dcf.terminal_growth.above_long_run_cap, true);
+  assert.match(renderDossierMarkdown(dossier), /^- Perpetual FCF growth today's multiple implies \(Gordon growth at a 10% return\), at the 2026-08-31 price: 7\.99% \[D\d+\], above the 4% long-run growth cap\.$/mu);
+
+  // At $50 the multiple is ($1,215B − $32B) / $80B = 14.7875x: (1.47875 − 1) / 15.7875 is 3.03%.
+  const cheap = valuationOn(ROWS, { price: ok({ ...BAR, value: "50.00" }) });
+  assert.ok(cheap.data.reverse_dcf.kind === "value" && cheap.data.reverse_dcf.terminal_growth.kind === "value");
+  assert.equal(cheap.data.reverse_dcf.terminal_growth.above_long_run_cap, false);
+  assert.match(renderDossierMarkdown(cheap.dossier), /^- Perpetual FCF growth today's multiple implies \(Gordon growth at a 10% return\), at the 2026-08-31 price: 3\.03% \[D\d+\], not above the 4% long-run growth cap\.$/mu);
+});
+
+test("EV / revenue divides EV by the latest fiscal year's revenue, and still computes where FCF is at or below zero and EV/FCF does not", () => {
+  const base = valuationOn(ROWS);
+  const multiple = derived(base.dossier, base.data.values.ev_to_revenue);
+  // $4,303.12B of EV over FY2026's $200B of revenue.
+  assert.deepEqual([multiple.label, multiple.numeric_value, multiple.value_text], ["EV / FY2026 revenue", "21.5156", "21.52x"]);
+  assert.ok(multiple.operand_fact_ids.includes(YEARS.find((row) => row.metric_key === "revenue")!.fact_id), "it names the revenue it divides");
+  assert.ok(multiple.source_ids.includes(PRICE_SOURCE), "and the price its EV rests on");
+
+  for (const [why, rows] of [
+    ["FCF below zero", withCapex("95000000000")],
+    ["FCF at zero", withCapex("90000000000")],
+    ["no OCF", ROWS.filter((row) => !(row.metric_key === "operating_cash_flow" && row.period_kind === "fiscal_y"))],
+  ] as const) {
+    const { dossier, data } = valuationOn(rows);
+    assert.deepEqual([data.values.ev_to_fcf, data.reverse_dcf.kind], [undefined, "declined"], why);
+    assert.equal(derived(dossier, data.values.ev_to_revenue).value_text, "21.52x", why);
+    assert.match(renderDossierMarkdown(dossier), /^- EV \/ FY2026 revenue, at the 2026-08-31 price: 21\.52x \[D\d+\]$/mu, why);
+  }
+});
+
+test("EV / revenue is never computed without EV, nor on revenue at or below zero or in another currency than the price", () => {
+  for (const [why, rows] of [
+    ["no share count", ROWS.filter((row) => row.metric_key !== "shares_outstanding" && row.metric_key !== "weighted_average_diluted_shares")],
+    ["no debt line", ROWS.filter((row) => row.metric_key !== "long_term_debt_noncurrent")],
+    ["filings in another currency than the price", ROWS.map((row) => (row.currency === null ? row : { ...row, currency: "CAD" }))],
+  ] as const) {
+    const { data } = valuationOn(rows);
+    assert.deepEqual([data.values.enterprise_value, data.values.ev_to_revenue], [undefined, undefined], why);
+  }
+  const revenueAt = (value: string, currency = "USD") =>
+    valuationOn(ROWS.map((row) => (row.metric_key === "revenue" && row.period_kind === "fiscal_y" && row.period_end === "2026-01-25" ? { ...row, value, currency } : row))).data;
+  for (const value of ["0", "-1000000000"]) {
+    const data = revenueAt(value);
+    assert.ok(data.values.enterprise_value !== undefined && data.values.ev_to_revenue === undefined, value);
+  }
+  const cad = revenueAt("200000000000", "CAD");
+  assert.ok(cad.values.enterprise_value !== undefined && cad.values.ev_to_revenue === undefined);
+  assert.ok(cad.notes.includes("EV / FY2026 revenue is not shown: revenue is not in USD."));
+});
+
+test("two companies with EV / revenue compare it side by side and spread it, though one has no EV/FCF", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(ROWS, { price: PRICE, splits: SPLITS_NONE }), peerRead("PEER", 100n, withCapex("95000000000"), ok({ ...BAR, value: "89.20" }))] });
+  const labels = dossier.comparison!.spreads[0]!.ids.map((id) => derived(dossier, id));
+  assert.ok(!labels.some((spread) => spread.label.startsWith("EV/FCF spread")), "PEER's FCF is below zero, so no EV/FCF");
+  // PEER: ($2,167.56B − $32B) / $200B = 10.6778x, against ACME's 21.5156x.
+  const spread = labels.find((item) => item.label === "EV/Revenue spread (ACME minus PEER)");
+  assert.deepEqual([spread?.numeric_value, spread?.value_text], ["10.8378", "10.84x"]);
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /\n\| EV\/Revenue \| 21\.52x \[D\d+\] \| 10\.68x \[D\d+\] \|\n/u);
+  assert.match(markdown, /\n- EV\/Revenue spread \(ACME minus PEER\): 10\.84x \[D\d+\]/u);
 });

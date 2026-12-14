@@ -3,9 +3,9 @@ import test from "node:test";
 
 import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, decimalText, displayValue, rational, type FactRow } from "../src/dossier.ts";
-import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, reverseDcf, type ValuationInputsText } from "../src/valuation-tool.ts";
+import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, impliedTerminalGrowth, reverseDcf, type Scenario, type ValuationInputsText } from "../src/valuation-tool.ts";
 import { growthBaseRate, growthBaseRatesAsOf } from "../../financial-core/src/growth-base-rates.ts";
-import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, type ExactRational } from "../../financial-core/src/rational.ts";
+import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { valuePerShare } from "../../financial-core/src/valuation-model.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, YEARS } from "./dossier-fixtures.ts";
 
@@ -325,4 +325,51 @@ test("an exit multiple 25% above today's that leaves the solve's domain declines
     ["0.75", "value", null],
     ["1.25", "declined", ["below_domain", null, "The price requires free cash flow per share to shrink faster than 50% a year."]],
   ]);
+});
+
+test("an exit multiple implies perpetual growth g = (r·X − 1) / (X + 1) in exact rationals, flagged only strictly above the 4% cap", () => {
+  const at = (x: ExactRational | string, r = "0.1") => impliedTerminalGrowth(typeof x === "string" ? exact(x) : x, exact(r));
+  const fraction = (numerator: string, denominator: string) => divideRationals(exact(numerator), exact(denominator))!;
+  // 20x at 10%: (2 − 1) / 21. 15x: (1.5 − 1) / 16.
+  assert.deepEqual(at("20"), { kind: "value", growth: fraction("1", "21"), above_long_run_cap: true, at_or_above_required_return: false });
+  assert.deepEqual(at("15"), { kind: "value", growth: fraction("1", "32"), above_long_run_cap: false, at_or_above_required_return: false });
+  // 52/3 = 1.04 / 0.06 is the multiple at which g is exactly 4%: at the cap is not above it, a hair past it is.
+  const atCap = fraction("52", "3");
+  assert.deepEqual(at(atCap), { kind: "value", growth: exact("0.04"), above_long_run_cap: false, at_or_above_required_return: false });
+  const past = at(addRationals(atCap, exact("0.000001"))!);
+  assert.ok(past.kind === "value" && past.above_long_run_cap);
+  // The cap moves with r: 20x at 5% implies (1 − 1) / 21 = 0.
+  assert.deepEqual(at("20", "0.05"), { kind: "value", growth: exact("0"), above_long_run_cap: false, at_or_above_required_return: false });
+  for (const [x, r] of [["0", "0.1"], ["-5", "0.1"], ["20", "0"], ["20", "-0.1"]] as const) {
+    assert.deepEqual(at(x, r), { kind: "declined", reason_code: "non_positive_base", text: "Implied perpetual growth needs an exit multiple and a required return above 0." }, `${x}x at ${r}`);
+  }
+});
+
+test("each scenario shows the perpetual growth its exit implies, flagged above the 4% long-run cap, and the reverse DCF shows today's multiple's", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], exit_multiples: [15, 20] });
+  assert.ok(result.status === "ok");
+  const acme = result.companies[0]!;
+  assert.ok(acme.status === "ok");
+  const shown = (row: object) => {
+    assert.ok("terminal_growth" in row, JSON.stringify(row));
+    const { terminal_growth, terminal_growth_exact, above_long_run_cap, terminal_growth_flag } = row as Scenario;
+    return { terminal_growth, terminal_growth_exact, above_long_run_cap, terminal_growth_flag };
+  };
+  // 1/32 = 3.125%, shown half-even as the dossier shows a percent; 1/21 = 4.7619...%.
+  assert.deepEqual(acme.at_exit_multiples.map(shown), [
+    { terminal_growth: "3.12%", terminal_growth_exact: "3.125", above_long_run_cap: false, terminal_growth_flag: undefined },
+    { terminal_growth: "4.76%", terminal_growth_exact: "4.7619047619", above_long_run_cap: true, terminal_growth_flag: "The 20.00x exit implies 4.76% perpetual FCF growth, above the 4% long-run growth cap." },
+  ]);
+
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  assert.ok(solved.kind === "value");
+  const x = solved.todays_multiple;
+  const growth = divideRationals(subtractRationals(multiplyRationals(exact("0.1"), x)!, exact("1"))!, addRationals(x, exact("1"))!)!;
+  assert.deepEqual(solved.terminal_growth, { kind: "value", growth, above_long_run_cap: true, at_or_above_required_return: false });
+  assert.deepEqual(shown(acme.at_todays_multiple), {
+    terminal_growth: "7.99%", terminal_growth_exact: decimalText(multiplyRationals(growth, exact("100"))!), above_long_run_cap: true,
+    terminal_growth_flag: "The 53.79x exit implies 7.99% perpetual FCF growth, above the 4% long-run growth cap.",
+  });
 });
