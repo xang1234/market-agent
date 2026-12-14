@@ -38,6 +38,7 @@ import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
+import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -309,7 +310,7 @@ export type CompanyRead = Readonly<{
 export const PERIOD_METRICS = [
   "revenue", "gross_profit", "operating_income", "net_income", "operating_cash_flow", "capex", "free_cash_flow",
   "sbc", "eps_diluted", "gross_margin", "operating_margin", "net_margin", "revenue_growth_yoy", "fcf_conversion",
-  "cash", "total_debt", "net_cash", "diluted_shares", "sbc_share_of_fcf",
+  "cash", "total_debt", "net_cash", "diluted_shares", "sbc_share_of_fcf", "dividends_paid", "share_repurchases",
 ] as const;
 export type PeriodMetric = (typeof PERIOD_METRICS)[number];
 
@@ -362,6 +363,7 @@ export type CompanyDossier = Readonly<{
   filing_claims: SectionStatus<ReadonlyArray<string>>;
   consensus: SectionStatus<ReadonlyArray<string>>;
   returns_on_capital: SectionStatus<ReturnsOnCapital>;
+  financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
 }>;
 
@@ -463,6 +465,10 @@ const FACT_LABELS: Readonly<Record<string, string>> = {
   weighted_average_diluted_shares: "Diluted shares",
   shares_outstanding: "Shares outstanding",
   total_debt: "Total debt",
+  interest_expense: "Interest expense",
+  depreciation_and_amortization: "Depreciation and amortization",
+  dividends_paid: "Dividends paid",
+  share_repurchases: "Share repurchases",
 };
 
 const UNIT_OF: Readonly<Record<string, DossierUnit>> = {
@@ -618,6 +624,8 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const company = { issuer_id: read.issuer_id, label: read.company };
   const facts = read.facts;
   const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence, read.balance_faces) : null;
+  const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
+  const basis = splitBasis(read, asOf);
   return {
     issuer_id: read.issuer_id,
     company: read.company,
@@ -634,9 +642,10 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     events: mapRows(read.events, (row) => book.claim(row, company, "event")),
     filing_claims: mapRows(read.filing_claims, (row) => book.claim(row, company, row.predicate)),
     consensus: read.consensus.status === "ok" ? nonEmpty(read.consensus.data.flatMap((row) => consensusEntry(row, company, book))) : read.consensus,
-    returns_on_capital: facts.status === "ok" ? returnsOnCapital(read, facts.data, periodsOf(facts.data, "fiscal_y"), company, book) : passThrough(facts),
+    returns_on_capital: facts.status === "ok" ? returnsOnCapital(read, facts.data, years, company, book) : passThrough(facts),
+    financial_bridges: facts.status === "ok" ? financialBridges(years, company, book, basis) : passThrough(facts),
     price_move: facts.status === "ok"
-      ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis: splitBasis(read, asOf), derive: (entry) => book.derived({ company, primary: null, ...entry }) })
+      ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
   };
 }
@@ -791,6 +800,8 @@ function periodRow(
   }
   if (balances !== null) {
     put("diluted_shares", fact("weighted_average_diluted_shares"));
+    put("dividends_paid", fact("dividends_paid"));
+    put("share_repurchases", fact("share_repurchases"));
     const cashSum = balanceSum(balances, "cash", allRows, period.end, balancePresence);
     const debtRow = balances.get("total_debt");
     const debtSum: BalanceSumResult = debtRow
@@ -1604,10 +1615,18 @@ const METRIC_LABELS: Readonly<Record<PeriodMetric, string>> = {
   operating_cash_flow: "OCF", capex: "capex", free_cash_flow: "FCF", sbc: "SBC", eps_diluted: "diluted EPS",
   gross_margin: "gross margin", operating_margin: "operating margin", net_margin: "net margin", revenue_growth_yoy: "revenue YoY",
   fcf_conversion: "FCF/consolidated net income", cash: "cash", total_debt: "debt", net_cash: "net cash", diluted_shares: "diluted shares", sbc_share_of_fcf: "SBC/FCF",
+  dividends_paid: "dividends", share_repurchases: "buybacks",
+};
+
+// A figure filed in a concept scope shows it, so it never reads as the reviewed concept's (#731): its own label, or for a
+// payout line, which every fiscal year repeats, that scope in short (#910).
+const SCOPED_LABELS: Readonly<Partial<Record<PeriodMetric, string | null>>> = {
+  operating_cash_flow: null, capex: null, free_cash_flow: null, eps_diluted: null,
+  dividends_paid: "dividends (all classes)", share_repurchases: "buybacks (all equity)",
 };
 
 const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
-  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["returns_on_capital", "returns on capital"], ["valuation", "valuation"],
+  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["returns_on_capital", "returns on capital"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
   ["price_move", "price move split"],
@@ -1650,10 +1669,8 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
           const id = row.values[metric];
           if (!id) return [];
           const entry = dossier.entries.get(id)!;
-          const label = (metric === "operating_cash_flow" || metric === "capex" || metric === "free_cash_flow" || metric === "eps_diluted")
-            && entry.kind !== "claim" && entry.kind !== "series" && entry.label.includes("(")
-            ? entry.label
-            : METRIC_LABELS[metric];
+          const scoped = metric in SCOPED_LABELS && entry.kind !== "claim" && entry.kind !== "series" && entry.label.includes("(");
+          const label = scoped ? SCOPED_LABELS[metric] ?? entry.label : METRIC_LABELS[metric];
           return [`${label} ${tagged(id)}`];
         });
         out.push(`- ${row.period} (ended ${row.period_end}): ${cells.join("; ")}`);
@@ -1662,6 +1679,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     periods("Quarters (newest first)", company.quarterly_financials);
     periods("Fiscal years (newest first)", company.annual_financials);
     if (company.returns_on_capital.status === "ok") out.push("", ...returnsOnCapitalMarkdown(company.returns_on_capital.data, named, tagged));
+    if (company.financial_bridges.status === "ok") out.push("", ...financialBridgesMarkdown(company.financial_bridges.data, named, tagged));
     if (company.valuation.status === "ok") {
       const v = company.valuation.data;
       out.push("", "### Valuation");
