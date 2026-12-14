@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { loadLatestFilingClaims } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { createSqlPeerSetResolver } from "../../fundamentals/src/peer-set-resolver.ts";
-import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmMessage, type LlmReasoningLevel, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
+import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmChatRequest, type LlmMessage, type LlmReasoningLevel, type LlmRouterResult, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
 import { runToolLoop, type ToolLoopPolicy, type ToolLoopResult } from "../../llm/src/tool-loop.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
 import type { HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
@@ -20,7 +20,7 @@ import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
 import { isUuid } from "./chat-ids.ts";
-import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId } from "./citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId, resolveDossierCitations } from "./citation-resolver.ts";
 import {
   ANALYST_AGENT_BUNDLE_ID,
   labelList,
@@ -50,6 +50,7 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import { liveProse } from "./live-prose.ts";
+import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures, requestedListingsOf } from "./perf-block.ts";
 import type { ResearchScope } from "./research-scope.ts";
@@ -195,6 +196,18 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "low";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
+  const dossierText = renderDossierMarkdown(initial);
+  const request = {
+    messages: [
+      { role: "system", content: `${INSTRUCTIONS}\n\n${dossierText}` },
+      ...history(earlier, question),
+      { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
+    ],
+    tools: TOOLS,
+    reasoning,
+    maxTokens,
+    cacheRetention: "short",
+  } satisfies LlmChatRequest;
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
@@ -207,17 +220,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
         const answer = await raceSignal(signal, turn.run(call));
         return { value: { content: answer.content, ...(ERROR_STATUSES.has(answer.status) ? { isError: true } : {}) }, status: answer.status, result: answer.logged ?? { status: answer.status } };
       }),
-      request: {
-        messages: [
-          { role: "system", content: systemPrompt(initial) },
-          ...history(earlier, question),
-          { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
-        ],
-        tools: TOOLS,
-        reasoning,
-        maxTokens,
-        cacheRetention: "short",
-      },
+      request,
     });
   } catch (reason) {
     if (!(reason instanceof LlmRouterError || reason instanceof LlmProviderError || reason instanceof TurnDeadline)) throw reason;
@@ -227,6 +230,31 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
 
   checkSignal(signal);
   const dossier = turn.live();
+  // A figure the model restates from what it read this turn is not made up: its dossier, the
+  // conversation, the tools and each call's arguments and result.
+  const known = knownFigures([
+    dossierText, JSON.stringify(TOOLS), question, ...earlier.map((message) => message.text),
+    ...loop.steps.flatMap((taken) => [
+      JSON.stringify((taken.reply.toolCalls ?? []).map((item) => ({ name: item.name, arguments: item.arguments }))),
+      ...taken.results.map((result) => result.content),
+    ]),
+  ]);
+  const audit = (draft: string) => (draft ? auditAnswerProse({ markdown: draft, dossier, resolved: resolveDossierCitations(draft, dossier), known }) : []);
+  // A loop stopped at its step cap last asked for tools, so its text is no answer.
+  const draft = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
+  let answer = { written: draft, truncated: loop.stop === "truncated", failures: audit(draft), by: loop.steps.at(-1)?.reply.deployment, steps: loop.steps };
+  if (answer.failures.length > 0) {
+    const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, prose, signal);
+    if (reply !== null) {
+      const steps = [...loop.steps, { reply, results: [] }];
+      const text = reply.text.trim();
+      answer = text && !reply.truncated && !reply.toolCalls?.length
+        ? { written: text, truncated: false, failures: audit(text), by: reply.deployment, steps }
+        : { ...answer, steps };
+    }
+  }
+
+  checkSignal(signal);
   const toolCalls = logged();
   const allLoading = [...new Set([...stillLoading, ...turn.stillLoading()])];
   const finalNotes = [
@@ -234,16 +262,19 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     ...(allLoading.length === 0 ? [] : [`Filings for ${labelList(allLoading)} are still loading; ask again in a minute.`]),
   ];
   const finalAsOf = turn.asOf();
-  // A loop stopped at its step cap last asked for tools, so its text is no answer.
-  const written = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
-  const fallback = loop.stop === "truncated" ? TRUNCATED_EMPTY : UNFINISHED;
-  const markdown = [written || fallback, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
+  const { written } = answer;
+  const fallback = answer.truncated ? TRUNCATED_EMPTY : UNFINISHED;
+  const markdown = [written || fallback, ...(answer.truncated && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
   const charts = shippedCharts(dossier, turn.charts(), markdown, question);
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   const charted = chartSeriesRefs(charts);
   const namedIssuerIds = new Set(companies.named.map((company) => company.issuer_id));
   const blocksOf = (dropped?: DroppedClaims) => {
-    const prose = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls }).block;
+    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
+    if (dropped === undefined && built.warnings.length > 0) {
+      console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
+    }
+    const prose = built.block;
     // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
     const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
       const s = segment as Record<string, unknown>;
@@ -267,16 +298,17 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       })
     : undefined;
   checkSignal(signal);
-  const last = loop.steps.at(-1)?.reply.deployment;
+  const last = answer.by;
   return {
     snapshot_id: snapshotId,
-    verification: { ok: true },
+    // A figure the audit still flags after the one repair fails the turn: strict mode saves nothing.
+    verification: answer.failures.length === 0 ? { ok: true } : { ok: false, failures: answer.failures },
     tool_calls: toolCalls,
     blocks: blocksOf(),
     without: (dropped) => ({ blocks: blocksOf(dropped) }),
     ...(prose?.began() ? { streamed_block_id: answerBlockId } : {}),
     ...(last ? { answered_by: `${last.channel}/${last.model}` } : {}),
-    answer_usage: answerUsage(loop),
+    answer_usage: answerUsage(answer.steps),
     // A peer the model read is carried as an auto-selected one, with no label (research-scope.ts).
     ...(scope ? { research_scope: { ...scope, companies: dossier.companies.map((company) => (named.has(company.issuer_id) ? { issuer_id: company.issuer_id, label: named.get(company.issuer_id)! } : { issuer_id: company.issuer_id })) } } : {}),
   };
@@ -381,8 +413,29 @@ const INSTRUCTIONS = [
   "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
-function systemPrompt(dossier: TurnDossier): string {
-  return [INSTRUCTIONS, "", renderDossierMarkdown(dossier)].join("\n");
+// One more call on the same cached prefix, the draft and what the audit found in it, for a draft
+// without those failures. A failed call leaves the draft and its failures as they are.
+async function repairDraft(
+  router: ControlledRouter,
+  request: LlmChatRequest,
+  failures: ReadonlyArray<AuditFailure>,
+  prose: ReturnType<typeof liveProse> | null,
+  signal: AbortSignal,
+): Promise<LlmRouterResult | null> {
+  // The reader stops seeing the draft the audit failed.
+  prose?.onTextReset();
+  const note = [
+    "Your answer states figures that no tag or source backs:",
+    ...failures.map((failure) => `- ${failure.detail}`),
+    "Rewrite the whole answer. Give each figure the tag of the entry it comes from, with that entry's company and period, or say it is your own estimate, or leave it out. Call no tools.",
+  ].join("\n");
+  try {
+    return await raceSignal(signal, router.complete({ ...request, messages: [...request.messages, { role: "user", content: note }] }, prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : undefined));
+  } catch (reason) {
+    if (!(reason instanceof LlmRouterError || reason instanceof LlmProviderError)) throw reason;
+    console.warn("[chat] the analyst's repair call failed; the draft keeps its audit failures", reason);
+    return null;
+  }
 }
 
 const UNFINISHED = "The answer could not be finished within the turn's steps. Ask again, more narrowly, in a moment.";
@@ -840,16 +893,16 @@ function summarizeStepUsage(entries: ReadonlyArray<ToolLoopResult["steps"][numbe
   };
 }
 
-function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystAnswer["answer_usage"]> {
+function answerUsage(steps: ToolLoopResult["steps"]): NonNullable<ChatAnalystAnswer["answer_usage"]> {
   const groups = new Map<string, Array<ToolLoopResult["steps"][number]>>();
-  for (const step of loop.steps) {
+  for (const step of steps) {
     const deployment = `${step.reply.deployment.channel}/${step.reply.deployment.model}`;
     const list = groups.get(deployment) ?? [];
     list.push(step);
     groups.set(deployment, list);
   }
   return {
-    ...summarizeStepUsage(loop.steps),
+    ...summarizeStepUsage(steps),
     ...(groups.size > 1
       ? { by_model: Object.fromEntries([...groups].map(([model, steps]) => [model, summarizeStepUsage(steps)])) }
       : {}),
