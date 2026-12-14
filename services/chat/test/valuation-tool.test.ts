@@ -109,6 +109,23 @@ test("arguments outside the model's ranges or with malformed shapes are refused 
   }
 });
 
+test("a negative share change is refused, since buybacks are paid from the free cash flow already valued (#916)", () => {
+  for (const share_change of [-0.02, "-0.02"]) {
+    const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change });
+    assert.equal(result.status, "invalid_arguments");
+    assert.match(result.reason, /free cash flow already valued/u);
+  }
+  const cell = (share_change: number) => {
+    const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change });
+    assert.equal(result.status, "ok");
+    const acme = result.companies[0]!;
+    assert.equal(acme.status, "ok");
+    return (acme.sensitivity.cells[0]![0] as { value_per_share: string }).value_per_share;
+  };
+  assert.equal(cell(0), "$83.62");
+  assert.ok(Number(cell(0.02).slice(1)) < 83.62, "net dilution lowers the value per share");
+});
+
 test("a revenue no bucket holds declines the base rate rather than inventing one", () => {
   assert.deepEqual(fcfBaseRate(exact("0"), exact("0.1")), { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
 });
