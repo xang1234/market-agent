@@ -513,6 +513,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
   });
 });
 
+test("compute_valuation's schema offers no negative share change and excludes netting buybacks against issuance (#916)", () => {
+  const valuation = TOOLS.find((tool) => tool.name === "compute_valuation")!;
+  const shareChange = (valuation.parameters as { properties: { share_change: { minimum?: number; description: string } } }).properties.share_change;
+  assert.equal(shareChange.minimum, 0);
+  assert.doesNotMatch(shareChange.description, /-0\.02|buyback is|\bnet\s+dilution\b/iu);
+  assert.match(shareChange.description, /before subtracting any buybacks/iu);
+});
+
 test("resolveAnalystReasoning defaults to low, accepts valid levels, and rejects unknown values", () => {
   assert.equal(resolveAnalystReasoning({}), "low");
   assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "  " }), "low");

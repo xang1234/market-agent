@@ -405,7 +405,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
         tickers_or_issuers: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_DOSSIER_COMPANIES, description: "Companies in the dossier, by ticker." },
         exit_multiples: numbers("Year-5 exit multiples of FCF, e.g. [15, 20]."),
         required_return: { type: "number", description: "Annual hurdle rate as a fraction: 0.1 is 10%." },
-        share_change: { type: "number", description: "Annual change in diluted share count as a fraction (compounded over five years): -0.02 is a 2%/yr net buyback, 0.02 is 2%/yr net dilution." },
+        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
         growth_rates: numbers("Annual FCF growth rates as fractions for the grid, e.g. [0, 0.1, 0.2]."),
       },
       required: ["tickers_or_issuers"],
