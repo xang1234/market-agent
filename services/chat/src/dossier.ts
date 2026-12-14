@@ -328,6 +328,8 @@ export type ValuationData = Readonly<{
   inputs: ValuationInputsText | null;
   // What the inputs rest on, carried by every figure compute_valuation tags; present with the inputs.
   provenance?: DerivedProvenance;
+  // The same inputs plus the revenue fact that picks the base-rate bucket; carried by base_rate_tag.
+  base_rate_provenance?: DerivedProvenance;
   reverse_dcf: ReverseDcfSection;
   // Warnings that a multiple shown may mislead (multiple-flags.ts); none when no price is shown, so no multiple is.
   flags: ReadonlyArray<MultipleFlag>;
@@ -1235,7 +1237,15 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
   return {
     status: "ok",
-    data: { values, inputs, provenance: derivedProvenance(operands, evSources), reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), flags, notes },
+    data: {
+      values,
+      inputs,
+      provenance: derivedProvenance(operands, evSources),
+      base_rate_provenance: derivedProvenance([...operands, revenue!], evSources),
+      reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources),
+      flags,
+      notes,
+    },
   };
 }
 

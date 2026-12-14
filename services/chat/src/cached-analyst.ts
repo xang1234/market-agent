@@ -33,7 +33,7 @@ import {
   type DroppedClaims,
 } from "./coordinator.ts";
 import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
-import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DossierUnit, type TurnDossier, type Unnumbered } from "./dossier.ts";
+import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type TurnDossier, type Unnumbered } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
   CATALYST_LOOKBACK_DAYS,
@@ -487,16 +487,17 @@ const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entr
 
 // Each figure a valuation rerun shows becomes a [D#] entry on the facts and sources its company's inputs rest on,
 // its tag set beside it. The walk runs twice in one order: once to collect the entries, once to place the ids they get.
-function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult, { status: "ok" }>): { dossier: TurnDossier; result: JsonObject } {
+export function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult, { status: "ok" }>): { dossier: TurnDossier; result: JsonObject } {
   const walk = (tag: (entry: Unnumbered<DerivedEntry>) => string) => result.companies.map((company) => {
     const held = companyIn(dossier, company.issuer_id);
     const provenance = held?.valuation.status === "ok" ? held.valuation.data.provenance : undefined;
     if (company.status !== "ok" || provenance === undefined) return company;
+    const baseRateProvenance = held?.valuation.status === "ok" ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
     const period = `at the ${company.price_date} price`;
     const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
-    const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string) => tag({
+    const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
       kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
-      formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...provenance,
+      formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
     });
     const scenario = (row: Scenario | Readonly<{ status: "declined" }>, exit: string) => {
       if ("status" in row) return row;
@@ -505,7 +506,7 @@ function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult,
         ...row,
         required_growth_tag: entry(`FCF growth the price requires (exit at ${exit}, ${assumptions})`, period, row.required_growth, row.required_growth_exact, "percent", "growth g where value per share at g equals the price"),
         ...(rate.kind === "value"
-          ? { base_rate_tag: entry(`Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year`, `SEC filers' history, ${rate.archive_date} archive`, rate.share, rate.share_exact, "percent", `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`) }
+          ? { base_rate_tag: entry(`Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year (exit at ${exit}, ${assumptions})`, `SEC filers' history, ${rate.archive_date} archive`, rate.share, rate.share_exact, "percent", `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, baseRateProvenance) }
           : {}),
       };
     };
@@ -626,8 +627,9 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       if (result.status !== "ok") return json(result.status, result as unknown as JsonObject);
       const tagged = tagValuation(live, result);
       live = tagged.dossier;
-      const body: JsonObject = { status: "ok", ...tagged.result };
-      return { status: "ok", content: JSON.stringify(body), logged: body };
+      // Log the deterministic computeValuation payload (without ephemeral [D#] tag numbers)
+      // so identical reruns in one turn hash identically while any cell or input change alters the hash.
+      return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: result as unknown as JsonObject };
     },
     get_company_dossier: forCompany(async (found) => {
       const held = companyIn(live, found.issuer_id);
