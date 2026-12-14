@@ -1710,6 +1710,8 @@ export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   income_tax_expense: "IncomeTaxExpenseBenefit",
   stock_based_compensation_expense: "AllocatedShareBasedCompensationExpense",
   stock_based_compensation: "ShareBasedCompensation",
+  interest_expense: "InterestExpense",
+  depreciation_and_amortization: "DepreciationDepletionAndAmortization",
   dividends_paid: "PaymentsOfDividendsCommonStock",
   share_repurchases: "PaymentsForRepurchaseOfCommonStock",
   long_term_debt_current: "LongTermDebtCurrent",
@@ -1743,8 +1745,9 @@ export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
 // quality_flags: productive assets may include purchased intangibles, and a
 // continuing-operations line excludes discontinued operations. So do dividends
 // and repurchases a filer tags for every class of equity instead of common
-// stock (#910). Extraction reads a filing that tags both as its reviewed
-// concept (US_GAAP_TO_METRIC_KEY's order).
+// stock (#910), and interest expense a filer tags only as nonoperating.
+// Extraction reads a filing that tags both as its reviewed concept
+// (US_GAAP_TO_METRIC_KEY's order).
 function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | null {
   if (metricKey === "capex" && concept === "PaymentsToAcquireProductiveAssets") return { kind: "productive_assets_capex", concept };
   if (metricKey === "operating_cash_flow" && concept === "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations") return { kind: "continuing_operations_ocf", concept };
@@ -1752,6 +1755,7 @@ function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | n
   if (metricKey === "eps_diluted" && concept === "IncomeLossFromContinuingOperationsPerDilutedShare") return { kind: "continuing_operations_eps", concept };
   if (metricKey === "dividends_paid" && concept === "PaymentsOfDividends") return { kind: "all_classes_dividends", concept };
   if (metricKey === "share_repurchases" && concept === "PaymentsForRepurchaseOfEquity") return { kind: "all_equity_repurchases", concept };
+  if (metricKey === "interest_expense" && concept === "InterestExpenseNonoperating") return { kind: "nonoperating_interest_expense", concept };
   return null;
 }
 

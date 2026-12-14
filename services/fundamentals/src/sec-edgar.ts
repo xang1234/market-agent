@@ -248,6 +248,12 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest: "pretax_income",
   IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments: "pretax_income_before_equity_method",
   IncomeTaxExpenseBenefit: "income_tax_expense",
+  // The 2024 taxonomy added InterestExpenseNonoperating, which leaves out
+  // interest a filer classifies as operating. A filer that tags only it
+  // certifies with that scope recorded; a filing that tags both is read as the
+  // total, since this order picks the first concept with a value.
+  InterestExpense: "interest_expense",
+  InterestExpenseNonoperating: "interest_expense",
   // The expense recognized, which can differ from the cash flow add-back
   // (stock_based_compensation): ADBE, NVDA.
   AllocatedShareBasedCompensationExpense: "stock_based_compensation_expense",
@@ -279,6 +285,8 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   PaymentsToAcquirePropertyPlantAndEquipment: "capex",
   PaymentsToAcquireProductiveAssets: "capex",
   ShareBasedCompensation: "stock_based_compensation",
+  // The cash flow add-back. Depletion is zero for a filer with no natural resources.
+  DepreciationDepletionAndAmortization: "depreciation_and_amortization",
   // Payments, reported as positive outflows (#910). Some filers (AAPL, NVDA) tag
   // dividends to every class, which can include preferred and noncontrolling
   // interests, and a few tag repurchases of any equity, instead of the common
@@ -476,7 +484,8 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
         // A payout line dated past the statement's period is a subsequent event's
         // (Bluerock Homes' FY2025 Q1 10-Q tags dividends paid through
         // 2025-04-15), never the period's figure, so it alone is left out (#910).
-        if (metricKey === "dividends_paid" || metricKey === "share_repurchases") break;
+        // So is an interest or D&A line, so a line mapped later never fails a statement that extracted before it.
+        if (LEFT_OUT_ALONE.has(metricKey)) break;
         throw new Error(
           `extractStatement: concept "${conceptName}" period (${match.start ?? "—"}..${match.end}) disagrees with prior matches (${resolvedPeriodStart ?? "—"}..${resolvedPeriodEnd})`,
         );
@@ -900,6 +909,7 @@ const INCOME_KEYS: ReadonlySet<string> = new Set([
   "pretax_income",
   "pretax_income_before_equity_method",
   "income_tax_expense",
+  "interest_expense",
   "stock_based_compensation_expense",
 ]);
 
@@ -907,7 +917,8 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
   Array.from(INCOME_KEYS),
 );
 
-const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "dividends_paid", "share_repurchases"]);
+const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "depreciation_and_amortization", "dividends_paid", "share_repurchases"]);
+const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", "depreciation_and_amortization", "interest_expense"]);
 export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "total_assets",
   "total_liabilities",
