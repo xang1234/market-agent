@@ -34,7 +34,7 @@ import {
 } from "../../financial-core/src/split-adjustment.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
+import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
@@ -302,6 +302,7 @@ export type CompanyRead = Readonly<{
   holders: SectionStatus<ReadonlyArray<HolderRow>>;
   events: SectionStatus<ReadonlyArray<ClaimRow>>;
   filing_claims: SectionStatus<ReadonlyArray<ClaimRow>>;
+  // Every capture over the window its changes read; the latest is within CONSENSUS_DAYS of the cutoff.
   consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
   // Each price-move window's start close, when the price was read (price-move.ts).
   window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
@@ -352,6 +353,8 @@ export type PerformanceData = Readonly<{ ytd_return: string | null; last_close: 
 export type GuidanceData = Readonly<{ rows: ReadonlyArray<string>; summary: ReadonlyArray<string> }>;
 export type NonGaapData = Readonly<{ quarters: ReadonlyArray<string>; recurring: ReadonlyArray<string> }>;
 export type HoldersData = Readonly<{ filing_period: IsoDate; ids: ReadonlyArray<string> }>;
+// Each latest capture with its changes, then the windows with no capture; growth puts consensus beside reported and required growth.
+export type ConsensusData = Readonly<{ lines: ReadonlyArray<string>; growth: ReadonlyArray<string> }>;
 
 export type CompanyDossier = Readonly<{
   issuer_id: string;
@@ -368,7 +371,7 @@ export type CompanyDossier = Readonly<{
   holders: SectionStatus<HoldersData>;
   events: SectionStatus<ReadonlyArray<string>>;
   filing_claims: SectionStatus<ReadonlyArray<string>>;
-  consensus: SectionStatus<ReadonlyArray<string>>;
+  consensus: SectionStatus<ConsensusData>;
   returns_on_capital: SectionStatus<ReturnsOnCapital>;
   financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
@@ -640,6 +643,9 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const company = { issuer_id: read.issuer_id, label: read.company };
   const facts = read.facts;
   const periods = facts.status === "ok" ? periodTables(facts.data, company, book, read.balance_presence, read.balance_faces) : null;
+  const annual = periods ? nonEmpty(periods.years) : passThrough<ReadonlyArray<PeriodRow>>(facts);
+  const valuation = facts.status === "ok" ? valuationSection(read, facts.data, company, book, asOf) : passThrough<ValuationData>(facts);
+  const reverse = valuation.status === "ok" ? valuation.data.reverse_dcf : null;
   const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
   const basis = splitBasis(read, asOf);
   return {
@@ -647,8 +653,8 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     company: read.company,
     profile: read.profile,
     quarterly_financials: periods ? nonEmpty(periods.quarters) : passThrough(facts),
-    annual_financials: periods ? nonEmpty(periods.years) : passThrough(facts),
-    valuation: facts.status === "ok" ? valuationSection(read, facts.data, company, book, asOf) : passThrough(facts),
+    annual_financials: annual,
+    valuation,
     segments: read.segments.status === "ok" ? segmentsSection(read.segments.data, facts.status === "ok" ? facts.data : [], company, book) : passThrough(read.segments),
     price_performance: read.perf.status === "ok" ? performanceSection(read.perf.data, company, book, charts) : passThrough(read.perf),
     guidance_record: read.guidance.status === "ok" ? guidanceSection(read.guidance.data, company, book) : passThrough(read.guidance),
@@ -657,7 +663,16 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     holders: read.holders.status === "ok" ? holdersSection(read.holders.data, company, book) : passThrough(read.holders),
     events: mapRows(read.events, (row) => book.claim(row, company, "event")),
     filing_claims: mapRows(read.filing_claims, (row) => book.claim(row, company, row.predicate)),
-    consensus: read.consensus.status === "ok" ? nonEmpty(read.consensus.data.flatMap((row) => consensusEntry(row, company, book))) : read.consensus,
+    consensus: read.consensus.status === "ok"
+      ? consensusSection(read.consensus.data, {
+        company, book,
+        years,
+        basis,
+        splits: read.splits,
+        revenue_growth: annual.status === "ok" ? annual.data[0]?.values.revenue_growth_yoy : undefined,
+        required_growth: reverse?.kind === "value" ? reverse.required_growth : undefined,
+      })
+      : read.consensus,
     returns_on_capital: facts.status === "ok" ? returnsOnCapital(read, facts.data, years, company, book) : passThrough(facts),
     financial_bridges: facts.status === "ok" ? financialBridges(years, company, book, basis) : passThrough(facts),
     price_move: facts.status === "ok"
@@ -1487,16 +1502,129 @@ function holdersSection(rows: ReadonlyArray<HolderRow>, company: Company, book: 
   };
 }
 
+/** The consensus changes shown, in calendar days before the latest capture, each against the latest capture up to CONSENSUS_BASELINE_DAYS earlier still. */
+export const CONSENSUS_CHANGE_DAYS = [30, 60, 90] as const;
+export const CONSENSUS_BASELINE_DAYS = 10;
+
 const CONSENSUS_UNITS: Readonly<Record<string, DossierUnit>> = { usd_per_share: "per_share", percent: "percent", usd: "currency", recommendation_1_to_5: "number" };
+// A change in a percent is in percentage points; a target price's is per share, so cents show.
+const CONSENSUS_CHANGE_UNITS: Readonly<Record<string, DossierUnit>> = { usd_per_share: "per_share", percent: "percentage_points", usd: "per_share", recommendation_1_to_5: "number" };
+// Finviz states these for "next Q", "this Y" or "next Y", which roll forward, so two captures compare only when both name the same fiscal period.
+const ROLLING_FIELDS = new Set(["eps_next_q", "eps_next_y", "eps_growth_this_y", "eps_growth_next_y"]);
+const GROWTH_FIELDS = new Set(["eps_growth_this_y", "eps_growth_next_y", "eps_growth_next_5y"]);
 
 // A capture whose value is not a number ("-" for none) states nothing, so it is left out, never read as zero.
-function consensusEntry(row: ConsensusRow, company: Company, book: Book): string[] {
-  const value = rational(row.raw_value.replace(/[%,$\s]/gu, ""));
-  if (value === null) return [];
-  return [book.derived({
-    company, label: `Analyst consensus: ${row.raw_label}${row.fiscal_period ? ` (${row.fiscal_period})` : ""}`, period: `captured ${row.captured_on}`,
-    value, unit: CONSENSUS_UNITS[row.unit] ?? "number", formula: `attributed consensus as captured (${row.field_key}); never a model input`, primary: null, operands: [], sources: [row.source_id],
-  })];
+const consensusValue = (row: ConsensusRow) => rational(row.raw_value.replace(/[%,$\s]/gu, ""));
+const consensusLabel = (row: ConsensusRow) => `${row.raw_label}${row.fiscal_period ? ` (${row.fiscal_period})` : ""}`;
+const newestCapture = (a: ConsensusRow, b: ConsensusRow) =>
+  b.captured_on.localeCompare(a.captured_on) || a.field_key.localeCompare(b.field_key) || a.source_id.localeCompare(b.source_id) || a.capture_id.localeCompare(b.capture_id);
+
+type ConsensusContext = Readonly<{
+  company: Company;
+  book: Book;
+  years: ReadonlyArray<Period>;
+  basis: SplitBasis;
+  splits: CompanyRead["splits"];
+  revenue_growth: string | undefined;
+  required_growth: string | undefined;
+}>;
+
+function consensusSection(captures: ReadonlyArray<ConsensusRow>, context: ConsensusContext): SectionStatus<ConsensusData> {
+  const { company, book } = context;
+  const rows = [...captures].sort(newestCapture);
+  const latest = rows[0]?.captured_on;
+  if (latest === undefined) return { status: "not_on_file" };
+  const splits = context.splits?.status === "ok" && splitHistoryCovers(context.splits.checked_at, latest, context.basis.zone) ? context.splits.splits : null;
+  const named = (id: string) => {
+    const entry = book.entries.get(id) as DerivedEntry;
+    return `${entry.label}, ${entry.period}: ${entry.value_text} [${id}]`;
+  };
+  const windows = CONSENSUS_CHANGE_DAYS.map((days) => {
+    const to = shiftDate(latest, -days);
+    const from = shiftDate(to, -CONSENSUS_BASELINE_DAYS);
+    return { days, from, to, captured: rows.some((row) => row.captured_on <= to && row.captured_on >= from) };
+  });
+  const change = (row: ConsensusRow, value: ExactRational, from: IsoDate, to: IsoDate): string => {
+    const own = rows.filter((other) => other.field_key === row.field_key && other.source_id === row.source_id);
+    const day = own.find((other) => other.captured_on <= to && other.captured_on >= from)?.captured_on;
+    if (day === undefined) return `not shown: none captured from ${from} to ${to}`;
+    const then = own.filter((other) => other.captured_on === day);
+    const prior = then.length === 1 ? consensusValue(then[0]!) : null;
+    if (prior === null) return `not shown: no single figure was captured on ${day}`;
+    if (ROLLING_FIELDS.has(row.field_key) && (row.fiscal_period === null || row.fiscal_period !== then[0]!.fiscal_period)) {
+      return row.fiscal_period !== null && then[0]!.fiscal_period !== null
+        ? `not shown: on ${day} it covered ${then[0]!.fiscal_period}`
+        : "not shown: the fiscal period it covers is not named on both captures";
+    }
+    // Each capture is on its own day's share count, and Finviz does not say when it restates for a split, so a split on either day counts.
+    if (CONSENSUS_CHANGE_UNITS[row.unit] === "per_share") {
+      if (splits === null) return `not shown: the split history is not verified through ${latest}`;
+      if (splits.some((split) => split.execution_date >= day && split.execution_date <= latest)) return `not shown: a stock split executed from ${day} to ${latest}`;
+    }
+    const id = book.derived({
+      company, label: `Change in analyst consensus: ${consensusLabel(row)}`, period: `captured ${day} to ${latest}`,
+      value: subtractRationals(value, prior)!, unit: CONSENSUS_CHANGE_UNITS[row.unit] ?? "number",
+      formula: `attributed consensus captured ${latest} − captured ${day} (${row.field_key})`, primary: null, operands: [], sources: [row.source_id],
+    });
+    return `since ${day}: ${(book.entries.get(id) as DerivedEntry).value_text} [${id}]`;
+  };
+  const shown = rows.filter((row) => row.captured_on === latest).flatMap((row) => {
+    const value = consensusValue(row);
+    if (value === null) return [];
+    const id = book.derived({
+      company, label: `Analyst consensus: ${consensusLabel(row)}`, period: `captured ${row.captured_on}`,
+      value, unit: CONSENSUS_UNITS[row.unit] ?? "number", formula: `attributed consensus as captured (${row.field_key}); never a model input`, primary: null, operands: [], sources: [row.source_id],
+    });
+    const changes = windows.flatMap(({ days, from, to, captured }) => (captured ? [`${days}-day change ${change(row, value, from, to)}`] : []));
+    return [{ row, value, id, line: [named(id), ...changes].join("; ") }];
+  });
+  if (shown.length === 0) return { status: "not_on_file" };
+  const gaps = windows.filter(({ captured }) => !captured).map(({ days, from, to }) => `No ${days}-day change: no capture on file from ${from} to ${to}.`);
+  return { status: "ok", data: { lines: [...shown.map(({ line }) => line), ...gaps], growth: growthLines(shown.filter(({ row }) => GROWTH_FIELDS.has(row.field_key)), context, named) } };
+}
+
+// Reported growth, consensus growth and the growth the price requires, side by side, and the gap
+// between consensus EPS growth and reported EPS growth when consensus names the fiscal year after the latest reported.
+function growthLines(
+  consensus: ReadonlyArray<Readonly<{ row: ConsensusRow; value: ExactRational; id: string }>>,
+  { company, book, years, basis, revenue_growth, required_growth }: ConsensusContext,
+  named: (id: string) => string,
+): string[] {
+  if (consensus.length === 0) return [];
+  const [latest] = years;
+  const prior = latest && years.find((year) => endsStepsApart(latest.end, year.end, 12));
+  const [now, then] = [latest?.facts.get("eps_diluted"), prior?.facts.get("eps_diluted")];
+  const [nowEps, thenEps] = [now, then].map((row) => (row === undefined ? null : basis.restateFact(row, "per_share")));
+  const sameCurrency = (now?.currency ?? "").trim().toUpperCase() === (then?.currency ?? "").trim().toUpperCase();
+  // Diluted EPS filed for continuing operations (#875) grows only against the same scope, and names it.
+  const [nowScopes, thenScopes] = [conceptScopesOf([now]), conceptScopesOf([then])];
+  const epsName = (scopes: ReadonlyArray<string>) => (scopes.length > 0 ? figureLabel("eps_diluted", scopes)! : "diluted EPS");
+  const sameScope = nowScopes.join() === thenScopes.join();
+  const growth = nowEps?.status === "ok" && thenEps?.status === "ok" && sameCurrency && sameScope ? growthPercent(nowEps.value, thenEps.value) : null;
+  const eps = growth === null ? undefined : book.derived({
+    company, label: `${nowScopes.length > 0 ? epsName(nowScopes) : "Diluted EPS"} growth vs ${prior!.label}`, period: latest!.label, period_end: latest!.end, value: growth, unit: "percent",
+    formula: "(diluted EPS − diluted EPS a year earlier) / diluted EPS a year earlier, both on the cutoff's split basis, matched by period end", primary: now!, operands: [now!, then!],
+  });
+  const lines = [
+    ...[revenue_growth, eps].flatMap((id) => (id === undefined ? [] : [`Reported: ${named(id)}`])),
+    ...consensus.map(({ id }) => `Attributed consensus: ${named(id)}`),
+    ...(required_growth === undefined ? [] : [`Required by the price: ${named(required_growth)}`]),
+  ];
+  if (growth === null) {
+    return [...lines, now !== undefined && then !== undefined && !sameScope
+      ? `No gap to consensus: ${latest!.label} ${epsName(nowScopes)} and ${prior!.label} ${epsName(thenScopes)} are not on one scope.`
+      : "No gap to consensus: diluted EPS growth for the latest fiscal year is not on file on one split basis."];
+  }
+  const nextYear = now!.fiscal_year === null ? null : `FY${now!.fiscal_year + 1}`;
+  const next = consensus.find(({ row }) => nextYear !== null && row.fiscal_period === nextYear);
+  if (next === undefined) return [...lines, `No gap to consensus: no consensus EPS growth on file names the fiscal year after ${latest!.label}.`];
+  const gap = book.derived({
+    company, label: `Attributed consensus EPS growth for ${nextYear} minus reported ${epsName(nowScopes)} growth for ${latest!.label}`, period: `consensus captured ${next.row.captured_on}`,
+    value: subtractRationals(next.value, growth)!, unit: "percentage_points",
+    formula: `${next.row.raw_label} (${next.row.field_key}, as captured; Finviz does not state its EPS basis) − ${epsName(nowScopes)} growth vs ${prior!.label}`,
+    primary: null, operands: [now!, then!], sources: [next.row.source_id],
+  });
+  return [...lines, `Gap: ${named(gap)}`];
 }
 
 export const MAX_COMPARED = 5;
@@ -1786,7 +1914,11 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       if (filed.length > 0) out.push("", "### 10-K claims", ...filed.map(quoted));
       if (released.length > 0) out.push("", "### Earnings-release commentary (8-K Item 2.02 exhibits, not the 10-K)", ...released.map(quoted));
     }
-    list("Analyst consensus (attributed, within 7 days of the cutoff)", company.consensus);
+    if (company.consensus.status === "ok") {
+      const { lines, growth } = company.consensus.data;
+      out.push("", "### Analyst consensus (attributed, latest capture within 7 days of the cutoff, with its changes since 30, 60 and 90 days earlier)", ...lines.map((line) => `- ${line}`));
+      if (growth.length > 0) out.push("", "### Growth: reported, attributed consensus, and required by the price", ...growth.map((line) => `- ${line}`));
+    }
     const missing = SECTION_NAMES.filter(([key]) => sections[key]!.status === "not_on_file").map(([, name]) => name);
     const failed = SECTION_NAMES.flatMap(([key, name]) => {
       const section = sections[key]!;
