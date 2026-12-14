@@ -12,7 +12,7 @@ import { randomUUID } from "node:crypto";
 import { loadLatestFilingClaims } from "../../evidence/src/local-runtime-evidence.ts";
 import { loadNonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { createSqlPeerSetResolver } from "../../fundamentals/src/peer-set-resolver.ts";
-import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmMessage, type LlmReasoningLevel, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
+import { LlmProviderError, LlmRouterError, type ControlledRouter, type LlmChatRequest, type LlmMessage, type LlmReasoningLevel, type LlmRouterResult, type LlmTool, type LlmToolCall } from "../../llm/src/router.ts";
 import { runToolLoop, type ToolLoopPolicy, type ToolLoopResult } from "../../llm/src/tool-loop.ts";
 import { isPricePeriod, PERIOD_WORDS, PRICE_PERIODS, type PricePeriod } from "../../market/src/ytd-window.ts";
 import type { HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
@@ -20,7 +20,7 @@ import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
 import { isUuid } from "./chat-ids.ts";
-import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId } from "./citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId, resolveDossierCitations } from "./citation-resolver.ts";
 import {
   ANALYST_AGENT_BUNDLE_ID,
   labelList,
@@ -33,7 +33,7 @@ import {
   type DroppedClaims,
 } from "./coordinator.ts";
 import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
-import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type TurnDossier } from "./dossier.ts";
+import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type TurnDossier, type Unnumbered } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
   CATALYST_LOOKBACK_DAYS,
@@ -51,13 +51,14 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import { liveProse } from "./live-prose.ts";
+import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures, requestedListingsOf } from "./perf-block.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
-import { computeValuation, VALUATION_TOOL, type ValuationRequest } from "./valuation-tool.ts";
+import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -95,8 +96,8 @@ const DOSSIER_TOOL = "load_company_dossier";
 
 type Block = Record<string, unknown>;
 type Named = Readonly<{ issuer_id: string; label: string; listing_id?: string }>;
-// A tool's answer to the model, and the status its logged call keeps.
-type ToolAnswer = Readonly<{ status: string; content: string }>;
+// A tool's answer to the model, and the status its logged call keeps; `logged`, when given, is the whole result the log hashes.
+type ToolAnswer = Readonly<{ status: string; content: string; logged?: JsonObject }>;
 const ERROR_STATUSES = new Set(["invalid_arguments", "not_found", "read_failed", "limit"]);
 
 function raceSignal<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
@@ -196,6 +197,18 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "low";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
+  const dossierText = renderDossierMarkdown(initial);
+  const request = {
+    messages: [
+      { role: "system", content: `${INSTRUCTIONS}\n\n${dossierText}` },
+      ...history(earlier, question),
+      { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
+    ],
+    tools: TOOLS,
+    reasoning,
+    maxTokens,
+    cacheRetention: "short",
+  } satisfies LlmChatRequest;
   let loop: ToolLoopResult;
   try {
     loop = await runToolLoop({
@@ -206,19 +219,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
         checkSignal(signal);
         const answer = await raceSignal(signal, turn.run(call));
-        return { value: { content: answer.content, ...(ERROR_STATUSES.has(answer.status) ? { isError: true } : {}) }, status: answer.status, result: { status: answer.status } };
+        return { value: { content: answer.content, ...(ERROR_STATUSES.has(answer.status) ? { isError: true } : {}) }, status: answer.status, result: answer.logged ?? { status: answer.status } };
       }),
-      request: {
-        messages: [
-          { role: "system", content: systemPrompt(initial) },
-          ...history(earlier, question),
-          { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
-        ],
-        tools: TOOLS,
-        reasoning,
-        maxTokens,
-        cacheRetention: "short",
-      },
+      request,
     });
   } catch (reason) {
     if (!(reason instanceof LlmRouterError || reason instanceof LlmProviderError || reason instanceof TurnDeadline)) throw reason;
@@ -228,6 +231,31 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
 
   checkSignal(signal);
   const dossier = turn.live();
+  // A figure the model restates from what it read this turn is not made up: its dossier, the
+  // conversation, the tools and each call's arguments and result.
+  const known = knownFigures([
+    dossierText, JSON.stringify(TOOLS), question, ...earlier.map((message) => message.text),
+    ...loop.steps.flatMap((taken) => [
+      JSON.stringify((taken.reply.toolCalls ?? []).map((item) => ({ name: item.name, arguments: item.arguments }))),
+      ...taken.results.map((result) => result.content),
+    ]),
+  ]);
+  const audit = (draft: string) => (draft ? auditAnswerProse({ markdown: draft, dossier, resolved: resolveDossierCitations(draft, dossier), known }) : []);
+  // A loop stopped at its step cap last asked for tools, so its text is no answer.
+  const draft = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
+  let answer = { written: draft, truncated: loop.stop === "truncated", failures: audit(draft), by: loop.steps.at(-1)?.reply.deployment, steps: loop.steps };
+  if (answer.failures.length > 0) {
+    const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, prose, signal);
+    if (reply !== null) {
+      const steps = [...loop.steps, { reply, results: [] }];
+      const text = reply.text.trim();
+      answer = text && !reply.truncated && !reply.toolCalls?.length
+        ? { written: text, truncated: false, failures: audit(text), by: reply.deployment, steps }
+        : { ...answer, steps };
+    }
+  }
+
+  checkSignal(signal);
   const toolCalls = logged();
   const allLoading = [...new Set([...stillLoading, ...turn.stillLoading()])];
   const finalNotes = [
@@ -235,16 +263,19 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     ...(allLoading.length === 0 ? [] : [`Filings for ${labelList(allLoading)} are still loading; ask again in a minute.`]),
   ];
   const finalAsOf = turn.asOf();
-  // A loop stopped at its step cap last asked for tools, so its text is no answer.
-  const written = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
-  const fallback = loop.stop === "truncated" ? TRUNCATED_EMPTY : UNFINISHED;
-  const markdown = [written || fallback, ...(loop.stop === "truncated" && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
+  const { written } = answer;
+  const fallback = answer.truncated ? TRUNCATED_EMPTY : UNFINISHED;
+  const markdown = [written || fallback, ...(answer.truncated && written ? [CUT_OFF] : []), ...finalNotes.map((note) => `_${note}_`)].join("\n\n");
   const charts = shippedCharts(dossier, turn.charts(), markdown, question);
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   const charted = chartSeriesRefs(charts);
   const namedIssuerIds = new Set(companies.named.map((company) => company.issuer_id));
   const blocksOf = (dropped?: DroppedClaims) => {
-    const prose = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls }).block;
+    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
+    if (dropped === undefined && built.warnings.length > 0) {
+      console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
+    }
+    const prose = built.block;
     // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
     const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
       const s = segment as Record<string, unknown>;
@@ -268,16 +299,17 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       })
     : undefined;
   checkSignal(signal);
-  const last = loop.steps.at(-1)?.reply.deployment;
+  const last = answer.by;
   return {
     snapshot_id: snapshotId,
-    verification: { ok: true },
+    // A figure the audit still flags after the one repair fails the turn: strict mode saves nothing.
+    verification: answer.failures.length === 0 ? { ok: true } : { ok: false, failures: answer.failures },
     tool_calls: toolCalls,
     blocks: blocksOf(),
     without: (dropped) => ({ blocks: blocksOf(dropped) }),
     ...(prose?.began() ? { streamed_block_id: answerBlockId } : {}),
     ...(last ? { answered_by: `${last.channel}/${last.model}` } : {}),
-    answer_usage: answerUsage(loop),
+    answer_usage: answerUsage(answer.steps),
     // A peer the model read is carried as an auto-selected one, with no label (research-scope.ts).
     ...(scope ? { research_scope: { ...scope, companies: dossier.companies.map((company) => (named.has(company.issuer_id) ? { issuer_id: company.issuer_id, label: named.get(company.issuer_id)! } : { issuer_id: company.issuer_id })) } } : {}),
   };
@@ -364,7 +396,10 @@ const INSTRUCTIONS = [
   "You are a buy-side equity analyst writing for an individual investor deciding what to do with a stock. Answer in Markdown.",
   "",
   "How to answer:",
-  "- Lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why. When missing inputs block a full valuation call, still state the decision rule: what would make you buy, and what would make you pass, once they arrive.",
+  "- On an investment, valuation or comparison question, lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
+  "- A pure factual lookup (specific figures, dates or filing disclosures, with no buy/pass decision, valuation stance or comparison asked) gets a direct answer with cited figures: no **Verdict / Trade-off** and no bull or bear case.",
+  "- When missing inputs (withheld debt, FCF at or below zero, no share count) leave a multiple or the reverse DCF uncomputed, abstain from a valuation call: name each missing input, never estimate the multiple or treat net income as FCF, and state the decision rule, what would make you buy and what would make you pass, once they arrive.",
+  "- On every investment, valuation or comparison answer, cite at least one active warning on file: a dossier flag or warning (implied perpetual growth above the 4% long-run cap, a multiple flag, a fiscal-calendar mismatch), a 10-K risk claim, or a guidance miss.",
   "- **What the price implies**: ground valuation in the reverse DCF, the FCF growth today's price requires, set against the base rate of five-year FCF growth at that revenue scale, and in EV/FCF, EV/EBIT and P/E. Call compute_valuation whenever the question asks for custom exit multiples, a hurdle rate, scenario sensitivities, or a Call on one or more stocks.",
   "- **Business & earnings quality**, whenever on file: FCF conversion, SBC as a share of FCF, GAAP versus non-GAAP add-backs, segment concentration, the guidance beat/miss record, net cash or debt, Form 4 insider buys and sells, 13F holders, and 8-K events.",
   "- **Bull case, bear case, and falsifiers**: give each case its own falsifier, the concrete metric, margin or filing event that would prove the bull wrong and, separately, the one that would prove the bear wrong. Never restate a bull risk as the bear's falsifier.",
@@ -373,6 +408,7 @@ const INSTRUCTIONS = [
   "Fact integrity:",
   "- Never invent a figure, date or claim. Every number comes from the dossier or a tool result.",
   "- Put the dossier tag right after every figure you cite: `$62.1B [F1]`, `74.4% [D4]`, `+5.8% [P1]`. Write the figure as the dossier shows it, rounded no further than one decimal place.",
+  "- A valuation rerun returns a tag beside each figure it computes (required_growth_tag, base_rate_tag, terminal_growth_tag, value_per_share_tag, margin_of_safety_tag). Cite every scenario figure from a rerun with its own tag, as the rerun shows it: `$93.21 per share [D12]`.",
   "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when the claim's exact wording or figure matters. Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
@@ -381,8 +417,29 @@ const INSTRUCTIONS = [
   "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
-function systemPrompt(dossier: TurnDossier): string {
-  return [INSTRUCTIONS, "", renderDossierMarkdown(dossier)].join("\n");
+// One more call on the same cached prefix, the draft and what the audit found in it, for a draft
+// without those failures. A failed call leaves the draft and its failures as they are.
+async function repairDraft(
+  router: ControlledRouter,
+  request: LlmChatRequest,
+  failures: ReadonlyArray<AuditFailure>,
+  prose: ReturnType<typeof liveProse> | null,
+  signal: AbortSignal,
+): Promise<LlmRouterResult | null> {
+  // The reader stops seeing the draft the audit failed.
+  prose?.onTextReset();
+  const note = [
+    "Your answer states figures that no tag or source backs:",
+    ...failures.map((failure) => `- ${failure.detail}`),
+    "Rewrite the whole answer. Give each figure the tag of the entry it comes from, with that entry's company and period, or say it is your own estimate, or leave it out. Call no tools.",
+  ].join("\n");
+  try {
+    return await raceSignal(signal, router.complete({ ...request, messages: [...request.messages, { role: "user", content: note }] }, prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : undefined));
+  } catch (reason) {
+    if (!(reason instanceof LlmRouterError || reason instanceof LlmProviderError)) throw reason;
+    console.warn("[chat] the analyst's repair call failed; the draft keeps its audit failures", reason);
+    return null;
+  }
 }
 
 const UNFINISHED = "The answer could not be finished within the turn's steps. Ask again, more narrowly, in a moment.";
@@ -399,14 +456,14 @@ const numbers = (description: string) => ({ type: "array", items: { type: "numbe
 export const TOOLS: ReadonlyArray<LlmTool> = [
   {
     name: VALUATION_TOOL,
-    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%.",
+    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, the perpetual growth each exit implies, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%.",
     parameters: {
       type: "object",
       properties: {
         tickers_or_issuers: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_DOSSIER_COMPANIES, description: "Companies in the dossier, by ticker." },
         exit_multiples: numbers("Year-5 exit multiples of FCF, e.g. [15, 20]."),
         required_return: { type: "number", description: "Annual hurdle rate as a fraction: 0.1 is 10%." },
-        share_change: { type: "number", description: "Annual change in diluted share count as a fraction (compounded over five years): -0.02 is a 2%/yr net buyback, 0.02 is 2%/yr net dilution." },
+        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
         growth_rates: numbers("Annual FCF growth rates as fractions for the grid, e.g. [0, 0.1, 0.2]."),
       },
       required: ["tickers_or_issuers"],
@@ -484,6 +541,69 @@ function companyIn(dossier: TurnDossier, name: unknown): CompanyDossier | undefi
 }
 
 const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entry.profile.data.ticker : null) ?? entry.company;
+
+// Each figure a valuation rerun shows becomes a [D#] entry on the facts and sources its company's inputs rest on,
+// its tag set beside it. The walk runs twice in one order: once to collect the entries, once to place the ids they get.
+export function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult, { status: "ok" }>): { dossier: TurnDossier; result: JsonObject } {
+  const walk = (tag: (entry: Unnumbered<DerivedEntry>) => string) => result.companies.map((company) => {
+    const held = companyIn(dossier, company.issuer_id);
+    const provenance = held?.valuation.status === "ok" ? held.valuation.data.provenance : undefined;
+    if (company.status !== "ok" || provenance === undefined) return company;
+    const baseRateProvenance = held?.valuation.status === "ok" ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
+    const period = `at the ${company.price_date} price`;
+    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
+    const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
+      kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
+      formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
+    });
+    const scenario = (row: Scenario | DeclinedScenario, exit: string) => {
+      const terminalTag = row.terminal_growth !== undefined && row.terminal_growth_exact !== undefined
+        ? {
+          terminal_growth_tag: entry(`Perpetual FCF growth the exit multiple implies (exit at ${exit}, ${company.required_return} required return)`, period, row.terminal_growth, row.terminal_growth_exact, "percent",
+            `g = (r × X − 1) / (X + 1), X the ${exit} exit multiple and r the ${company.required_return} required return: X = (1 + g) / (r − g) solved for g`),
+        }
+        : {};
+      if ("status" in row) return { ...row, ...terminalTag };
+      const rate = row.base_rate;
+      return {
+        ...row,
+        required_growth_tag: entry(`FCF growth the price requires (exit at ${exit}, ${assumptions})`, period, row.required_growth, row.required_growth_exact, "percent", "growth g where value per share at g equals the price"),
+        ...(rate.kind === "value"
+          ? { base_rate_tag: entry(`Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year (exit at ${exit}, ${assumptions})`, `SEC filers' history, ${rate.archive_date} archive`, rate.share, rate.share_exact, "percent", `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, baseRateProvenance) }
+          : {}),
+        ...terminalTag,
+      };
+    };
+    const { growth_rates: growths, exit_multiples: exits } = company.sensitivity;
+    return {
+      ...company,
+      at_todays_multiple: scenario(company.at_todays_multiple, `today's ${company.todays_multiple}`),
+      at_exit_multiples: company.at_exit_multiples.map((row) => scenario(row, row.exit_multiple)),
+      sensitivity: {
+        ...company.sensitivity,
+        cells: company.sensitivity.cells.map((row, g) => row.map((cell, x) => {
+          if ("declined" in cell) return cell;
+          const at = `at ${growths[g]} FCF growth a year and a ${exits[x]} exit (${assumptions})`;
+          return {
+            ...cell,
+            value_per_share_tag: entry(`Value per share ${at}`, period, cell.value_per_share, cell.value_per_share_exact, "per_share", "five years of FCF per share grown at g and a year-5 exit at the multiple, discounted at the required return, plus net cash per share"),
+            ...(cell.margin_of_safety !== null && cell.margin_of_safety_exact !== null
+              ? { margin_of_safety_tag: entry(`Margin of safety ${at}`, period, cell.margin_of_safety, cell.margin_of_safety_exact, "percent", "(value per share − price) / value per share") }
+              : {}),
+          };
+        })),
+      },
+    };
+  });
+  const entries: Array<Unnumbered<DerivedEntry>> = [];
+  walk((entry) => {
+    entries.push(entry);
+    return "";
+  });
+  const extended = extendTurnDossier(dossier, { derived: entries });
+  const ids = extended.derived.values();
+  return { dossier: extended.dossier, result: { ...result, companies: walk(() => ids.next().value!) } as unknown as JsonObject };
+}
 
 // The turn's tools over its live dossier. Each addition is merged in one synchronous step after its
 // reads, onto the dossier as it is then, so calls running side by side never number an id twice.
@@ -568,7 +688,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
     [VALUATION_TOOL]: async (args) => {
       const result = computeValuation(live, args as unknown as ValuationRequest);
-      return json(result.status, result as unknown as JsonObject);
+      if (result.status !== "ok") return json(result.status, result as unknown as JsonObject);
+      const tagged = tagValuation(live, result);
+      live = tagged.dossier;
+      // Log the deterministic computeValuation payload (without ephemeral [D#] tag numbers)
+      // so identical reruns in one turn hash identically while any cell or input change alters the hash.
+      return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: result as unknown as JsonObject };
     },
     get_company_dossier: forCompany(async (found) => {
       const held = companyIn(live, found.issuer_id);
@@ -796,16 +921,16 @@ function summarizeStepUsage(entries: ReadonlyArray<ToolLoopResult["steps"][numbe
   };
 }
 
-function answerUsage(loop: ToolLoopResult): NonNullable<ChatAnalystAnswer["answer_usage"]> {
+function answerUsage(steps: ToolLoopResult["steps"]): NonNullable<ChatAnalystAnswer["answer_usage"]> {
   const groups = new Map<string, Array<ToolLoopResult["steps"][number]>>();
-  for (const step of loop.steps) {
+  for (const step of steps) {
     const deployment = `${step.reply.deployment.channel}/${step.reply.deployment.model}`;
     const list = groups.get(deployment) ?? [];
     list.push(step);
     groups.set(deployment, list);
   }
   return {
-    ...summarizeStepUsage(loop.steps),
+    ...summarizeStepUsage(steps),
     ...(groups.size > 1
       ? { by_model: Object.fromEntries([...groups].map(([model, steps]) => [model, summarizeStepUsage(steps)])) }
       : {}),

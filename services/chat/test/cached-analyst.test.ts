@@ -4,14 +4,17 @@
 // turn through the coordinator and the chat seal in strict mode.
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
-import type { ControlledRouter, LlmChatRequest, LlmToolCall, LlmUsage } from "../../llm/src/router.ts";
-import { cachedAnalystRunner, resolveAnalystReasoning, shippedCharts, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { LlmProviderError, type ControlledRouter, type LlmChatRequest, type LlmToolCall, type LlmUsage } from "../../llm/src/router.ts";
+import { hashJsonValue } from "../../observability/src/tool-call.ts";
+import type { JsonObject } from "../../shared/src/json.ts";
+import { cachedAnalystRunner, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import { buildTurnDossier } from "../src/dossier.ts";
+import { loadTurnDossier } from "../src/dossier-loaders.ts";
 import type { ChatSubjectPreResolution } from "../src/subjects.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
 import { AS_OF, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
@@ -55,6 +58,28 @@ const quoted = (text: string, start: string): string => {
   const match = new RegExp(`"${start}[^"]*" \\[(C\\d+)\\]`, "u").exec(text);
   assert.ok(match, `the text quotes "${start}…"`);
   return match[1]!;
+};
+// A rerun at 12%, 10% growth and a 20x exit, and an answer that misstates its value per share beside the cell's own tag.
+const RERUN = { tickers_or_issuers: ["NVDA"], growth_rates: [0.1], exit_multiples: [20], required_return: 0.12 };
+const RERUN_LEAD = "At 12% required return, 10% growth and 20x exit the model gives";
+type RerunCell = { value_per_share: string; value_per_share_tag: string; margin_of_safety_tag: string };
+type RerunScenario = { required_growth_tag: string; base_rate: { kind: string; share?: string }; base_rate_tag?: string; terminal_growth: string; terminal_growth_tag: string };
+type Rerun = { companies: Array<{ todays_multiple: string; at_todays_multiple: RerunScenario; at_exit_multiples: Array<RerunScenario>; sensitivity: { cells: RerunCell[][] } }> };
+const rerunCell = (result: unknown) => (result as Rerun).companies[0]!.sensitivity.cells[0]![0]!;
+const misstatedRerun = (args: Record<string, unknown> = RERUN) => scripted([
+  () => ({ toolCalls: [call("compute_valuation", args)] }),
+  (request) => ({ text: `${RERUN_LEAD} $999.99 per share [${rerunCell(JSON.parse(toolResult(request, "compute_valuation"))).value_per_share_tag}].` }),
+]);
+// Every figure the tool computed in a result: the paths to its shown and exact values.
+const figurePaths = (value: unknown, path: ReadonlyArray<string> = []): string[][] =>
+  typeof value !== "object" || value === null
+    ? []
+    : Object.entries(value).flatMap(([key, item]) => (/^(?:required_growth|terminal_growth|value_per_share|margin_of_safety|share)(?:_exact)?$/u.test(key) && typeof item === "string" ? [[...path, key]] : figurePaths(item, [...path, key])));
+const withFigure = (result: JsonObject, path: ReadonlyArray<string>, text: string): JsonObject => {
+  const copy = structuredClone(result);
+  const parent = path.slice(0, -1).reduce<Record<string, unknown>>((at, key) => at[key] as Record<string, unknown>, copy);
+  parent[path.at(-1)!] = text;
+  return copy;
 };
 const maxId = (text: string, prefix: string) => Math.max(0, ...[...text.matchAll(new RegExp(`\\[${prefix}(\\d+)\\]`, "gu"))].map((match) => Number(match[1])));
 
@@ -130,6 +155,13 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(request!.maxTokens, 8192);
     assert.deepEqual(request!.tools!.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
     assert.match(system(request!), /Verdict \/ Trade-off[\s\S]*# Company dossier, as of/u, "the instructions lead, then the dossier");
+    const instructions = system(request!).split("# Company dossier")[0]!;
+    for (const [rule, why] of [
+      [/On an investment, valuation or comparison question, lead with a clear \*\*Verdict \/ Trade-off\*\*/u, "the buy-side verdict stays for investment questions"],
+      [/A pure factual lookup .*gets a direct answer with cited figures: no \*\*Verdict \/ Trade-off\*\* and no bull or bear case\./u, "a factual lookup skips the forced verdict"],
+      [/leave a multiple or the reverse DCF uncomputed, abstain from a valuation call: name each missing input, never estimate the multiple or treat net income as FCF/u, "missing valuation inputs abstain"],
+      [/cite at least one active warning on file: .*implied perpetual growth above the 4% long-run cap.*a 10-K risk claim, or a guidance miss\./u, "an active warning, risk or miss is cited"],
+    ] as const) assert.match(instructions, rule, why);
     assert.deepEqual(request!.messages.map((message) => message.role), ["system", "user"]);
 
     assert.equal(result.blocks[0]!.kind, "rich_text", "the prose comes first");
@@ -282,6 +314,139 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(padded?.status, "ok", "leading and trailing spaces in query are trimmed for title search");
     assert.equal(padded?.query, "10-K");
     assert.ok((padded?.documents?.length ?? 0) > 0);
+  });
+
+  const nvdaInputsRestOn = async () => {
+    const dossier = await loadTurnDossier(pool, { issuer_ids: [NVDA], as_of: GOLDEN_AS_OF, user_id: USER_ID, snapshot_id: randomUUID(), frozen_prices: true });
+    const valuation = dossier.companies[0]!.valuation;
+    assert.ok(valuation.status === "ok" && valuation.data.provenance);
+    return valuation.data.provenance;
+  };
+
+  await t.test("a valuation rerun tags each figure it computes, a wrong figure beside a tag shows the cell's value, and the logged result hashes every figure deterministically (#918)", async () => {
+    const router = misstatedRerun();
+    const { result } = await ask(router, "Run NVDA at 12% required return, 10% growth and a 20x exit.");
+    const shown = JSON.parse(toolResult(router.sent[1]!, "compute_valuation")) as JsonObject;
+    const nvda = (shown as unknown as Rerun).companies[0]!;
+    const cell = rerunCell(shown);
+    for (const tag of [nvda.at_todays_multiple.required_growth_tag, nvda.at_todays_multiple.base_rate_tag!, nvda.at_todays_multiple.terminal_growth_tag, nvda.at_exit_multiples[0]!.required_growth_tag, nvda.at_exit_multiples[0]!.terminal_growth_tag, cell.value_per_share_tag, cell.margin_of_safety_tag]) {
+      assert.match(tag, /^D\d+$/u);
+    }
+    assert.equal(prose(result.blocks[0]!), `${RERUN_LEAD} ${cell.value_per_share} per share.`, "the cell's value replaces the misstated one");
+    const restsOn = await nvdaInputsRestOn();
+    assert.deepEqual([result.blocks[0]!.provenance_fact_refs, result.blocks[0]!.source_refs], [restsOn.operand_fact_ids, restsOn.source_ids], "the block seals the facts and sources the inputs rest on");
+
+    const valuation = logged.find((entry) => entry.tool_name === "compute_valuation")!;
+    assert.doesNotMatch(JSON.stringify(valuation.result), /_tag"/u, "the logged payload omits ephemeral turn tag numbers");
+    const hash = hashJsonValue(valuation.result!);
+    assert.notEqual(hash, hashJsonValue({ status: "ok" }));
+    const paths = figurePaths(valuation.result);
+    assert.ok(paths.length >= 8, JSON.stringify(paths));
+    for (const path of paths) assert.notEqual(hashJsonValue(withFigure(valuation.result as JsonObject, path, "999.99")), hash, `${path.join(".")} is hashed`);
+
+    // Two identical reruns within one turn get distinct tags and identical result hashes.
+    const repeated = scripted([
+      () => ({ toolCalls: [call("compute_valuation", RERUN), call("compute_valuation", RERUN)] }),
+      (request) => {
+        const results = request.messages.filter((message) => message.role === "toolResult" && message.toolName === "compute_valuation").map((message) => JSON.parse(message.content) as Rerun);
+        assert.equal(results.length, 2);
+        const [first, second] = results.map((entry) => rerunCell(entry));
+        assert.notEqual(first!.value_per_share_tag, second!.value_per_share_tag, "parallel reruns in one turn mint distinct tags");
+        return { text: `${RERUN_LEAD} ${first!.value_per_share} per share [${first!.value_per_share_tag}].` };
+      },
+    ]);
+    await ask(repeated, "Run NVDA at 12% required return, 10% growth and a 20x exit.");
+    const repeatedCalls = logged.filter((entry) => entry.tool_name === "compute_valuation");
+    assert.equal(repeatedCalls.length, 2);
+    assert.equal(hashJsonValue(repeatedCalls[0]!.result!), hash, "the same rerun logs the same hash");
+    assert.equal(hashJsonValue(repeatedCalls[1]!.result!), hash, "a second identical rerun in the same turn logs the same hash despite advancing tag numbers");
+
+    await ask(misstatedRerun({ ...RERUN, growth_rates: [0.11] }), "Run NVDA at 12% required return, 11% growth and a 20x exit.");
+    assert.notEqual(hashJsonValue(logged.find((entry) => entry.tool_name === "compute_valuation")!.result!), hash, "another growth rate logs another hash");
+  });
+
+  await t.test("citing a valuation rerun's base_rate_tag seals the annual revenue fact, its binding, its distinct source, and scenario assumptions (#918)", async (st) => {
+    const previous = process.env.CHAT_DATABASE_URL;
+    process.env.CHAT_DATABASE_URL = databaseUrl;
+    const runtime = await import("../src/local-runtime.ts");
+    st.after(async () => {
+      await runtime.closeLocalRuntimePoolForTests();
+      if (previous === undefined) delete process.env.CHAT_DATABASE_URL;
+      else process.env.CHAT_DATABASE_URL = previous;
+    });
+
+    const { rows: [revenueFact] } = await client.query<{ fact_id: string; source_id: string }>(
+      `select f.fact_id::text as fact_id, f.source_id::text as source_id
+         from facts f
+         join metrics m on m.metric_id = f.metric_id
+        where f.subject_kind = 'issuer'
+          and f.subject_id = $1::uuid
+          and m.metric_key = 'revenue'
+          and f.period_kind = 'fiscal_y'
+        order by f.period_end desc
+        limit 1`,
+      [NVDA],
+    );
+    assert.ok(revenueFact, "NVDA annual revenue fact is in Postgres");
+    const valuationOnly = await nvdaInputsRestOn();
+    assert.ok(!valuationOnly.operand_fact_ids.includes(revenueFact.fact_id), "revenue is outside the non-base-rate valuation operands");
+    assert.ok(!valuationOnly.source_ids.includes(revenueFact.source_id), "revenue comes from its own distinct source in the golden + synthetic fixture");
+
+    // Direct entry check: base_rate_tag binds exit, required return, share change, and revenue provenance.
+    const dossier = await loadTurnDossier(pool, { issuer_ids: [NVDA], as_of: GOLDEN_AS_OF, user_id: USER_ID, snapshot_id: randomUUID(), frozen_prices: true });
+    const { computeValuation } = await import("../src/valuation-tool.ts");
+    const raw = computeValuation(dossier, RERUN);
+    assert.equal(raw.status, "ok");
+    const taggedResult = tagValuation(dossier, raw);
+    const taggedNvda = (taggedResult.result as unknown as Rerun).companies[0]!;
+    assert.ok(taggedNvda.at_todays_multiple.base_rate_tag);
+    const baseRateEntry = taggedResult.dossier.entries.get(taggedNvda.at_todays_multiple.base_rate_tag);
+    assert.ok(baseRateEntry && baseRateEntry.kind === "derived");
+    assert.match(baseRateEntry.label, /exit at today's .*12\.00% required return, 0\.00% a year share change/u);
+    assert.ok(baseRateEntry.operand_fact_ids.includes(revenueFact.fact_id));
+    assert.ok(baseRateEntry.source_ids.includes(revenueFact.source_id));
+    assert.ok(baseRateEntry.bindings.some((binding) => binding.fact_id === revenueFact.fact_id));
+
+    // terminal_growth_tag names its exit, required return and formula, and rests on the inputs' facts and sources.
+    // 20x at 12%: (0.12 × 20 − 1) / 21 = 1.4 / 21 = 6.67%, above the 4% cap.
+    const terminal = taggedResult.dossier.entries.get(taggedNvda.at_exit_multiples[0]!.terminal_growth_tag);
+    assert.ok(terminal?.kind === "derived");
+    assert.deepEqual([terminal.label, terminal.value_text, terminal.numeric_value], ["Perpetual FCF growth the exit multiple implies (exit at 20.00x, 12.00% required return)", "6.67%", "6.6666666667"]);
+    assert.equal(terminal.formula, "valuation_model.v1: g = (r × X − 1) / (X + 1), X the 20.00x exit multiple and r the 12.00% required return: X = (1 + g) / (r − g) solved for g");
+    assert.deepEqual([terminal.operand_fact_ids, terminal.source_ids], [valuationOnly.operand_fact_ids, valuationOnly.source_ids]);
+
+    // Full strict-mode coordinator turn citing at_todays_multiple.base_rate_tag.
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Base rate provenance')`, [threadId, USER_ID]);
+    const baseRateRouter = scripted([
+      () => ({ toolCalls: [call("compute_valuation", RERUN)] }),
+      (request) => {
+        const nvda = (JSON.parse(toolResult(request, "compute_valuation")) as Rerun).companies[0]!;
+        assert.ok(nvda.at_todays_multiple.base_rate.share && nvda.at_todays_multiple.base_rate_tag);
+        return { text: `Historical share ${nvda.at_todays_multiple.base_rate.share} [${nvda.at_todays_multiple.base_rate_tag}].` };
+      },
+    ]);
+    const coordinator = createChatCoordinator({
+      analystAgent: agentOf(baseRateRouter, {
+        researchScope: runtime.researchScope,
+        logToolCalls: runtime.writeLocalToolCallLogs,
+      }),
+      persistAssistantMessage: runtime.persistAssistantMessage,
+      preResolveSubject: runtime.preResolveSubject,
+    });
+    const turnId = randomUUID();
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "Run NVDA at 12% required return, 10% growth and a 20x exit." });
+    await handle.completed;
+    assert.deepEqual(handle.events.filter((event) => event.type === "turn.error"), []);
+    assert.equal((handle.events.find((event) => event.type === "snapshot.sealed")?.verification as { ok?: boolean } | undefined)?.ok, true);
+
+    const { rows: [message] } = await client.query<{ blocks: Array<Record<string, unknown>> }>(`select blocks from chat_messages where thread_id = $1::uuid and role = 'assistant'`, [threadId]);
+    assert.ok(message, "the answer is saved");
+    const block = message.blocks[0]!;
+    assert.ok((block.provenance_fact_refs as string[]).includes(revenueFact.fact_id), "sealed provenance_fact_refs includes annual revenue");
+    assert.ok((block.source_refs as string[]).includes(revenueFact.source_id), "sealed source_refs includes annual revenue's distinct source");
+    const bindings = ((block.data_ref as { params?: { fact_bindings?: Array<{ fact_id: string }> } } | undefined)?.params?.fact_bindings) ?? [];
+    assert.ok(bindings.some((binding) => binding.fact_id === revenueFact.fact_id), "sealed fact_bindings includes annual revenue");
   });
 
   await t.test("mixed-model fallback steps preserve per-model usage in answer_usage.by_model", async () => {
@@ -449,6 +614,132 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.deepEqual(message.research_scope?.companies.map((company) => company.issuer_id.toLowerCase()), [NVDA.toLowerCase()]);
   });
 
+  await t.test("a whole turn through the coordinator seals a corrected valuation rerun in strict mode, and tool_call_logs keeps the hash of its whole result (#918)", async (st) => {
+    const previous = process.env.CHAT_DATABASE_URL;
+    process.env.CHAT_DATABASE_URL = databaseUrl;
+    const runtime = await import("../src/local-runtime.ts");
+    st.after(async () => {
+      await runtime.closeLocalRuntimePoolForTests();
+      if (previous === undefined) delete process.env.CHAT_DATABASE_URL;
+      else process.env.CHAT_DATABASE_URL = previous;
+    });
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Valuation rerun')`, [threadId, USER_ID]);
+    const calls: ChatAnalystToolCall[] = [];
+    const coordinator = createChatCoordinator({
+      analystAgent: agentOf(misstatedRerun(), {
+        researchScope: runtime.researchScope,
+        logToolCalls: async (id, made) => {
+          calls.push(...made);
+          await runtime.writeLocalToolCallLogs(id, made);
+        },
+      }),
+      persistAssistantMessage: runtime.persistAssistantMessage,
+      preResolveSubject: runtime.preResolveSubject,
+    });
+    const turnId = randomUUID();
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: "Run NVDA at 12% required return, 10% growth and a 20x exit." });
+    await handle.completed;
+    assert.deepEqual(handle.events.filter((event) => event.type === "turn.error"), []);
+    assert.equal((handle.events.find((event) => event.type === "snapshot.sealed")?.verification as { ok?: boolean } | undefined)?.ok, true);
+
+    const valuation = calls.find((entry) => entry.tool_name === "compute_valuation")!;
+    const { rows: [log] } = await client.query<{ result_hash: string }>(`select result_hash from tool_call_logs where tool_call_id = $1::uuid`, [valuation.tool_call_id]);
+    assert.equal(log?.result_hash, hashJsonValue(valuation.result!));
+    assert.notEqual(log?.result_hash, hashJsonValue({ status: "ok" }));
+    const { rows: [message] } = await client.query<{ blocks: Array<Record<string, unknown>> }>(`select blocks from chat_messages where thread_id = $1::uuid and role = 'assistant'`, [threadId]);
+    assert.ok(message, "the answer is saved");
+    assert.equal(prose(message.blocks[0]!), `${RERUN_LEAD} ${rerunCell(valuation.result).value_per_share} per share.`);
+    const restsOn = await nvdaInputsRestOn();
+    assert.deepEqual([message.blocks[0]!.provenance_fact_refs, message.blocks[0]!.source_refs], [restsOn.operand_fact_ids, restsOn.source_ids]);
+    assert.ok((message.blocks[0]!.tool_call_ids as string[]).includes(valuation.tool_call_id), "the seal rests on the rerun's logged call");
+  });
+
+  // A whole turn through the coordinator in strict mode: its events and the answer it saved, if any.
+  const strictTurn = async (st: TestContext, router: ControlledRouter, question: string) => {
+    const previous = process.env.CHAT_DATABASE_URL;
+    process.env.CHAT_DATABASE_URL = databaseUrl;
+    const runtime = await import("../src/local-runtime.ts");
+    st.after(async () => {
+      await runtime.closeLocalRuntimePoolForTests();
+      if (previous === undefined) delete process.env.CHAT_DATABASE_URL;
+      else process.env.CHAT_DATABASE_URL = previous;
+    });
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Audit')`, [threadId, USER_ID]);
+    const coordinator = createChatCoordinator({
+      analystAgent: agentOf(router, { researchScope: runtime.researchScope, logToolCalls: runtime.writeLocalToolCallLogs }),
+      persistAssistantMessage: runtime.persistAssistantMessage,
+      preResolveSubject: runtime.preResolveSubject,
+    });
+    const turnId = randomUUID();
+    const handle = coordinator.getOrCreateTurn({ threadId, userId: USER_ID, runId: turnId, turnId, userIntent: question, liveProse: true });
+    await handle.completed;
+    const { rows } = await client.query<{ blocks: Array<Record<string, unknown>> }>(`select blocks from chat_messages where thread_id = $1::uuid and role = 'assistant'`, [threadId]);
+    return { events: handle.events, saved: rows[0] };
+  };
+  const refused = (events: ReadonlyArray<Record<string, unknown>>) => {
+    assert.equal(events.some((event) => event.type === "snapshot.sealed"), false, "nothing is sealed");
+    const error = events.find((event) => event.type === "turn.error");
+    assert.equal(error?.error_code, "snapshot_verification_failed");
+    return (error!.failures as Array<{ kind: string; figure: string }>).map((failure) => [failure.kind, failure.figure]);
+  };
+  // The #915 reproduction: NVDA's quarterly revenue tag labelled as AMD's trailing net income, and an untagged growth rate.
+  const mislabelled = (request: LlmChatRequest) => {
+    const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+    return { revenue, text: `**Verdict / Trade-off:** AMD trailing net income was ${revenue.value} [${revenue.tag}]. Revenue rose 999%.` };
+  };
+
+  await t.test("a #915 answer gets one repair on the cached prefix, and a repair that keeps its errors is refused in strict mode, nothing saved", async (st) => {
+    const router = scripted([(request) => ({ chunks: [mislabelled(request).text] }), (request) => ({ chunks: [mislabelled(request).text] })]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    const revenue = mislabelled(router.sent[0]!).revenue.value;
+    assert.deepEqual(refused(events), [["untagged_figure", "999%"], ["cross_company_tag", revenue], ["period_kind_mismatch", revenue]]);
+    assert.equal(saved, undefined, "no answer is saved");
+
+    assert.equal(router.sent.length, 2, "one repair, no more");
+    const [first, repair] = router.sent as [LlmChatRequest, LlmChatRequest];
+    assert.equal(system(repair), system(first), "the repair keeps the cached system prompt");
+    assert.deepEqual(repair.tools, first.tools);
+    assert.deepEqual(repair.messages.slice(0, first.messages.length), first.messages);
+    assert.deepEqual(repair.messages.at(-2), { role: "assistant", content: mislabelled(first).text }, "the draft it repairs");
+    const note = repair.messages.at(-1)!;
+    assert.equal(note.role, "user");
+    for (const said of ["999%", "gives it to AMD", "a trailing figure"]) assert.ok(note.content.includes(said), `the note names ${said}: ${note.content}`);
+    const streamed = events.filter((event) => event.type === "block.delta").map((event) => event.delta as { reset?: true });
+    assert.ok(streamed.some((delta) => delta.reset), "the failed draft is cleared from the stream before the repair");
+  });
+
+  await t.test("a repair that fixes the #915 answer seals, and the saved answer is the repaired one", async (st) => {
+    const router = scripted([
+      (request) => ({ text: mislabelled(request).text }),
+      (request) => {
+        const { revenue } = mislabelled(request);
+        return { text: `**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenue.value} [${revenue.tag}].` };
+      },
+    ]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    assert.deepEqual(events.filter((event) => event.type === "turn.error"), []);
+    assert.equal((events.find((event) => event.type === "snapshot.sealed")?.verification as { ok?: boolean } | undefined)?.ok, true);
+    assert.ok(saved);
+    assert.match(prose(saved.blocks[0]!), /^\*\*Verdict \/ Trade-off:\*\* NVDA's latest quarterly revenue was \$[\d.]+B\.$/u);
+    assert.equal((events.find((event) => event.type === "turn.completed")?.answer_usage as { llm_calls?: number } | undefined)?.llm_calls, 2);
+  });
+
+  await t.test("an untagged value per share beside a valuation rerun is refused in strict mode, even when the repair call fails (#918)", async (st) => {
+    const router = scripted([
+      () => ({ toolCalls: [call("compute_valuation", RERUN)] }),
+      () => ({ text: `${RERUN_LEAD} $999.99 per share.` }),
+      () => {
+        throw new LlmProviderError("provider_failed", "the repair call failed");
+      },
+    ]);
+    const { events, saved } = await strictTurn(st, router, "Run NVDA at 12% required return, 10% growth and a 20x exit.");
+    assert.deepEqual(refused(events), [["untagged_figure", "$999.99"]], "the scenario's inputs are the question's and the tool call's, so only the value is flagged");
+    assert.equal(saved, undefined);
+    assert.equal(router.sent.length, 3);
+  });
+
   await t.test("get_price_performance deduplicates duplicate company requests, and an expired turn deadline hands off cleanly", async () => {
     const dupRouter = scripted([
       () => ({ toolCalls: [call("get_price_performance", { companies: ["NVDA", "NVDA"], period: "ytd" })] }),
@@ -557,6 +848,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const prose = segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "text").map((segment) => segment.text).join("");
     assert.match(prose, /Filings for AMD are still loading; ask again in a minute\./u);
   });
+});
+
+test("compute_valuation's schema offers no negative share change and excludes netting buybacks against issuance (#916)", () => {
+  const valuation = TOOLS.find((tool) => tool.name === "compute_valuation")!;
+  const shareChange = (valuation.parameters as { properties: { share_change: { minimum?: number; description: string } } }).properties.share_change;
+  assert.equal(shareChange.minimum, 0);
+  assert.doesNotMatch(shareChange.description, /-0\.02|buyback is|\bnet\s+dilution\b/iu);
+  assert.match(shareChange.description, /before subtracting any buybacks/iu);
 });
 
 test("resolveAnalystReasoning defaults to low, accepts valid levels, and rejects unknown values", () => {

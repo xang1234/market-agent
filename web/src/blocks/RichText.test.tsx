@@ -614,7 +614,7 @@ test('a claim in Markdown text reads as its quote and a numbered citation, and a
   assert.deepEqual(opened.map((ref) => ref.id), [CLAIM_A, CLAIM_B, CLAIM_A])
 })
 
-test('an inline claim citation is a numbered superscript with no quote, its source on hover, and opens its claim', async () => {
+test('an inline claim citation is a numbered superscript with no quote, named a related filing excerpt on hover and to a screen reader, and opens its claim', async () => {
   const label = 'NVDA, quarter ended 2025-06-28: Export controls led to $800 million in charges.'
   const block = richTextBlock('rt-inline', [
     { type: 'text', text: 'Export controls cost it about $800 million in charges' },
@@ -625,8 +625,8 @@ test('an inline claim citation is a numbered superscript with no quote, its sour
   const opened = await renderWithInspector(block, async (doc) => {
     assert.equal(doc.querySelector('[data-claim-quote]'), null)
     assert.deepEqual(citations(doc.body), ['[1]'])
-    assert.equal(doc.querySelector('p')!.textContent, `Export controls cost it about $800 million in charges[1]Source 1: ${label}.`)
-    assert.equal(doc.querySelector(CITATION)!.closest('span[title]')!.getAttribute('title'), label)
+    assert.equal(doc.querySelector('p')!.textContent, `Export controls cost it about $800 million in charges[1]Source 1: Related filing excerpt: ${label}.`)
+    assert.equal(doc.querySelector(CITATION)!.closest('span[title]')!.getAttribute('title'), `Related filing excerpt: ${label}`, 'it links the clause to a filing on its subject, not a check of the clause')
   })
   assert.deepEqual(opened, [{ kind: 'claim', id: CLAIM_A }])
 })

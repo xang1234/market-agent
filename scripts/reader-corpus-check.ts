@@ -26,6 +26,11 @@ export const READER_CORPUS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "services/evidence/test/reader-corpus/ten-k-sentences.txt",
     "services/evidence/test/reader-corpus/answer-lines.txt",
   ]])),
+  // The chat answer's figure audit (#915): what it flags in every saved cached-analyst answer.
+  "services/chat/src/prose-audit.ts": [
+    "services/chat/test/prose-audit-corpus.txt",
+    "docs/eval-runs/research-quality/pairs/",
+  ],
 };
 
 // Why the changed files fail the check, one line per reader changed without any of its corpus files.
@@ -34,7 +39,7 @@ export function missingExpectations(changed: ReadonlyArray<string>): string[] {
   return Object.entries(READER_CORPUS)
     .filter(([reader, corpus]) => changed.includes(reader) && !corpus.some(touches))
     .map(([reader, [expected, ...inputs]]) =>
-      `${reader} changed but its corpus did not. If a reading moved, run \`npm run corpus:update\` in services/evidence and commit ${expected}. ` +
+      `${reader} changed but its corpus did not. If a reading moved, run \`npm run corpus:update\` in ${expected.split("/").slice(0, 2).join("/")} and commit ${expected}. ` +
       `If no reading moved, add corpus inputs that exercise the changed code (${inputs.join(", ")}), then run corpus:update, ` +
       `so review sees what the change reads (CLAUDE.md, "Known bug classes here": prose read by regex or keyword rules).`);
 }

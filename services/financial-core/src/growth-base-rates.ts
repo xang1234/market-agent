@@ -6,6 +6,8 @@
 // SEC's bulk companyfacts archive (services/fundamentals/src/growth-base-rates.ts)
 // and named by the sha256 of its own text, so a reader names the table it read.
 // It is a frequency of reported history, not a probability, and never certified.
+// A reader dated D reads the newest table whose archive is dated on or before D
+// (growthBaseRatesAsOf), never one built from history published after it.
 
 import { createHash } from "node:crypto";
 
@@ -81,6 +83,26 @@ export function growthBaseRate(table: GrowthBaseRates, metric: BaseRateMetric, s
   }
   return { kind: "value", bucket, n: points.length, at_or_above: points.length - low, p25: points[Math.ceil(points.length / 4) - 1]!,
     p50: points[Math.ceil(points.length / 2) - 1]!, non_positive_end, outcomes };
+}
+
+/** Newest archive first; of one archive date, the lower table hash first. */
+export function newestArchiveFirst(a: GrowthBaseRates, b: GrowthBaseRates): number {
+  return b.archive.date.localeCompare(a.archive.date) || a.table_sha256.localeCompare(b.table_sha256);
+}
+
+/**
+ * The newest of `tables` whose archive is dated on or before `cutoffDate` (YYYY-MM-DD), or null when none is.
+ * With `allowNewerFallback` (the frozen golden evals only) and none by the cutoff, the table `current`
+ * names (data/growth-base-rates/CURRENT), marked pinned_after_cutoff.
+ */
+export function growthBaseRatesAsOf(
+  cutoffDate: string,
+  options: Readonly<{ tables: ReadonlyArray<GrowthBaseRates>; current: string; allowNewerFallback?: boolean }>,
+): Readonly<{ table: GrowthBaseRates; pinned_after_cutoff: boolean }> | null {
+  const table = [...options.tables].sort(newestArchiveFirst).find((entry) => entry.archive.date <= cutoffDate);
+  if (table) return { table, pinned_after_cutoff: false };
+  const pinned = options.allowNewerFallback ? options.tables.find((entry) => entry.table_sha256 === options.current) : undefined;
+  return pinned ? { table: pinned, pinned_after_cutoff: true } : null;
 }
 
 /** The table a data/growth-base-rates/ file's text holds, or null when any part of it is not what the builder writes. */

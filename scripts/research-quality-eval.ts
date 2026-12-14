@@ -3,7 +3,7 @@
 // data), then writes a dated report for the owner to score and a scores file beside it.
 //
 //   DEV_PROFILE=chat DEV_MODE=analyst ./scripts/dev-shell.sh up
-//   node --experimental-strip-types scripts/research-quality-eval.ts run [base URL] [--stack-dir <checkout>] [--blind] [--suite investor-v1|legacy-v0]
+//   node --experimental-strip-types scripts/research-quality-eval.ts run [base URL] [--stack-dir <checkout>] [--blind] [--suite investor-v1|legacy-v0|adversarial-v1]
 //   (score: fill in <run>.scores.json)
 //   node --experimental-strip-types scripts/research-quality-eval.ts summary
 //   (pair two runs blind: scripts/research-quality-pairs.ts)
@@ -592,6 +592,36 @@ export function blankScores(run: string, model: string, suite: EvalSuite = getEv
   };
 }
 
+// --- factual gate ----------------------------------------------------------------
+
+// The hard factual gate (#915, #918), kept apart from the rubric: a figure the figure check
+// (research-quality-figures.ts) finds wrong against the data is a material factual error, and
+// one fails the run whatever it scored. A near figure (a unit off in its last digit) or one the
+// data can't settle is no error. A turn the labeller could not label had its figures checked by
+// nobody, and a run with no answer checked had nothing pass, so either fails the gate too.
+export type FactualGate = Readonly<{ factual_gate: "PASS" | "FAIL"; material_factual_errors: number; checked_turns: number; unlabelled_turns: number }>;
+type CheckedFigures = Readonly<{ totals: Readonly<{ wrong: number }>; turns: ReadonlyArray<Readonly<{ labeller: Readonly<{ error?: string }> }>> }>;
+
+export function factualGate({ totals, turns }: CheckedFigures): FactualGate {
+  const unlabelled = turns.filter((turn) => turn.labeller.error !== undefined).length;
+  const passed = totals.wrong === 0 && unlabelled === 0 && turns.length > 0;
+  return { factual_gate: passed ? "PASS" : "FAIL", material_factual_errors: totals.wrong, checked_turns: turns.length, unlabelled_turns: unlabelled };
+}
+
+export function gateText(gate: FactualGate): string {
+  const errors = `${gate.material_factual_errors} material factual error${gate.material_factual_errors === 1 ? "" : "s"}`;
+  const why = gate.checked_turns === 0 ? "no answer checked" : gate.unlabelled_turns > 0 ? `${gate.unlabelled_turns} of ${gate.checked_turns} turns not labelled` : null;
+  return `${gate.factual_gate} (${errors}${why ? `; ${why}` : ""})`;
+}
+
+// Each run's gate, from the <run>.figures.json beside its scores; a run never checked has none.
+export function readFactualGates(dir: string, files: ReadonlyArray<ScoresFile>): Map<string, FactualGate> {
+  return new Map(files.flatMap((file) => {
+    const path = join(dir, `${file.run}.figures.json`);
+    return existsSync(path) ? [[file.run, factualGate(JSON.parse(readFileSync(path, "utf8")) as CheckedFigures)] as const] : [];
+  }));
+}
+
 // --- summary ---------------------------------------------------------------------
 
 // A hand-edited cell, checked: its score, null when unscored, or undefined when it
@@ -625,19 +655,20 @@ export function criteriaIn(rubric: ReadonlyArray<Criterion>, cells: ReadonlyArra
 // question, a score other than 0, 1, 2 or null (unscored), or "n/a" anywhere but where
 // the question declares it (and only there). A question missing from the file counts as
 // unscored, so an incomplete run can't look complete. p50 and cost/turn come from the
-// run's run.json when metricsByRun has it. ponytail: a question later removed from a
-// suite makes older runs error; drop it from those files too.
-export function summarize(files: ReadonlyArray<ScoresFile>, metricsByRun: ReadonlyMap<string, RunMetrics> = new Map()): string {
+// run's run.json when metricsByRun has it. Once any run of a suite has a factual gate, every
+// run's gate is listed under its table, a run never checked as such. ponytail: a question
+// later removed from a suite makes older runs error; drop it from those files too.
+export function summarize(files: ReadonlyArray<ScoresFile>, metricsByRun: ReadonlyMap<string, RunMetrics> = new Map(), gatesByRun: ReadonlyMap<string, FactualGate> = new Map()): string {
   const bySuite = new Map<EvalSuite, ScoresFile[]>();
   for (const file of files) {
     const suite = detectSuiteForScores(file);
     if (!suite) throw new Refusal(`${file.run}: unknown suite '${String(file.suite)}'; use ${Object.keys(EVAL_SUITES).join(" or ")}`);
     bySuite.set(suite, [...(bySuite.get(suite) ?? []), file]);
   }
-  return [...bySuite].map(([suite, group]) => summarizeSuite(suite, group, metricsByRun)).join("\n\n");
+  return [...bySuite].map(([suite, group]) => summarizeSuite(suite, group, metricsByRun, gatesByRun)).join("\n\n");
 }
 
-function summarizeSuite({ id, label, rubric, questions, regressionCriterionId }: EvalSuite, files: ReadonlyArray<ScoresFile>, metricsByRun: ReadonlyMap<string, RunMetrics>): string {
+function summarizeSuite({ id, label, rubric, questions, regressionCriterionId }: EvalSuite, files: ReadonlyArray<ScoresFile>, metricsByRun: ReadonlyMap<string, RunMetrics>, gatesByRun: ReadonlyMap<string, FactualGate>): string {
   const lines = [`${id}: ${label}`, "", `run | model | total | ${rubric.map((c) => c.id).join(" | ")} | unscored | p50 | cost/turn`];
   const regressions: string[] = [];
   const notScored = new Map(rubric.map((c) => [c.id, [] as string[]]));
@@ -690,6 +721,12 @@ function summarizeSuite({ id, label, rubric, questions, regressionCriterionId }:
   }
   if (regressions.length > 0) {
     lines.push("", `0 on ${regressionCriterionId} (each needs a regression test):`, ...regressions.map((r) => `  ${r}`));
+  }
+  if (files.some((file) => gatesByRun.has(file.run))) {
+    lines.push("", "factual_gate (any figure the figure check finds wrong fails a run, whatever its total):", ...files.map((file) => {
+      const gate = gatesByRun.get(file.run);
+      return `  ${file.run} ${gate ? gateText(gate) : "not checked (no figures file)"}`;
+    }));
   }
   return lines.join("\n");
 }
@@ -823,7 +860,7 @@ export function readRunMetrics(dir: string, files: ReadonlyArray<ScoresFile>): M
 
 function summary(): void {
   const files = readRuns(RUNS_DIR);
-  console.log(files.length > 0 ? summarize(files, readRunMetrics(RUNS_DIR, files)) : `no scored runs in ${RUNS_DIR}`);
+  console.log(files.length > 0 ? summarize(files, readRunMetrics(RUNS_DIR, files), readFactualGates(RUNS_DIR, files)) : `no scored runs in ${RUNS_DIR}`);
 }
 
 if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
