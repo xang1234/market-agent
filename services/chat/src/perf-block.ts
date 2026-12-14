@@ -440,14 +440,15 @@ export async function turnCompanies(
   db: QueryExecutor,
   issuers: ReadonlyArray<IssuerSubjectRef>,
   wantsPeers: boolean,
+  asOf: string,
 ): Promise<ReadonlyArray<IssuerSubjectRef>> {
   const [primary] = issuers;
-  return issuers.length === 1 && primary !== undefined && wantsPeers ? [primary, ...(await peersOf(db, primary))] : issuers;
+  return issuers.length === 1 && primary !== undefined && wantsPeers ? [primary, ...(await peersOf(db, primary, asOf))] : issuers;
 }
 
-async function peersOf(db: QueryExecutor, issuer: IssuerSubjectRef): Promise<ReadonlyArray<IssuerSubjectRef>> {
+async function peersOf(db: QueryExecutor, issuer: IssuerSubjectRef, asOf: string): Promise<ReadonlyArray<IssuerSubjectRef>> {
   try {
-    return await createSqlPeerSetResolver(db).resolvePeers(issuer.id, { limit: PEER_LIMIT });
+    return await createSqlPeerSetResolver(db).resolvePeers(issuer.id, { limit: PEER_LIMIT, asOf });
   } catch (reason) {
     console.warn("[chat] peer set unavailable; answering about the company alone", reason);
     return [];
@@ -463,7 +464,7 @@ export async function priceListingsForTurn(
     asOf: string;
   },
 ): Promise<Array<{ id: string; label: string }>> {
-  const companies = await turnCompanies(db, input.issuers, input.wantsPeers);
+  const companies = await turnCompanies(db, input.issuers, input.wantsPeers, input.asOf);
   if (companies.length < 2) return [];
   const issuerIds = companies.map((company) => company.id);
   const active = await companyListings(db, issuerIds, input.asOf);

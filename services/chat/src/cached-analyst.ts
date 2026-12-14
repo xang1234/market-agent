@@ -46,6 +46,7 @@ import {
   loadIssuerSegments,
   loadRecentCatalysts,
   loadTurnDossier,
+  searchFilingClaims,
   searchIssuerDocuments,
   type IssuerRead,
 } from "./dossier-loaders.ts";
@@ -472,7 +473,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   { name: "get_company_dossier", description: "Adds a company (a peer, competitor or other named company) to the dossier and returns its section, with new tags to cite.", parameters: companyOnly },
   {
     name: "get_peer_set",
-    description: "Lists a dossier company's industry peers, largest first. Add one with get_company_dossier to compare it.",
+    description: "Lists a dossier company's industry peers, largest annual revenue first. Add one with get_company_dossier to compare it.",
     parameters: { type: "object", properties: { company, limit: { type: "integer", minimum: 1, maximum: PEERS_SHOWN } }, required: ["company"], additionalProperties: false },
   },
   { name: "get_segments", description: "A company's business-segment revenue facts known at the cutoff.", parameters: companyOnly },
@@ -497,10 +498,10 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
   {
     name: "search_filings",
-    description: "A company's filings and releases published by the cutoff, newest first, optionally by title words, and its latest 10-K's business, competition, customer and risk claims, each with a tag to quote.",
+    description: "Searches a company's filings and releases published by the cutoff. With a query: documents whose title holds it, and the stored claims from its 10-K, 10-Q and 8-K filings and press releases holding every query word (MD&A commentary, risks, guidance, segments, material events), exact phrase first, then newest, each with a tag to quote. Without one: its latest filings and its latest 10-K's business, competition, customer and risk claims.",
     parameters: {
       type: "object",
-      properties: { company, query: { type: "string", description: "Words in the filing's title, e.g. 10-K or 8-K." }, limit: { type: "integer", minimum: 1, maximum: 20 } },
+      properties: { company, query: { type: "string", description: "Words in the filing's title or claim text, e.g. 8-K, customer concentration, debt maturities." }, limit: { type: "integer", minimum: 1, maximum: 20 } },
       required: ["company"],
       additionalProperties: false,
     },
@@ -711,7 +712,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     }),
     get_peer_set: forCompany(async (found, args) => {
       const limit = typeof args.limit === "number" && Number.isInteger(args.limit) ? Math.min(Math.max(args.limit, 1), PEERS_SHOWN) : PEERS_SHOWN;
-      const peers = await createSqlPeerSetResolver(db).resolvePeers(found.issuer_id, { limit });
+      const peers = await createSqlPeerSetResolver(db).resolvePeers(found.issuer_id, { limit, asOf: currentAsOf });
       const profiles = await loadIssuerProfiles(db, peers.map((peer) => issuerRead(peer.id)));
       return rows(found, peers.map((peer, index) => ({ peer, profile: profiles[index]! })).map(({ peer, profile }) => ({
         company: profile.status === "ok" ? profile.data.ticker ?? profile.data.legal_name : peer.id,
@@ -755,8 +756,25 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       });
     }),
     search_filings: forCompany(async (found, args) => {
+      const trimmed = typeof args.query === "string" ? args.query.trim() : "";
+      const query = trimmed !== "" ? trimmed : undefined;
+      const limit = typeof args.limit === "number" ? args.limit : undefined;
+      const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
+      if (query !== undefined) {
+        const [documents, matched] = await Promise.all([searchIssuerDocuments(db, { ...read, query }), searchFilingClaims(db, { ...read, query })]);
+        if (documents.length + matched.length === 0) {
+          return json("not_on_file", { company: found.label, query, reason: "no stored filing title matches the query phrase and no extracted claim holds every query word; the filings' full text is not searched, so this says nothing of what they disclose" });
+        }
+        const quoted = quotable(found, matched, (predicate) => predicate);
+        return json("ok", {
+          company: found.label,
+          query,
+          documents: documents.map(({ title, kind, published_at, accession, url }) => ({ title, kind, published_at, accession, url })),
+          claims: matched.map((row, index) => ({ ...quoted[index]!, predicate: row.predicate, title: row.document_title, url: row.url, ...(row.source_disclosure ? { source_disclosure: row.source_disclosure } : {}) })),
+        });
+      }
       const [documents, tenK] = await Promise.all([
-        searchIssuerDocuments(db, { ...issuerRead(found.issuer_id), ...(typeof args.query === "string" ? { query: args.query } : {}), ...(typeof args.limit === "number" ? { limit: args.limit } : {}) }),
+        searchIssuerDocuments(db, read),
         loadLatestFilingClaims(db, { issuer_ids: [found.issuer_id], role: "subject", predicates: CLAIM_PREDICATES, as_of: currentAsOf, user_id: state.read.user_id, limit: 12 }),
       ]);
       const docSources = new Map(tenK.reads.map((item) => [item.filing.document_id, item.filing.source_id]));

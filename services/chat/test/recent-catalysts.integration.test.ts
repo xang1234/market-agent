@@ -7,7 +7,7 @@ import { GDELT_ARTICLE_DISCOVERY_PROVIDER, GDELT_DISCOVERY_DISCLOSURE, GDELT_DIS
 import type { ControlledRouter, LlmChatRequest, LlmToolCall } from "../../llm/src/router.ts";
 import { cachedAnalystRunner } from "../src/cached-analyst.ts";
 import { createChatCoordinator } from "../src/coordinator.ts";
-import { loadRecentCatalysts } from "../src/dossier-loaders.ts";
+import { loadRecentCatalysts, searchFilingClaims } from "../src/dossier-loaders.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "../src/subjects.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -384,5 +384,34 @@ test("recent catalysts read at the cutoff", { skip: !dockerAvailable(), timeout:
     const afterFuture = await loadRecentCatalysts(client, { ...read, as_of: "2026-09-06T00:00:00.000Z", lookback_days: 7 });
     assert.ok(afterFuture.documents.some((row) => row.document_id === invalidEventDoc && day(row.published_at) === "2026-09-05"));
     assert.ok(afterFuture.claims.some((row) => row.claim_id === invalidEventClaim && day(row.published_at) === "2026-09-05"));
+  });
+
+  await t.test("a filing search reads the issuer's filing and release claims holding every query word at the cutoff, the exact phrase first", async () => {
+    const db = client as unknown as Db;
+    const ir = await source(db, "https://investor.nvidia.com/news/demand-update");
+    const update = await document(db, { sourceId: ir, kind: "press_release", title: "Demand update", publishedAt: "2026-08-29T12:00:00Z" });
+    await claim(db, { documentId: update, sourceId: ir, predicate: "kpi.commentary", text: "Demand for Blackwell outpaced supply.", createdAt: "2026-08-29T13:00:00Z" });
+    const texts = async (query: string, extra: { as_of?: string; user_id?: string; limit?: number } = {}) =>
+      (await searchFilingClaims(client, { ...read, ...extra, query })).map((row) => row.text);
+
+    assert.deepEqual(await texts("blackwell  DEMAND"), [
+      "Gaming revenue rose on Blackwell demand.",
+      "Demand for Blackwell outpaced supply.",
+      "Data Center revenue grew on demand for Blackwell systems.",
+    ], "the phrase first, then newest first; the transcript's \"We are confident in Blackwell demand.\" is neither a filing nor a release");
+    assert.deepEqual((await texts("boilerplate")).sort(), ["BOILERPLATE business description.", "BOILERPLATE risk factor."], "10-K and 10-Q claims of every predicate");
+    const [supply] = await searchFilingClaims(client, { ...read, query: "HBM memory" });
+    assert.deepEqual([supply!.period, supply!.url, supply!.predicate], ["8-K filed 2026-07-15", "https://www.sec.gov/nvda-catalyst-10q", "material_event.material_agreement.detail"]);
+
+    const late = async (as_of: string) => (await texts("late", { as_of })).filter((text) => text.startsWith("LATE"));
+    assert.deepEqual(await late(GOLDEN_AS_OF), [], "nothing published, written or ingested after the cutoff");
+    assert.deepEqual(await late("2026-09-10T00:00:00.000Z"), ["LATE release guidance.", "LATE ingest guidance.", "LATE claim written after the cutoff."]);
+    assert.deepEqual(await texts("private"), []);
+    assert.deepEqual(await texts("private", { user_id: OTHER_USER }), ["PRIVATE kpi commentary."]);
+
+    assert.deepEqual(await texts("2%"), ["Revenue is expected to be $54.0 billion, plus or minus 2%.", "Revenue is expected to be $62.0 billion, plus or minus 2%."], "% and _ match themselves");
+    assert.deepEqual(await texts("_"), []);
+    assert.deepEqual(await texts("  "), []);
+    assert.equal((await texts("revenue", { limit: 1 })).length, 1);
   });
 });
