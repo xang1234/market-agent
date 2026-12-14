@@ -169,7 +169,7 @@ export function reverseDcfCheckLines(checks: ReverseDcfChecks, named: (id: strin
       ? `- Where value per share sits at the required growth: year-5 exit value ${tagged(shares.exit)}, five years' FCF ${tagged(shares.cash_flows)}, net cash ${tagged(shares.net_cash)}`
       : `- Where value per share sits at the required growth: ${shares.text}`,
     `- FCF growth the price requires with the exit multiple 25% either side of today's: ${checks.exit_sensitivity.map((moved) => `exit at ${tagged(moved.exit_multiple)}: ${moved.kind === "value" ? tagged(moved.required_growth) : moved.text}`).join("; ")}`,
-    terminal.kind === "value" ? `- ${named(terminal.growth)}, ${terminalGrowthStanding(terminal, "10%")}.` : `- Perpetual FCF growth today's multiple implies: not computed. ${terminal.text}`,
+    terminal.kind === "value" ? `- ${named(terminal.growth)}, ${terminalGrowthStanding(terminal, "10%", tagged(terminal.growth)?.split(" ")[0])}.` : `- Perpetual FCF growth today's multiple implies: not computed. ${terminal.text}`,
     ...(implied.kind === "value" ? [`- ${named(implied.revenue_growth)} (${implied.table_note})`, `- ${named(implied.margin)}`] : [`- Year-5 FCF margin the price requires: not computed. ${implied.text}`]),
     ...(history.kind === "value" ? [...new Set([history.low, history.median, history.high])].map((id) => `- ${named(id)}`) : [`- FCF margin on file: ${history.text}`]),
     ...(implied.kind === "value" && implied.above_history !== null

@@ -57,7 +57,7 @@ import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
-import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
+import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -555,8 +555,14 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
       kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
     });
-    const scenario = (row: Scenario | Readonly<{ status: "declined" }>, exit: string) => {
-      if ("status" in row) return row;
+    const scenario = (row: Scenario | DeclinedScenario, exit: string) => {
+      const terminalTag = row.terminal_growth !== undefined && row.terminal_growth_exact !== undefined
+        ? {
+          terminal_growth_tag: entry(`Perpetual FCF growth the exit multiple implies (exit at ${exit}, ${company.required_return} required return)`, period, row.terminal_growth, row.terminal_growth_exact, "percent",
+            `g = (r × X − 1) / (X + 1), X the ${exit} exit multiple and r the ${company.required_return} required return: X = (1 + g) / (r − g) solved for g`),
+        }
+        : {};
+      if ("status" in row) return { ...row, ...terminalTag };
       const rate = row.base_rate;
       return {
         ...row,
@@ -564,8 +570,7 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
         ...(rate.kind === "value"
           ? { base_rate_tag: entry(`Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year (exit at ${exit}, ${assumptions})`, `SEC filers' history, ${rate.archive_date} archive`, rate.share, rate.share_exact, "percent", `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, baseRateProvenance) }
           : {}),
-        terminal_growth_tag: entry(`Perpetual FCF growth the exit multiple implies (exit at ${exit}, ${company.required_return} required return)`, period, row.terminal_growth, row.terminal_growth_exact, "percent",
-          `g = (r × X − 1) / (X + 1), X the ${exit} exit multiple and r the ${company.required_return} required return: X = (1 + g) / (r − g) solved for g`),
+        ...terminalTag,
       };
     };
     const { growth_rates: growths, exit_multiples: exits } = company.sensitivity;

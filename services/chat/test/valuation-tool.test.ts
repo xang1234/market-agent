@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { hashJsonValue } from "../../observability/src/tool-call.ts";
+import type { JsonObject } from "../../shared/src/json.ts";
+import { tagValuation } from "../src/cached-analyst.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import { buildTurnDossier, decimalText, displayValue, rational, type FactRow } from "../src/dossier.ts";
-import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, impliedTerminalGrowth, reverseDcf, type Scenario, type ValuationInputsText } from "../src/valuation-tool.ts";
+import { buildTurnDossier, decimalText, displayValue, rational, renderDossierMarkdown, type DerivedEntry, type FactRow } from "../src/dossier.ts";
+import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, impliedTerminalGrowth, reverseDcf, type DeclinedScenario, type Scenario, type ValuationInputsText } from "../src/valuation-tool.ts";
 import { growthBaseRate, growthBaseRatesAsOf } from "../../financial-core/src/growth-base-rates.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { valuePerShare } from "../../financial-core/src/valuation-model.ts";
@@ -372,4 +375,46 @@ test("each scenario shows the perpetual growth its exit implies, flagged above t
     terminal_growth: "7.99%", terminal_growth_exact: decimalText(multiplyRationals(growth, exact("100"))!), above_long_run_cap: true,
     terminal_growth_flag: "The 53.79x exit implies 7.99% perpetual FCF growth, above the 4% long-run growth cap.",
   });
+});
+
+test("a declined five-year solve still reports, hashes, and tags the exit's terminal-growth warning, and rounding to 4.00% says before rounding", () => {
+  // Positive $8B FCF ($90B OCF − $82B capex) at $178.40: 25x solves, while 20x declines above_domain
+  // yet still carries its independent 1/21 = 4.76% terminal-growth warning and tag.
+  const thinFcf = ROWS.map((row) => (row.metric_key === "capex" && row.period_kind === "fiscal_y" ? { ...row, value: "82000000000" } : row));
+  const thinDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(thinFcf, { price: PRICE, splits: SPLITS })] });
+  const raw = computeValuation(thinDossier, { tickers_or_issuers: ["ACME"] });
+  assert.equal(raw.status, "ok");
+  const acme = raw.companies[0]!;
+  assert.equal(acme.status, "ok");
+  const at20x = acme.at_exit_multiples.find((row) => row.exit_multiple === "20.00x") as ({ exit_multiple: string } & DeclinedScenario);
+  assert.equal(at20x.status, "declined");
+  assert.equal(at20x.reason_code, "above_domain");
+  assert.equal(at20x.terminal_growth, "4.76%");
+  assert.equal(at20x.terminal_growth_exact, "4.7619047619");
+  assert.equal(at20x.above_long_run_cap, true);
+  assert.equal(at20x.terminal_growth_flag, "The 20.00x exit implies 4.76% perpetual FCF growth, above the 4% long-run growth cap.");
+
+  const tagged = tagValuation(thinDossier, raw);
+  const tagged20x = (tagged.result as { companies: Array<{ at_exit_multiples: Array<{ exit_multiple: string; status?: string; terminal_growth_tag?: string; required_growth_tag?: string }> }> }).companies[0]!.at_exit_multiples.find((row) => row.exit_multiple === "20.00x")!;
+  assert.equal(tagged20x.status, "declined");
+  assert.equal(tagged20x.required_growth_tag, undefined);
+  assert.match(tagged20x.terminal_growth_tag ?? "", /^D\d+$/u);
+  const entry = tagged.dossier.entries.get(tagged20x.terminal_growth_tag!) as DerivedEntry;
+  const prov = thinDossier.companies[0]!.valuation.status === "ok" ? thinDossier.companies[0]!.valuation.data.provenance! : assert.fail("provenance");
+  assert.equal(entry.value_text, "4.76%");
+  assert.deepEqual([entry.operand_fact_ids, entry.source_ids], [prov.operand_fact_ids, prov.source_ids]);
+
+  const mutated = structuredClone(raw);
+  const target = (mutated.companies[0] as Extract<typeof acme, { status: "ok" }>).at_exit_multiples.find((row) => row.exit_multiple === "20.00x") as { terminal_growth_exact?: string };
+  target.terminal_growth_exact = "5.00";
+  assert.notEqual(hashJsonValue(mutated as unknown as JsonObject), hashJsonValue(raw as unknown as JsonObject));
+
+  // At $58.40 on the original ACME fixture, today's multiple implies 4.00185...%, which rounds to 4.00% yet exceeds 4% before rounding.
+  const hairPast = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(ROWS, { price: ok({ ...BAR, value: "58.40" }), splits: SPLITS })] });
+  const md = renderDossierMarkdown(hairPast);
+  assert.match(md, /4\.00% \[D\d+\], above the 4% long-run growth cap before rounding\./u);
+  const hairRun = computeValuation(hairPast, { tickers_or_issuers: ["ACME"] });
+  assert.equal(hairRun.status, "ok");
+  const hairToday = (hairRun.companies[0] as Extract<typeof acme, { status: "ok" }>).at_todays_multiple;
+  assert.match(hairToday.terminal_growth_flag ?? "", /implies 4\.00% perpetual FCF growth, above the 4% long-run growth cap before rounding\./u);
 });

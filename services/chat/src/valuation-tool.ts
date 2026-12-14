@@ -118,9 +118,10 @@ export function impliedTerminalGrowth(exitMultiple: ExactRational, requiredRetur
 }
 
 /** How an implied perpetual growth stands against the 4% cap and the required return (`returnText`, e.g. "10%"). */
-export function terminalGrowthStanding(growth: Pick<Extract<TerminalGrowth, { kind: "value" }>, "above_long_run_cap" | "at_or_above_required_return">, returnText: string): string {
+export function terminalGrowthStanding(growth: Pick<Extract<TerminalGrowth, { kind: "value" }>, "above_long_run_cap" | "at_or_above_required_return">, returnText: string, shown?: string): string {
+  const beforeRounding = growth.above_long_run_cap && shown === "4.00%" ? " before rounding" : "";
   const atReturn = growth.at_or_above_required_return ? ` and at or above the ${returnText} required return, where a perpetuity has no finite value` : "";
-  return `${growth.above_long_run_cap ? "above" : "not above"} the 4% long-run growth cap${atReturn}`;
+  return `${growth.above_long_run_cap ? "above" : "not above"} the 4% long-run growth cap${beforeRounding}${atReturn}`;
 }
 
 // The exit multiple 25% either side of today's (#905).
@@ -285,16 +286,19 @@ export type ValuationRequest = Readonly<{
   growth_rates?: ReadonlyArray<number | string>;
 }>;
 
+export type ScenarioTerminalGrowth = Readonly<{
+  // The perpetual FCF growth the exit implies at the required return; the flag only when it is above the 4% cap or at or above that return.
+  terminal_growth: string; terminal_growth_exact: string; above_long_run_cap: boolean; terminal_growth_flag?: string;
+}>;
 type Declined = Readonly<{ status: "declined"; reason_code: string; text: string }>;
+export type DeclinedScenario = Declined & Partial<ScenarioTerminalGrowth>;
 // Each `_exact` is the exact decimal of the figure shown beside it (a percent as its percent number), rounded to 10 places.
 export type ScenarioBaseRate =
   | Extract<BaseRateResult, { kind: "declined" }>
   | (Extract<BaseRateResult, { kind: "value" }> & Readonly<{ share: string; share_exact: string }>);
 export type Scenario = Readonly<{
   required_growth: string; required_growth_exact: string; base_rate: ScenarioBaseRate;
-  // The perpetual FCF growth the exit implies at the required return; the flag only when it is above the 4% cap or at or above that return.
-  terminal_growth: string; terminal_growth_exact: string; above_long_run_cap: boolean; terminal_growth_flag?: string;
-}>;
+}> & ScenarioTerminalGrowth;
 export type Cell =
   | Readonly<{ value_per_share: string; value_per_share_exact: string; margin_of_safety: string | null; margin_of_safety_exact: string | null }>
   | Readonly<{ declined: string }>;
@@ -312,8 +316,8 @@ export type CompanyValuation =
     share_change: string;
     share_change_basis: "annual";
     todays_multiple: string;
-    at_todays_multiple: Scenario | Declined;
-    at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string }> & (Scenario | Declined)>;
+    at_todays_multiple: Scenario | DeclinedScenario;
+    at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string }> & (Scenario | DeclinedScenario)>;
     sensitivity: Readonly<{ growth_rates: ReadonlyArray<string>; exit_multiples: ReadonlyArray<string>; cells: ReadonlyArray<ReadonlyArray<Cell>> }>;
     // What the model ran on, so the result can be run again.
     inputs: ValuationInputsText;
@@ -388,21 +392,28 @@ function companyValuation(
   const revenue = exact(text.revenue)!;
   const table = baseRateTableAsOf(text);
   const returnText = percent(multiplyRationals(settings.requiredReturn, HUNDRED)!, 2, true);
-  const solve = (exit: ExactRational): Scenario | Declined => {
-    const growth = requiredGrowth(inputs, { share_change: settings.shareChange, exit_multiple: exit });
-    if (growth.kind === "outcome") return { status: "declined", reason_code: growth.outcome, text: growth.text };
+  const solve = (exit: ExactRational): Scenario | DeclinedScenario => {
     const terminal = impliedTerminalGrowth(exit, settings.requiredReturn);
+    const terminalFields: Partial<ScenarioTerminalGrowth> = terminal.kind === "declined"
+      ? {}
+      : (() => {
+        const shown = percent(terminal.growth, 2);
+        const flagged = terminal.above_long_run_cap || terminal.at_or_above_required_return;
+        return {
+          terminal_growth: shown,
+          terminal_growth_exact: exactText(multiplyRationals(terminal.growth, HUNDRED)!),
+          above_long_run_cap: terminal.above_long_run_cap,
+          ...(flagged ? { terminal_growth_flag: `The ${fixed(roundRational(exit, 2), 2)}x exit implies ${shown} perpetual FCF growth, ${terminalGrowthStanding(terminal, returnText, shown)}.` } : {}),
+        };
+      })();
+    const growth = requiredGrowth(inputs, { share_change: settings.shareChange, exit_multiple: exit });
+    if (growth.kind === "outcome") return { status: "declined", reason_code: growth.outcome, text: growth.text, ...terminalFields };
     if (terminal.kind === "declined") return { status: "declined", reason_code: terminal.reason_code, text: terminal.text };
-    const shown = percent(terminal.growth, 2);
-    const flagged = terminal.above_long_run_cap || terminal.at_or_above_required_return;
     return {
       required_growth: percent(growth.growth, 1),
       required_growth_exact: exactText(multiplyRationals(growth.growth, HUNDRED)!),
       base_rate: withShare(fcfBaseRate(revenue, growth.growth, table)),
-      terminal_growth: shown,
-      terminal_growth_exact: exactText(multiplyRationals(terminal.growth, HUNDRED)!),
-      above_long_run_cap: terminal.above_long_run_cap,
-      ...(flagged ? { terminal_growth_flag: `The ${fixed(roundRational(exit, 2), 2)}x exit implies ${shown} perpetual FCF growth, ${terminalGrowthStanding(terminal, returnText)}.` } : {}),
+      ...(terminalFields as ScenarioTerminalGrowth),
     };
   };
   const fmtMoney = (amount: string) => (text.currency.toUpperCase() === "USD" ? `$${amount}` : `${amount} ${text.currency.toUpperCase()}`);
