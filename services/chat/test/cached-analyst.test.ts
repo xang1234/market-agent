@@ -100,7 +100,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     ...extra,
   });
   const resolvedIn = async (question: string) => (await Promise.all(["NVDA", "AMD"].filter((ticker) => question.includes(ticker)).map(resolveMention))) as never;
-  const ask = async (router: ControlledRouter, question: string, liveProse = false) => {
+  const ask = async (router: ControlledRouter, question: string, liveProse = false, extra: Partial<CachedAnalystDeps> = {}) => {
     logged.length = 0;
     const events: Array<Record<string, unknown>> = [];
     const context: ChatTurnRunContext = {
@@ -110,7 +110,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
         return { type } as never;
       },
     };
-    const result = await agentOf(router)(context);
+    const result = await agentOf(router, extra)(context);
     assert.ok(result !== null && typeof result === "object", `the agent answered: ${String(result)}`);
     return { result: result as ChatAnalystAnswer, events };
   };
@@ -236,6 +236,39 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(series && chartSeriesRefs(charts).has(series.ref_id!), "the return's chip is a line of a chart the message ships");
     assert.ok(rest.some((block) => block.kind !== "perf_comparison"), "the charts' disclosure ships beside them");
     assert.deepEqual(segmentsOf(card!).filter((segment) => segment.type === "ref").map((segment) => segment.ref_kind), ["fact", "series", "claim"]);
+  });
+
+  await t.test("search_filings quotes the stored claims a query names, by tag, known at the cutoff; without a query it reads the latest 10-K", async () => {
+    type Found = { status: string; claims: Array<{ tag: string; text: string; period: string; predicate?: string; url?: string }> };
+    const asked = { search: call("search_filings", { company: "NVDA", query: "third-party FOUNDRIES" }), latest: call("search_filings", { company: "NVDA" }) };
+    const results: Record<string, Found> = {};
+    const router = scripted([
+      () => ({ toolCalls: [asked.search, asked.latest] }),
+      (request) => {
+        for (const [key, toolCall] of Object.entries(asked)) {
+          results[key] = JSON.parse(request.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCall.id)!.content);
+        }
+        return { text: `Its 10-K warns: [${results.search!.claims[0]!.tag}]` };
+      },
+    ]);
+    const { result } = await ask(router, "What does NVDA say about its foundries?");
+    assert.deepEqual(results.search!.claims.map(({ text, period, predicate, url }) => ({ text, period, predicate, url })), [
+      { text: "We depend on third-party foundries to manufacture our products.", period: "10-K filed 2026-02-26", predicate: "risk.factor", url: "https://www.sec.gov/nvda-10k-fy2026" },
+    ]);
+    assert.match(results.search!.claims[0]!.tag, /^C\d+$/u);
+    const { rows: [foundries] } = await client.query<{ claim_id: string }>(`select claim_id::text as claim_id from claims where text_canonical = 'We depend on third-party foundries to manufacture our products.'`);
+    assert.deepEqual(segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "ref").map((segment) => [segment.ref_kind, segment.ref_id]), [["claim", foundries!.claim_id]]);
+    assert.ok(results.latest!.claims.some((claim) => claim.text === "We compete with AMD and Intel in data center accelerators."), "without a query, the latest 10-K's claims as before");
+
+    const early = scripted([
+      () => ({ toolCalls: [call("search_filings", { company: "NVDA", query: "foundries" })] }),
+      (request) => {
+        results.early = JSON.parse(toolResult(request, "search_filings"));
+        return { text: "Nothing on file yet." };
+      },
+    ]);
+    await ask(early, "What did NVDA say about its foundries?", false, { asOf: () => "2026-02-27T00:00:00.000Z" });
+    assert.equal(results.early!.status, "not_on_file", "the 10-K's claims were written after that cutoff");
   });
 
   await t.test("mixed-model fallback steps preserve per-model usage in answer_usage.by_model", async () => {

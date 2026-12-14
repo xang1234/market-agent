@@ -1240,6 +1240,8 @@ export async function loadIssuerConsensus(db: QueryExecutor, read: IssuerRead): 
   return rows;
 }
 
+const likeEscaped = (text: string) => text.replace(/[\\%_]/gu, "\\$&");
+
 export type IssuerDocument = Readonly<{ document_id: string; source_id: string; kind: string; title: string | null; published_at: string | null; accession: string | null; url: string | null }>;
 
 /** The issuer's documents (filings, releases, articles naming it up top) published by the cutoff, newest first, optionally by title. */
@@ -1262,7 +1264,7 @@ export async function searchIssuerDocuments(db: QueryExecutor, read: IssuerRead 
         and ($5::text[] is null or d.kind::text = any($5::text[]))
       order by coalesce(d.published_at, d.created_at) desc, d.document_id
       limit $6::int`,
-    [read.issuer_id, read.as_of, read.user_id, read.query?.replace(/[\\%_]/gu, "\\$&") ?? null, read.kinds ?? null, Math.min(read.limit ?? LIST_LIMIT, 50)],
+    [read.issuer_id, read.as_of, read.user_id, read.query === undefined ? null : likeEscaped(read.query), read.kinds ?? null, Math.min(read.limit ?? LIST_LIMIT, 50)],
   );
   return rows.map((row) => ({ ...row, published_at: row.published_at === null ? null : iso(row.published_at) }));
 }
@@ -1317,8 +1319,10 @@ const catalystFiledJoin = (issuer: string, cutoff: string) => `left join lateral
           and e.created_at <= ${cutoff} and es.created_at <= ${cutoff}
        ) f on true`;
 const CATALYST_DATED = "case when d.kind = 'filing' then coalesce(d.published_at, f.filed_at) else coalesce(d.published_at, d.created_at) end";
+const ISSUER_SUBJECT_SQL = `exists (select 1 from claim_arguments ca where ca.claim_id = c.claim_id and ca.role = 'subject' and ca.subject_kind = 'issuer'
+               and ca.subject_id = any(issuer_family_ids($4::uuid)) and ca.created_at <= $1::timestamptz)`;
 
-async function catalystClaims(db: QueryExecutor, read: IssuerRead, filter: string, params: ReadonlyArray<unknown>, limit: number): Promise<CatalystClaimRow[]> {
+async function catalystClaims(db: QueryExecutor, read: IssuerRead, filter: string, params: ReadonlyArray<unknown>, limit: number, rank?: string): Promise<CatalystClaimRow[]> {
   const { rows } = await db.query<CatalystClaimDbRow>(
     `select c.claim_id::text as claim_id, c.reported_by_source_id::text as source_id, d.source_id::text as document_source_id, c.document_id::text as document_id,
             c.predicate, c.text_canonical as text, coalesce(d.published_at, f.filed_at) as published_at, d.kind::text as document_kind, d.title as document_title,
@@ -1331,7 +1335,7 @@ async function catalystClaims(db: QueryExecutor, read: IssuerRead, filter: strin
         and d.created_at <= $1::timestamptz
         and (${CATALYST_DATED} is null or ${CATALYST_DATED} <= $1::timestamptz)
         and ${filter}
-      order by ${CATALYST_DATED} desc, c.claim_id
+      order by ${rank === undefined ? "" : `${rank}, `}${CATALYST_DATED} desc nulls last, c.claim_id
       limit $3::int`,
     [read.as_of, read.user_id, limit, read.issuer_id, ...params],
   );
@@ -1345,8 +1349,7 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
   const lookbackDays = bounded(read.lookback_days, CATALYST_LOOKBACK_DAYS);
   const limit = bounded(read.limit, CATALYST_LIMIT);
   const recentClaims = () => catalystClaims(db, read,
-    `exists (select 1 from claim_arguments ca where ca.claim_id = c.claim_id and ca.role = 'subject' and ca.subject_kind = 'issuer'
-               and ca.subject_id = any(issuer_family_ids($4::uuid)) and ca.created_at <= $1::timestamptz)
+    `${ISSUER_SUBJECT_SQL}
         and ${CATALYST_DATED} <= $1::timestamptz
         and ${CATALYST_DATED} > $1::timestamptz - make_interval(days => $5::int)
         and c.predicate not like 'business.%' and c.predicate <> 'risk.factor'
@@ -1407,4 +1410,20 @@ export async function loadRecentCatalysts(db: QueryExecutor, read: IssuerRead & 
     })),
     documents,
   };
+}
+
+const FILING_SEARCH_LIMIT = Object.freeze({ min: 1, max: 20, fallback: 12 });
+const FILING_SEARCH_FORMS = ["10-K", "10-K/A", "10-Q", "10-Q/A", "8-K", "8-K/A"];
+
+/** The issuer's own claims in its 10-K, 10-Q and 8-K filings and press releases, citable at the cutoff, holding every word of the query: the exact phrase first, then newest first. */
+export async function searchFilingClaims(db: QueryExecutor, read: IssuerRead & Readonly<{ query: string; limit?: number }>): Promise<CatalystClaimRow[]> {
+  const words = read.query.split(/\s+/u).filter((word) => word !== "");
+  if (words.length === 0) return [];
+  return catalystClaims(db, read,
+    `${ISSUER_SUBJECT_SQL}
+        and ((d.kind = 'filing' and d.title = any($5::text[])) or d.kind = 'press_release')
+        and c.text_canonical ilike all($6::text[])`,
+    [FILING_SEARCH_FORMS, words.map((word) => `%${likeEscaped(word)}%`), `%${likeEscaped(words.join(" "))}%`],
+    bounded(read.limit, FILING_SEARCH_LIMIT),
+    "c.text_canonical ilike $7::text desc");
 }
