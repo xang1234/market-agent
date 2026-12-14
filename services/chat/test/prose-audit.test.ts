@@ -55,6 +55,17 @@ test("a figure nothing the model read states, with no tag, fails; one the dossie
 test("a scenario value no tool returned fails; the scenario's own inputs, from the question and the tool call, pass (#918)", () => {
   const asked = ["Run NVDA at 12% required return, 10% growth and a 20x exit.", JSON.stringify({ required_return: 0.12, growth_rates: [0.1], exit_multiples: [20] })];
   assert.deepEqual(kinds("At 12% required return, 10% growth and 20x exit the model gives $999.99 per share.", asked), [["untagged_figure", "$999.99"]]);
+  // Digits inside UUIDs, SHA-256 hashes, SEC accessions, and URLs never whitelist a fabricated figure.
+  const noisyIds = [
+    ...asked,
+    JSON.stringify({
+      id: "call-12345678-1000-4123-8123-1000deadbeef",
+      table_sha256: "26286bd73e961000deadbeef00001000abcdef1234567890abcdef1234567890",
+      accession: "0001045810-26-001000",
+      url: "https://www.sec.gov/Archives/edgar/data/1000/000104581026001000/index.htm",
+    }),
+  ];
+  assert.deepEqual(kinds("At 12% required return, 10% growth and 20x exit the model gives $999.99 per share.", noisyIds), [["untagged_figure", "$999.99"]]);
   assert.deepEqual(kinds("At 12% required return, 10% growth and 20x exit the model gives $93.21 per share.", [...asked, `"value_per_share": "$93.21"`]), []);
   assert.deepEqual(kinds("At a 15% hurdle and a 25x exit, I would want more margin of safety."), [], "inputs the model assumes itself are labelled as inputs");
 });

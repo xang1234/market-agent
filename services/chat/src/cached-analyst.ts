@@ -234,7 +234,10 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   // conversation, the tools and each call's arguments and result.
   const known = knownFigures([
     dossierText, JSON.stringify(TOOLS), question, ...earlier.map((message) => message.text),
-    ...loop.steps.flatMap((taken) => [JSON.stringify(taken.reply.toolCalls ?? []), ...taken.results.map((result) => result.content)]),
+    ...loop.steps.flatMap((taken) => [
+      JSON.stringify((taken.reply.toolCalls ?? []).map((item) => ({ name: item.name, arguments: item.arguments }))),
+      ...taken.results.map((result) => result.content),
+    ]),
   ]);
   const audit = (draft: string) => (draft ? auditAnswerProse({ markdown: draft, dossier, resolved: resolveDossierCitations(draft, dossier), known }) : []);
   // A loop stopped at its step cap last asked for tools, so its text is no answer.

@@ -33,11 +33,16 @@ const kindOf = (numeral: Numeral): Kind | null =>
       : numeral.unit === "amount" ? "amount" : null;
 const bps = (numeral: Numeral) => (numeral.unit === "bps" ? 100 : 1);
 
+// Identifiers whose embedded digits are never financial figures: URLs, UUIDs, SEC accessions,
+// and hex hashes (8+ lowercase hex chars containing both digits and a-f, excluding bare "<digits>b").
+const NON_FIGURE_URLS_AND_UUIDS = /https?:\/\/[^\s"'<>)]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b\d{10}-\d{2}-\d{6}\b/giu;
+const NON_FIGURE_HEX_DIGESTS = /(?:sha256:)?\b(?!(?:\d+b)\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8,}\b/gu;
+
 // Every figure in the texts the model read this turn (its prompt, the conversation, tool
 // definitions and results). A figure stated there was not made up, whatever it is.
 export function knownFigures(texts: ReadonlyArray<string>): KnownFigures {
   const lists: Record<Kind, Array<readonly [number, number]>> = { percent: [], multiple: [], amount: [] };
-  for (const numeral of texts.flatMap(enumerateNumerals)) {
+  for (const numeral of texts.flatMap((text) => enumerateNumerals(text.replace(NON_FIGURE_URLS_AND_UUIDS, " ").replace(NON_FIGURE_HEX_DIGESTS, " ")))) {
     const kind = kindOf(numeral);
     if (kind === null) continue;
     const value = Math.abs(numeral.value) / bps(numeral);
