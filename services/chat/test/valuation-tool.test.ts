@@ -3,15 +3,18 @@ import test from "node:test";
 
 import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, rational, type FactRow } from "../src/dossier.ts";
-import { computeValuation, currentGrowthBaseRates, fcfBaseRate, impliedFcfMargin, reverseDcf } from "../src/valuation-tool.ts";
-import { growthBaseRate } from "../../financial-core/src/growth-base-rates.ts";
+import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, reverseDcf, type ValuationInputsText } from "../src/valuation-tool.ts";
+import { growthBaseRate, growthBaseRatesAsOf } from "../../financial-core/src/growth-base-rates.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, type ExactRational } from "../../financial-core/src/rational.ts";
 import { valuePerShare } from "../../financial-core/src/valuation-model.ts";
-import { AS_OF, companyRead, LISTING, ok, PRICE_SOURCE, QUARTERS, YEARS } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, YEARS } from "./dossier-fixtures.ts";
 
 const exact = (text: string): ExactRational => rational(text)!;
-const PRICE = ok({ value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" });
+const BAR = { value: "178.40", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" };
+const PRICE = ok(BAR);
 const SPLITS = { status: "ok" as const, listing_id: LISTING, timezone: "America/New_York", checked_at: "2026-09-01T12:00:00.000Z", splits: [] };
+// The table a frozen golden turn pins (data/growth-base-rates/CURRENT), whose archive (2026-11-24) is after AS_OF.
+const PINNED = growthBaseRatesAsOf("2000-01-01", { ...committedGrowthBaseRates(), allowNewerFallback: true })!.table;
 const ROWS = [...QUARTERS, ...YEARS];
 
 function other(name: string, rows: ReadonlyArray<FactRow>) {
@@ -31,9 +34,11 @@ const DOSSIER = buildTurnDossier({
   as_of: AS_OF,
   companies: [companyRead(ROWS, { price: PRICE, splits: SPLITS }), other("BURN", negativeFcf), other("THIN", noOcf)],
 });
+// The golden dataset's turn: the same cutoff, read in a frozen data mode.
+const FROZEN = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(ROWS, { price: ok({ ...BAR, frozen: true }), splits: SPLITS })] });
 
-test("the reverse DCF solves the growth whose value per share is the price, and sets it against the FCF base rate", () => {
-  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"] });
+test("the reverse DCF solves the growth whose value per share is the price, and a frozen golden turn sets it against the pinned table's FCF base rate", () => {
+  const result = computeValuation(FROZEN, { tickers_or_issuers: ["ACME"] });
   assert.equal(result.status, "ok");
   const acme = result.companies[0]!;
   assert.equal(acme.status, "ok");
@@ -44,7 +49,7 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   assert.ok(!("status" in acme.at_todays_multiple));
   const { required_growth, base_rate } = acme.at_todays_multiple as { required_growth: string; base_rate: ReturnType<typeof fcfBaseRate> };
   // At the growth solved for, the model's value per share is the price, to within the solve's bracket.
-  const valuation = DOSSIER.companies[0]!.valuation;
+  const valuation = FROZEN.companies[0]!.valuation;
   assert.equal(valuation.status, "ok");
   const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
   assert.equal(solved.kind, "value");
@@ -53,10 +58,79 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
   assert.equal(atSolved.kind, "value");
   assert.ok(Math.abs(Number(atSolved.text) - 178.4) < 0.05, atSolved.text);
-  // The odds are the table's own count for FY2026 revenue of $200B at that growth.
-  const direct = growthBaseRate(currentGrowthBaseRates()!, "fcf", exact("200000000000"), rationalFromDecimal(roundRational(solved.required_growth, 4))!);
+  // The odds are the pinned table's own count for FY2026 revenue of $200B at that growth, with the table named and its archive after the cutoff said.
+  const direct = growthBaseRate(PINNED, "fcf", exact("200000000000"), rationalFromDecimal(roundRational(solved.required_growth, 4))!);
   assert.equal(direct.kind, "value");
-  assert.deepEqual(base_rate, { kind: "value", bucket: "revenue_50B_plus", n: direct.n, at_or_above: direct.at_or_above, growth: base_rate.kind === "value" ? base_rate.growth : "" });
+  assert.deepEqual(base_rate, {
+    kind: "value", bucket: "revenue_50B_plus", n: direct.n, at_or_above: direct.at_or_above, growth: base_rate.kind === "value" ? base_rate.growth : "",
+    table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5,
+    ended_early: direct.outcomes.ended_early, non_positive_end: direct.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
+  });
+});
+
+test("a live turn dated before the earliest archive shows no base rate or implied margin, and still solves the growth the price requires", () => {
+  const live = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"] });
+  const frozen = computeValuation(FROZEN, { tickers_or_issuers: ["ACME"] });
+  assert.ok(live.status === "ok" && frozen.status === "ok");
+  const [acme, pinned] = [live.companies[0]!, frozen.companies[0]!];
+  assert.ok(acme.status === "ok" && pinned.status === "ok");
+  const byCutoff = { kind: "declined", reason_code: "no_table_by_cutoff", text: "No base-rate table comes from an SEC archive dated on or before 2026-08-31." };
+  for (const row of [acme.at_todays_multiple, ...acme.at_exit_multiples]) assert.deepEqual("base_rate" in row && row.base_rate, byCutoff);
+  const growths = (company: typeof acme) => [company.at_todays_multiple, ...company.at_exit_multiples].map((row) => ("required_growth" in row ? row.required_growth : null));
+  assert.deepEqual(growths(acme), growths(pinned));
+  assert.deepEqual(acme.sensitivity, pinned.sensitivity);
+
+  const [solved, solvedPinned] = [DOSSIER, FROZEN].map((dossier) => {
+    const valuation = dossier.companies[0]!.valuation;
+    assert.ok(valuation.status === "ok");
+    return reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  });
+  assert.ok(solved!.kind === "value" && solvedPinned!.kind === "value");
+  assert.deepEqual(solved.implied_fcf_margin, byCutoff);
+  const { inputs: _live, base_rate: _rate, implied_fcf_margin: _margin, ...solve } = solved;
+  const { inputs: _frozen, base_rate: _pinnedRate, implied_fcf_margin: _pinnedMargin, ...pinnedSolve } = solvedPinned;
+  assert.deepEqual(solve, pinnedSolve, "today's multiple, the required growth, its three terms and the exit sensitivity do not read the table");
+});
+
+test("a live turn reads the archive from its own date on, unpinned, and none the day before", () => {
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  const on = (date: string): ValuationInputsText => ({ ...valuation.data.inputs!, call_date: date, price_date: date });
+  const before = reverseDcf(on("2026-11-23"), { required_return: "0.1" });
+  assert.ok(before.kind === "value");
+  assert.deepEqual([before.base_rate.kind, before.base_rate.kind === "declined" && before.base_rate.reason_code], ["declined", "no_table_by_cutoff"]);
+  for (const date of ["2026-11-24", "2026-12-14"]) {
+    const solved = reverseDcf(on(date), { required_return: "0.1" });
+    assert.ok(solved.kind === "value" && solved.base_rate.kind === "value" && solved.implied_fcf_margin.kind === "value");
+    const expected = growthBaseRatesAsOf(date, committedGrowthBaseRates())!.table;
+    for (const read of [solved.base_rate, solved.implied_fcf_margin]) {
+      assert.deepEqual([read.table_sha256, read.archive_date, read.overlapping_windows, "pinned_after_cutoff" in read], [expected.table_sha256, expected.archive.date, true, false]);
+    }
+    const revenue = expected.buckets.find((bucket) => bucket.id === "revenue_50B_plus")!.metrics.revenue;
+    assert.deepEqual([solved.implied_fcf_margin.ended_early, solved.implied_fcf_margin.non_positive_end], [revenue.outcomes.ended_early, revenue.non_positive_end]);
+  }
+});
+
+test("compute_valuation's output names the table each base rate read, and the windows it left out", () => {
+  const later = "2026-11-24T22:00:00.000Z";
+  const current = buildTurnDossier({
+    as_of: later,
+    companies: [companyRead([...ROWS, fact("shares_outstanding", "point", "2026-08-20", "24300000000", { fiscal_year: 2027, fiscal_period: "Q2", reported_at: "2026-08-25T00:00:00.000Z" })], {
+      price: ok({ ...BAR, trade_date: "2026-11-24", as_filed_on: "2026-11-24" }),
+      splits: { ...SPLITS, checked_at: later },
+    })],
+  });
+  const result = computeValuation(current, { tickers_or_issuers: ["ACME"], exit_multiples: [20] });
+  assert.ok(result.status === "ok" && result.companies[0]!.status === "ok");
+  const shown = JSON.parse(JSON.stringify(result)) as { companies: Array<{ at_todays_multiple: { base_rate: Record<string, unknown> }; at_exit_multiples: Array<{ base_rate: Record<string, unknown> }> }> };
+  const fcf = PINNED.buckets.find((bucket) => bucket.id === "revenue_50B_plus")!.metrics.fcf;
+  for (const rate of [shown.companies[0]!.at_todays_multiple.base_rate, shown.companies[0]!.at_exit_multiples[0]!.base_rate]) {
+    assert.equal(rate.kind, "value");
+    assert.deepEqual(
+      { table_sha256: rate.table_sha256, archive_date: rate.archive_date, start_years: rate.start_years, horizon_years: rate.horizon_years, ended_early: rate.ended_early, non_positive_end: rate.non_positive_end, overlapping_windows: rate.overlapping_windows, pinned_after_cutoff: rate.pinned_after_cutoff },
+      { table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5, ended_early: fcf.outcomes.ended_early, non_positive_end: fcf.non_positive_end, overlapping_windows: true, pinned_after_cutoff: undefined },
+    );
+  }
 });
 
 test("the sensitivity matrix values each growth and exit multiple exactly, with the margin of safety against the price", () => {
@@ -128,8 +202,20 @@ test("a negative share change is refused, since buybacks are paid from the free 
   assert.ok(Number(cell(0.02).slice(1)) < 83.62, "net dilution lowers the value per share");
 });
 
+test("the committed tables are read newest archive first, and CURRENT's is the one read from its own archive date", () => {
+  const { tables, current } = committedGrowthBaseRates();
+  assert.ok(tables.length > 0);
+  assert.deepEqual(tables.map((entry) => entry.archive.date), tables.map((entry) => entry.archive.date).sort((a, b) => b.localeCompare(a)));
+  assert.equal(PINNED.table_sha256, current);
+  assert.equal(growthBaseRatesAsOf(PINNED.archive.date, { tables, current })?.table, PINNED);
+  const earliest = tables.at(-1)!.archive.date;
+  const before = new Date(Date.parse(`${earliest}T00:00:00Z`) - 86_400_000).toISOString().slice(0, 10);
+  assert.equal(growthBaseRatesAsOf(before, { tables, current }), null);
+  assert.deepEqual(growthBaseRatesAsOf(before, { tables, current, allowNewerFallback: true }), { table: PINNED, pinned_after_cutoff: true });
+});
+
 test("a revenue no bucket holds declines the base rate rather than inventing one", () => {
-  assert.deepEqual(fcfBaseRate(exact("0"), exact("0.1")), { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
+  assert.deepEqual(fcfBaseRate(exact("0"), exact("0.1"), baseRateTableAsOf({ call_date: "2026-12-14", frozen: false })), { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." });
 });
 
 test("at the growth solved for, the value splits into its three terms, and the exit moves 25% either side of today's multiple", () => {
@@ -155,24 +241,32 @@ test("at the growth solved for, the value splits into its three terms, and the e
 });
 
 test("the year-5 FCF margin the price requires grows revenue at the median five-year revenue growth of its base-rate bucket", () => {
-  const valuation = DOSSIER.companies[0]!.valuation;
+  const valuation = FROZEN.companies[0]!.valuation;
   assert.ok(valuation.status === "ok");
   const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
   assert.ok(solved.kind === "value" && solved.implied_fcf_margin.kind === "value");
-  const median = growthBaseRate(currentGrowthBaseRates()!, "revenue", exact("200000000000"), exact("0"));
+  const median = growthBaseRate(PINNED, "revenue", exact("200000000000"), exact("0"));
   assert.ok(median.kind === "value");
   const fifth = (value: ExactRational) => [value, value, value, value].reduce((power, next) => multiplyRationals(power, next)!, value);
   const expected = divideRationals(multiplyRationals(exact("80000000000"), fifth(addRationals(exact("1"), solved.required_growth)!))!, multiplyRationals(exact("200000000000"), fifth(addRationals(exact("1"), median.p50)!))!);
-  assert.deepEqual(solved.implied_fcf_margin, { kind: "value", margin: expected, revenue_growth: median.p50, bucket: "revenue_50B_plus", n: median.n });
+  assert.deepEqual(solved.implied_fcf_margin, {
+    kind: "value", margin: expected, revenue_growth: median.p50, bucket: "revenue_50B_plus", n: median.n,
+    table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5,
+    ended_early: median.outcomes.ended_early, non_positive_end: median.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
+  });
   // 40% today, grown by (1 + g) / (1 + m) a year for five years.
   assert.equal(roundRational(multiplyRationals(expected!, exact("100"))!, 2).coefficient, 4935n);
 });
 
 test("the implied margin declines without a table, without a bucket, or on a thin one, and says why", () => {
-  const table = currentGrowthBaseRates()!;
-  const thin = { ...table, buckets: table.buckets.map((bucket) => ({ ...bucket, metrics: { ...bucket.metrics, revenue: { ...bucket.metrics.revenue, points: bucket.metrics.revenue.points.slice(0, 99) } } })) };
+  const thin = { ...PINNED, buckets: PINNED.buckets.map((bucket) => ({ ...bucket, metrics: { ...bucket.metrics, revenue: { ...bucket.metrics.revenue, points: bucket.metrics.revenue.points.slice(0, 99) } } })) };
+  const live = { call_date: "2026-12-14", frozen: false };
   assert.deepEqual(
-    [impliedFcfMargin(exact("80"), exact("200000000000"), exact("0.05"), null), impliedFcfMargin(exact("80"), exact("0"), exact("0.05")), impliedFcfMargin(exact("80"), exact("200000000000"), exact("0.05"), thin)],
+    [
+      impliedFcfMargin(exact("80"), exact("200000000000"), exact("0.05"), baseRateTableAsOf(live, { tables: [], current: PINNED.table_sha256 })),
+      impliedFcfMargin(exact("80"), exact("0"), exact("0.05"), baseRateTableAsOf(live)),
+      impliedFcfMargin(exact("80"), exact("200000000000"), exact("0.05"), baseRateTableAsOf(live, { tables: [thin], current: PINNED.table_sha256 })),
+    ],
     [
       { kind: "declined", reason_code: "no_table", text: "The base-rate table could not be read." },
       { kind: "declined", reason_code: "no_bucket", text: "No base-rate bucket holds this revenue." },
@@ -183,7 +277,7 @@ test("the implied margin declines without a table, without a bucket, or on a thi
 
 test("an exit multiple 25% above today's that leaves the solve's domain declines with its outcome, and the other side still solves", () => {
   // Net cash is 95 of the 100 price, so at 1.25x today's multiple even -50% a year values above the price.
-  const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: "6000000000", fcf_period_end: "2026-01-25", revenue: "20000000000", shares: "1000000000", net_cash: "95000000000", price: "100", price_date: "2026-08-31", currency: "USD", reporting_currency: "USD" };
+  const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: "6000000000", fcf_period_end: "2026-01-25", revenue: "20000000000", shares: "1000000000", net_cash: "95000000000", price: "100", price_date: "2026-08-31", currency: "USD", reporting_currency: "USD", frozen: false };
   const solved = reverseDcf(inputs, { required_return: "0.1" });
   assert.ok(solved.kind === "value");
   assert.deepEqual(solved.exit_sensitivity.map((moved) => [moved.scale, moved.kind, moved.kind === "declined" ? [moved.outcome, moved.reason_code, moved.text] : null]), [

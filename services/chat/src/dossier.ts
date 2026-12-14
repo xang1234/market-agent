@@ -39,7 +39,7 @@ import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./pri
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
-import { reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
+import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
 type IsoDate = string;
 
@@ -1205,6 +1205,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       price_date: price.trade_date,
       currency: priceCurrency,
       reporting_currency: reportingCurrency,
+      frozen: price.frozen === true,
     }
     : null;
   if (inputs === null) {
@@ -1229,15 +1230,20 @@ function reverseDcfSection(result: ReverseDcf, years: ReadonlyArray<Period>, com
   if (result.kind === "declined") return declined(result.reason_code ?? result.outcome, result.text);
   const entry = (label: string, value: ExactRational, unit: DossierUnit, formula: string) =>
     book.derived({ company, label, period: `at the ${result.inputs.price_date} price`, value, unit, formula, primary: null, operands, sources });
+  const rate = result.base_rate;
   return {
     kind: "value",
     required_return: REQUIRED_RETURN,
     todays_multiple: entry("Today's EV / FCF (reverse DCF)", result.todays_multiple, "multiple", "(price × shares − net cash) / free cash flow"),
     required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price"),
-    base_rate: result.base_rate.kind === "value"
-      ? book.derived({ company, label: `Share of ${result.base_rate.n} five-year windows (${result.base_rate.bucket}) whose FCF grew at least ${result.base_rate.growth} a year`, period: "SEC filers' history", value: percentOf(rational(String(result.base_rate.at_or_above))!, rational(String(result.base_rate.n))!)!, unit: "percent", formula: `${result.base_rate.at_or_above} of ${result.base_rate.n} windows`, primary: null, operands: [] })
+    base_rate: rate.kind === "value"
+      ? book.derived({
+        company, label: `Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year`, period: `SEC filers' history, ${rate.archive_date} archive`,
+        value: percentOf(rational(String(rate.at_or_above))!, rational(String(rate.n))!)!, unit: "percent",
+        formula: `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, primary: null, operands: [],
+      })
       : null,
-    base_rate_note: result.base_rate.kind === "value" ? `${result.base_rate.at_or_above} of ${result.base_rate.n} five-year windows at this revenue scale grew FCF at least that fast` : result.base_rate.text,
+    base_rate_note: rate.kind === "value" ? `${rate.at_or_above} of ${rate.n} five-year windows at this revenue scale grew FCF at least that fast (${baseRateDisclosure(rate)})` : rate.text,
     ...reverseDcfChecks(result, years, { book, company, operands, sources }),
   };
 }
