@@ -55,6 +55,23 @@ test("a fiscal year carries its balances, and net cash needs a debt line on file
   assert.equal(fyNoDebt.data[0]!.values.net_cash, undefined);
 });
 
+test("a fiscal year shows dividends paid and buybacks, a scoped one naming its scope; a quarter shows neither", () => {
+  const filed = { dividends_paid: "3000000000", share_repurchases: "5000000000" };
+  const rows = [...QUARTERS, ...YEARS, ...year("2026-01-25", 2026, filed), ...QUARTERS.filter((row) => row.metric_key === "revenue").map((row) => ({ ...row, fact_id: `${row.fact_id}-x`, metric_key: "dividends_paid" }))];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows)] });
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /^- FY2026 \(ended 2026-01-25\): .*; dividends \$3\.00B \[F\d+\]; buybacks \$5\.00B \[F\d+\]$/mu);
+  const quarters = dossier.companies[0]!.quarterly_financials;
+  assert.equal(quarters.status, "ok");
+  assert.ok(quarters.data.every((row) => row.values.dividends_paid === undefined));
+
+  const scoped = rows.map((row) => (row.metric_key === "dividends_paid" && row.period_kind === "fiscal_y" ? { ...row, concept_scopes: ["all_classes_dividends" as const] } : row));
+  const scopedDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(scoped)] });
+  assert.match(renderDossierMarkdown(scopedDossier), /; dividends \(all classes\) \$3\.00B \[F\d+\]; buybacks \$5\.00B \[F\d+\]$/mu);
+  const annual = scopedDossier.companies[0]!.annual_financials;
+  assert.equal(annual.status === "ok" && entry(scopedDossier, annual.data[0]!.values.dividends_paid).label, "Dividends paid (all classes, may include preferred and noncontrolling-interest dividends)");
+});
+
 test("the markdown is deterministic, tags every value, and gives the same ids whatever order the rows arrive in", () => {
   const rows = [...QUARTERS, ...YEARS];
   const first = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows)] }));
@@ -87,7 +104,7 @@ test("sections not on file fold into one quiet line, and a failed read says noth
   const markdown = renderDossierMarkdown(dossier);
   const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
   assert.equal(missing.length, 1);
-  assert.equal(missing[0], "Not on file: annual financials, returns on capital, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus, price move split.");
+  assert.equal(missing[0], "Not on file: annual financials, returns on capital, financial bridges, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus, price move split.");
   assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
   assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
   assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");

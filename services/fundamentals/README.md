@@ -162,7 +162,13 @@ npm test         # contract + AAPL FY2024 income statement verification
   filing that tags only those (AAPL and NVDA tag `PaymentsOfDividends`,
   #910). Those cover every class of equity, so their facts carry an
   `all_classes_dividends` or `all_equity_repurchases` inference, read as the
-  capex one is, later filings included.
+  capex one is, later filings included. Interest expense is certified from
+  `InterestExpense`, or from `InterestExpenseNonoperating` (added in the 2024
+  taxonomy) for a filing that tags only that, with a
+  `nonoperating_interest_expense` inference. Depreciation and amortization is
+  the cash flow add-back, `DepreciationDepletionAndAmortization`. A dividends,
+  repurchases, interest or D&A line whose period disagrees with its
+  statement's is left out alone.
   Net income is
   `NetIncomeLoss`, attributable to the parent. `ProfitLoss`, which adds
   noncontrolling interest, is `net_income_consolidated`, the denominator

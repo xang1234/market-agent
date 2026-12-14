@@ -79,6 +79,11 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     // The expense recognized; it can differ from the cash flow add-back.
     metric("stock_based_compensation_expense", "Stock-based compensation expense", "flow", "currency"),
     metric("stock_based_compensation", "Stock-based compensation (cash flow add-back)", "flow", "currency"),
+    // The cash flow add-back, us-gaap DepreciationDepletionAndAmortization.
+    metric("depreciation_and_amortization", "Depreciation and amortization (cash flow add-back)", "flow", "currency"),
+    // us-gaap InterestExpense, or InterestExpenseNonoperating for a filer that
+    // tags only that, with its scope recorded (NonoperatingInterestExpenseV1).
+    metric("interest_expense", "Interest expense", "flow", "currency"),
     // SEC ingestion certifies EarningsPerShareBasic/Diluted, or the
     // continuing-operations line for a filer that tags only that, with its
     // scope recorded (ContinuingOperationsEpsV1, #875).
@@ -290,6 +295,7 @@ const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], ReadonlyArray<Readon
   ],
   all_classes_dividends: [{ metric_key: "dividends_paid", label: "Dividends paid (all classes, may include preferred and noncontrolling-interest dividends)" }],
   all_equity_repurchases: [{ metric_key: "share_repurchases", label: "Share repurchases (all equity, may include preferred stock)" }],
+  nonoperating_interest_expense: [{ metric_key: "interest_expense", label: "Interest expense (nonoperating, leaves out interest classified as operating)" }],
 };
 
 /**
