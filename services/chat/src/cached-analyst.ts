@@ -57,7 +57,7 @@ import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
-import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
+import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -395,7 +395,10 @@ const INSTRUCTIONS = [
   "You are a buy-side equity analyst writing for an individual investor deciding what to do with a stock. Answer in Markdown.",
   "",
   "How to answer:",
-  "- Lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why. When missing inputs block a full valuation call, still state the decision rule: what would make you buy, and what would make you pass, once they arrive.",
+  "- On an investment, valuation or comparison question, lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
+  "- A pure factual lookup (specific figures, dates or filing disclosures, with no buy/pass decision, valuation stance or comparison asked) gets a direct answer with cited figures: no **Verdict / Trade-off** and no bull or bear case.",
+  "- When missing inputs (withheld debt, FCF at or below zero, no share count) leave a multiple or the reverse DCF uncomputed, abstain from a valuation call: name each missing input, never estimate the multiple or treat net income as FCF, and state the decision rule, what would make you buy and what would make you pass, once they arrive.",
+  "- On every investment, valuation or comparison answer, cite at least one active warning on file: a dossier flag or warning (implied perpetual growth above the 4% long-run cap, a multiple flag, a fiscal-calendar mismatch), a 10-K risk claim, or a guidance miss.",
   "- **What the price implies**: ground valuation in the reverse DCF, the FCF growth today's price requires, set against the base rate of five-year FCF growth at that revenue scale, and in EV/FCF, EV/EBIT and P/E. Call compute_valuation whenever the question asks for custom exit multiples, a hurdle rate, scenario sensitivities, or a Call on one or more stocks.",
   "- **Business & earnings quality**, whenever on file: FCF conversion, SBC as a share of FCF, GAAP versus non-GAAP add-backs, segment concentration, the guidance beat/miss record, net cash or debt, Form 4 insider buys and sells, 13F holders, and 8-K events.",
   "- **Bull case, bear case, and falsifiers**: give each case its own falsifier, the concrete metric, margin or filing event that would prove the bull wrong and, separately, the one that would prove the bear wrong. Never restate a bull risk as the bear's falsifier.",
@@ -404,7 +407,7 @@ const INSTRUCTIONS = [
   "Fact integrity:",
   "- Never invent a figure, date or claim. Every number comes from the dossier or a tool result.",
   "- Put the dossier tag right after every figure you cite: `$62.1B [F1]`, `74.4% [D4]`, `+5.8% [P1]`. Write the figure as the dossier shows it, rounded no further than one decimal place.",
-  "- A valuation rerun returns a tag beside each figure it computes (required_growth_tag, base_rate_tag, value_per_share_tag, margin_of_safety_tag). Cite every scenario figure from a rerun with its own tag, as the rerun shows it: `$93.21 per share [D12]`.",
+  "- A valuation rerun returns a tag beside each figure it computes (required_growth_tag, base_rate_tag, terminal_growth_tag, value_per_share_tag, margin_of_safety_tag). Cite every scenario figure from a rerun with its own tag, as the rerun shows it: `$93.21 per share [D12]`.",
   "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when the claim's exact wording or figure matters. Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
@@ -452,7 +455,7 @@ const numbers = (description: string) => ({ type: "array", items: { type: "numbe
 export const TOOLS: ReadonlyArray<LlmTool> = [
   {
     name: VALUATION_TOOL,
-    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%.",
+    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, the perpetual growth each exit implies, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%.",
     parameters: {
       type: "object",
       properties: {
@@ -552,8 +555,14 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
       kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
     });
-    const scenario = (row: Scenario | Readonly<{ status: "declined" }>, exit: string) => {
-      if ("status" in row) return row;
+    const scenario = (row: Scenario | DeclinedScenario, exit: string) => {
+      const terminalTag = row.terminal_growth !== undefined && row.terminal_growth_exact !== undefined
+        ? {
+          terminal_growth_tag: entry(`Perpetual FCF growth the exit multiple implies (exit at ${exit}, ${company.required_return} required return)`, period, row.terminal_growth, row.terminal_growth_exact, "percent",
+            `g = (r × X − 1) / (X + 1), X the ${exit} exit multiple and r the ${company.required_return} required return: X = (1 + g) / (r − g) solved for g`),
+        }
+        : {};
+      if ("status" in row) return { ...row, ...terminalTag };
       const rate = row.base_rate;
       return {
         ...row,
@@ -561,6 +570,7 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
         ...(rate.kind === "value"
           ? { base_rate_tag: entry(`Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year (exit at ${exit}, ${assumptions})`, `SEC filers' history, ${rate.archive_date} archive`, rate.share, rate.share_exact, "percent", `${rate.at_or_above} of ${rate.n} windows in base-rate table ${rate.table_sha256}; ${baseRateDisclosure(rate)}`, baseRateProvenance) }
           : {}),
+        ...terminalTag,
       };
     };
     const { growth_rates: growths, exit_multiples: exits } = company.sensitivity;
