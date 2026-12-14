@@ -1390,8 +1390,20 @@ test("a live turn before the earliest base-rate archive declines the base rate a
   assert.ok(choice.kind === "table" && choice.pinned_after_cutoff);
   const pinned = choice.table;
   const { fcf, revenue } = pinned.buckets.find((bucket) => bucket.id === "revenue_50B_plus")!.metrics;
-  const disclosure = (counts: typeof fcf) => `table ${pinned.table_sha256.slice(0, 12)} from the 2026-11-24 SEC archive; pinned for the frozen golden dataset, though its archive is dated after this turn; `
-    + `5-year windows starting FY2003 to FY2020, which overlap; ${counts.outcomes.ended_early} more stopped filing before year 5 and are not counted; ${counts.non_positive_end} ended at or below zero, counted at -100%`;
+  const labels = {
+    non_positive_base: "non-positive start",
+    ended_early: "stopped filing before year 5",
+    missing_end: "missing end",
+    incompatible_definition: "incompatible definition",
+    mismatched_period: "mismatched period",
+    missing_shares: "missing shares",
+  } as const;
+  const disclosure = (counts: typeof fcf) => {
+    const excluded = Object.values(counts.outcomes).reduce((a, b) => a + b, 0);
+    const parts = (Object.keys(labels) as Array<keyof typeof labels>).flatMap((key) => (counts.outcomes[key] > 0 ? [`${counts.outcomes[key]} ${labels[key]}`] : []));
+    return `table ${pinned.table_sha256.slice(0, 12)} from the 2026-11-24 SEC archive; pinned for the frozen golden dataset, though its archive is dated after this turn; `
+      + `5-year windows starting FY2003 to FY2020, which overlap; ${excluded} more excluded (${parts.join(", ")}); ${counts.non_positive_end} ended at or below zero, counted at -100%`;
+  };
   const markdown = renderDossierMarkdown(frozen);
   const reverse = reverseOf(frozen);
   const base = derived(frozen, reverse.base_rate!);

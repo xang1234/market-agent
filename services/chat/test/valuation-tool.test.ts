@@ -64,7 +64,8 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   assert.deepEqual(base_rate, {
     kind: "value", bucket: "revenue_50B_plus", n: direct.n, at_or_above: direct.at_or_above, growth: base_rate.kind === "value" ? base_rate.growth : "",
     table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5,
-    ended_early: direct.outcomes.ended_early, non_positive_end: direct.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
+    ended_early: direct.outcomes.ended_early, excluded: Object.values(direct.outcomes).reduce((a, b) => a + b, 0), outcomes: direct.outcomes,
+    non_positive_end: direct.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
   });
 });
 
@@ -107,7 +108,10 @@ test("a live turn reads the archive from its own date on, unpinned, and none the
       assert.deepEqual([read.table_sha256, read.archive_date, read.overlapping_windows, "pinned_after_cutoff" in read], [expected.table_sha256, expected.archive.date, true, false]);
     }
     const revenue = expected.buckets.find((bucket) => bucket.id === "revenue_50B_plus")!.metrics.revenue;
-    assert.deepEqual([solved.implied_fcf_margin.ended_early, solved.implied_fcf_margin.non_positive_end], [revenue.outcomes.ended_early, revenue.non_positive_end]);
+    assert.deepEqual(
+      [solved.implied_fcf_margin.ended_early, solved.implied_fcf_margin.excluded, solved.implied_fcf_margin.outcomes, solved.implied_fcf_margin.non_positive_end],
+      [revenue.outcomes.ended_early, Object.values(revenue.outcomes).reduce((a, b) => a + b, 0), revenue.outcomes, revenue.non_positive_end],
+    );
   }
 });
 
@@ -124,11 +128,13 @@ test("compute_valuation's output names the table each base rate read, and the wi
   assert.ok(result.status === "ok" && result.companies[0]!.status === "ok");
   const shown = JSON.parse(JSON.stringify(result)) as { companies: Array<{ at_todays_multiple: { base_rate: Record<string, unknown> }; at_exit_multiples: Array<{ base_rate: Record<string, unknown> }> }> };
   const fcf = PINNED.buckets.find((bucket) => bucket.id === "revenue_50B_plus")!.metrics.fcf;
+  const fcfExcluded = Object.values(fcf.outcomes).reduce((a, b) => a + b, 0);
+  assert.equal(fcfExcluded, 185);
   for (const rate of [shown.companies[0]!.at_todays_multiple.base_rate, shown.companies[0]!.at_exit_multiples[0]!.base_rate]) {
     assert.equal(rate.kind, "value");
     assert.deepEqual(
-      { table_sha256: rate.table_sha256, archive_date: rate.archive_date, start_years: rate.start_years, horizon_years: rate.horizon_years, ended_early: rate.ended_early, non_positive_end: rate.non_positive_end, overlapping_windows: rate.overlapping_windows, pinned_after_cutoff: rate.pinned_after_cutoff },
-      { table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5, ended_early: fcf.outcomes.ended_early, non_positive_end: fcf.non_positive_end, overlapping_windows: true, pinned_after_cutoff: undefined },
+      { table_sha256: rate.table_sha256, archive_date: rate.archive_date, start_years: rate.start_years, horizon_years: rate.horizon_years, ended_early: rate.ended_early, excluded: rate.excluded, outcomes: rate.outcomes, non_positive_end: rate.non_positive_end, overlapping_windows: rate.overlapping_windows, pinned_after_cutoff: rate.pinned_after_cutoff },
+      { table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5, ended_early: fcf.outcomes.ended_early, excluded: fcfExcluded, outcomes: fcf.outcomes, non_positive_end: fcf.non_positive_end, overlapping_windows: true, pinned_after_cutoff: undefined },
     );
   }
 });
@@ -252,7 +258,8 @@ test("the year-5 FCF margin the price requires grows revenue at the median five-
   assert.deepEqual(solved.implied_fcf_margin, {
     kind: "value", margin: expected, revenue_growth: median.p50, bucket: "revenue_50B_plus", n: median.n,
     table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5,
-    ended_early: median.outcomes.ended_early, non_positive_end: median.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
+    ended_early: median.outcomes.ended_early, excluded: Object.values(median.outcomes).reduce((a, b) => a + b, 0), outcomes: median.outcomes,
+    non_positive_end: median.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
   });
   // 40% today, grown by (1 + g) / (1 + m) a year for five years.
   assert.equal(roundRational(multiplyRationals(expected!, exact("100"))!, 2).coefficient, 4935n);

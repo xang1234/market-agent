@@ -8,12 +8,14 @@ import { readdirSync, readFileSync } from "node:fs";
 
 import { parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
 import {
+  BASE_RATE_OUTCOMES,
   BASE_RATE_POINT_PLACES,
   growthBaseRate,
   growthBaseRatesAsOf,
   newestArchiveFirst,
   parseGrowthBaseRates,
   type BaseRate,
+  type BaseRateOutcome,
   type GrowthBaseRates,
 } from "../../financial-core/src/growth-base-rates.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
@@ -49,6 +51,10 @@ export type BaseRateProvenance = Readonly<{
   horizon_years: number;
   // Windows at this revenue scale whose filer stopped filing before the last year: not counted in n.
   ended_early: number;
+  // Total windows at this revenue scale excluded from n across all outcome categories.
+  excluded: number;
+  // Per-reason counts of windows excluded from n.
+  outcomes: Readonly<Record<BaseRateOutcome, number>>;
   // Of the n, the windows that ended at or below zero, counted at -100%.
   non_positive_end: number;
   // A filer starts a window in each start year, so its windows share years.
@@ -139,22 +145,34 @@ export function baseRateTableAsOf(inputs: Pick<ValuationInputsText, "call_date" 
     : { kind: "declined", reason_code: "no_table_by_cutoff", text: `No base-rate table comes from an SEC archive dated on or before ${inputs.call_date}.` };
 }
 
+const EXCLUSION_LABELS: Readonly<Record<BaseRateOutcome, (horizon: number) => string>> = {
+  non_positive_base: () => "non-positive start",
+  ended_early: (horizon) => `stopped filing before year ${horizon}`,
+  missing_end: () => "missing end",
+  incompatible_definition: () => "incompatible definition",
+  mismatched_period: () => "mismatched period",
+  missing_shares: () => "missing shares",
+};
+
 function provenance(source: Extract<TableAsOf, { kind: "table" }>, rate: Extract<BaseRate, { kind: "value" }>): BaseRateProvenance {
   const { table } = source;
+  const excluded = BASE_RATE_OUTCOMES.reduce((sum, key) => sum + rate.outcomes[key], 0);
   return {
     table_sha256: table.table_sha256, archive_date: table.archive.date, start_years: table.start_years, horizon_years: table.horizon_years,
-    ended_early: rate.outcomes.ended_early, non_positive_end: rate.non_positive_end, overlapping_windows: true,
+    ended_early: rate.outcomes.ended_early, excluded, outcomes: rate.outcomes, non_positive_end: rate.non_positive_end, overlapping_windows: true,
     ...(source.pinned_after_cutoff ? { pinned_after_cutoff: true as const } : {}),
   };
 }
 
 /** The provenance as the dossier states it beside a base-rate figure. */
 export function baseRateDisclosure(source: BaseRateProvenance): string {
+  const breakdown = BASE_RATE_OUTCOMES.flatMap((key) => (source.outcomes[key] > 0 ? [`${source.outcomes[key]} ${EXCLUSION_LABELS[key](source.horizon_years)}`] : []));
+  const exclusions = source.excluded === 0 ? "0 more excluded" : `${source.excluded} more excluded (${breakdown.join(", ")})`;
   return [
     `table ${source.table_sha256.slice(0, 12)} from the ${source.archive_date} SEC archive`,
     ...(source.pinned_after_cutoff ? ["pinned for the frozen golden dataset, though its archive is dated after this turn"] : []),
     `${source.horizon_years}-year windows starting FY${source.start_years.first} to FY${source.start_years.last}, which overlap`,
-    `${source.ended_early} more stopped filing before year ${source.horizon_years} and are not counted`,
+    exclusions,
     `${source.non_positive_end} ended at or below zero, counted at -100%`,
   ].join("; ");
 }
