@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { stableUuid } from "../src/chat-ids.ts";
-import { buildTurnDossier, rational, type FactRow } from "../src/dossier.ts";
+import { buildTurnDossier, decimalText, displayValue, rational, type FactRow } from "../src/dossier.ts";
 import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, reverseDcf, type ValuationInputsText } from "../src/valuation-tool.ts";
 import { growthBaseRate, growthBaseRatesAsOf } from "../../financial-core/src/growth-base-rates.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, type ExactRational } from "../../financial-core/src/rational.ts";
@@ -61,11 +61,13 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   // The odds are the pinned table's own count for FY2026 revenue of $200B at that growth, with the table named and its archive after the cutoff said.
   const direct = growthBaseRate(PINNED, "fcf", exact("200000000000"), rationalFromDecimal(roundRational(solved.required_growth, 4))!);
   assert.equal(direct.kind, "value");
+  const share = multiplyRationals(divideRationals(exact(String(direct.at_or_above)), exact(String(direct.n)))!, exact("100"))!;
   assert.deepEqual(base_rate, {
     kind: "value", bucket: "revenue_50B_plus", n: direct.n, at_or_above: direct.at_or_above, growth: base_rate.kind === "value" ? base_rate.growth : "",
     table_sha256: PINNED.table_sha256, archive_date: "2026-11-24", start_years: { first: 2003, last: 2020 }, horizon_years: 5,
     ended_early: direct.outcomes.ended_early, excluded: Object.values(direct.outcomes).reduce((a, b) => a + b, 0), outcomes: direct.outcomes,
     non_positive_end: direct.non_positive_end, overlapping_windows: true, pinned_after_cutoff: true,
+    share: displayValue(share, "percent"), share_exact: decimalText(share),
   });
 });
 
@@ -147,10 +149,42 @@ test("the sensitivity matrix values each growth and exit multiple exactly, with 
   assert.deepEqual(acme.sensitivity.growth_rates, ["0.00%", "10.00%", "20.00%"]);
   assert.deepEqual(acme.sensitivity.exit_multiples, ["10.00x", "20.00x", "25.00x"]);
   // Checked independently with exact fractions: V(0, 10x) = 34.2387, V(10%, 20x) = 83.6214, V(20%, 25x) = 150.0144.
-  assert.deepEqual(acme.sensitivity.cells[0]![0], { value_per_share: "$34.24", margin_of_safety: "-421.0%" });
-  assert.deepEqual(acme.sensitivity.cells[1]![1], { value_per_share: "$83.62", margin_of_safety: "-113.3%" });
-  assert.deepEqual(acme.sensitivity.cells[2]![2], { value_per_share: "$150.01", margin_of_safety: "-18.9%" });
+  const shown = (cell: (typeof acme.sensitivity.cells)[number][number]) => ("declined" in cell ? cell : { value_per_share: cell.value_per_share, margin_of_safety: cell.margin_of_safety });
+  assert.deepEqual(shown(acme.sensitivity.cells[0]![0]!), { value_per_share: "$34.24", margin_of_safety: "-421.0%" });
+  assert.deepEqual(shown(acme.sensitivity.cells[1]![1]!), { value_per_share: "$83.62", margin_of_safety: "-113.3%" });
+  assert.deepEqual(shown(acme.sensitivity.cells[2]![2]!), { value_per_share: "$150.01", margin_of_safety: "-18.9%" });
+  // Each figure carries its exact decimal: the model's own value, and the margin on it.
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
+  const model = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: exact("20") }, exact("0.1"));
+  assert.ok(model.kind === "value");
+  const margin = multiplyRationals(divideRationals(addRationals(model.value, exact("-178.4"))!, model.value)!, exact("100"))!;
+  assert.deepEqual(acme.sensitivity.cells[1]![1], { value_per_share: "$83.62", value_per_share_exact: decimalText(model.value), margin_of_safety: "-113.3%", margin_of_safety_exact: decimalText(margin) });
   assert.deepEqual(acme.at_exit_multiples.map((row) => row.exit_multiple), ["10.00x", "20.00x", "25.00x"]);
+});
+
+test("an ok valuation names its model version and the inputs it ran on, so it can be run again", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
+  assert.ok(result.status === "ok");
+  const acme = result.companies[0]!;
+  assert.ok(acme.status === "ok");
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok");
+  assert.equal(acme.model_version, "valuation_model.v1");
+  assert.deepEqual(acme.inputs, valuation.data.inputs);
+  assert.deepEqual(computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] }), result, "the same inputs and arguments give the same result");
+});
+
+test("the dossier's valuation carries the facts and sources its inputs rest on, as its reverse DCF's figures do", () => {
+  const valuation = DOSSIER.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.reverse_dcf.kind === "value");
+  const growth = DOSSIER.entries.get(valuation.data.reverse_dcf.required_growth);
+  assert.ok(growth?.kind === "derived");
+  assert.deepEqual(valuation.data.provenance, { operand_fact_ids: growth.operand_fact_ids, source_ids: growth.source_ids, bindings: growth.bindings });
+  assert.ok(valuation.data.provenance!.operand_fact_ids.length > 0 && valuation.data.provenance!.source_ids.includes(PRICE_SOURCE));
+  const thin = DOSSIER.companies[2]!.valuation;
+  assert.ok(thin.status === "ok" && thin.data.inputs === null && thin.data.provenance === undefined, "no inputs, nothing to rest on");
 });
 
 test("several companies compare in one call, in the order asked, and each decline is typed and shows no number", () => {

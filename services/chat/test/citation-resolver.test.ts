@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 
 import { buildDossierRichTextBlock, chartSeriesRefs, claimCitation, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
-import { buildTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
+import { buildTurnDossier, extendTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
 import { AS_OF, companyRead, ok, PRICE_SOURCE as PERF_SOURCE, quarter, SOURCE as FILED_SOURCE } from "./dossier-fixtures.ts";
 
 const FACT_ID = "a1111111-1111-4111-8111-111111111111";
@@ -63,6 +63,25 @@ test("a number that contradicts its entry never keeps a verified chip: the chip 
   // A sign is part of the figure: a loss written as a gain is wrong.
   assert.equal(plain(resolved.segments), "Revenue reached {$62.10B}; margin 74.40%; loss -$134.00M.");
   assert.deepEqual(resolved.warnings.map((warning) => [warning.kind, warning.id]), [["corrected", "F1"], ["corrected", "D1"], ["corrected", "D3"]]);
+});
+
+test("a valuation rerun's tagged value per share is corrected in place, with or without words before its tag, and seals the facts and sources its inputs rest on (#918)", () => {
+  const cell = {
+    kind: "derived" as const, ...base, label: "Value per share at 10.00% FCF growth a year and a 20.00x exit (5 years, 12.00% required return, 0.00% a year share change)",
+    period: "at the 2026-08-31 price", value_text: "$93.21", numeric_value: "93.2134", unit: "per_share" as const, formula: "valuation_model.v1: five years of FCF per share",
+    primary_fact_id: null, operand_fact_ids: [FACT_ID, OTHER_FACT], source_ids: [SRC, PRICE_SRC], bindings: [binding(FACT_ID), binding(OTHER_FACT)],
+  };
+  const { dossier, derived: [tag] } = extendTurnDossier(DOSSIER, { derived: [cell] });
+  assert.equal(tag, "D4", "numbered after the dossier's derived entries");
+  const lead = "At 12% required return, 10% growth and 20x exit the model gives";
+  for (const [written, shown] of [["$999.99 per share", "$93.21 per share"], ["$999.99", "$93.21"], ["$93.21 per share", "$93.21 per share"]]) {
+    const resolved = resolveDossierCitations(`${lead} ${written} [${tag}].`, dossier);
+    assert.equal(plain(resolved.segments), `${lead} ${shown}.`, written);
+    assert.deepEqual(resolved.warnings.map((warning) => [warning.kind, warning.id, warning.detail]), written.startsWith("$999.99")
+      ? [["corrected", tag, `wrote $999.99 for ${cell.label}, ${cell.period}; the dossier holds $93.21`]]
+      : []);
+    assert.deepEqual([resolved.provenance_fact_refs, resolved.source_refs], [[FACT_ID, OTHER_FACT], [SRC, PRICE_SRC]]);
+  }
 });
 
 test("written numbers parse exactly, and match within display rounding but not past it", () => {

@@ -107,6 +107,9 @@ export type DerivedEntry = Readonly<{
   series_refs?: ReadonlyArray<string>;
 }>;
 
+/** What a derived value rests on: its operand facts, their bindings, and its sources. */
+export type DerivedProvenance = Pick<DerivedEntry, "operand_fact_ids" | "source_ids" | "bindings" | "concept_scopes">;
+
 export type LabelFigure = Readonly<{ numeric_value: string; unit: DossierUnit; value_text?: string }>;
 
 export type ClaimEntry = Readonly<{
@@ -323,6 +326,8 @@ export type ValuationData = Readonly<{
   values: Readonly<Partial<Record<ValuationMetric, string>>>;
   // The inputs compute_valuation reruns the model on; null when one is not on file.
   inputs: ValuationInputsText | null;
+  // What the inputs rest on, carried by every figure compute_valuation tags; present with the inputs.
+  provenance?: DerivedProvenance;
   reverse_dcf: ReverseDcfSection;
   // Warnings that a multiple shown may mislead (multiple-flags.ts); none when no price is shown, so no multiple is.
   flags: ReadonlyArray<MultipleFlag>;
@@ -484,6 +489,16 @@ export function factBinding(row: FactRow): FactBinding {
   };
 }
 
+function derivedProvenance(operands: ReadonlyArray<FactRow>, sources: ReadonlyArray<string> = []): DerivedProvenance {
+  const scopes = conceptScopesOf(operands);
+  return {
+    operand_fact_ids: operands.map((row) => row.fact_id),
+    source_ids: [...new Set([...operands.map((row) => row.source_id), ...sources])],
+    bindings: operands.map(factBinding),
+    ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
+  };
+}
+
 /** A fact's period as the dossier names it: Q4 FY2026, FY2026, or the date it is at. */
 export function periodLabel(row: Pick<FactRow, "period_kind" | "fiscal_year" | "fiscal_period" | "period_start" | "period_end">): string {
   if (row.period_kind === "fiscal_q" && row.fiscal_year !== null && row.fiscal_period) return `${row.fiscal_period} FY${row.fiscal_year}`;
@@ -535,20 +550,16 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         ...(row.currency ? { currency: row.currency } : {}),
       });
     },
-    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) => {
-      const scopes = conceptScopesOf(input.operands);
-      return add({
+    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) =>
+      add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
         value_text: displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
         primary_fact_id: input.primary?.fact_id ?? null,
-        operand_fact_ids: input.operands.map((row) => row.fact_id),
-        source_ids: [...new Set([...input.operands.map((row) => row.source_id), ...(input.sources ?? [])])],
-        bindings: input.operands.map(factBinding),
+        ...derivedProvenance(input.operands, input.sources),
         ...(input.label_figures ? { label_figures: input.label_figures } : {}),
-        ...(scopes.length > 0 ? { concept_scopes: scopes } : {}),
-      });
-    },
+      }),
+    derivedEntry: (entry: Unnumbered<DerivedEntry>) => add(entry),
     spread: (input: { company: Company; label: string; period: string; value: ExactRational; unit: DossierUnit; formula: string; operands: ReadonlyArray<NumericEntry> }) => {
       const seriesRefs = input.operands.flatMap((entry) => (entry.kind === "series" ? [entry.series_ref] : []));
       const scopes = [...new Set(input.operands.flatMap((entry) => (entry.kind === "derived" ? entry.concept_scopes ?? [] : [])))];
@@ -586,14 +597,15 @@ export function buildTurnDossier(input: Readonly<{ as_of: string; companies: Rea
 export type ClaimAddition = Readonly<{ row: ClaimRow; company: Company; category: string }>;
 
 /**
- * The dossier with more companies, claims and price series added mid-turn, each numbered after
- * the entries it already holds, so no id the writer was shown changes. A fact, claim or series
- * it holds keeps its id. Returns the ids of the claims and series added, in the order given.
+ * The dossier with more companies, claims, price series and derived values added mid-turn, each
+ * numbered after the entries it already holds, so no id the writer was shown changes. A fact,
+ * claim or series it holds keeps its id. Returns the ids of the claims, series and derived values
+ * added, in the order given.
  */
 export function extendTurnDossier(
   prior: TurnDossier,
-  more: Readonly<{ companies?: ReadonlyArray<CompanyRead>; claims?: ReadonlyArray<ClaimAddition>; series?: ReadonlyArray<Unnumbered<SeriesEntry>> }>,
-): { dossier: TurnDossier; claims: string[]; series: string[] } {
+  more: Readonly<{ companies?: ReadonlyArray<CompanyRead>; claims?: ReadonlyArray<ClaimAddition>; series?: ReadonlyArray<Unnumbered<SeriesEntry>>; derived?: ReadonlyArray<Unnumbered<DerivedEntry>> }>,
+): { dossier: TurnDossier; claims: string[]; series: string[]; derived: string[] } {
   const book = entryBook(prior.entries);
   const reads = more.companies ?? [];
   const charts = reads.flatMap((read) => (read.perf.status === "ok" ? read.perf.data.chart_blocks : []));
@@ -601,6 +613,7 @@ export function extendTurnDossier(
   const comparison = comparisonSection(companies, prior.comparison, book);
   const claims = (more.claims ?? []).map(({ row, company, category }) => book.claim(row, company, category));
   const series = (more.series ?? []).map(book.series);
+  const derived = (more.derived ?? []).map(book.derivedEntry);
   return {
     dossier: {
       as_of: prior.as_of,
@@ -611,6 +624,7 @@ export function extendTurnDossier(
     },
     claims,
     series,
+    derived,
   };
 }
 
@@ -1219,7 +1233,10 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
-  return { status: "ok", data: { values, inputs, reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), flags, notes } };
+  return {
+    status: "ok",
+    data: { values, inputs, provenance: derivedProvenance(operands, evSources), reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources), flags, notes },
+  };
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {
