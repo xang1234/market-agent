@@ -8,6 +8,10 @@ const LISTING: Record<string, string> = {
   AMD: "62000000-0000-4000-8000-000000000002",
   AAPL: "62000000-0000-4000-8000-000000000003",
   T: "62000000-0000-4000-8000-000000000004",
+  // Dominion Energy, Duke Energy and First Commonwealth Financial, as the production resolver finds them.
+  D: "62000000-0000-4000-8000-000000000005",
+  DUK: "62000000-0000-4000-8000-000000000006",
+  FCF: "62000000-0000-4000-8000-000000000007",
 };
 const resolved = (ticker: string) => ({
   status: "resolved", input_text: ticker, normalized_input: ticker, subject_ref: { kind: "listing", id: LISTING[ticker] }, identity_level: "listing", display_label: ticker,
@@ -42,4 +46,11 @@ test("a ticker written inside a longer token is still a company the message name
 test("a dotted or ampersand ticker is resolved or noted, never dropped silently", async () => {
   assert.deepEqual(await covered("Compare BRK.B and NVDA"), { tickers: ["NVDA"], notFound: ["BRK", "B"] });
   assert.deepEqual((await covered("Compare AT&T and NVDA")).tickers, ["T", "NVDA"]);
+});
+
+test("an abbreviation of a figure the dossier shows is that figure, never a company (#934)", async () => {
+  assert.deepEqual(await covered("What is AAPL's ROIC and D&A?"), { tickers: ["AAPL"], notFound: [] });
+  assert.deepEqual(await covered("What FCF growth does AMD's current price imply in a reverse DCF, and what's its EV/FCF?"), { tickers: ["AMD"], notFound: [] });
+  assert.deepEqual((await covered("Compare D and DUK")).tickers, ["D", "DUK"], "D written as a word is Dominion");
+  assert.deepEqual((await covered("What is D's D&A?")).tickers, ["D"], "D outside its D&A is Dominion");
 });
