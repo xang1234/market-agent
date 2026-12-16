@@ -46,8 +46,9 @@ export type FlagInput = Readonly<{
 // - small_denominator: a $0.10 fall in diluted EPS multiplies the P/E by EPS / (EPS − 0.10), which is more
 //   than 2 exactly when EPS < $0.20; at or under $0.10 the fall leaves no positive EPS at all.
 // - peak_margin: trailing four-quarter operating margin above the nearest-rank 80th percentile (the
-//   ⌈0.8·n⌉-th lowest) of at least five fiscal years before those quarters. For five to nine years, as the
-//   loader's seven-year window gives (dossier-loaders.ts loadIssuerFacts), that is the second-highest year.
+//   ⌈0.8·n⌉-th lowest) of at least five fiscal years before those quarters: the second-highest year for five
+//   to nine years, the third-highest for the ten or eleven the loader's window can give (dossier-loaders.ts
+//   loadIssuerFacts).
 const CASH_CONVERSION_FLOOR = amountOf("0.5");
 const EPS_MOVE = amountOf("0.10");
 const SMALL_EPS = multiplyRationals(EPS_MOVE, amountOf("2"))!;

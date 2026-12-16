@@ -36,6 +36,7 @@ import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
+import { earningsReactions, earningsReactionsMarkdown, marginHistory, marginHistoryMarkdown, type EarningsReactions, type MarginHistory, type ReactionInputs } from "./lookback.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { floorMath, floorMathLines, type DailyClose, type FloorMath } from "./floor-math.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
@@ -311,6 +312,8 @@ export type CompanyRead = Readonly<{
   window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
   // Every close of the floor math's five-year window, when the price was read (floor-math.ts).
   daily_closes?: SectionStatus<ReadonlyArray<DailyClose>>;
+  // Item 2.02 releases, daily bars and "EPS next Q" captures for the earnings-day reactions (lookback.ts).
+  earnings?: SectionStatus<ReactionInputs>;
 }>;
 
 // ---------------------------------------------------------------------------
@@ -359,7 +362,8 @@ export type GuidanceData = Readonly<{ rows: ReadonlyArray<string>; summary: Read
 export type NonGaapData = Readonly<{ quarters: ReadonlyArray<string>; recurring: ReadonlyArray<string> }>;
 export type HoldersData = Readonly<{ filing_period: IsoDate; ids: ReadonlyArray<string> }>;
 // Each latest capture with its changes, then the windows with no capture; growth puts consensus beside reported and required growth.
-export type ConsensusData = Readonly<{ lines: ReadonlyArray<string>; growth: ReadonlyArray<string> }>;
+// ids: each shown capture's entry by capture id, for a section that holds a figure against the same capture (lookback.ts).
+export type ConsensusData = Readonly<{ lines: ReadonlyArray<string>; growth: ReadonlyArray<string>; ids: Readonly<Record<string, string>> }>;
 
 export type CompanyDossier = Readonly<{
   issuer_id: string;
@@ -383,6 +387,8 @@ export type CompanyDossier = Readonly<{
   price_move: SectionStatus<PriceMoveSection>;
   floor_math: SectionStatus<FloorMath>;
   change_grid: SectionStatus<ChangeGrid>;
+  margin_history: SectionStatus<MarginHistory>;
+  earnings_reactions: SectionStatus<EarningsReactions>;
 }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
@@ -656,7 +662,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const reverse = valuation.status === "ok" ? valuation.data.reverse_dcf : null;
   const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
   const basis = splitBasis(read, asOf);
-  const sections: Omit<CompanyDossier, "reinvestment_profile"> = {
+  const sections: Omit<CompanyDossier, "reinvestment_profile" | "margin_history" | "earnings_reactions"> = {
     issuer_id: read.issuer_id,
     company: read.company,
     profile: read.profile,
@@ -697,6 +703,12 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     reinvestment_profile: returns.status === "ok"
       ? reinvestmentProfile({ years, company, book, basis, payout: returns.data.payout, sbc_share: annual.status === "ok" ? annual.data[0]!.values.sbc_share_of_fcf : undefined })
       : passThrough(returns),
+    // Last, so the lookback reuses the entries the sections above hold and numbers its own after them.
+    margin_history: facts.status === "ok" ? marginHistory(read, facts.data, years, company, book, { annual, returns }) : passThrough(facts),
+    earnings_reactions: earningsReactions(read.earnings, {
+      quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book,
+      shown: { quarters: sections.quarterly_financials, consensus: sections.consensus },
+    }),
   };
 }
 
@@ -1533,7 +1545,7 @@ const ROLLING_FIELDS = new Set(["eps_next_q", "eps_next_y", "eps_growth_this_y",
 const GROWTH_FIELDS = new Set(["eps_growth_this_y", "eps_growth_next_y", "eps_growth_next_5y"]);
 
 // A capture whose value is not a number ("-" for none) states nothing, so it is left out, never read as zero.
-const consensusValue = (row: ConsensusRow) => rational(row.raw_value.replace(/[%,$\s]/gu, ""));
+export const consensusValue = (row: ConsensusRow) => rational(row.raw_value.replace(/[%,$\s]/gu, ""));
 const consensusLabel = (row: ConsensusRow) => `${row.raw_label}${row.fiscal_period ? ` (${row.fiscal_period})` : ""}`;
 const newestCapture = (a: ConsensusRow, b: ConsensusRow) =>
   b.captured_on.localeCompare(a.captured_on) || a.field_key.localeCompare(b.field_key) || a.source_id.localeCompare(b.source_id) || a.capture_id.localeCompare(b.capture_id);
@@ -1599,7 +1611,10 @@ function consensusSection(captures: ReadonlyArray<ConsensusRow>, context: Consen
   });
   if (shown.length === 0) return { status: "not_on_file" };
   const gaps = windows.filter(({ captured }) => !captured).map(({ days, from, to }) => `No ${days}-day change: no capture on file from ${from} to ${to}.`);
-  return { status: "ok", data: { lines: [...shown.map(({ line }) => line), ...gaps], growth: growthLines(shown.filter(({ row }) => GROWTH_FIELDS.has(row.field_key)), context, named) } };
+  return {
+    status: "ok",
+    data: { lines: [...shown.map(({ line }) => line), ...gaps], growth: growthLines(shown.filter(({ row }) => GROWTH_FIELDS.has(row.field_key)), context, named), ids: Object.fromEntries(shown.map(({ row, id }) => [row.capture_id, id])) },
+  };
 }
 
 // Reported growth, consensus growth and the growth the price requires, side by side, and the gap
@@ -1818,7 +1833,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["reinvestment_profile", "reinvestment profile"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
-  ["price_move", "price move split"], ["floor_math", "floor math"],
+  ["price_move", "price move split"], ["floor_math", "floor math"], ["margin_history", "margin and ROIC history"], ["earnings_reactions", "earnings-day reactions"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -1870,6 +1885,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     if (company.change_grid.status === "ok") out.push("", ...changeGridMarkdown(company.change_grid.data, tagged));
     if (company.returns_on_capital.status === "ok") out.push("", ...returnsOnCapitalMarkdown(company.returns_on_capital.data, named, tagged));
     if (company.reinvestment_profile.status === "ok") out.push("", ...reinvestmentProfileMarkdown(company.reinvestment_profile.data, named, tagged));
+    if (company.margin_history.status === "ok") out.push("", ...marginHistoryMarkdown(company.margin_history.data, tagged));
     if (company.financial_bridges.status === "ok") out.push("", ...financialBridgesMarkdown(company.financial_bridges.data, named, tagged));
     if (company.valuation.status === "ok") {
       const v = company.valuation.data;
@@ -1915,6 +1931,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
         }
       }
     }
+    if (company.earnings_reactions.status === "ok") out.push("", ...earningsReactionsMarkdown(company.earnings_reactions.data, tagged));
     if (company.guidance_record.status === "ok") {
       out.push("", "### Guidance record", ...company.guidance_record.data.rows.map((row) => `- ${row}`), ...company.guidance_record.data.summary.map((row) => `- ${row}`));
     }
