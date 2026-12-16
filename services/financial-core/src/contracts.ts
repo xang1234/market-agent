@@ -306,7 +306,7 @@ export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept
     case "pretax_from_parts":
       return { label: "Derived", text: `Pretax income is the sum of its domestic and foreign parts, the only pretax lines the filing tags for this period; the sum equals its net income plus income tax expense.` };
     case "share_count_scale":
-      return { label: "Scale", text: `${inference.concept} is filed without its scale: the same filing's net income (${inference.net_income ?? "?"}) over its EPS (${inference.eps ?? "?"}) ties to the count only at ${inference.scale ?? "a power of 1,000 times"} the filed figure, so it is read at that scale.` };
+      return { label: "Scale", text: `${inference.concept} is filed without its scale: the same filing's net income (${inference.net_income ?? "?"}) over its EPS (${inference.eps ?? "?"}) ties to the count only at ${inference.scale ?? "a power of 1,000"} times the filed figure, so it is read at that scale.` };
     case "productive_assets_capex":
       return { label: "Scope", text: `Capex is filed as ${inference.concept}, which may include purchased intangibles as well as PP&E.` };
     case "continuing_operations_ocf":

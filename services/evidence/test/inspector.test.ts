@@ -472,6 +472,26 @@ test("dividends and repurchases filed for every class of equity name their conce
   assert.ok((await fact("Dividends Paid", [])).rows.every((row) => row.label !== "Scope"));
 });
 
+test("a count read at a scale it was not filed at, a D&A scope and a pretax total summed from its parts each say so (#932, #914)", async () => {
+  const fact = (metric_name: string, quality_flags: unknown[]) => inspectFactRow(factRow({
+    value: "716400000", unit: "shares", currency: null, metric_name,
+    period_kind: "fiscal_y", fiscal_year: 2025, fiscal_period: "FY", quality_flags,
+  }));
+  const shares = await fact("Weighted-average diluted shares", [{
+    kind: "share_count_scale", concept: "WeightedAverageNumberOfDilutedSharesOutstanding", scale: "1000000",
+    eps_concept: "EarningsPerShareDiluted", eps: "11.95", net_income: "8563000000",
+  }]);
+  assert.deepEqual(shares.rows.at(-1), { label: "Scale", value: "WeightedAverageNumberOfDilutedSharesOutstanding is filed without its scale: the same filing's net income (8563000000) over its EPS (11.95) ties to the count only at 1000000 times the filed figure, so it is read at that scale." });
+  const da = await fact("Depreciation and amortization", [{ kind: "depreciation_only_da", concept: "Depreciation" }]);
+  assert.deepEqual(da.rows.at(-1), { label: "Scope", value: "D&A is filed as Depreciation, which leaves out amortization and depletion." });
+  const pretax = await fact("Pretax income", [{
+    kind: "pretax_from_parts", concept: "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+    parts: ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesForeign"],
+    corroborated_by: ["NetIncomeLoss", "IncomeTaxExpenseBenefit"],
+  }]);
+  assert.deepEqual(pretax.rows.at(-1), { label: "Derived", value: "Pretax income is the sum of its domestic and foreign parts, the only pretax lines the filing tags for this period; the sum equals its net income plus income tax expense." });
+});
+
 test("a derived fact lists the facts it was computed from, as their own inspections word them, before its source", async () => {
   const Q3_REVENUE = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
   const Q2_REVENUE = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
