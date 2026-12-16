@@ -72,9 +72,12 @@ const finvizConsensus = devProvidersBaseUrl === null ? null : pacedConsensusSide
 
 // The latest fiscal years and quarters a company's filings are fetched for
 // when a turn names it with none on file; one companyfacts download stores
-// them all. Twelve quarters: the dossier's eight, each with its year-ago one.
+// them all, so more quarters cost no SEC request. Sixteen quarters: the floor
+// math's own-low P/E reads TTM EPS at closes two years back (#940), each the
+// prior fiscal year plus the year's quarters to date less the same quarters a
+// year earlier, which reaches back nearly four years.
 const TURN_SEC_READS: ReadonlyMap<string, number> = new Map([["revenue", 10]]);
-const TURN_SEC_QUARTERS = 12;
+const TURN_SEC_QUARTERS = 16;
 
 // Live mode only, as hydrateYtdBars: the turn-hydration.ts gates.
 const hydrateTurn = createTurnHydrator({
