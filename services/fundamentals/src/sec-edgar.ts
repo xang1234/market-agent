@@ -574,8 +574,9 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
   }
   const sums = new Map<string, SecPartsSum>();
   const parts = input.family === "income" && input.fiscal_period === "FY" && !seenKeys.has("pretax_income") && !seenKeys.has("pretax_income_before_equity_method")
-    && resolvedPeriodStart !== null && tokens.get("net_income")?.accn !== undefined
-    ? pretaxFromParts(usGaap, tokens.get("net_income")!.accn, resolvedPeriodStart, resolvedPeriodEnd, !reportsNoncontrollingInterest(usGaap, resolvedPeriodStart, resolvedPeriodEnd))
+    && resolvedPeriodStart !== null && tokens.get("income_tax_expense")?.accn !== undefined
+    // The filing whose tax line the statement read, which the sum's check needs anyway.
+    ? pretaxFromParts(usGaap, tokens.get("income_tax_expense")!.accn, resolvedPeriodStart, resolvedPeriodEnd, !reportsNoncontrollingInterest(usGaap, resolvedPeriodStart, resolvedPeriodEnd))
     : null;
   if (parts !== null) {
     lines.push({ metric_key: "pretax_income", value_num: Number(parts.total), unit: "currency", currency: "USD", scale: 1, coverage_level: "full" });
