@@ -38,6 +38,7 @@ import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.t
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { earningsReactions, earningsReactionsMarkdown, marginHistory, marginHistoryMarkdown, type EarningsReactions, type MarginHistory, type ReactionInputs } from "./lookback.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
+import { floorMath, floorMathLines, type DailyClose, type FloorMath } from "./floor-math.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
 import { reinvestmentProfile, reinvestmentProfileMarkdown, type ReinvestmentProfile } from "./reinvestment-profile.ts";
@@ -309,6 +310,8 @@ export type CompanyRead = Readonly<{
   consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
   // Each price-move window's start close, when the price was read (price-move.ts).
   window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
+  // Every close of the floor math's five-year window, when the price was read (floor-math.ts).
+  daily_closes?: SectionStatus<ReadonlyArray<DailyClose>>;
   // Item 2.02 releases, daily bars and "EPS next Q" captures for the earnings-day reactions (lookback.ts).
   earnings?: SectionStatus<ReactionInputs>;
 }>;
@@ -382,6 +385,7 @@ export type CompanyDossier = Readonly<{
   reinvestment_profile: SectionStatus<ReinvestmentProfile>;
   financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
+  floor_math: SectionStatus<FloorMath>;
   change_grid: SectionStatus<ChangeGrid>;
   margin_history: SectionStatus<MarginHistory>;
   earnings_reactions: SectionStatus<EarningsReactions>;
@@ -687,6 +691,9 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     financial_bridges: facts.status === "ok" ? financialBridges(years, company, book, basis) : passThrough(facts),
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
+      : passThrough(facts),
+    floor_math: facts.status === "ok"
+      ? floorMath({ company, book, price: read.price, closes: read.daily_closes, rows: facts.data, years, quarters: periodsOf(facts.data, "fiscal_q"), asOf, basis })
       : passThrough(facts),
     change_grid: facts.status === "ok" ? changeGrid(periodsOf(facts.data, "fiscal_q"), years, facts.data, company, book, basis) : passThrough(facts),
   };
@@ -1826,7 +1833,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["reinvestment_profile", "reinvestment profile"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
-  ["price_move", "price move split"], ["margin_history", "margin and ROIC history"], ["earnings_reactions", "earnings-day reactions"],
+  ["price_move", "price move split"], ["floor_math", "floor math"], ["margin_history", "margin and ROIC history"], ["earnings_reactions", "earnings-day reactions"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -1893,6 +1900,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       out.push(...flagLines(v.flags, named));
       for (const note of v.notes) out.push(`- ${note}`);
     }
+    if (company.floor_math.status === "ok") out.push("", ...floorMathLines(company.floor_math.data, tagged));
     if (company.segments.status === "ok") {
       const s = company.segments.data;
       out.push("", `### Segments, ${s.period}${s.period_count === 1 ? " (only period on file; no prior segment history)" : ""}`);

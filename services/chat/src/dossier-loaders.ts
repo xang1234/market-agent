@@ -48,6 +48,7 @@ import {
   type TurnDossier,
 } from "./dossier.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf-block.ts";
+import { OWN_LOW_YEARS, type DailyClose } from "./floor-math.ts";
 import type { ReactionInputs } from "./lookback.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
 
@@ -253,7 +254,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const priceRead = Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
     ? { status: "not_on_file" } as const
     : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined))));
-  const [{ company, listing }, profile, facts, splits, price, window_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings] = await Promise.all([
+  const [{ company, listing }, profile, facts, splits, price, window_closes, daily_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings] = await Promise.all([
     listingRead,
     profileRead,
     factsRead,
@@ -262,6 +263,9 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     Promise.all([listingRead, priceRead]).then(([{ listing }, latest]) => (listing === null || latest.status !== "ok"
       ? { status: "not_on_file" } as const
       : section(async (): Promise<SectionStatus<ReadonlyArray<WindowClose>>> => ({ status: "ok", data: await loadWindowCloses(db, read, listing, latest.data.trade_date) })))),
+    Promise.all([listingRead, priceRead]).then(([{ listing }, latest]) => (listing === null || latest.status !== "ok"
+      ? { status: "not_on_file" } as const
+      : section(async (): Promise<SectionStatus<ReadonlyArray<DailyClose>>> => ({ status: "ok", data: await loadDailyCloses(db, read, listing, latest.data.trade_date) })))),
     listingRead.then(({ listing }) => (listing === null
       ? { status: "not_on_file" } as const
       : section(() => loadPerformance(db, read, listing, turn, shared && shared.chart.then((chart) => ({ chart, index: shared.index })))))),
@@ -301,6 +305,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     filing_claims,
     consensus,
     window_closes,
+    daily_closes,
     earnings,
   };
 }
@@ -976,6 +981,30 @@ async function loadPerformance(db: QueryExecutor, read: IssuerRead, listing: Lis
 // reference date; a window with no such close is left out.
 export async function loadWindowCloses(db: QueryExecutor, read: IssuerRead, listing: Listing, endDate: string): Promise<WindowClose[]> {
   const starts = PRICE_MOVE_YEARS.map((years) => ({ years, date: yearsBefore(endDate, years) }));
+  const closes = await storedCloses(db, read, listing, "exists (select 1 from unnest($4::date[]) as start(day) where b.ts >= start.day - interval '9 days' and b.ts < start.day + interval '2 days')", starts.map((start) => start.date));
+  return starts.flatMap(({ years, date }) => {
+    const close = closes.find((row) => row.date <= date && row.date > shiftDate(date, -7));
+    return close === undefined ? [] : [{ years, ...close }];
+  });
+}
+
+// Every stored split-adjusted daily close of the floor math's window, the five
+// years to `endDate` (the latest price's session), one a session: the newest
+// stamp, from the range fetched last, among the closes loadWindowCloses would
+// read, so each is dated and on a split basis as those are.
+export async function loadDailyCloses(db: QueryExecutor, read: IssuerRead, listing: Listing, endDate: string): Promise<DailyClose[]> {
+  const start = yearsBefore(endDate, OWN_LOW_YEARS);
+  const closes = await storedCloses(db, read, listing, "b.ts >= $4::date - interval '2 days'", start);
+  const bySession = new Map<string, DailyClose>();
+  for (const close of closes) if (close.date >= start && !bySession.has(close.date)) bySession.set(close.date, close);
+  return [...bySession.values()];
+}
+
+// Completed split-adjusted daily closes by the cutoff matching `bars` (a SQL
+// condition on b.ts reading $4), newest stamp first and, for one stamp, the
+// range fetched last first. A close's split basis is its range's fetch date,
+// which must not postdate the cutoff's reference date.
+async function storedCloses(db: QueryExecutor, read: IssuerRead, listing: Listing, bars: string, window: unknown): Promise<DailyClose[]> {
   const { rows } = await db.query<{ ts: Date | string; close: string; source_id: string; range_as_of: Date | string; fetched_at: Date | string }>(
     `select b.ts, b.close::text as close, r.source_id::text as source_id, r.as_of as range_as_of, r.fetched_at
        from market_bar_ranges r
@@ -985,17 +1014,13 @@ export async function loadWindowCloses(db: QueryExecutor, read: IssuerRead, list
         and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
         and r.as_of <= $2::timestamptz and b.ts <= $2::timestamptz
         and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-        and exists (select 1 from unnest($4::date[]) as start(day) where b.ts >= start.day - interval '9 days' and b.ts < start.day + interval '2 days')
+        and ${bars}
       order by b.ts desc, r.fetched_at desc, r.bar_range_id`,
-    [listing.id, read.as_of, read.user_id, starts.map((start) => start.date)],
+    [listing.id, read.as_of, read.user_id, window],
   );
-  const closes = rows.flatMap((row) => {
+  return rows.flatMap((row) => {
     const bar = storedClose(row, read.as_of, listing.timezone);
     return bar === null ? [] : [{ date: bar.date, close: row.close, source_id: row.source_id, as_filed_on: bar.basis }];
-  });
-  return starts.flatMap(({ years, date }) => {
-    const close = closes.find((row) => row.date <= date && row.date > shiftDate(date, -7));
-    return close === undefined ? [] : [{ years, ...close }];
   });
 }
 
