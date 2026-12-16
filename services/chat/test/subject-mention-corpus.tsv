@@ -64,8 +64,8 @@ chat-cases	Show AAPL's operating margin trend	AAPL
 chat-cases	Show HD's operating margin trend	HD
 chat-cases	Show MSFT's operating margin trend	MSFT
 dev-chat	Summarize the key risks in KO's latest 10-K	KO
-eval-suite	Value NVDA at a 12% required return, 10% annual FCF growth and a 20x exit multiple. If NVDA also buys back 2% of its shares a year, how much does that add to value per share?	NVDA FCF "If"
-eval-suite	What FCF growth does AMD's current price imply in a reverse DCF, and what's its EV/FCF?	FCF AMD DCF EV
+eval-suite	Value NVDA at a 12% required return, 10% annual FCF growth and a 20x exit multiple. If NVDA also buys back 2% of its shares a year, how much does that add to value per share?	NVDA "If"
+eval-suite	What FCF growth does AMD's current price imply in a reverse DCF, and what's its EV/FCF?	AMD
 chat-cases	What about fiscal 2025?	-
 dev-chat	What are MU's market cap and P/E ratio, and its net cash and total debt for the latest fiscal year?	MU
 dev-chat	What are MU's market cap and P/E ratio?	MU
@@ -76,7 +76,7 @@ dev-chat	What does Coca-Cola say about its competitive position?	-
 chat-cases	What does KO sell?	KO
 chat-cases	What does MU sell?	MU
 chat-cases	What drives AAPL's margins?	AAPL
-issue-934	What is AAPL's ROIC and D&A?	AAPL ROIC D
+issue-934	What is AAPL's ROIC and D&A?	AAPL
 eval-suite	What is AMD's free cash flow yield at today's price?	AMD
 eval-suite	What is AMD's free cash flow?	AMD
 dev-chat	What is MSFT trading at?	MSFT

@@ -88,10 +88,11 @@ function writtenMentions(text: string | null | undefined): Array<{ text: string;
 }
 
 // Whether a question writes a name as a company's: as whole words (wordsOf),
-// at least once outside a phrase of research-scope.ts's closed catalogs ("CASH"
-// of "FREE CASH FLOW" is the metric), and, with capital, with a capital letter in its
-// first word as written ("eBay", not "it"). Without capital, a name no whole
-// word matches ("NVDA" of "NVDA/AMD") is kept: nothing shows it is a metric's.
+// at least once outside a phrase of research-scope.ts's closed catalogs or a
+// figure's abbreviation ("CASH" of "FREE CASH FLOW" is the metric, "D" of "D&A"
+// the figure), and, with capital, with a capital letter in its first word as
+// written ("eBay", not "it"). Without capital, a name no word matches is kept:
+// nothing shows it is a metric's.
 function companyNameIn(question: string): (name: string, options?: { capital?: boolean }) => boolean {
   const written = wordsOf(question);
   const lower = written.map((word) => word.toLowerCase());
@@ -108,13 +109,11 @@ function companyNameIn(question: string): (name: string, options?: { capital?: b
   };
 }
 
-// A text's words as written: split at whitespace, each without the quotes,
-// brackets, emphasis, cashtag or hashtag sign and sentence punctuation around
-// it or a possessive, so a dotted or dashed ticker ("BRK.B.") is one word.
+// A text's words: its runs of letters, split where writtenMentions splits a
+// ticker, so a term written as one ("D&A", "EV/FCF") is matched over the very
+// words its tickers come from (#507).
 function wordsOf(text: string): string[] {
-  return text.split(/\s+/u)
-    .map((word) => word.replace(/^["'“‘(\[*$#]+|[.,;:?!)\]*"'”’]+$/gu, "").replace(/['’]s$/u, ""))
-    .filter(Boolean);
+  return text.split(/[^\p{L}]+/u).filter(Boolean);
 }
 
 // Where the words run, in order, through the question's words.
@@ -126,11 +125,17 @@ function runsOf(words: ReadonlyArray<string>, question: ReadonlyArray<string>): 
   return starts;
 }
 
+// The abbreviations the dossier labels its figures with ("ROIC", "Capex / D&A",
+// "EV / FCF", "reverse DCF"). A question that writes one asks for the figure, so
+// a ticker it spells (FCF, or D of D&A) names no company there (#934).
+const FIGURE_ABBREVIATIONS = ["ROIC", "ROIIC", "NOPAT", "D&A", "FCF", "OCF", "SBC", "EV", "DCF"];
+
 const CATALOG_PHRASES = [
   ...PROPOSABLE_METRICS.flatMap(({ metric_key, label }) => [metric_key, label]),
   ...SCOPE_FACETS,
   ...PERIOD_FIELDS,
   ...INCOME_ITEMS,
+  ...FIGURE_ABBREVIATIONS,
 ].map((phrase) => wordsOf(phrase.replaceAll("_", " ")).map((word) => word.toLowerCase()));
 
 // An SEC form a question names, which would split into a ticker: "8-K" and
