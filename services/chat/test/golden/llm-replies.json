@@ -6,11 +6,11 @@
     },
     {
       "match": "Explain the differences and show the evidence",
-      "text": "**Verdict / Trade-off:** NVDA's lead over AMD is profitability. Its operating margin was 64.9% [D2] in Q4 FY2026, against AMD's 14.4% [D43] in Q2 FY2026, and its year-to-date return is 5.8% [P1] against AMD's 3.2% [P3]. Their fiscal quarters end months apart, so the latest quarters compared are January 2026 for NVDA and June 2026 for AMD.\n\n**The evidence:** NVDA's Data Center segment brought in $55.2B [F42] of its $62.1B [F1] quarter. AMD's margin was hit a year earlier, when its operating income was -$134.0M [F64] in Q2 FY2025. Management said: [C1]\n\n**Falsifier:** a quarter in which AMD's operating margin closes most of the gap would break the case for NVDA."
+      "text": "**Verdict / Trade-off:** NVDA's lead over AMD is profitability. Its operating margin was 64.9% [D2] in Q4 FY2026, against AMD's 14.4% [D98] in Q2 FY2026, and its year-to-date return is 5.8% [P1] against AMD's 3.2% [P3]. Their fiscal quarters end months apart, so the latest quarters compared are January 2026 for NVDA and June 2026 for AMD.\n\n**The evidence:** NVDA's Data Center segment brought in $55.2B [F42] of its $62.1B [F1] quarter. AMD's margin was hit a year earlier, when its operating income was -$134.0M [F64] in Q2 FY2025. Management said: [C1]\n\n**Falsifier:** a quarter in which AMD's operating margin closes most of the gap would break the case for NVDA."
     },
     {
       "match": "Compare it with AMD YTD",
-      "text": "**Verdict / Trade-off:** NVDA has outperformed AMD this year, up 5.8% [P1] against AMD's 3.2% [P3] from the Dec 31, 2025 close to the Aug 31, 2026 close. Choose NVDA if you believe data center demand keeps its margin lead; choose AMD if you believe its faster recent growth narrows it.\n\nNVDA's latest quarter brought $62.1B [F1] of revenue at a 74.4% gross margin [D1]; AMD's brought $11.2B [F46] at 54.0% [D42]. Their fiscal quarters end months apart: NVDA's Q4 FY2026 ended in January 2026, AMD's Q2 FY2026 in June 2026."
+      "text": "**Verdict / Trade-off:** NVDA has outperformed AMD this year, up 5.8% [P1] against AMD's 3.2% [P3] from the Dec 31, 2025 close to the Aug 31, 2026 close. Choose NVDA if you believe data center demand keeps its margin lead; choose AMD if you believe its faster recent growth narrows it.\n\nNVDA's latest quarter brought $62.1B [F1] of revenue at a 74.4% gross margin [D1]; AMD's brought $11.2B [F46] at 54.0% [D97]. Their fiscal quarters end months apart: NVDA's Q4 FY2026 ended in January 2026, AMD's Q2 FY2026 in June 2026."
     },
     {
       "match": "Analyze NVDA",
