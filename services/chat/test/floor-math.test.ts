@@ -1,20 +1,22 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, renderDossierMarkdown, type CompanyRead, type DossierEntry, type FactRow, type TurnDossier } from "../src/dossier.ts";
 import type { DailyClose, FloorMath } from "../src/floor-math.ts";
-import { AS_OF, companyRead, LISTING, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, LISTING, ok, PRICE_SOURCE, quarter, SOURCE, year } from "./dossier-fixtures.ts";
 
 const B = (billions: number) => String(BigInt(billions) * 1_000_000_000n);
 const CLOSE = { value: "100", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "market_bar" as const, as_filed_on: "2026-08-31", currency: "USD" };
 const SPLITS_NONE = { status: "ok" as const, listing_id: LISTING, timezone: "America/New_York", checked_at: "2026-09-01T12:00:00.000Z", splits: [] };
 
-// Calendar fiscal years. Quarterly diluted EPS of $0.75 from 2020 to 2025, so every TTM is $3.00.
+// Calendar fiscal years. Quarterly diluted EPS of $0.75 from 2020 to 2025, so every TTM is $3.00, each filed 40 days after its period ends.
 const QUARTER_ENDS = ["03-31", "06-30", "09-30", "12-31"] as const;
+const filed = (end: string) => new Date(Date.parse(`${end}T00:00:00Z`) + 40 * 86_400_000).toISOString().slice(0, 10);
 const EPS = [2020, 2021, 2022, 2023, 2024, 2025].flatMap((fy) => [
   ...QUARTER_ENDS.flatMap((end, i) => quarter(`${fy}-${end}`, fy, `Q${i + 1}`, { eps_diluted: "0.75" })),
   ...year(`${fy}-12-31`, fy, { eps_diluted: "3.00" }),
-]);
+]).map((row) => ({ ...row, as_filed_on: filed(row.period_end!) }));
 // The trailing four quarters, FY2025: $100B revenue at a 40% operating margin; FY2025 itself: 10B diluted shares.
 const TRAILING = [
   ...QUARTER_ENDS.flatMap((end, i) => quarter(`2025-${end}`, 2025, `Q${i + 1}`, { revenue: B(25), operating_income: B(10) })),
@@ -190,17 +192,52 @@ test("the own-low floor declines on unreadable closes, a gap in the EPS, a TTM a
   assert.deepEqual(low(build(ROWS, { daily_closes: ok(late) })), ["incompatible_basis", "The 2022-05-02 close cannot be put on the cutoff's split basis."]);
   // The window's first sessions read a TTM to 2021-06-30, which needs 2020's quarters.
   assert.deepEqual(low(build(without(ROWS, "eps_diluted", "2020-06-30"))), ["incomplete_quarter_set",
-    "TTM diluted EPS to 2021-06-30 cannot be formed: the fiscal year or quarters it sums are not all on file."]);
+    "Of the diluted EPS filed before the 2021-08-31 close: TTM diluted EPS to 2021-06-30 cannot be formed: the fiscal year or quarters it sums are not all on file."]);
+  assert.deepEqual(low(build(ROWS.filter((row) => row.metric_key !== "eps_diluted" || row.period_end! >= "2021-09-30"))), ["missing_input",
+    "No diluted EPS on file was filed before the 2021-08-31 close."]);
+});
+
+test("a close reads only the diluted EPS filed before its session", () => {
+  // The FY2022 10-K, with diluted EPS of $4.00 for the year and $1.75 for Q4: filed after the $36 close of 2023-03-15, the close
+  // reads the TTM to 2022-09-30, $3.00, so 12x, not 9x.
+  const tenK = { fiscal_y: "4.00", fiscal_q: "1.75" } as Readonly<Record<string, string>>;
+  const lowAt = (filedOn: string) => {
+    const dossier = build(ROWS.map((row) => (row.metric_key === "eps_diluted" && row.period_end === "2022-12-31" ? { ...row, value: tenK[row.period_kind]!, as_filed_on: filedOn } : row)));
+    const low = (floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).floors[1]!;
+    return low.kind === "value" ? shown(dossier, low.multiple) : declined(low);
+  };
+  const before = "Lowest trailing P/E, 2021-08-31 to 2026-08-31, 2023-03-15 close / TTM diluted EPS to 2022-09-30: 12.00x";
+  assert.equal(lowAt("2023-03-20"), before);
+  // A filing dated the session itself may have come after the close.
+  assert.equal(lowAt("2023-03-15"), before);
+  assert.equal(lowAt("2023-03-14"), "Lowest trailing P/E, 2021-08-31 to 2026-08-31, 2023-03-15 close / TTM diluted EPS to 2022-12-31: 9.00x");
+});
+
+test("the own low cites every bar range of its closes and every EPS figure its trailing P/Es read", () => {
+  const older = stableUuid("floor-math-test:older-range");
+  const dossier = build(ROWS, { daily_closes: ok(CLOSES.map((row) => (row.date < "2024-01-01" ? { ...row, source_id: older } : row))) });
+  const low = (floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).floors[1]!;
+  assert.equal(low.kind, "value");
+  if (low.kind !== "value") return;
+  // The TTMs to 2021-06-30 through 2025-12-31 sum each fiscal year 2020 to 2025 and each year's first three quarters, never a fourth.
+  const read = EPS.filter((row) => row.fiscal_period !== "Q4").map((row) => row.fact_id).sort();
+  for (const [id, sources] of [[low.multiple, [SOURCE, older, PRICE_SOURCE]], [low.eps, [SOURCE, older, PRICE_SOURCE]]] as const) {
+    const entry = dossier.entries.get(id!) as Extract<DossierEntry, { kind: "derived" }>;
+    assert.deepEqual([...entry.operand_fact_ids].sort(), read);
+    assert.deepEqual([...entry.source_ids].sort(), [...sources].sort());
+    assert.equal(entry.bindings.length, read.length);
+  }
 });
 
 test("a close stored before a split is restated to the cutoff's basis before it is held against EPS", () => {
-  // A 2-for-1 split on 2024-06-03: a $50 close fetched 2024-01-02 is $25 on today's basis, 8.33x on $3.00 (EPS filed 2026-02-25, after the split).
+  // A 2-for-1 split on 2024-06-03: a $50 close fetched 2024-01-02 is $25 on today's basis, and the $3.00 TTM to 2023-09-30, filed
+  // before the split, is $1.50: 16.67x. Unrestated, the close would be 33.33x, above the $36 close's 24x.
   const splits = { ...SPLITS_NONE, splits: [{ execution_date: "2024-06-03", split_from: "1", split_to: "2", provider_ref: null }] };
   const closes = CLOSES.map((row) => (row.date === "2023-12-29" ? { ...row, close: "50", as_filed_on: "2024-01-02" } : row));
   const dossier = build(ROWS, { splits, daily_closes: ok(closes) });
   const floor = floorOf(dossier) as Extract<FloorMath, { kind: "value" }>;
   const low = floor.floors[1]!;
-  assert.equal(low.kind === "value" && shown(dossier, low.multiple), "Lowest trailing P/E, 2021-08-31 to 2026-08-31, 2023-12-29 close / TTM diluted EPS to 2023-09-30: 8.33x");
+  assert.equal(low.kind === "value" && shown(dossier, low.multiple), "Lowest trailing P/E, 2021-08-31 to 2026-08-31, 2023-12-29 close / TTM diluted EPS to 2023-09-30: 16.67x");
 });
 
 test("the writer reads the floor math after the valuation, every value tagged, whatever order the rows and closes arrive in", () => {

@@ -1,17 +1,18 @@
 // Floor math (#929), after Gregory Blotnick's test of a long: how far the price stands above a floor multiple. A stated table of
 // floor P/Es gives the EPS the price requires at each: 10x, his nightmare multiple, and the stock's own lowest trailing P/E over two
-// to five years of stored closes to the price. The nightmare case is 10x the lower of TTM diluted EPS and flattened EPS (the median
-// fiscal-year net margin of multiple-flags.ts's mid-cycle EPS, on trailing revenue), with its move from the price. Arithmetic at
-// stated multiples, never a forecast or a probability (ADR 0005, ADR 0006).
+// to five years of stored closes to the price, each close on the EPS filed before its session. The nightmare case is 10x the lower
+// of TTM diluted EPS and flattened EPS (the median fiscal-year net margin of multiple-flags.ts's mid-cycle EPS, on trailing revenue),
+// with its move from the price. Arithmetic at stated multiples, never a forecast or a probability (ADR 0005, ADR 0006).
 
 import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import { figureLabel } from "../../financial-core/src/definitions.ts";
+import { localDateOf } from "../../financial-core/src/public-time.ts";
 import { dayNumber, endsQuartersApart } from "../../financial-core/src/periods.ts";
 import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import { rational, type Book, type Company, type DossierUnit, type FactRow, type Period, type PriceSectionStatus, type SectionStatus, type SplitBasis } from "./dossier.ts";
 import { midCycleInputs } from "./multiple-flags.ts";
-import { epsTables, priceOnBasis, TTM_RULE, ttmAt, yearsBefore, type EpsTables, type Ttm } from "./price-move.ts";
+import { epsTables, priceOnBasis, TTM_RULE, ttmAt, yearsBefore, type Ttm } from "./price-move.ts";
 
 /** A stored split-adjusted daily close, dated by its exchange-local session, and the date its split basis is as of (loadDailyCloses). */
 export type DailyClose = Readonly<{ date: IsoDate; close: string; source_id: string; as_filed_on: IsoDate }>;
@@ -75,7 +76,6 @@ type Context = Readonly<{
   currency: string;
   date: IsoDate;
   source: string;
-  eps: EpsTables;
   ttm: Ttm;
   entry: (entry: Readonly<{ label: string; period: string; value: ExactRational; unit: DossierUnit; formula: string; operands: ReadonlyArray<FactRow>; sources: ReadonlyArray<string> }>) => string;
   // The EPS the price requires at a floor multiple, as an entry.
@@ -88,11 +88,15 @@ const FLOORS: ReadonlyArray<(context: Context) => FloorReading> = [
   ownLowFloor,
 ];
 
+// The date a diluted EPS figure was filed, in restateFact's order: the filing its split basis is as of, else the date reported,
+// else the date read.
+const filedOn = (row: FactRow, zone: string): IsoDate => row.as_filed_on ?? (row.reported_at === null ? localDateOf(Date.parse(row.as_of), zone) : row.reported_at.slice(0, 10));
+
 // The lowest of price / TTM EPS over the longest run of stored closes to the price with no gap over a week, at most five years and at
-// least two: each close on the cutoff's split basis over TTM diluted EPS to the latest fiscal period end on or before it. EPS may
-// leave no quarter out.
+// least two: each close on the cutoff's split basis over TTM diluted EPS to the latest fiscal period end among the figures filed
+// before its session (a filing is dated, not timed, so one dated the session may follow its close). EPS may leave no quarter out.
 function ownLowFloor(context: Context): FloorReading {
-  const { closes, basis } = context.input;
+  const { closes, basis, rows } = context.input;
   const { date } = context;
   const earliest = yearsBefore(date, OWN_LOW_YEARS);
   const least = yearsBefore(date, OWN_LOW_MIN_YEARS);
@@ -112,39 +116,47 @@ function ownLowFloor(context: Context): FloorReading {
   const span = `${first} to ${date}`;
   const not = (reason_code: string, text: string): FloorReading => ({ label: `the lowest trailing P/E, ${span}`, ...declined(reason_code, text) });
 
+  const eps = rows.filter((row) => row.metric_key === "eps_diluted").map((row) => ({ row, filed: filedOn(row, basis.zone) }));
+  const filings = [...new Set(eps.map((figure) => figure.filed))].sort((a, b) => a.localeCompare(b));
+  // One TTM for each latest filing date before a close: the figures filed by then decide it.
   const ttms = new Map<IsoDate, Ttm>();
   let low: Readonly<{ close: DailyClose; ttm: Ttm; pe: ExactRational }> | null = null;
   for (const close of run) {
-    const end = context.eps.ends.find((date) => date <= close.date);
-    if (end === undefined) return not("missing_input", `No diluted EPS period on file ends on or before ${close.date}.`);
-    let ttm = ttms.get(end);
+    const known = filings.filter((day) => day < close.date).at(-1) ?? "";
+    let ttm = ttms.get(known);
     if (ttm === undefined) {
-      const read = ttmAt(context.eps, end, basis, context.currency);
-      if (read.kind === "declined") return not(read.reason_code, read.text);
+      const tables = epsTables(eps.filter((figure) => figure.filed <= known).map((figure) => figure.row));
+      const end = tables.ends[0];
+      if (end === undefined) return not("missing_input", `No diluted EPS on file was filed before the ${close.date} close.`);
+      const read = ttmAt(tables, end, basis, context.currency);
+      if (read.kind === "declined") return not(read.reason_code, `Of the diluted EPS filed before the ${close.date} close: ${read.text}`);
       if (read.scope !== context.ttm.scope) return not("incompatible_definition", `TTM diluted EPS to ${end} and to ${context.ttm.end} are filed under different scopes (continuing operations and total).`);
       if (rationalSign(read.value) <= 0) return not("non_positive_denominator", `TTM diluted EPS to ${end} is ${perShare(read.value)}, so the trailing P/E is undefined on part of ${span}.`);
       ttm = read;
-      ttms.set(end, ttm);
+      ttms.set(known, ttm);
     }
     const restated = basis.restate(rational(close.close)!, "price", close.as_filed_on);
     if (restated === null) return not("incompatible_basis", `The ${close.date} close cannot be put on the cutoff's split basis.`);
     const pe = div(restated, ttm.value);
     if (low === null || compareRationals(pe, low.pe) < 0) low = { close, ttm, pe };
   }
-  const used = [...ttms.keys()].sort((a, b) => b.localeCompare(a));
+  const used = [...new Set([...ttms.values()].map((read) => read.end))].sort((a, b) => b.localeCompare(a));
   for (let i = 1; i < used.length; i += 1) {
     if (!endsQuartersApart(used[i - 1]!, used[i]!, 1)) return not("missing_input", `No diluted EPS period on file ends between ${used[i]} and ${used[i - 1]}.`);
   }
   // A run that reaches two years back holds closes, so a low is set.
   const { close, ttm, pe } = low!;
+  // The minimum cites what establishes it: every EPS figure the run's TTMs read and every bar range its closes come from.
+  const operands = [...new Map([...ttms.values()].flatMap((read) => read.rows).map((row) => [row.fact_id, row])).values()];
+  const sources = [...new Set(run.map((each) => each.source_id))].sort((a, b) => a.localeCompare(b));
   const multiple = context.entry({
     label: `Lowest trailing P/E, ${span}`, period: `${close.date} close / TTM diluted EPS to ${ttm.end}`, value: pe, unit: "multiple",
-    formula: `the lowest, over every stored session from ${first} to ${date} (the longest run of closes to the price with no gap over a week, ${OWN_LOW_MIN_YEARS} to ${OWN_LOW_YEARS} years), of the split-adjusted close / TTM diluted EPS to the latest fiscal period end on or before it; ${TTM_RULE}`,
-    operands: ttm.rows, sources: [close.source_id],
+    formula: `the lowest, over every stored session from ${first} to ${date} (the longest run of closes to the price with no gap over a week, ${OWN_LOW_MIN_YEARS} to ${OWN_LOW_YEARS} years), of the split-adjusted close / TTM diluted EPS to the latest fiscal period end among the figures filed before that session; ${TTM_RULE}`,
+    operands, sources,
   });
   return {
     label: `the lowest trailing P/E, ${span} (the ${close.date} close on TTM EPS to ${ttm.end})`, kind: "value", multiple,
-    eps: context.required(pe, `the lowest trailing P/E, ${span}`, "price / the lowest trailing P/E", ttm.rows, [close.source_id]),
+    eps: context.required(pe, `the lowest trailing P/E, ${span}`, "price / the lowest trailing P/E", operands, sources),
   };
 }
 
@@ -211,7 +223,7 @@ export function floorMath(input: FloorInput): SectionStatus<FloorMath> {
 
   const entry: Context["entry"] = (row) => book.derived({ company, primary: null, currency, ...row });
   const context: Context = {
-    input, price, currency, date: end.trade_date, source: end.source_id, eps, ttm, entry,
+    input, price, currency, date: end.trade_date, source: end.source_id, ttm, entry,
     required: (multiple, at, formula, operands, sources) => entry({
       label: `EPS the price requires at ${at}`, period: `at the ${end.trade_date} price`, value: div(price, multiple), unit: "per_share", formula, operands, sources: [end.source_id, ...sources],
     }),
