@@ -158,6 +158,9 @@ test("peak_margin: trailing operating margin above the second-highest of six pas
 test("peak_margin declines without five consecutive past years or four current quarters, and says when the mid-cycle P/E is not computed", () => {
   const { 2022: _dropped, ...gapped } = RISING;
   assert.deepEqual(declined(flagsOf(build([...BASE, ...marginYears(gapped)])).flag("peak_margin")),
+    ["missing_input", "3 consecutive fiscal years before the four quarters to Q2 FY2027 are on file with revenue and net income; 5 are needed."]);
+  // FY2022 has net income but no operating income: the median net margin reads six years, the 80th percentile three.
+  assert.deepEqual(declined(flagsOf(build(without([...BASE, ...marginYears(RISING)], "operating_income", ENDS[2022]!))).flag("peak_margin")),
     ["missing_input", "3 consecutive fiscal years before the four quarters to Q2 FY2027 are on file with revenue, operating income and net income; the test needs 5."]);
   assert.deepEqual(declined(flagsOf(build(without([...BASE, ...marginYears(RISING)], "operating_income", "2026-01-25"))).flag("peak_margin")),
     ["missing_input", "Operating income for the four quarters to Q2 FY2027 is not all on file."]);

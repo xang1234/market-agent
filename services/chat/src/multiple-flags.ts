@@ -189,38 +189,38 @@ function divergenceInputs({ years }: FlagInput): Divergence | Declined {
   };
 }
 
-export type Peak = Readonly<{
-  // Newest first.
+const yearMargin = (year: Period, metric: "operating_income" | "net_income") => ({ end: year.end, value: ratio(amount(year.facts.get(metric)!), amount(year.facts.get("revenue")!)) });
+
+export type MidCycle = Readonly<{
+  // Newest first: the trailing four quarters, and the run of fiscal years before them.
   quarters: ReadonlyArray<Period>;
   history: ReadonlyArray<Period>;
-  margin: ExactRational;
-  threshold: ExactRational;
-  rank: number;
+  revenue: ExactRational;
   median_net_margin: ExactRational;
+  // The four quarters' revenue, and each fiscal year's revenue and net income.
   rows: Readonly<{ quarters: ReadonlyArray<FactRow>; history: ReadonlyArray<FactRow> }>;
   // The price over the mid-cycle EPS is the mid-cycle P/E.
-  mid_cycle: Readonly<{ eps: ExactRational; shares: FactRow }> | Readonly<{ reason_code: ReasonCode; why: string }>;
+  eps: Readonly<{ value: ExactRational; shares: FactRow }> | Readonly<{ reason_code: ReasonCode; why: string }>;
 }>;
 
-const MARGIN_METRICS = ["revenue", "operating_income", "net_income"] as const;
+const NET_MARGIN_METRICS = ["revenue", "net_income"] as const;
 
-/** The trailing four quarters' operating margin against the fiscal years before them, and the mid-cycle EPS at their median net margin. */
-export function peakInputs({ years, quarters, price, restate_shares }: Pick<FlagInput, "years" | "quarters" | "price" | "restate_shares">): Peak | Declined {
+/** Mid-cycle EPS: the median net margin of the fiscal years before the trailing four quarters, on those quarters' revenue, over the latest fiscal year's diluted shares. */
+export function midCycleInputs({ years, quarters, currency, restate_shares }: Pick<FlagInput, "years" | "quarters" | "restate_shares"> & Readonly<{ currency: string }>): MidCycle | Declined {
   const latest = quarters[0];
   if (!latest) return decline("missing_input", "No fiscal quarter is on file.");
   const earlier = [1, 2, 3].map((steps) => quarters.find((quarter) => endsQuartersApart(latest.end, quarter.end, steps)));
   if (earlier.some((quarter) => quarter === undefined)) return decline("missing_input", `The four quarters to ${latest.label}, matched by end date, are not all on file.`);
   const four = [latest, ...(earlier as Period[])];
-  const revenue = four.map((quarter) => quarter.facts.get("revenue")!);
-  const operating = four.map((quarter) => quarter.facts.get("operating_income"));
-  if (operating.some((row) => row === undefined)) return decline("missing_input", `Operating income for the four quarters to ${latest.label} is not all on file.`);
-  const quarterRows = [...revenue, ...(operating as FactRow[])];
-  if (currencyOf(quarterRows) === null) return decline("incompatible_currency", `Revenue and operating income for the four quarters to ${latest.label} are not all in one currency.`);
+  const revenue = four.map((quarter) => quarter.facts.get("revenue"));
+  if (revenue.some((row) => row === undefined)) return decline("missing_input", `Revenue for the four quarters to ${latest.label} is not all on file.`);
+  const revenueRows = revenue as FactRow[];
+  if (currencyOf(revenueRows) === null) return decline("incompatible_currency", `Revenue for the four quarters to ${latest.label} is not all in one currency.`);
   const newestYear = years[0];
   if (newestYear && latest.end < newestYear.end) {
     return decline("stale_input", `The newest quarter on file, ${latest.label}, ends before the newest fiscal year, ${newestYear.label}, so the trailing four quarters are not current.`);
   }
-  const ttmRevenue = sum(revenue.map(amount));
+  const ttmRevenue = sum(revenueRows.map(amount));
   if (rationalSign(ttmRevenue) <= 0) return decline("non_positive_revenue", `Revenue for the four quarters to ${latest.label} is zero or less, so there is no margin.`);
 
   // The run of fiscal years a year apart by end date, newest first, that end before the trailing quarters'
@@ -229,44 +229,74 @@ export function peakInputs({ years, quarters, price, restate_shares }: Pick<Flag
   for (const year of years.filter((candidate) => candidate.end < four[3]!.end)) {
     const previous = history.at(-1);
     if (previous && !endsStepsApart(previous.end, year.end, 12)) break;
-    const rows = MARGIN_METRICS.map((metric) => year.facts.get(metric));
+    const rows = NET_MARGIN_METRICS.map((metric) => year.facts.get(metric));
     if (rows.some((row) => row === undefined) || currencyOf(rows as FactRow[]) === null || rationalSign(amount(rows[0]!)) <= 0) break;
     history.push(year);
   }
   if (history.length < MIN_HISTORY_YEARS) {
-    return decline("missing_input", `${history.length} consecutive fiscal years before the four quarters to ${latest.label} are on file with revenue, operating income and net income; the test needs ${MIN_HISTORY_YEARS}.`);
+    return decline("missing_input", `${history.length} consecutive fiscal years before the four quarters to ${latest.label} are on file with revenue and net income; ${MIN_HISTORY_YEARS} are needed.`);
   }
-  const yearMargin = (year: Period, metric: "operating_income" | "net_income") => ({ end: year.end, value: ratio(amount(year.facts.get(metric)!), amount(year.facts.get("revenue")!)) });
-  const operatingMargins = history.map((year) => yearMargin(year, "operating_income")).sort(byValue);
   const netMargins = history.map((year) => yearMargin(year, "net_income")).sort(byValue);
   const n = history.length;
-  // ⌈0.8·n⌉ in integers.
-  const rank = Math.floor((4 * n + 4) / 5);
   const median = n % 2 === 1
     ? netMargins[(n - 1) / 2]!.value
     : ratio(addRationals(netMargins[n / 2 - 1]!.value, netMargins[n / 2]!.value)!, amountOf("2"));
 
-  // Mid-cycle EPS: median net margin × trailing revenue / the latest fiscal year's diluted shares, the shares
-  // the P/E's diluted EPS was divided by.
+  // The latest fiscal year's diluted shares, the shares the P/E's diluted EPS was divided by.
   const shareRow = newestYear?.facts.get("weighted_average_diluted_shares");
   const shares = shareRow && (shareRow.coverage_level === undefined || shareRow.coverage_level === "full") ? restate_shares(shareRow) : null;
-  const mid_cycle = shareRow === undefined || shares === null
+  const eps = shareRow === undefined || shares === null
     ? { reason_code: "ineligible_input" as const, why: "the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis" }
     : rationalSign(shares) <= 0
       ? { reason_code: "non_positive_denominator" as const, why: "the latest fiscal year's diluted share count is zero or less" }
-    : currencyOf(revenue) !== price.currency
-      ? { reason_code: "incompatible_currency" as const, why: `revenue is not in ${price.currency}, the price's currency` }
+    : currencyOf(revenueRows) !== currency
+      ? { reason_code: "incompatible_currency" as const, why: `revenue is not in ${currency}, the price's currency` }
       : rationalSign(median) <= 0
         ? { reason_code: "non_positive_base" as const, why: "the median net margin is zero or negative" }
-        : { eps: ratio(multiplyRationals(median, ttmRevenue)!, shares), shares: shareRow };
+        : { value: ratio(multiplyRationals(median, ttmRevenue)!, shares), shares: shareRow };
 
   return {
-    quarters: four, history,
-    margin: ratio(sum(operating.map((row) => amount(row!))), ttmRevenue),
-    threshold: operatingMargins[rank - 1]!.value, rank,
-    median_net_margin: median,
-    rows: { quarters: quarterRows, history: history.flatMap((year) => MARGIN_METRICS.map((metric) => year.facts.get(metric)!)) },
-    mid_cycle,
+    quarters: four, history, revenue: ttmRevenue, median_net_margin: median,
+    rows: { quarters: revenueRows, history: history.flatMap((year) => NET_MARGIN_METRICS.map((metric) => year.facts.get(metric)!)) },
+    eps,
+  };
+}
+
+type Peak = Readonly<{
+  mid: MidCycle;
+  // Newest first: the mid-cycle's fiscal years up to the first without operating income in revenue's currency.
+  history: ReadonlyArray<Period>;
+  margin: ExactRational;
+  threshold: ExactRational;
+  rank: number;
+  // The four quarters' revenue and operating income.
+  quarter_rows: ReadonlyArray<FactRow>;
+}>;
+
+/** The trailing four quarters' operating margin against the fiscal years before them, beside the mid-cycle EPS. */
+function peakInputs(input: FlagInput): Peak | Declined {
+  const mid = midCycleInputs({ ...input, currency: input.price.currency });
+  if (isDeclined(mid)) return mid;
+  const latest = mid.quarters[0]!;
+  const operating = mid.quarters.map((quarter) => quarter.facts.get("operating_income"));
+  if (operating.some((row) => row === undefined)) return decline("missing_input", `Operating income for the four quarters to ${latest.label} is not all on file.`);
+  const quarter_rows = [...mid.rows.quarters, ...(operating as FactRow[])];
+  if (currencyOf(quarter_rows) === null) return decline("incompatible_currency", `Revenue and operating income for the four quarters to ${latest.label} are not all in one currency.`);
+  const stop = mid.history.findIndex((year) => {
+    const row = year.facts.get("operating_income");
+    return row === undefined || currencyOf([row, year.facts.get("revenue")!]) === null;
+  });
+  const history = stop === -1 ? mid.history : mid.history.slice(0, stop);
+  if (history.length < MIN_HISTORY_YEARS) {
+    return decline("missing_input", `${history.length} consecutive fiscal years before the four quarters to ${latest.label} are on file with revenue, operating income and net income; the test needs ${MIN_HISTORY_YEARS}.`);
+  }
+  const operatingMargins = history.map((year) => yearMargin(year, "operating_income")).sort(byValue);
+  // ⌈0.8·n⌉ in integers.
+  const rank = Math.floor((4 * history.length + 4) / 5);
+  return {
+    mid, history, quarter_rows, rank,
+    margin: ratio(sum(operating.map((row) => amount(row!))), mid.revenue),
+    threshold: operatingMargins[rank - 1]!.value,
   };
 }
 
@@ -333,25 +363,25 @@ const RULES = [
     text: (peak, present) => {
       const span = `the ${peak.history.length} fiscal years from ${peak.history.at(-1)!.label} to ${peak.history[0]!.label}`;
       const reading = present
-        ? `Operating margin over the four quarters to ${peak.quarters[0]!.label} is above the 80th percentile of ${span}: the multiples may rest on peak-cycle earnings.`
-        : `Operating margin over the four quarters to ${peak.quarters[0]!.label} is at or below the 80th percentile of ${span}.`;
-      return "why" in peak.mid_cycle ? `${reading} The mid-cycle P/E is not computed: ${peak.mid_cycle.why}.` : reading;
+        ? `Operating margin over the four quarters to ${peak.mid.quarters[0]!.label} is above the 80th percentile of ${span}: the multiples may rest on peak-cycle earnings.`
+        : `Operating margin over the four quarters to ${peak.mid.quarters[0]!.label} is at or below the 80th percentile of ${span}.`;
+      return "why" in peak.mid.eps ? `${reading} The mid-cycle P/E is not computed: ${peak.mid.eps.why}.` : reading;
     },
     refs: (peak, cite) => {
-      const quarters = `${peak.quarters[3]!.label} to ${peak.quarters[0]!.label}`;
-      const years = `${peak.history.at(-1)!.label} to ${peak.history[0]!.label}`;
+      const { mid } = peak;
+      const quarters = `${mid.quarters[3]!.label} to ${mid.quarters[0]!.label}`;
+      const span = (history: ReadonlyArray<Period>) => `${history.at(-1)!.label} to ${history[0]!.label}`;
       const n = peak.history.length;
-      const historyRows = (metric: string) => peak.rows.history.filter((row) => row.metric_key === "revenue" || row.metric_key === metric);
       const ids = [
-        cite.derived({ label: "Operating margin, trailing four quarters", period: quarters, period_end: peak.quarters[0]!.end, value: percent(peak.margin), unit: "percent", formula: "sum of the four quarters' operating income / sum of their revenue", primary: null, operands: peak.rows.quarters }),
-        cite.derived({ label: `80th-percentile fiscal-year operating margin (nearest rank, ${n} years)`, period: years, period_end: peak.history[0]!.end, value: percent(peak.threshold), unit: "percent", formula: `the ${peak.rank}th lowest of ${n} fiscal-year operating margins (operating income / revenue)`, primary: null, operands: historyRows("operating_income") }),
-        cite.derived({ label: `Median fiscal-year net margin (${n} years)`, period: years, period_end: peak.history[0]!.end, value: percent(peak.median_net_margin), unit: "percent", formula: "median of fiscal-year net income / revenue", primary: null, operands: historyRows("net_income") }),
+        cite.derived({ label: "Operating margin, trailing four quarters", period: quarters, period_end: mid.quarters[0]!.end, value: percent(peak.margin), unit: "percent", formula: "sum of the four quarters' operating income / sum of their revenue", primary: null, operands: peak.quarter_rows }),
+        cite.derived({ label: `80th-percentile fiscal-year operating margin (nearest rank, ${n} years)`, period: span(peak.history), period_end: peak.history[0]!.end, value: percent(peak.threshold), unit: "percent", formula: `the ${peak.rank}th lowest of ${n} fiscal-year operating margins (operating income / revenue)`, primary: null, operands: peak.history.flatMap((year) => [year.facts.get("revenue")!, year.facts.get("operating_income")!]) }),
+        cite.derived({ label: `Median fiscal-year net margin (${mid.history.length} years)`, period: span(mid.history), period_end: mid.history[0]!.end, value: percent(mid.median_net_margin), unit: "percent", formula: "median of fiscal-year net income / revenue", primary: null, operands: mid.rows.history }),
       ];
-      if ("eps" in peak.mid_cycle) {
+      if ("value" in mid.eps) {
         ids.push(cite.derived({
-          label: "Mid-cycle P/E", period: cite.price.period, value: ratio(cite.price.value, peak.mid_cycle.eps), unit: "multiple", currency: cite.price.currency,
+          label: "Mid-cycle P/E", period: cite.price.period, value: ratio(cite.price.value, mid.eps.value), unit: "multiple", currency: cite.price.currency,
           formula: "price / (median fiscal-year net margin × trailing four quarters' revenue / latest fiscal year's diluted shares, split-restated)", primary: null,
-          operands: [...historyRows("net_income"), ...peak.rows.quarters.filter((row) => row.metric_key === "revenue"), peak.mid_cycle.shares], sources: cite.price.source_ids,
+          operands: [...mid.rows.history, ...mid.rows.quarters, mid.eps.shares], sources: cite.price.source_ids,
         }));
       }
       return ids;

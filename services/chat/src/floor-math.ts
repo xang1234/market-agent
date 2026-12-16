@@ -10,7 +10,7 @@ import { dayNumber, endsQuartersApart } from "../../financial-core/src/periods.t
 import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import { rational, type Book, type Company, type DossierUnit, type FactRow, type Period, type PriceSectionStatus, type SectionStatus, type SplitBasis } from "./dossier.ts";
-import { peakInputs } from "./multiple-flags.ts";
+import { midCycleInputs } from "./multiple-flags.ts";
 import { epsTables, priceOnBasis, TTM_RULE, ttmAt, yearsBefore, type EpsTables, type Ttm } from "./price-move.ts";
 
 /** A stored split-adjusted daily close, dated by its exchange-local session, and the date its split basis is as of (loadDailyCloses). */
@@ -141,25 +141,24 @@ function ownLowFloor(context: Context): FloorReading {
 // 10x the lower of TTM diluted EPS and flattened EPS, and its move from the price.
 function nightmare(context: Context): Nightmare | Declined {
   const { years, quarters, basis } = context.input;
-  const peak = peakInputs({
-    years, quarters, price: { value: context.price, currency: context.currency, period: `at the ${context.date} price`, source_ids: [] },
+  const mid = midCycleInputs({
+    years, quarters, currency: context.currency,
     restate_shares: (row) => {
       const restated = basis.restateFact(row, "share_count_average");
       return restated.status === "ok" ? restated.value : null;
     },
   });
-  if ("declined" in peak) return declined(peak.reason_code, `Flattened EPS needs the mid-cycle net margin: ${peak.text}`);
-  if ("why" in peak.mid_cycle) return declined(peak.mid_cycle.reason_code, `Flattened EPS is not computed: ${peak.mid_cycle.why}.`);
+  if ("declined" in mid) return declined(mid.reason_code, `Flattened EPS needs the mid-cycle net margin: ${mid.text}`);
+  if ("why" in mid.eps) return declined(mid.eps.reason_code, `Flattened EPS is not computed: ${mid.eps.why}.`);
 
-  const flat = peak.mid_cycle.eps;
-  const history = `${peak.history.at(-1)!.label} to ${peak.history[0]!.label}`;
-  const revenue = peak.rows.quarters.filter((row) => row.metric_key === "revenue");
-  const flatOperands = [...peak.rows.history.filter((row) => row.metric_key !== "operating_income"), ...revenue, peak.mid_cycle.shares];
-  const flatPeriod = `net margins ${history}; revenue for the four quarters to ${peak.quarters[0]!.label}`;
+  const flat = mid.eps.value;
+  const history = `${mid.history.at(-1)!.label} to ${mid.history[0]!.label}`;
+  const flatOperands = [...mid.rows.history, ...mid.rows.quarters, mid.eps.shares];
+  const flatPeriod = `net margins ${history}; revenue for the four quarters to ${mid.quarters[0]!.label}`;
   const flattened = context.entry({
     label: "Flattened EPS (mid-cycle net margin on trailing revenue)", period: flatPeriod,
     value: flat, unit: "per_share",
-    formula: `median fiscal-year net margin of the ${peak.history.length} fiscal years ${history} × the trailing four quarters' revenue / the latest fiscal year's diluted shares, split-restated`,
+    formula: `median fiscal-year net margin of the ${mid.history.length} fiscal years ${history} × the trailing four quarters' revenue / the latest fiscal year's diluted shares, split-restated`,
     operands: flatOperands, sources: [],
   });
   const on = compareRationals(flat, context.ttm.value) < 0 ? "flattened" : "trailing";

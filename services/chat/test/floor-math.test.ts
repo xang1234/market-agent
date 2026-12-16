@@ -124,11 +124,20 @@ test("the section declines on EPS at or below zero, an unverified split history,
   assert.equal(build(ROWS, { price: { status: "not_on_file" } }).companies[0]!.floor_math.status, "not_on_file");
 });
 
+test("a filer with no operating income line, as banks file, still gets flattened EPS and the nightmare case", () => {
+  const dossier = build(ROWS.filter((row) => row.metric_key !== "operating_income"));
+  const night = (floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).nightmare;
+  assert.equal(night.kind, "value", night.kind === "declined" ? night.text : "");
+  if (night.kind !== "value") return;
+  assert.equal(shown(dossier, night.flattened), "Flattened EPS (mid-cycle net margin on trailing revenue), net margins FY2019 to FY2024; revenue for the four quarters to Q4 FY2025: $1.50");
+  assert.equal(shown(dossier, night.move), "Nightmare case's move from the 2026-08-31 price, at the 2026-08-31 price: -85.00%");
+});
+
 test("the nightmare case declines without five fiscal years, diluted shares, revenue in the price's currency, or a positive median margin", () => {
   const nightmare = (dossier: TurnDossier) => declined((floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).nightmare);
   const { 2021: _gap, ...gapped } = SIX;
   assert.deepEqual(nightmare(build([...EPS, ...TRAILING, ...history(gapped)])), ["missing_input",
-    "Flattened EPS needs the mid-cycle net margin: 3 consecutive fiscal years before the four quarters to Q4 FY2025 are on file with revenue, operating income and net income; the test needs 5."]);
+    "Flattened EPS needs the mid-cycle net margin: 3 consecutive fiscal years before the four quarters to Q4 FY2025 are on file with revenue and net income; 5 are needed."]);
   assert.deepEqual(nightmare(build(without(ROWS, "weighted_average_diluted_shares", "2025-12-31"))), ["ineligible_input",
     "Flattened EPS is not computed: the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis."]);
   assert.deepEqual(nightmare(build(history({ 2019: -10, 2020: -12, 2021: -14, 2022: 16, 2023: 18, 2024: -20 }).concat(EPS, TRAILING))), ["non_positive_base",
