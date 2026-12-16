@@ -40,6 +40,7 @@ import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./m
 import { floorMath, floorMathLines, type DailyClose, type FloorMath } from "./floor-math.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
+import { reinvestmentProfile, reinvestmentProfileMarkdown, type ReinvestmentProfile } from "./reinvestment-profile.ts";
 import { changeGrid, changeGridMarkdown, type ChangeGrid } from "./change-grid.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
@@ -377,6 +378,7 @@ export type CompanyDossier = Readonly<{
   filing_claims: SectionStatus<ReadonlyArray<string>>;
   consensus: SectionStatus<ConsensusData>;
   returns_on_capital: SectionStatus<ReturnsOnCapital>;
+  reinvestment_profile: SectionStatus<ReinvestmentProfile>;
   financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
   floor_math: SectionStatus<FloorMath>;
@@ -654,7 +656,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const reverse = valuation.status === "ok" ? valuation.data.reverse_dcf : null;
   const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
   const basis = splitBasis(read, asOf);
-  return {
+  const sections: Omit<CompanyDossier, "reinvestment_profile"> = {
     issuer_id: read.issuer_id,
     company: read.company,
     profile: read.profile,
@@ -688,6 +690,13 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
       ? floorMath({ company, book, price: read.price, closes: read.daily_closes, rows: facts.data, years, quarters: periodsOf(facts.data, "fiscal_q"), asOf, basis })
       : passThrough(facts),
     change_grid: facts.status === "ok" ? changeGrid(periodsOf(facts.data, "fiscal_q"), years, facts.data, company, book, basis) : passThrough(facts),
+  };
+  const returns = sections.returns_on_capital;
+  return {
+    ...sections,
+    reinvestment_profile: returns.status === "ok"
+      ? reinvestmentProfile({ years, company, book, basis, payout: returns.data.payout, sbc_share: annual.status === "ok" ? annual.data[0]!.values.sbc_share_of_fcf : undefined })
+      : passThrough(returns),
   };
 }
 
@@ -1806,7 +1815,7 @@ const SCOPED_LABELS: Readonly<Partial<Record<PeriodMetric, string | null>>> = {
 };
 
 const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
-  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
+  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["reinvestment_profile", "reinvestment profile"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
   ["price_move", "price move split"], ["floor_math", "floor math"],
@@ -1860,6 +1869,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     periods("Fiscal years (newest first)", company.annual_financials);
     if (company.change_grid.status === "ok") out.push("", ...changeGridMarkdown(company.change_grid.data, tagged));
     if (company.returns_on_capital.status === "ok") out.push("", ...returnsOnCapitalMarkdown(company.returns_on_capital.data, named, tagged));
+    if (company.reinvestment_profile.status === "ok") out.push("", ...reinvestmentProfileMarkdown(company.reinvestment_profile.data, named, tagged));
     if (company.financial_bridges.status === "ok") out.push("", ...financialBridgesMarkdown(company.financial_bridges.data, named, tagged));
     if (company.valuation.status === "ok") {
       const v = company.valuation.data;
