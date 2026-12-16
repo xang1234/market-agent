@@ -36,6 +36,7 @@ import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
+import { earningsReactions, earningsReactionsMarkdown, marginHistory, marginHistoryMarkdown, type EarningsReactions, type MarginHistory, type ReactionInputs } from "./lookback.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
@@ -306,6 +307,8 @@ export type CompanyRead = Readonly<{
   consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
   // Each price-move window's start close, when the price was read (price-move.ts).
   window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
+  // Item 2.02 releases, daily bars and "EPS next Q" captures for the earnings-day reactions (lookback.ts).
+  earnings?: SectionStatus<ReactionInputs>;
 }>;
 
 // ---------------------------------------------------------------------------
@@ -375,6 +378,8 @@ export type CompanyDossier = Readonly<{
   returns_on_capital: SectionStatus<ReturnsOnCapital>;
   financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
+  margin_history: SectionStatus<MarginHistory>;
+  earnings_reactions: SectionStatus<EarningsReactions>;
 }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
@@ -678,6 +683,8 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
+    margin_history: facts.status === "ok" ? marginHistory(read, facts.data, years, company, book) : passThrough(facts),
+    earnings_reactions: earningsReactions(read.earnings, { quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book }),
   };
 }
 
@@ -1514,7 +1521,7 @@ const ROLLING_FIELDS = new Set(["eps_next_q", "eps_next_y", "eps_growth_this_y",
 const GROWTH_FIELDS = new Set(["eps_growth_this_y", "eps_growth_next_y", "eps_growth_next_5y"]);
 
 // A capture whose value is not a number ("-" for none) states nothing, so it is left out, never read as zero.
-const consensusValue = (row: ConsensusRow) => rational(row.raw_value.replace(/[%,$\s]/gu, ""));
+export const consensusValue = (row: ConsensusRow) => rational(row.raw_value.replace(/[%,$\s]/gu, ""));
 const consensusLabel = (row: ConsensusRow) => `${row.raw_label}${row.fiscal_period ? ` (${row.fiscal_period})` : ""}`;
 const newestCapture = (a: ConsensusRow, b: ConsensusRow) =>
   b.captured_on.localeCompare(a.captured_on) || a.field_key.localeCompare(b.field_key) || a.source_id.localeCompare(b.source_id) || a.capture_id.localeCompare(b.capture_id);
@@ -1799,7 +1806,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["returns_on_capital", "returns on capital"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
-  ["price_move", "price move split"],
+  ["price_move", "price move split"], ["margin_history", "margin and ROIC history"], ["earnings_reactions", "earnings-day reactions"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -1849,6 +1856,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     periods("Quarters (newest first)", company.quarterly_financials);
     periods("Fiscal years (newest first)", company.annual_financials);
     if (company.returns_on_capital.status === "ok") out.push("", ...returnsOnCapitalMarkdown(company.returns_on_capital.data, named, tagged));
+    if (company.margin_history.status === "ok") out.push("", ...marginHistoryMarkdown(company.margin_history.data, tagged));
     if (company.financial_bridges.status === "ok") out.push("", ...financialBridgesMarkdown(company.financial_bridges.data, named, tagged));
     if (company.valuation.status === "ok") {
       const v = company.valuation.data;
@@ -1893,6 +1901,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
         }
       }
     }
+    if (company.earnings_reactions.status === "ok") out.push("", ...earningsReactionsMarkdown(company.earnings_reactions.data, tagged));
     if (company.guidance_record.status === "ok") {
       out.push("", "### Guidance record", ...company.guidance_record.data.rows.map((row) => `- ${row}`), ...company.guidance_record.data.summary.map((row) => `- ${row}`));
     }
