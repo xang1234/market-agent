@@ -1,4 +1,20 @@
 {
+  "cites": {
+    "NVDA Q4 FY2026 revenue": ["## NVDA", "- Q4 FY2026 (ended", "revenue $62.10B"],
+    "NVDA Q4 FY2026 revenue YoY": ["## NVDA", "- Q4 FY2026 (ended", "revenue YoY 57.89%"],
+    "NVDA Q4 FY2026 gross margin": ["## NVDA", "- Q4 FY2026 (ended", "gross margin 74.40%"],
+    "NVDA Q4 FY2026 operating margin": ["## NVDA", "- Q4 FY2026 (ended", "operating margin 64.90%"],
+    "NVDA Data Center revenue": ["## NVDA", "- Data Center: $55.20B"],
+    "NVDA Data Center share": ["## NVDA", "- Data Center: ", "88.89%"],
+    "NVDA YTD return": ["## NVDA", "### Price performance", "5.81%"],
+    "NVDA last close": ["## NVDA", "### Price performance", "$178.40"],
+    "AMD Q2 FY2026 revenue": ["## AMD", "- Q2 FY2026 (ended", "revenue $11.20B"],
+    "AMD Q2 FY2026 gross margin": ["## AMD", "- Q2 FY2026 (ended", "gross margin 54.02%"],
+    "AMD Q2 FY2026 operating margin": ["## AMD", "- Q2 FY2026 (ended", "operating margin 14.38%"],
+    "AMD Q2 FY2025 operating income": ["## AMD", "- Q2 FY2025 (ended", "operating income -$134.00M"],
+    "AMD YTD return": ["## AMD", "### Price performance", "3.17%"],
+    "AMD export-control charge": ["## AMD", "$800 million in inventory and related charges.\""]
+  },
   "replies": [
     {
       "match": "Create a short, specific research chat title",
@@ -6,15 +22,15 @@
     },
     {
       "match": "Explain the differences and show the evidence",
-      "text": "**Verdict / Trade-off:** NVDA's lead over AMD is profitability. Its operating margin was 64.9% [D2] in Q4 FY2026, against AMD's 14.4% [D98] in Q2 FY2026, and its year-to-date return is 5.8% [P1] against AMD's 3.2% [P3]. Their fiscal quarters end months apart, so the latest quarters compared are January 2026 for NVDA and June 2026 for AMD.\n\n**The evidence:** NVDA's Data Center segment brought in $55.2B [F42] of its $62.1B [F1] quarter. AMD's margin was hit a year earlier, when its operating income was -$134.0M [F64] in Q2 FY2025. Management said: [C1]\n\n**Falsifier:** a quarter in which AMD's operating margin closes most of the gap would break the case for NVDA."
+      "text": "**Verdict / Trade-off:** NVDA's lead over AMD is profitability. Its operating margin was 64.9% {{NVDA Q4 FY2026 operating margin}} in Q4 FY2026, against AMD's 14.4% {{AMD Q2 FY2026 operating margin}} in Q2 FY2026, and its year-to-date return is 5.8% {{NVDA YTD return}} against AMD's 3.2% {{AMD YTD return}}. Their fiscal quarters end months apart, so the latest quarters compared are January 2026 for NVDA and June 2026 for AMD.\n\n**The evidence:** NVDA's Data Center segment brought in $55.2B {{NVDA Data Center revenue}} of its $62.1B {{NVDA Q4 FY2026 revenue}} quarter. AMD's margin was hit a year earlier, when its operating income was -$134.0M {{AMD Q2 FY2025 operating income}} in Q2 FY2025. Management said: {{AMD export-control charge}}\n\n**Falsifier:** a quarter in which AMD's operating margin closes most of the gap would break the case for NVDA."
     },
     {
       "match": "Compare it with AMD YTD",
-      "text": "**Verdict / Trade-off:** NVDA has outperformed AMD this year, up 5.8% [P1] against AMD's 3.2% [P3] from the Dec 31, 2025 close to the Aug 31, 2026 close. Choose NVDA if you believe data center demand keeps its margin lead; choose AMD if you believe its faster recent growth narrows it.\n\nNVDA's latest quarter brought $62.1B [F1] of revenue at a 74.4% gross margin [D1]; AMD's brought $11.2B [F46] at 54.0% [D97]. Their fiscal quarters end months apart: NVDA's Q4 FY2026 ended in January 2026, AMD's Q2 FY2026 in June 2026."
+      "text": "**Verdict / Trade-off:** NVDA has outperformed AMD this year, up 5.8% {{NVDA YTD return}} against AMD's 3.2% {{AMD YTD return}} from the Dec 31, 2025 close to the Aug 31, 2026 close. Choose NVDA if you believe data center demand keeps its margin lead; choose AMD if you believe its faster recent growth narrows it.\n\nNVDA's latest quarter brought $62.1B {{NVDA Q4 FY2026 revenue}} of revenue at a 74.4% gross margin {{NVDA Q4 FY2026 gross margin}}; AMD's brought $11.2B {{AMD Q2 FY2026 revenue}} at 54.0% {{AMD Q2 FY2026 gross margin}}. Their fiscal quarters end months apart: NVDA's Q4 FY2026 ended in January 2026, AMD's Q2 FY2026 in June 2026."
     },
     {
       "match": "Analyze NVDA",
-      "text": "**Verdict / Trade-off:** NVIDIA is growing fast at very high margins. Revenue was $62.1B [F1] in Q4 FY2026, up 57.9% [D4] year over year, at a 74.4% gross margin [D1] and a 64.9% operating margin [D2]. The stock is up 5.8% [P1] this year, closing at $178.40 [P2].\n\n**Business quality:** Data Center brought in $55.2B [F42] of the quarter's revenue, 88.9% [D38] of it, so the business rests on one segment.\n\n**What the price implies:** no share count is on file, so market cap and the reverse DCF are not shown."
+      "text": "**Verdict / Trade-off:** NVIDIA is growing fast at very high margins. Revenue was $62.1B {{NVDA Q4 FY2026 revenue}} in Q4 FY2026, up 57.9% {{NVDA Q4 FY2026 revenue YoY}} year over year, at a 74.4% gross margin {{NVDA Q4 FY2026 gross margin}} and a 64.9% operating margin {{NVDA Q4 FY2026 operating margin}}. The stock is up 5.8% {{NVDA YTD return}} this year, closing at $178.40 {{NVDA last close}}.\n\n**Business quality:** Data Center brought in $55.2B {{NVDA Data Center revenue}} of the quarter's revenue, 88.9% {{NVDA Data Center share}} of it, so the business rests on one segment.\n\n**What the price implies:** no share count is on file, so market cap and the reverse DCF are not shown."
     }
   ]
 }
