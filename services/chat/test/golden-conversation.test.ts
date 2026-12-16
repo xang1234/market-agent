@@ -1,5 +1,6 @@
 
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 
 import { bootstrapDatabase, connectedClient, dockerAvailable, registerLifoCleanup } from "../../../db/test/docker-pg.ts";
@@ -148,4 +149,11 @@ test("golden conversation", { skip: !dockerAvailable(), timeout: 240_000 }, asyn
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
   });
+});
+
+// A tag's number is its place in the dossier, so an entry added before it renumbers it; a reply that wrote one
+// would cite another entry the day a section lands. Replies cite by name ({{...}}), resolved against each request.
+test("the golden replies cite dossier entries by name, never by a tag's number", async () => {
+  const { replies } = JSON.parse(await readFile(GOLDEN_ENV.LLM_REPLAY_FILE!, "utf8")) as { replies: Array<{ match: string; text: string }> };
+  for (const reply of replies) assert.doesNotMatch(reply.text, /\[[FDCP]\d+\]/u, reply.match);
 });
