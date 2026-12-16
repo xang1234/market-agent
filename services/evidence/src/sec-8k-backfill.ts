@@ -109,9 +109,12 @@ export async function backfillIssuer8k(
   return { ingested, skipped };
 }
 
-// A chat turn's company with no recent 8-K on file (#853): its latest eight
-// from the last year. Stored when one is ingested; empty for a frozen golden
-// issuer, one with no usable CIK, or one with no new 8-K in the window.
+// A chat turn's company with no recent 8-K on file (#853): its 8-Ks from the
+// last two years, the span of chat's daily bars, so the lookback can measure
+// each release's move (#940). KO, NVDA and JPM filed 21 to 27 in the two
+// years to 2026-12-16; the cap of 32 keeps the newest of any more. Stored
+// when one is ingested; empty for a frozen golden issuer, one with no usable
+// CIK, or one with no new 8-K in the window.
 export async function hydrateIssuerRecent8k(
   deps: Form8kBackfillDeps,
   issuerId: string,
@@ -121,6 +124,6 @@ export async function hydrateIssuerRecent8k(
   const { rows: [issuer] } = await deps.db.query<{ cik: string | null }>(`select cik from issuers where issuer_id = $1`, [issuerId]);
   const cik = Number(issuer?.cik);
   if (!Number.isInteger(cik) || cik <= 0) return { status: "empty", reason: "no_cik" };
-  const result = await backfillIssuer8k(deps, { cik, sinceDays: 365, maxFilings: 8, now });
+  const result = await backfillIssuer8k(deps, { cik, sinceDays: 730, maxFilings: 32, now });
   return result.ingested > 0 ? { status: "stored", rows: [result] } : { status: "empty", reason: "no_new_8k" };
 }
