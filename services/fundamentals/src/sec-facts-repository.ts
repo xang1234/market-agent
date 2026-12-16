@@ -1682,7 +1682,8 @@ async function retireRefutedInferences(db: FundamentalsQueryExecutor, issuerId: 
 // filing's transaction checks them all, as it does inferred net income.
 async function retireRefutedPartsSums(db: FundamentalsQueryExecutor, issuerId: UUID, facts: SecCompanyFacts): Promise<void> {
   const usGaap = facts.facts["us-gaap"];
-  if (!usGaap) return;
+  // A download that states no total refutes none.
+  if (!usGaap || !SEC_PRETAX_TOTAL_CONCEPTS.some((concept) => (usGaap[concept]?.units?.USD ?? []).length > 0)) return;
   const { rows } = await db.query<{ fact_id: string; period_start: string | null; period_end: string; value: string }>(
     `select f.fact_id::text as fact_id, f.period_start::text as period_start,
             f.period_end::text as period_end, f.value_num::text as value

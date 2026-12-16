@@ -945,6 +945,7 @@ class FakeFundamentalsDb {
           fact_id: fact.fact_id,
           metric_key: metricKeyFor(this.metrics, fact.metric_id),
           stored_value: fact.value_num === null ? null : String(fact.value_num),
+          stored_scale: String(fact.scale),
           period_start: fact.period_start,
           period_end: fact.period_end,
           inference: inferenceOf(fact),
@@ -957,6 +958,12 @@ class FakeFundamentalsDb {
       return rows(this.facts
         .filter((fact) => fact.invalidated_at === null && fact.subject_id === values[0] && inferenceOf(fact) !== null)
         .map(({ fact_id, period_start, period_end }) => ({ fact_id, period_start, period_end })));
+    }
+    // Totals derived from their parts (#914), which a filing stating another total refutes.
+    if (sql.includes("pretax_from_parts")) {
+      return rows(this.facts
+        .filter((fact) => fact.invalidated_at === null && fact.subject_id === values[0] && (fact.quality_flags as Array<{ kind?: unknown }>).some((flag) => flag.kind === "pretax_from_parts"))
+        .map(({ fact_id, period_start, period_end, value_num }) => ({ fact_id, period_start, period_end, value: String(value_num) })));
     }
     // The fake holds no golden dataset figures to retire.
     if (sql.includes("gs.provider = 'golden_fixture'")) return rows([]);
