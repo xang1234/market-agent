@@ -100,7 +100,7 @@ function ownLowFloor(context: Context): FloorReading {
   const dates = [start, ...window.map((close) => close.date), context.date];
   for (let i = 1; i < dates.length; i += 1) {
     if (dayNumber(dates[i]!) - dayNumber(dates[i - 1]!) > MAX_CLOSE_GAP_DAYS) {
-      return not("missing_input", `No stored daily close falls between ${dates[i - 1]} and ${dates[i]}, so ${span} are not covered.`);
+      return not("missing_input", `No stored daily close falls between ${dates[i - 1]} and ${dates[i]}.`);
     }
   }
 

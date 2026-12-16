@@ -142,11 +142,11 @@ test("the own-low floor declines on a gap in the closes or the EPS, a TTM at or 
   const low = (dossier: TurnDossier) => declined((floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).floors[1]!);
   const recent = CLOSES.filter((row) => row.date >= "2025-12-19");
   assert.deepEqual(low(build(ROWS, { daily_closes: ok(recent) })), ["missing_input",
-    "No stored daily close falls between 2021-08-31 and 2025-12-19, so the 5 years to 2026-08-31 are not covered."]);
+    "No stored daily close falls between 2021-08-31 and 2025-12-19."]);
   assert.deepEqual(low(build(ROWS, { daily_closes: { status: "not_on_file" } }))[0], "missing_input");
   const holed = CLOSES.filter((row) => row.date < "2024-02-01" || row.date > "2024-02-09");
   assert.deepEqual(low(build(ROWS, { daily_closes: ok(holed) })), ["missing_input",
-    "No stored daily close falls between 2024-01-31 and 2024-02-12, so the 5 years to 2026-08-31 are not covered."]);
+    "No stored daily close falls between 2024-01-31 and 2024-02-12."]);
   assert.deepEqual(low(build(ROWS, { daily_closes: { status: "read_failed", reason: "timeout" } })), ["read_failed", "The stored closes could not be read: timeout."]);
 
   // Q3 2025 not on file: October to December 2025 would read June's TTM.
