@@ -584,8 +584,8 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     );
 
     // 2. economic_restatement on Q2 FY2026 net_income supersedes the original value cleanly.
-    const q2Ni = (await client.query<{ fact_id: string; period_start: string; period_end: string }>(
-      `select f.fact_id::text, f.period_start::text, f.period_end::text
+    const q2Ni = (await client.query<{ fact_id: string; period_start: string; period_end: string; value: string }>(
+      `select f.fact_id::text, f.period_start::text, f.period_end::text, (f.value_num * f.scale)::text as value
          from facts f join metrics m on m.metric_id = f.metric_id
         where f.subject_kind = 'issuer' and f.subject_id = $1::uuid and m.metric_key = 'net_income'
           and f.period_kind = 'fiscal_q' and f.fiscal_year = 2026 and f.fiscal_period = 'Q2'`,
@@ -667,6 +667,9 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.equal(facts.some((row) => row.metric_key === "gross_profit" && row.period_end === q1Gp.period_end), false, "unverified_restatement declines Q1 gross_profit");
     const q2NiRow = facts.find((row) => row.metric_key === "net_income" && row.period_end === q2Ni.period_end);
     assert.equal(q2NiRow?.fact_id, econRestateId, "economic_restatement replaces original Q2 net_income");
+    assert.equal(q2NiRow?.first_reported, q2Ni.value, "the restatement carries the Q2 net_income first reported");
+    const q2Revenue = facts.find((row) => row.metric_key === "revenue" && row.period_end === q2Ni.period_end);
+    assert.ok(q2Revenue && !("first_reported" in q2Revenue), "a figure never restated is its own first report");
     assert.equal(facts.some((row) => row.metric_key === "operating_income" && row.period_end === q3Op.period_end), false, "conflicting originals decline Q3 operating_income");
     const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
     assert.equal(segments.some((row) => row.segment_name === "Data Center" && row.period_end === dcSeg.period_end), false, "conflicting segment originals decline Data Center");
