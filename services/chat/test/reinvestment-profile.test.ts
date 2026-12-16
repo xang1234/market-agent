@@ -65,18 +65,22 @@ test("capex over OCF and over D&A for each year, and their sums over sums, never
   });
 });
 
-test("buybacks over 1, 3 and 5 years sit beside the diluted share count's change, which reads as net shrink or only offsetting dilution", () => {
+test("buybacks over 1, 3 and 5 years sit beside the diluted share count's change, read by whether the count fell, held or rose and whether buybacks were filed", () => {
   const { windows } = profileOf(rows());
   assert.deepEqual(windows(), [
     // 96 / 100 − 1; 350 / 700
     [1, "FY2024 to FY2025", "-4", "FY2025", "50", "net_shrink"],
     // 96 / 95 − 1; (350 + 200 + 450) / (700 + 400 + 900): buybacks of half of FCF and the count still rose.
-    [3, "FY2022 to FY2025", "1.0526315789", "FY2023 to FY2025", "50", "offset_only"],
+    [3, "FY2022 to FY2025", "1.0526315789", "FY2023 to FY2025", "50", "dilution_exceeded"],
     // 96 / 100 − 1; 1,180 / 3,800
     [5, "FY2020 to FY2025", "-4", "FY2021 to FY2025", "31.0526315789", "net_shrink"],
   ]);
   const flat = rows(TABLE.map(([end, fiscalYear, ocf, capex, da]) => [end, fiscalYear, ocf, capex, da, 0, 100] as const));
   assert.deepEqual(profileOf(flat).windows().map((window) => window.at(-1)), ["no_buybacks", "no_buybacks", "no_buybacks"]);
+  // FY2025's count held at FY2024's 100 with buybacks filed: they only offset dilution.
+  const held = rows(TABLE.map(([end, fiscalYear, ocf, capex, da, bought, shares]) => [end, fiscalYear, ocf, capex, da, bought, end === "2025-12-31" ? 100 : shares] as const));
+  assert.equal(profileOf(held).windows()[0]![5], "offset_only");
+  assert.match(profileOf(held).markdown, /Over 1 year: .*; the share count held flat, so the buybacks only offset dilution\./u);
   // The same falling share counts with buybacks filed as zero: the count fell, but not through buybacks.
   const noBuys = rows(TABLE.map(([end, fiscalYear, ocf, capex, da, , shares]) => [end, fiscalYear, ocf, capex, da, 0, shares] as const));
   const zero = profileOf(noBuys);
@@ -154,7 +158,7 @@ test("non-positive D&A and free cash flow denominators decline with their reason
   const { windows, ratio } = profileOf(burn);
   assert.deepEqual(windows()[0], [1, "nonpositive_denominator", "Buyback effectiveness over 1 year is not computed: free cash flow FY2025 is not positive."]);
   assert.equal(windows()[1]![0], 3);
-  assert.equal(windows()[1]![5], "offset_only", "the three years' FCF is still positive");
+  assert.equal(windows()[1]![5], "dilution_exceeded", "the three years' FCF is still positive");
   assert.deepEqual(ratio("Capex / OCF").years[0], ["FY2025", "150"]);
 });
 
@@ -187,7 +191,7 @@ test("the section renders every figure tagged, compactly, and the same facts in 
     "- Capex / OCF: FY2025 30.00% [D]; FY2024 20.00% [D]; FY2023 10.00% [D]; FY2022 10.00% [D]; FY2021 10.00% [D]; Capex / OCF, sum over sum, FY2021 to FY2025: 15.56% [D]",
     "- Capex / D&A: FY2025 2.00x [D]; FY2024 1.00x [D]; FY2023 2.00x [D]; FY2022 2.00x [D]; FY2021 2.00x [D]; Capex / D&A, sum over sum, FY2021 to FY2025: 1.75x [D]",
     "- Over 1 year: Diluted share count change, FY2024 to FY2025: -4.00% [D]; Buybacks as % of FCF, FY2025: 50.00% [D]; the share count fell, a net shrink.",
-    "- Over 3 years: Diluted share count change, FY2022 to FY2025: 1.05% [D]; Buybacks as % of FCF, FY2023 to FY2025: 50.00% [D]; the share count did not fall, so the buybacks only offset dilution.",
+    "- Over 3 years: Diluted share count change, FY2022 to FY2025: 1.05% [D]; Buybacks as % of FCF, FY2023 to FY2025: 50.00% [D]; the share count rose despite buybacks, so dilution exceeded them.",
     "- Over 5 years: Diluted share count change, FY2020 to FY2025: -4.00% [D]; Buybacks as % of FCF, FY2021 to FY2025: 31.05% [D]; the share count fell, a net shrink.",
     "- SBC as % of FCF, FY2025: 10.00% [D]; Reinvestment payout, FY2025: 70.00% [D]",
     "- Basis: consecutive fiscal years by end date, sums over sums; diluted shares are weighted averages on the cutoff's split basis.",

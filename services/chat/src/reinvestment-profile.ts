@@ -1,5 +1,5 @@
 // Reinvestment profile (#930): how much of operating cash flow goes back into the business, whether capex runs above D&A,
-// and whether buybacks shrink the diluted share count or only offset dilution, from filed 10-K figures with exact
+// and whether buybacks shrink the diluted share count, only offset dilution or fall short of it, from filed 10-K figures with exact
 // arithmetic. Years are consecutive by end date and totals are sums over sums. The payout share of FCF (returns-on-capital.ts)
 // and the SBC share of FCF (the fiscal-year rows) are referenced by entry, never recomputed. A figure not computed says why.
 import { figureLabel } from "../../financial-core/src/definitions.ts";
@@ -15,7 +15,7 @@ export type ProfileFigure = Readonly<{ kind: "value"; id: string }> | ProfileDec
 // One capex ratio for each consecutive fiscal year ending at the latest, newest first, and its sum over sum across the
 // leading years that share the latest's currency and concepts.
 export type CapexRatio = Readonly<{ name: string; years: ReadonlyArray<Readonly<{ period: string; figure: ProfileFigure }>>; total: ProfileFigure }>;
-export type BuybackReading = "net_shrink" | "offset_only" | "shrink_without_buybacks" | "no_buybacks";
+export type BuybackReading = "net_shrink" | "offset_only" | "dilution_exceeded" | "shrink_without_buybacks" | "no_buybacks";
 // Entry ids: the diluted share count's change from the year `years` before the latest, and the buybacks of the `years` years since over their FCF.
 export type BuybackWindow = Readonly<{ years: number; figure: Readonly<{ kind: "value"; shares: string; buybacks: string; reading: BuybackReading }> | ProfileDecline }>;
 export type ReinvestmentProfile = Readonly<{
@@ -51,15 +51,18 @@ const FLOWS = [["share repurchases", "share_repurchases"], ["operating cash flow
 const YEARS_IN_WORDS: Readonly<Record<number, string>> = { 1: "a year", 2: "two years", 3: "three years", 4: "four years", 5: "five years" };
 const READINGS: Readonly<Record<BuybackReading, string>> = {
   net_shrink: "the share count fell, a net shrink",
-  offset_only: "the share count did not fall, so the buybacks only offset dilution",
+  offset_only: "the share count held flat, so the buybacks only offset dilution",
+  dilution_exceeded: "the share count rose despite buybacks, so dilution exceeded them",
   shrink_without_buybacks: "the share count fell while buybacks are filed as zero, so the fall is not from buybacks",
   no_buybacks: "buybacks are filed as zero and the share count did not fall",
 };
-// The reading by whether the share count fell, then whether buybacks were filed above zero.
-const READING: Readonly<Record<"fell" | "held", Readonly<Record<"bought" | "none", BuybackReading>>>> = {
+// The reading by whether the share count fell, held or rose, then whether buybacks were filed above zero: every case.
+const READING: Readonly<Record<"fell" | "held" | "rose", Readonly<Record<"bought" | "none", BuybackReading>>>> = {
   fell: { bought: "net_shrink", none: "shrink_without_buybacks" },
   held: { bought: "offset_only", none: "no_buybacks" },
+  rose: { bought: "dilution_exceeded", none: "no_buybacks" },
 };
+const COUNT = { [-1]: "fell", 0: "held", 1: "rose" } as const;
 const ONE = rationalFromDecimal({ coefficient: 1n, scale: 0 })!;
 const HUNDRED = rationalFromDecimal({ coefficient: 100n, scale: 0 })!;
 
@@ -178,7 +181,7 @@ export function reinvestmentProfile(input: ProfileInput): SectionStatus<Reinvest
           shares: entry("Diluted share count change", `${earlier.label} to ${latest.label}`, change, "percent",
             `diluted shares ${latest.label} / diluted shares ${earlier.label} − 1, each on the cutoff's split basis`, shareRows),
           buybacks: entry("Buybacks as % of FCF", years, ratio(repurchased, fcf, "percent"), "percent", `Σ share repurchases / Σ (operating cash flow − capex), ${years}`, cash),
-          reading: READING[rationalSign(change) < 0 ? "fell" : "held"][rationalSign(repurchased) > 0 ? "bought" : "none"],
+          reading: READING[COUNT[rationalSign(change)]][rationalSign(repurchased) > 0 ? "bought" : "none"],
         },
       };
     });
