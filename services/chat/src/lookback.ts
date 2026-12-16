@@ -115,10 +115,13 @@ function seriesOf(name: string, years: ReadonlyArray<Period>, perYear: ReadonlyA
     const figure = perYear[index]!;
     return figure.ok ? [{ year, figure }] : [];
   });
+  // A reason naming the year's own balance date reads the same for every year it holds, so those years share one line.
   const gaps = new Map<string, string[]>();
   years.forEach((year, index) => {
     const figure = perYear[index]!;
-    if (!figure.ok) gaps.set(figure.why, [...(gaps.get(figure.why) ?? []), year.label]);
+    if (figure.ok) return;
+    const why = figure.why.replaceAll(year.end, "the year's end");
+    gaps.set(why, [...(gaps.get(why) ?? []), year.label]);
   });
   const gapList = [...gaps].map(([why, labels]) => ({ years: labels, why }));
   if (computed.length === 0) return { name, kind: "none", gaps: gapList };
@@ -314,7 +317,7 @@ function reactionRow(release: ReleaseRow, end: IsoDate | null, ranges: ReadonlyA
     filed_on: release.filed_on,
     quarter: `${quarter.label} (ended ${end})`,
     move,
-    figures: { kind: "value", eps: eps === undefined ? declined("diluted EPS is not on file") : book.fact(eps, company), revenue_growth: revenueGrowth },
+    figures: { kind: "value", eps: eps === undefined ? declined("not on file") : book.fact(eps, company), revenue_growth: revenueGrowth },
     call: callOf(release, revenue, eps, captures, context),
   };
 }
@@ -363,9 +366,10 @@ export function earningsReactionsMarkdown(data: EarningsReactions, tagged: (id: 
   const stopLine = stop === null
     ? []
     : [`- Not measured: ${stop.count} ${stop.bars_from === null ? "" : "earlier "}release${stop.count === 1 ? "" : "s"} filed ${stop.first === stop.last ? stop.first : `${stop.first} to ${stop.last}`}, ${stop.bars_from === null ? "since no daily bars are stored" : `since stored daily bars start ${stop.bars_from}`}; this Polygon key serves at most the last two years.`];
+  const called = data.rows.some((row) => row.call !== null && row.call.kind !== "declined");
   return [
-    "### Earnings-day reactions (8-K Item 2.02 releases, newest first)",
-    "- Each move runs from the close before the filing date to the close of the first session after it, since the release's time of day is not on file. A beat or miss is called only against a Finviz \"EPS next Q\" captured before the release; Finviz does not state its EPS basis (often adjusted), while the reported figure is GAAP diluted EPS.",
+    "### Earnings-day reactions (8-K Item 2.02 releases, newest first; each move runs from the close before the filing date to the close of the first session after it, as the release's time of day is not on file; a beat or miss only against a consensus captured before the release)",
+    ...(called ? ["- Consensus is Finviz's \"EPS next Q\", whose EPS basis Finviz does not state (often adjusted); the reported figure is GAAP diluted EPS."] : []),
     ...lines,
     ...stopLine,
   ];

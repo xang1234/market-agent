@@ -58,8 +58,8 @@ test("each margin's low, median and high name their years, exactly, and every ye
     `- FCF margin: only FY2025 is computed, 20.00% [${fcf.latest.id}]; not computed for FY2024 (its operating cash flow and capex are filed on another scope than the newest year's); FY2023, FY2022 and FY2021 (operating cash flow and capex are not on file).`,
     lines[4]!,
   ]);
-  // With no opening balance on file, ROIC reads closing balances, as the returns section does.
-  assert.match(lines[4]!, /^- ROIC: not computed for any fiscal year: FY2025 \(FY2025 income tax expense and pretax income are not on file; and stockholders' equity at 2025-12-31 is not on file\); FY2024 \(/u);
+  // With no opening balance on file, ROIC reads closing balances, as the returns section does; each year's own balance date reads as its end.
+  assert.match(lines[4]!, /^- ROIC: not computed for any fiscal year: FY2025 \(FY2025 income tax expense and pretax income are not on file; and stockholders' equity at the year's end is not on file\); FY2024 \(/u);
 });
 
 test("a scoped newest year names the series by its scope, and a year on the total basis is not mixed into it", () => {
@@ -111,7 +111,16 @@ test("each year's ROIC is the returns section's own: the latest equals it, and a
   assert.deepEqual(latest.operand_fact_ids, sectionRoic.operand_fact_ids);
   // FY2024: 720 / ((3,900 + 3,900) / 2); FY2023 has no balance sheet a year before it.
   assert.deepEqual([roic.low.year, entry(roic.low.id).numeric_value, roic.high.year], ["FY2024", "18.4615384615", "FY2025"]);
-  assert.deepEqual(roic.gaps, [{ years: ["FY2023"], why: "no balance sheet a year before 2023-12-31 is on file" }]);
+  assert.deepEqual(roic.gaps, [{ years: ["FY2023"], why: "no balance sheet a year before the year's end is on file" }]);
+});
+
+test("years failing for one reason at their own balance dates share one line", () => {
+  const rows = ([[2025, 1000], [2024, 900]] as const).flatMap(([fiscalYear, operating]) =>
+    year(`${fiscalYear}-12-31`, fiscalYear, { revenue: M(operating * 4), operating_income: M(operating), pretax_income: M(operating), income_tax_expense: M(operating / 5) }));
+  const { company, section } = built(rows);
+  assert.equal(company.margin_history.status, "ok");
+  assert.deepEqual(company.margin_history.data.series.find((series) => series.name === "ROIC")!.gaps, [{ years: ["FY2025", "FY2024"], why: "stockholders' equity at the year's end is not on file" }]);
+  assert.equal(section("### Margin and ROIC history").at(-1), "- ROIC: not computed for any fiscal year: FY2025 and FY2024 (stockholders' equity at the year's end is not on file).");
 });
 
 test("the history reads the same whatever order the facts arrive in", () => {
@@ -201,8 +210,8 @@ test("each release's move brackets its filing date, beside its quarter's EPS and
   const second = rows[1]!;
   assert.ok(second.figures.kind === "value" && typeof second.figures.eps === "string" && second.call?.kind === "beat");
   assert.deepEqual(section("### Earnings-day reactions"), [
-    "### Earnings-day reactions (8-K Item 2.02 releases, newest first)",
-    "- Each move runs from the close before the filing date to the close of the first session after it, since the release's time of day is not on file. A beat or miss is called only against a Finviz \"EPS next Q\" captured before the release; Finviz does not state its EPS basis (often adjusted), while the reported figure is GAAP diluted EPS.",
+    "### Earnings-day reactions (8-K Item 2.02 releases, newest first; each move runs from the close before the filing date to the close of the first session after it, as the release's time of day is not on file; a beat or miss only against a consensus captured before the release)",
+    "- Consensus is Finviz's \"EPS next Q\", whose EPS basis Finviz does not state (often adjusted); the reported figure is GAAP diluted EPS.",
     `- 8-K filed 2026-07-30, Q2 FY2026 (ended 2026-06-28): move 12.00% [${ids[0]}] (close 2026-07-29 to close 2026-07-31); diluted EPS $1.23 [${first.figures.eps}]; revenue growth 20.00% [${first.figures.revenue_growth}]; in line vs consensus $1.23 [${first.call.consensus}].`,
     `- 8-K filed 2026-04-30, Q1 FY2026 (ended 2026-03-29): move -5.00% [${ids[1]}] (close 2026-04-29 to close 2026-05-01); diluted EPS $1.00 [${second.figures.eps}]; revenue growth: no quarter ending a year earlier is on file; beat vs consensus $0.95 [${second.call.consensus}].`,
     `- 8-K filed 2026-02-05, the period ended 2025-12-28: move 10.00% [${ids[2]}] (close 2026-02-04 to close 2026-02-06); the quarter ended 2025-12-28 is not on file as a quarter, only as a fiscal year.`,
@@ -212,12 +221,14 @@ test("each release's move brackets its filing date, beside its quarter's EPS and
   assert.equal(entry(first.call.consensus).formula, "attributed consensus as captured (eps_next_q); Finviz does not state its EPS basis; never a model input");
 });
 
-test("a reported figure below the capture at its printed decimals is a miss", () => {
-  const { company } = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] });
+test("a reported figure below the capture at its printed decimals is a miss; with no call, no consensus caveat", () => {
+  const { company, markdown } = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] });
   assert.equal(company.earnings_reactions.status, "ok");
   assert.equal(company.earnings_reactions.data.rows[0]!.call?.kind, "miss");
   // No capture for Q1 predates its release, so nothing is called.
   assert.equal(company.earnings_reactions.data.rows[1]!.call, null);
+  assert.doesNotMatch(reactions({ captures: [] }).markdown, /Finviz/u);
+  assert.match(markdown, /^- Consensus is Finviz's "EPS next Q"/mu);
 });
 
 test("a split between the capture and the EPS filing, or a split history not verified through the filing, calls nothing", () => {
@@ -235,7 +246,7 @@ test("a capture with no EPS to hold it against declines the call; a capture afte
   const { company } = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.23")] }, {}, facts);
   assert.equal(company.earnings_reactions.status, "ok");
   const row = company.earnings_reactions.data.rows[0]!;
-  assert.deepEqual([row.figures.kind === "value" && row.figures.eps, row.call], [{ kind: "declined", text: "diluted EPS is not on file" }, { kind: "declined", text: "diluted EPS is not on file" }]);
+  assert.deepEqual([row.figures.kind === "value" && row.figures.eps, row.call], [{ kind: "declined", text: "not on file" }, { kind: "declined", text: "diluted EPS is not on file" }]);
   const after = reactions({ captures: [capture("FY2026 Q2", "2026-07-30", "1.23")] });
   assert.equal(after.company.earnings_reactions.status === "ok" && after.company.earnings_reactions.data.rows[0]!.call, null);
 });
