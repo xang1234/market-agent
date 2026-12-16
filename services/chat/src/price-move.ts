@@ -93,23 +93,30 @@ export function yearsBefore(date: IsoDate, years: number): IsoDate {
   return `${year! - years}-${date.slice(5, 7)}-${String(Math.min(day!, lastDay)).padStart(2, "0")}`;
 }
 
-// Each end's one diluted EPS of a quarter's or a fiscal year's length; an end
-// holding two different figures holds none (null).
-type EpsByEnd = ReadonlyMap<IsoDate, FactRow | null>;
-export type EpsTables = Readonly<{ quarters: EpsByEnd; years: EpsByEnd; ends: ReadonlyArray<IsoDate> }>;
+// Each figure a TTM sums, as text names it. Diluted EPS alone is per share, so it alone is put on the cutoff's split basis.
+export const FLOW_NAMES = {
+  revenue: "revenue", gross_profit: "gross profit", operating_income: "operating income", net_income: "net income",
+  eps_diluted: "diluted EPS", operating_cash_flow: "operating cash flow", capex: "capex",
+} as const;
+export type Flow = keyof typeof FLOW_NAMES;
 
-/** Each period end's diluted EPS of a quarter's and of a fiscal year's length, and every end on file, newest first. */
-export function epsTables(rows: ReadonlyArray<FactRow>): EpsTables {
-  const quarters = epsByEnd(rows, "fiscal_q");
-  const years = epsByEnd(rows, "fiscal_y");
-  return { quarters, years, ends: [...new Set([...quarters.keys(), ...years.keys()])].sort((a, b) => b.localeCompare(a)) };
+// Each end's one figure of a quarter's or a fiscal year's length; an end
+// holding two different figures holds none (null).
+type ByEnd = ReadonlyMap<IsoDate, FactRow | null>;
+export type TtmTables = Readonly<{ metric: Flow; quarters: ByEnd; years: ByEnd; ends: ReadonlyArray<IsoDate> }>;
+
+/** Each period end's figure of a quarter's and of a fiscal year's length for one metric, and every end on file, newest first. */
+export function ttmTables(rows: ReadonlyArray<FactRow>, metric: Flow): TtmTables {
+  const quarters = byEnd(rows, metric, "fiscal_q");
+  const years = byEnd(rows, metric, "fiscal_y");
+  return { metric, quarters, years, ends: [...new Set([...quarters.keys(), ...years.keys()])].sort((a, b) => b.localeCompare(a)) };
 }
 
-function epsByEnd(rows: ReadonlyArray<FactRow>, kind: "fiscal_q" | "fiscal_y"): EpsByEnd {
+function byEnd(rows: ReadonlyArray<FactRow>, metric: Flow, kind: "fiscal_q" | "fiscal_y"): ByEnd {
   const length = kind === "fiscal_q" ? "quarter" : "annual";
   const found = new Map<IsoDate, FactRow | null>();
   for (const row of [...rows].sort((a, b) => a.fact_id.localeCompare(b.fact_id))) {
-    if (row.metric_key !== "eps_diluted" || row.period_kind !== kind || row.period_end === null) continue;
+    if (row.metric_key !== metric || row.period_kind !== kind || row.period_end === null) continue;
     if (row.period_start !== null && classifyDuration({ kind: "duration", start: row.period_start, end: row.period_end, fiscal_year: null, fiscal_period: null, calendar_version: null }) !== length) continue;
     const seen = found.get(row.period_end);
     found.set(row.period_end, seen === undefined ? row : seen !== null && sameFigure(seen, row) ? seen : null);
@@ -127,24 +134,24 @@ const currencyOf = (row: FactRow) => (row.currency ?? "").trim().toUpperCase();
 const scopeOf = (row: FactRow) => [...(row.concept_scopes ?? [])].sort((a, b) => a.localeCompare(b)).join(",");
 
 // The row `steps` fiscal quarters before `end`, found by end date (none when absent or conflicting).
-function before(table: EpsByEnd, end: IsoDate, steps: number): FactRow | null {
+function before(table: ByEnd, end: IsoDate, steps: number): FactRow | null {
   for (const [date, row] of table) if (steps === 0 ? date === end : endsQuartersApart(end, date, steps)) return row;
   return null;
 }
 
 type Term = Readonly<{ row: FactRow; sign: 1 | -1 }>;
 
-// TTM diluted EPS ending `end`: the fiscal year ending then; else the fiscal
+// The TTM ending `end`: the fiscal year ending then; else the fiscal
 // year ending k quarters before (k = 1 to 3), plus the k quarters to `end`,
 // less the k quarters a year before them. Null when a period is not on file.
-function ttmTerms(eps: EpsTables, end: IsoDate): Term[] | null {
-  const year = before(eps.years, end, 0);
+function ttmTerms(tables: TtmTables, end: IsoDate): Term[] | null {
+  const year = before(tables.years, end, 0);
   if (year !== null) return [{ row: year, sign: 1 }];
   for (const k of [1, 2, 3]) {
-    const prior = before(eps.years, end, k);
+    const prior = before(tables.years, end, k);
     if (prior === null) continue;
-    const now = Array.from({ length: k }, (_, step) => before(eps.quarters, end, step));
-    const ago = now.map((quarter) => (quarter === null ? null : before(eps.quarters, quarter.period_end!, 4)));
+    const now = Array.from({ length: k }, (_, step) => before(tables.quarters, end, step));
+    const ago = now.map((quarter) => (quarter === null ? null : before(tables.quarters, quarter.period_end!, 4)));
     if ([...now, ...ago].some((row) => row === null)) return null;
     return [{ row: prior, sign: 1 }, ...now.map((row) => ({ row: row!, sign: 1 as const })), ...ago.map((row) => ({ row: row!, sign: -1 as const }))];
   }
@@ -155,20 +162,24 @@ export type Ttm = Readonly<{ kind: "value"; end: IsoDate; value: ExactRational; 
 
 const declined = (reason_code: Declined["reason_code"], text: string): Declined => ({ kind: "declined", reason_code, text });
 
-export const TTM_RULE = "a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier, each figure on the cutoff's split basis";
+// The one TTM rule, whatever the figure; TTM_RULE adds what a per-share figure needs.
+export const TTM_SUM = "a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier";
+export const TTM_RULE = `${TTM_SUM}, each figure on the cutoff's split basis`;
 
-// The one TTM diluted EPS (TTM_RULE) ending `end`, every figure in `currency` (the price's), or with none given in one currency.
-export function ttmAt(eps: EpsTables, end: IsoDate, basis: SplitBasis, currency: string | null): Ttm | Declined {
-  const terms = ttmTerms(eps, end);
-  if (terms === null) return declined("incomplete_quarter_set", `TTM diluted EPS to ${end} cannot be formed: the fiscal year or quarters it sums are not all on file.`);
+// The one TTM of a metric ending `end`, every figure in `currency` (the price's), or with none given in one currency.
+export function ttmAt(tables: TtmTables, end: IsoDate, basis: SplitBasis, currency: string | null): Ttm | Declined {
+  const name = FLOW_NAMES[tables.metric];
+  const perShare = tables.metric === "eps_diluted";
+  const terms = ttmTerms(tables, end);
+  if (terms === null) return declined("incomplete_quarter_set", `TTM ${name} to ${end} cannot be formed: the fiscal year or quarters it sums are not all on file.`);
   const rows = terms.map((term) => term.row);
   const unit = currency ?? currencyOf(rows[0]!);
-  if (rows.some((row) => currencyOf(row) !== unit)) return declined("incompatible_currency", `TTM diluted EPS to ${end} is not all in ${unit}${currency === null ? "" : ", the price's currency"}.`);
+  if (rows.some((row) => currencyOf(row) !== unit)) return declined("incompatible_currency", `TTM ${name} to ${end} is not all in ${unit}${currency === null ? "" : ", the price's currency"}.`);
   const scopes = new Set(rows.map(scopeOf));
-  if (scopes.size > 1) return declined("incompatible_definition", `TTM diluted EPS to ${end} mixes EPS filed under different scopes (continuing operations and total).`);
+  if (scopes.size > 1) return declined("incompatible_definition", `TTM ${name} to ${end} mixes ${perShare ? "EPS" : "figures"} filed under different scopes (continuing operations and total).`);
   let value = ZERO;
   for (const term of terms) {
-    const restated = basis.restateFact(term.row, "per_share");
+    const restated = perShare ? basis.restateFact(term.row, "per_share") : { status: "ok" as const, value: ratio(term.row.value)! };
     if (restated.status === "split_history_unverified") return declined("split_history_unverified", "The split history is not verified through the cutoff, so diluted EPS cannot be put on one share basis.");
     if (restated.status !== "ok") return declined("incompatible_basis", `A diluted EPS figure in the TTM to ${end} has no verifiable as-filed split basis.`);
     value = (term.sign === 1 ? addRationals(value, restated.value) : subtractRationals(value, restated.value))!;
@@ -213,7 +224,7 @@ export function priceMoveSection(input: Readonly<{
   if (endPrice === "stale_input") return ok(declined("stale_input", "The price move is not split: the latest stored price is older than the last completed trading session."));
   if (endPrice === "split_history_unverified") return ok(declined("split_history_unverified", "The price move is not split: the split history is not verified through the cutoff, so closes and EPS cannot be put on one share basis."));
 
-  const eps = epsTables(input.rows);
+  const eps = ttmTables(input.rows, "eps_diluted");
   const { ends } = eps;
   if (ends.length === 0) return ok(declined("missing_input", "The price move is not split: no diluted EPS is on file."));
   const currency = end.currency.trim().toUpperCase();
