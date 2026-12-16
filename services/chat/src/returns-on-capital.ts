@@ -120,9 +120,7 @@ export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>
   const capitalId = capital.ok ? entry(capital.label, latest.label, capital.value, "currency", capital.formula, capital.rows, capital.sources) : null;
   const returns = (): ReturnsOnCapital["returns"] => {
     if (!roic.ok) return declined("ROIC, ROIIC and the ROIC trajectory", roic, "are");
-    const roicId = entry("ROIC", latest.label, percent(roic.value), "percent",
-      `NOPAT / invested capital; NOPAT = ${nopatFormula(roic.nopat)}; invested capital = ${roic.capital.formula}`,
-      [...roic.nopat.rows, ...roic.capital.rows], roic.capital.sources);
+    const roicId = entry("ROIC", latest.label, percent(roic.value), "percent", roicFormula(roic), roic.rows, roic.capital.sources);
     const windows = ROIIC_YEARS.map((count): Window => {
       const subject = `ROIIC over ${count} year${count === 1 ? "" : "s"}`;
       const earlier = years.find((period) => endsStepsApart(latest.end, period.end, 12 * count));
@@ -247,6 +245,22 @@ function capitalBasis(read: CompanyRead, rows: ReadonlyArray<FactRow>, latestEnd
   };
   const average = averaged(latestEnd).ok;
   return { average, at: average ? averaged : closing };
+}
+
+const roicFormula = (roic: Roic) => `NOPAT / invested capital; NOPAT = ${nopatFormula(roic.nopat)}; invested capital = ${roic.capital.formula}`;
+
+export type YearRoic =
+  | Readonly<{ ok: true; percent: ExactRational; formula: string; rows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string> }>
+  | Readonly<{ ok: false; reason_code: DeclineCode; why: string }>;
+
+/** Each fiscal year's ROIC in percent, newest first, on the capital basis the section's ROIC uses, so the latest is the section's. */
+export function roicHistory(read: CompanyRead, rows: ReadonlyArray<FactRow>, years: ReadonlyArray<Period>): YearRoic[] {
+  if (years.length === 0) return [];
+  const employed = capitalBasis(read, rows, years[0]!.end);
+  return years.map((year) => {
+    const roic = roicOf(year, nopatOf(year), employed.at(year.end));
+    return roic.ok ? { ok: true, percent: percent(roic.value), formula: roicFormula(roic), rows: roic.rows, sources: roic.capital.sources } : roic;
+  });
 }
 
 function roicOf(year: Period, nopat: Nopat | Why, capital: Capital | Why): Roic | Why {

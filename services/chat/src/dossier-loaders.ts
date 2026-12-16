@@ -48,6 +48,7 @@ import {
   type TurnDossier,
 } from "./dossier.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf-block.ts";
+import type { ReactionInputs } from "./lookback.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
@@ -61,6 +62,8 @@ const LIST_LIMIT = 20;
 const HOLDERS_SHOWN = 10;
 const EXPLAINED_QUARTERS = 8;
 const EXPLANATIONS_PER_QUARTER = 3;
+// Ten fiscal years for the lookback (#931), and the balance sheet a year before the earliest that its ROIC averages.
+const FACT_HISTORY_DAYS = 11 * 366;
 
 export const DOSSIER_METRICS = [
   "revenue", "gross_profit", "operating_income", "net_income", "net_income_consolidated", "operating_cash_flow", "capex",
@@ -250,7 +253,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const priceRead = Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
     ? { status: "not_on_file" } as const
     : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined))));
-  const [{ company, listing }, profile, facts, splits, price, window_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus] = await Promise.all([
+  const [{ company, listing }, profile, facts, splits, price, window_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings] = await Promise.all([
     listingRead,
     profileRead,
     factsRead,
@@ -275,6 +278,9 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     section(async () => listed(await loadIssuerHolders(db, read))),
     section(async () => listed(await loadIssuerEvents(db, read))),
     section(async () => listed(await loadIssuerConsensus(db, read))),
+    listingRead.then(({ listing }) => (listing === null
+      ? { status: "not_on_file" } as const
+      : section(async (): Promise<SectionStatus<ReactionInputs>> => ({ status: "ok", data: await loadEarningsReactionInputs(db, read, listing) })))),
   ] as const);
   return {
     issuer_id: read.issuer_id,
@@ -295,6 +301,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     filing_claims,
     consensus,
     window_closes,
+    earnings,
   };
 }
 
@@ -703,7 +710,7 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
                case when m.metric_key = 'shares_outstanding' then f.reported_at end,
                case when m.metric_key = 'shares_outstanding' then f.coverage_level end,
                ${FACT_PRIORITY}`,
-    [read.issuer_id, DOSSIER_METRICS, read.user_id, daysBefore(read.as_of, 7 * 366), read.as_of],
+    [read.issuer_id, DOSSIER_METRICS, read.user_id, daysBefore(read.as_of, FACT_HISTORY_DAYS), read.as_of],
   );
   const { groups, ancestry } = partitionVisibleFacts(rows, read.as_of, (row) =>
     row.metric_key === "shares_outstanding" ? "shares_outstanding" : `${row.metric_key}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`);
@@ -982,20 +989,76 @@ export async function loadWindowCloses(db: QueryExecutor, read: IssuerRead, list
       order by b.ts desc, r.fetched_at desc, r.bar_range_id`,
     [listing.id, read.as_of, read.user_id, starts.map((start) => start.date)],
   );
-  const reference = splitReferenceDate(read.as_of, listing.timezone);
   const closes = rows.flatMap((row) => {
-    const barIso = iso(row.ts);
-    const basis = localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone);
-    // An overnight-stamped bar fetched before its session closed was still forming, as loadOneYearCloses reads it.
-    const overnightStamped = sessionDate(barIso, listing.timezone) !== dailyBarSessionDate(barIso, listing.timezone);
-    const completed = isCompletedSession(barIso, read.as_of, listing.timezone)
-      && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), listing.timezone));
-    return completed && basis <= reference ? [{ date: dailyBarSessionDate(barIso, listing.timezone), close: row.close, source_id: row.source_id, as_filed_on: basis }] : [];
+    const bar = storedClose(row, read.as_of, listing.timezone);
+    return bar === null ? [] : [{ date: bar.date, close: row.close, source_id: row.source_id, as_filed_on: bar.basis }];
   });
   return starts.flatMap(({ years, date }) => {
     const close = closes.find((row) => row.date <= date && row.date > shiftDate(date, -7));
     return close === undefined ? [] : [{ years, ...close }];
   });
+}
+
+// A stored daily bar's session and the date its split basis is as of, when the session closed by the
+// cutoff and the basis is no later than the cutoff's reference date; else null. An overnight-stamped
+// bar fetched before its session closed was still forming, as loadOneYearCloses reads it.
+function storedClose(row: Readonly<{ ts: Date | string; range_as_of: Date | string; fetched_at: Date | string }>, asOf: string, timezone: string): { date: string; basis: string } | null {
+  const barIso = iso(row.ts);
+  const basis = localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), timezone);
+  const date = dailyBarSessionDate(barIso, timezone);
+  const overnightStamped = sessionDate(barIso, timezone) !== date;
+  const completed = isCompletedSession(barIso, asOf, timezone) && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), timezone));
+  return completed && basis <= splitReferenceDate(asOf, timezone) ? { date, basis } : null;
+}
+
+// The lookback's earnings-day reactions (lookback.ts): every Item 2.02 8-K filed by the cutoff, dated by
+// its filing date; every completed split-adjusted daily close stored by then, from any range; and every
+// "EPS next Q" capture naming a fiscal quarter retrieved by then.
+export async function loadEarningsReactionInputs(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<ReactionInputs> {
+  const reader = concurrentReads(db);
+  const [releases, bars, captures] = await Promise.all([
+    reader.query<{ accession: string; occurred_at: Date | string; source_id: string }>(
+      `select distinct on (e.payload_json->>'accession') e.payload_json->>'accession' as accession, e.occurred_at, s.source_id::text as source_id
+         from events e
+         join event_subjects es on es.event_id = e.event_id
+         join sources s on s.source_id = (e.source_ids->>0)::uuid
+        where es.subject_kind = 'issuer' and es.subject_id = any(issuer_family_ids($1::uuid))
+          and e.status <> 'canceled' and e.payload_json->>'form' = '8-K' and e.payload_json->>'item_code' = '2.02'
+          and e.occurred_at <= $2::timestamptz and e.created_at <= $2::timestamptz
+          and (s.user_id is null or s.user_id = $3::uuid)
+        order by e.payload_json->>'accession', e.occurred_at, e.event_id`,
+      [read.issuer_id, read.as_of, read.user_id],
+    ),
+    reader.query<{ bar_range_id: string; ts: Date | string; close: string; source_id: string; range_as_of: Date | string; fetched_at: Date | string }>(
+      `select r.bar_range_id::text as bar_range_id, b.ts, b.close::text as close, r.source_id::text as source_id, r.as_of as range_as_of, r.fetched_at
+         from market_bar_ranges r
+         join market_bars b on b.bar_range_id = r.bar_range_id
+         join sources s on s.source_id = r.source_id
+        where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+          and r.as_of <= $2::timestamptz and b.ts <= $2::timestamptz and r.fetched_at <= $2::timestamptz
+          and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))`,
+      [listing.id, read.as_of, read.user_id],
+    ),
+    reader.query<ConsensusRow>(
+      `select c.capture_id::text as capture_id, c.field_key, c.raw_label, c.raw_value, c.unit, c.captured_on::text as captured_on,
+              c.source_id::text as source_id, c.fiscal_period
+         from consensus_captures c join sources s on s.source_id = c.source_id
+        where c.issuer_id = any(issuer_family_ids($1::uuid))
+          and c.field_key = 'eps_next_q' and c.fiscal_period is not null
+          and c.captured_on <= $3::date and c.retrieved_at <= $2::timestamptz
+          and (s.user_id is null or s.user_id = $4::uuid)`,
+      [read.issuer_id, read.as_of, utcDate(read.as_of), read.user_id],
+    ),
+  ]);
+  return {
+    releases: releases.rows.map((row) => ({ accession: row.accession, filed_on: utcDate(iso(row.occurred_at)), source_id: row.source_id })),
+    bars: bars.rows.flatMap((row) => {
+      const bar = storedClose(row, read.as_of, listing.timezone);
+      return bar === null ? [] : [{ range_id: row.bar_range_id, fetched_at: iso(row.fetched_at), source_id: row.source_id, date: bar.date, close: row.close }];
+    }),
+    captures: captures.rows,
+  };
 }
 
 // How far before the cutoff a stored range must start to hold a one-year
