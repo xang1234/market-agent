@@ -326,7 +326,8 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
     }
   });
 
-  await t.test("a stored companion fact the filing contradicts gains no proof", async () => {
+  // The backfill's repair retires it as it does a contradicted income fact (#932), and stores the filing's figure with its proof.
+  await t.test("a stored companion fact the filing contradicts gains no proof, and the filing's figure replaces it", async () => {
     const { issuerId, cik, accession } = legacyIssuers[0];
     const withCapex = () => {
       const facts = companyFacts(accession);
@@ -344,13 +345,14 @@ test("SEC ingestion binds source versions and their publication proofs", { timeo
     await refetch(issuerId, cik, accession, withCapex);
     assert.deepEqual(
       (await db.query(
-        `select f.value_num::text as value, a.precision_class
+        `select f.value_num::text as value, a.precision_class, f.invalidated_at is not null as retired
            from facts f join metrics m on m.metric_id = f.metric_id
            left join fact_precision_attestations a on a.fact_id = f.fact_id
-          where f.subject_id = $1 and m.metric_key = 'capex'`,
+          where f.subject_id = $1 and m.metric_key = 'capex'
+          order by f.value_num`,
         [issuerId],
       )).rows,
-      [{ value: "999", precision_class: null }],
+      [{ value: "999", precision_class: null, retired: true }, { value: "1000", precision_class: "source_token_preserved", retired: false }],
     );
   });
 });
