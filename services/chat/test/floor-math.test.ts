@@ -142,6 +142,9 @@ test("the nightmare case declines without five fiscal years, diluted shares, rev
     "Flattened EPS is not computed: the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis."]);
   assert.deepEqual(nightmare(build(history({ 2019: -10, 2020: -12, 2021: -14, 2022: 16, 2023: 18, 2024: -20 }).concat(EPS, TRAILING))), ["non_positive_base",
     "Flattened EPS is not computed: the median net margin is zero or negative."]);
+  // Quarterly EPS and net income on file, as JPM files, but no quarterly revenue.
+  const noQuarterRevenue = ROWS.filter((row) => row.metric_key !== "revenue" || row.period_kind !== "fiscal_q");
+  assert.deepEqual(nightmare(build(noQuarterRevenue)), ["missing_input", "Flattened EPS needs the mid-cycle net margin: No fiscal quarter with revenue is on file."]);
   // EPS in euros beside a euro price, revenue in dollars.
   const euro = ROWS.map((row) => (row.metric_key === "eps_diluted" ? { ...row, currency: "EUR" } : row));
   assert.deepEqual(nightmare(build(euro, { price: ok({ ...CLOSE, currency: "EUR" }) })), ["incompatible_currency", "Flattened EPS is not computed: revenue is not in EUR, the price's currency."]);

@@ -208,13 +208,12 @@ const NET_MARGIN_METRICS = ["revenue", "net_income"] as const;
 /** Mid-cycle EPS: the median net margin of the fiscal years before the trailing four quarters, on those quarters' revenue, over the latest fiscal year's diluted shares. */
 export function midCycleInputs({ years, quarters, currency, restate_shares }: Pick<FlagInput, "years" | "quarters" | "restate_shares"> & Readonly<{ currency: string }>): MidCycle | Declined {
   const latest = quarters[0];
-  if (!latest) return decline("missing_input", "No fiscal quarter is on file.");
+  if (!latest) return decline("missing_input", "No fiscal quarter with revenue is on file.");
   const earlier = [1, 2, 3].map((steps) => quarters.find((quarter) => endsQuartersApart(latest.end, quarter.end, steps)));
   if (earlier.some((quarter) => quarter === undefined)) return decline("missing_input", `The four quarters to ${latest.label}, matched by end date, are not all on file.`);
   const four = [latest, ...(earlier as Period[])];
-  const revenue = four.map((quarter) => quarter.facts.get("revenue"));
-  if (revenue.some((row) => row === undefined)) return decline("missing_input", `Revenue for the four quarters to ${latest.label} is not all on file.`);
-  const revenueRows = revenue as FactRow[];
+  // A period is on file only with its revenue (dossier.ts periodsOf).
+  const revenueRows = four.map((quarter) => quarter.facts.get("revenue")!);
   if (currencyOf(revenueRows) === null) return decline("incompatible_currency", `Revenue for the four quarters to ${latest.label} is not all in one currency.`);
   const newestYear = years[0];
   if (newestYear && latest.end < newestYear.end) {
