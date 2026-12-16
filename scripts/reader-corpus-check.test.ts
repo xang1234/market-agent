@@ -43,6 +43,11 @@ test("the chat answer's figure audit is registered with its saved-answer corpus 
   assert.deepEqual(missingExpectations(["services/chat/src/prose-audit.ts", "services/chat/test/prose-audit-corpus.txt"]), []);
 });
 
+test("chat's company-mention reader is registered with its real-question corpus (#934)", () => {
+  assert.match(missingExpectations(["services/chat/src/subject-extraction.ts"])[0]!, /subject-extraction\.ts changed but its corpus did not\..*code \(services\/chat\/test\/subject-mention-corpus\.tsv\)/u);
+  assert.deepEqual(missingExpectations(["services/chat/src/subject-extraction.ts", "services/chat/test/subject-mention-corpus.tsv"]), []);
+});
+
 test("every reader and expected file the check names exists", () => {
   for (const [reader, corpus] of Object.entries(READER_CORPUS)) {
     assert.ok(existsSync(join(REPO_ROOT, reader)), reader);

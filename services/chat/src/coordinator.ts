@@ -26,7 +26,7 @@ import {
   type ChatReadMessage,
 } from "./messages.ts";
 import { workSummaryRecorder, type ChatWorkSummarySave } from "./work-summary.ts";
-import { companyNameIn, type ResearchScope } from "./research-scope.ts";
+import type { ResearchScope } from "./research-scope.ts";
 import { ChatTurnStoppedError, claimAnswerSave, TurnStop } from "./turn-stop.ts";
 
 // The claims an answer quoted that its seal left out, by claim id (#557):
@@ -1180,8 +1180,7 @@ async function resolveNamedSubjects(
   // CASH FLOW").
   const whole = await preResolve({ text, exactOnly: true });
   if (whole.status === "needs_clarification" || (whole.status === "resolved" && !(await isReplyAfterCompany(text, whole, prior)))) return namesOf([whole]);
-  const named = companyNameIn(text);
-  const mentions = subjectMentionsIn(text).filter((mention) => named(mention.text, { capital: mention.name }));
+  const mentions = subjectMentionsIn(text);
   return namesOf((await Promise.all(mentions.map(async (mention) => {
     if (!mention.name) return [await preResolve({ text: mention.text, exactOnly: true })];
     // A name matches by the names companies go by ("Apple" is Apple Inc.), but

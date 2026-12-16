@@ -31,6 +31,8 @@ export const READER_CORPUS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "services/chat/test/prose-audit-corpus.txt",
     "docs/eval-runs/research-quality/pairs/",
   ],
+  // Which words a chat question writes as companies (#934): real questions and their readings, inputs and expectations in one file.
+  "services/chat/src/subject-extraction.ts": ["services/chat/test/subject-mention-corpus.tsv"],
 };
 
 // Why the changed files fail the check, one line per reader changed without any of its corpus files.
@@ -40,7 +42,7 @@ export function missingExpectations(changed: ReadonlyArray<string>): string[] {
     .filter(([reader, corpus]) => changed.includes(reader) && !corpus.some(touches))
     .map(([reader, [expected, ...inputs]]) =>
       `${reader} changed but its corpus did not. If a reading moved, run \`npm run corpus:update\` in ${expected.split("/").slice(0, 2).join("/")} and commit ${expected}. ` +
-      `If no reading moved, add corpus inputs that exercise the changed code (${inputs.join(", ")}), then run corpus:update, ` +
+      `If no reading moved, add corpus inputs that exercise the changed code (${(inputs.length > 0 ? inputs : [expected]).join(", ")}), then run corpus:update, ` +
       `so review sees what the change reads (CLAUDE.md, "Known bug classes here": prose read by regex or keyword rules).`);
 }
 

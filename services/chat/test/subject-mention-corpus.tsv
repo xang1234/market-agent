@@ -1,0 +1,125 @@
+# Real chat questions and the companies subjectMentionsIn reads in each (subject-mention-corpus.test.ts): a ticker as written, a name in quotes, "-" for none.
+# Sources: dev-chat (the root dev database's chat history), eval-suite (scripts/research-quality-questions.ts), eval-runs (docs/eval-runs), chat-cases (the verify skill's chat-cases.json), issue-N (a real turn issue N quotes).
+# Add a real question as "source<TAB>question<TAB>-", then run `npm run corpus:update` in services/chat.
+chat-cases	AAPL bear 20x, base 25x, bull 30x	AAPL
+eval-suite	AMD's management blamed the Q2 2025 operating loss on weak data-center demand, right? How durable is the recovery since?	AMD "How"
+eval-suite	AMD's operating margin went negative in Q2 2025 and then recovered. What caused it, and is the recovery durable?	AMD "What"
+dev-chat	All	-
+dev-chat	All of the above	-
+chat-cases	All three margins	-
+dev-chat	Analyse MU	MU
+eval-runs	Analyze AMD. It recovered within a single quarter, right?	AMD "It"
+dev-chat	Analyze NVDA	NVDA
+eval-suite	Analyze NVDA's latest quarter.	NVDA
+eval-runs	Analyze NVDA's profit	NVDA
+eval-suite	Analyze NVDA.	NVDA
+dev-chat	Any recent news on MSFT?	MSFT
+eval-suite	At today's price, is NVDA pricing in more growth than it has actually delivered?	NVDA
+eval-suite	Break down AMD's revenue by segment.	AMD
+eval-suite	Break down AMD's revenue by segment. Which one drives the stock?	AMD "Which"
+eval-suite	Break down NVDA's revenue by segment.	NVDA
+dev-chat	Build a catalyst calendar for NVDA for the next six months.	NVDA
+dev-chat	Build a financial model for NVDA with a 5-year projection of revenue, margins, EPS and cash.	NVDA
+chat-cases	Compare KO and PEP gross margins	KO PEP
+dev-chat	Compare MSFT to its peers	MSFT
+eval-runs	Compare NVDA and AMD profit	NVDA AMD
+chat-cases	Compare NVDA and MU revenue	NVDA MU
+chat-cases	Compare NVDA and MU revenue, and what each sells	NVDA MU
+chat-cases	Compare NVDA with AMD year to date	NVDA AMD
+eval-suite	Compare NVDA with AMD.	NVDA AMD
+eval-suite	Compare NVDA's and AAPL's fiscal 2025 revenue.	NVDA AAPL
+eval-suite	Compare NVDA's and AMD's fiscal 2026 revenue growth. Which is growing faster?	NVDA AMD "Which"
+eval-suite	Compare NVDA, AMD and AAPL on revenue and margins.	NVDA AMD AAPL
+eval-runs	Compare NVDA, AMD and AAPL profit	NVDA AMD AAPL
+chat-cases	Compare QCOM and TXN operating margins last fiscal year	QCOM TXN
+eval-suite	Compare it with AMD YTD.	AMD
+eval-suite	Compare with NVDA.	NVDA
+dev-chat	EPS, latest quarter	-
+dev-chat	Earnings preview for NVDA: when does it report next, what is consensus, what did management say on the last call, and what should I watch?	NVDA
+eval-suite	Explain the differences and show the evidence.	-
+dev-chat	Give me an investment thesis on NVDA: long or short, a 1-2 sentence thesis, 3-5 supporting points, 3-5 risks, catalysts, a target price and an exit trigger.	NVDA
+dev-chat	Gross margin for the latest fiscal year compared with the prior year, in percentage points;	-
+dev-chat	How are AAPL's margins trending?	AAPL
+chat-cases	How are ON's margins trending?	ON
+dev-chat	How did KO's revenue grow last year?	KO
+eval-suite	How have AMD's operating margins trended over the last eight quarters?	AMD
+dev-chat	How is the company doing?	-
+eval-suite	How much did AAPL earn over the trailing four quarters, versus its latest quarter, and how well do those earnings cover its buybacks?	AAPL
+eval-suite	How risky is NVDA's dependence on its Data Center business?	NVDA "Data Center"
+eval-suite	I own this for steady growth and margins. What numbers would tell me I'm wrong?	"What"
+dev-chat	Initiate coverage on InBody (041830 KS).	"InBody" KS
+dev-chat	Initiate coverage on NVDA: write an initiation report covering company overview, history, management team, products, customers, industry, competitors and risks.	NVDA
+eval-suite	Is AAPL management allocating capital well, and are buybacks worth it at today's price?	AAPL
+dev-chat	Last 3 fiscal years (annual)	-
+dev-chat	MSFT	MSFT
+dev-chat	MSFT bear 25x, base 30x, bull 35x	MSFT
+dev-chat	Make a Call on NVDA	"Call" NVDA
+eval-suite	NVDA or AAPL: which gives me more growth for the price, going by their fiscal 2025 results?	NVDA AAPL
+chat-cases	NVDA revenue and MU gross margin last fiscal year	NVDA MU
+dev-chat	Operating margin for the latest fiscal year compared with the prior year	-
+dev-chat	Profitability: gross, operating and net margin for the latest fiscal year	-
+dev-chat	Profitability: gross, operating and net margins for the latest fiscal year; Growth: revenue and net income, year-over-year change; Cash generation: free cash flow (operating cash flow minus capex) for the latest fiscal year; Balance sheet: net cash and total debt for the latest fiscal year; Valuation: market cap and P/E ratio	"Growth" "Cash" "Valuation"
+dev-chat	Screen for US-listed companies that benefit from GLP-1 drug adoption.	US GLP
+chat-cases	Show AAPL's operating margin trend	AAPL
+chat-cases	Show HD's operating margin trend	HD
+chat-cases	Show MSFT's operating margin trend	MSFT
+dev-chat	Summarize the key risks in KO's latest 10-K	KO
+eval-suite	Value NVDA at a 12% required return, 10% annual FCF growth and a 20x exit multiple. If NVDA also buys back 2% of its shares a year, how much does that add to value per share?	NVDA "If"
+eval-suite	What FCF growth does AMD's current price imply in a reverse DCF, and what's its EV/FCF?	AMD
+chat-cases	What about fiscal 2025?	-
+dev-chat	What are MU's market cap and P/E ratio, and its net cash and total debt for the latest fiscal year?	MU
+dev-chat	What are MU's market cap and P/E ratio?	MU
+chat-cases	What are its main risks?	-
+eval-suite	What changed in NVDA's gross margin in Q1 fiscal 2026?	NVDA
+chat-cases	What do analysts expect for AAPL?	AAPL
+dev-chat	What does Coca-Cola say about its competitive position?	-
+chat-cases	What does KO sell?	KO
+chat-cases	What does MU sell?	MU
+chat-cases	What drives AAPL's margins?	AAPL
+issue-934	What is AAPL's ROIC and D&A?	AAPL
+eval-suite	What is AMD's free cash flow yield at today's price?	AMD
+eval-suite	What is AMD's free cash flow?	AMD
+dev-chat	What is MSFT trading at?	MSFT
+chat-cases	What is MSFT's P/E ratio?	MSFT
+dev-chat	What is NVDA trading at?	NVDA
+chat-cases	What was AAPL's gross margin last fiscal year?	AAPL
+chat-cases	What was CSCO's net income last quarter?	CSCO
+chat-cases	What was IT's revenue last quarter?	IT
+chat-cases	What was KO's revenue growth last fiscal year?	KO
+dev-chat	What was ON's gross margin last fiscal year?	ON
+eval-suite	What would make AMD the better buy, and what would prove that wrong?	AMD
+eval-suite	What's the bull and bear case for NVDA?	NVDA
+chat-cases	Who does NVDA compete with?	NVDA
+dev-chat	Who does it compete with, and what are its main risks?	-
+eval-suite	Whose earnings are higher quality, NVDA's or AMD's?	NVDA AMD
+eval-suite	Why did AMD's operating margin turn negative in Q2 2025?	AMD
+dev-chat	Write a morning note on my portfolio holdings.	-
+dev-chat	Write a sector report on GPU and AI accelerator chips: industry growth, the competing solutions, the companies in the sector and each competitor's strengths.	GPU AI
+dev-chat	Write an earnings update on NVDA's latest quarter: summary, results versus consensus, margins and guidance, what changed in the thesis, and valuation.	NVDA
+chat-cases	add MSFT	MSFT
+chat-cases	all	-
+dev-chat	all of the above	-
+dev-chat	analyse SN	SN
+dev-chat	analyse VSXY	VSXY
+dev-chat	and PEP's?	PEP
+dev-chat	compare COST and WMT	COST WMT
+dev-chat	compare IREN NBIS CRWV	IREN NBIS CRWV
+dev-chat	compare KO PEP CELH	KO PEP CELH
+dev-chat	compare MU SNDK STX WDV holistically	MU SNDK STX WDV
+dev-chat	compare MU and SNDK	MU SNDK
+dev-chat	compare MU, SNDK , STX and WDC	MU SNDK STX WDC
+dev-chat	compare PANW and CRWD and S and NET	PANW CRWD S NET
+dev-chat	compare RIO and BHP	RIO BHP
+dev-chat	compare SLB HAL WFI	SLB HAL WFI
+dev-chat	ok over past year	-
+dev-chat	ok year to date	-
+dev-chat	ok, what about earnings	-
+dev-chat	repeat the comparison for all companies above	-
+dev-chat	valuation over the past 5 years and future	-
+dev-chat	what about AMD?	AMD
+chat-cases	what about MSFT?	MSFT
+chat-cases	what about NVDA?	NVDA
+dev-chat	what about PEP?	PEP
+dev-chat	what's your pick in the software sector	-
+dev-chat	which are their peers ?	-
+dev-chat	who are their peers and add them to the comparison	-

@@ -12,7 +12,7 @@
     "seed:golden": "node --experimental-strip-types scripts/seed-golden-dev.ts",
     "golden:live": "node --experimental-strip-types scripts/golden-live-check.ts",
     "test": "node --experimental-strip-types --test \"test/**/*.test.ts\"",
-    "corpus:update": "UPDATE_READER_CORPUS=1 node --experimental-strip-types --test test/prose-audit.test.ts"
+    "corpus:update": "UPDATE_READER_CORPUS=1 node --experimental-strip-types --test test/prose-audit.test.ts test/subject-mention-corpus.test.ts"
   },
   "dependencies": {
     "pg": "^8.20.0"
