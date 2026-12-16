@@ -96,7 +96,9 @@ export function yearsBefore(date: IsoDate, years: number): IsoDate {
 // Each end's one diluted EPS of a quarter's or a fiscal year's length; an end
 // holding two different figures holds none (null).
 type EpsByEnd = ReadonlyMap<IsoDate, FactRow | null>;
-type EpsTables = Readonly<{ quarters: EpsByEnd; years: EpsByEnd }>;
+export type EpsTables = Readonly<{ quarters: EpsByEnd; years: EpsByEnd }>;
+
+export const epsTables = (rows: ReadonlyArray<FactRow>): EpsTables => ({ quarters: epsByEnd(rows, "fiscal_q"), years: epsByEnd(rows, "fiscal_y") });
 
 function epsByEnd(rows: ReadonlyArray<FactRow>, kind: "fiscal_q" | "fiscal_y"): EpsByEnd {
   const length = kind === "fiscal_q" ? "quarter" : "annual";
@@ -148,18 +150,21 @@ type Ttm = Readonly<{ kind: "value"; end: IsoDate; value: ExactRational; rows: R
 
 const declined = (reason_code: Declined["reason_code"], text: string): Declined => ({ kind: "declined", reason_code, text });
 
-const TTM_RULE = "a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier, each figure on the cutoff's split basis";
+export const TTM_RULE = "a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier, each figure on the cutoff's split basis";
 
-function ttmAt(eps: EpsTables, end: IsoDate, basis: SplitBasis, currency: string): Ttm | Declined {
+// The one TTM diluted EPS (TTM_RULE) ending `end`, every figure in `currency` (the price's), or with none given in one currency.
+export function ttmAt(eps: EpsTables, end: IsoDate, basis: SplitBasis, currency: string | null): Ttm | Declined {
   const terms = ttmTerms(eps, end);
   if (terms === null) return declined("incomplete_quarter_set", `TTM diluted EPS to ${end} cannot be formed: the fiscal year or quarters it sums are not all on file.`);
   const rows = terms.map((term) => term.row);
-  if (rows.some((row) => currencyOf(row) !== currency)) return declined("incompatible_currency", `TTM diluted EPS to ${end} is not all in ${currency}, the price's currency.`);
+  const unit = currency ?? currencyOf(rows[0]!);
+  if (rows.some((row) => currencyOf(row) !== unit)) return declined("incompatible_currency", `TTM diluted EPS to ${end} is not all in ${unit}${currency === null ? "" : ", the price's currency"}.`);
   const scopes = new Set(rows.map(scopeOf));
   if (scopes.size > 1) return declined("incompatible_definition", `TTM diluted EPS to ${end} mixes EPS filed under different scopes (continuing operations and total).`);
   let value = ZERO;
   for (const term of terms) {
     const restated = basis.restateFact(term.row, "per_share");
+    if (restated.status === "split_history_unverified") return declined("split_history_unverified", "The split history is not verified through the cutoff, so diluted EPS cannot be put on one share basis.");
     if (restated.status !== "ok") return declined("incompatible_basis", `A diluted EPS figure in the TTM to ${end} has no verifiable as-filed split basis.`);
     value = (term.sign === 1 ? addRationals(value, restated.value) : subtractRationals(value, restated.value))!;
   }
@@ -198,7 +203,7 @@ export function priceMoveSection(input: Readonly<{
   const endPrice = basis.splits === null ? null : end.as_filed_on === null ? ratio(end.value) : basis.restate(ratio(end.value)!, "price", end.as_filed_on);
   if (endPrice === null) return ok(declined("split_history_unverified", "The price move is not split: the split history is not verified through the cutoff, so closes and EPS cannot be put on one share basis."));
 
-  const eps: EpsTables = { quarters: epsByEnd(input.rows, "fiscal_q"), years: epsByEnd(input.rows, "fiscal_y") };
+  const eps = epsTables(input.rows);
   const ends = [...new Set([...eps.quarters.keys(), ...eps.years.keys()])].sort((a, b) => b.localeCompare(a));
   if (ends.length === 0) return ok(declined("missing_input", "The price move is not split: no diluted EPS is on file."));
   const currency = end.currency.trim().toUpperCase();
