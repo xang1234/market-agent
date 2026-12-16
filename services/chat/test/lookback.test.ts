@@ -273,6 +273,22 @@ test("a split between the capture and the EPS filing, EPS not as filed, or a spl
   assert.deepEqual(unverified.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "the split history is not verified through 2026-08-05" });
 });
 
+test("diluted EPS restated after the release to another figure, or from one not on file, calls nothing; restated to the same figure, the call stands", () => {
+  const restated = (first: string | null) => QUARTERS.map((row) => (row.metric_key === "eps_diluted" && row.period_end === "2026-06-28" ? { ...row, first_reported: first } : row));
+  // Against the 1.23 capture, the 1.234 on file is in line, and the 1.10 first reported was a miss.
+  const corrected = reactions({}, {}, restated("1.10"));
+  assert.equal(corrected.company.earnings_reactions.status, "ok");
+  assert.deepEqual(corrected.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "the diluted EPS on file restates the figure first reported" });
+  assert.match(corrected.markdown, /; no beat or miss: the diluted EPS on file restates the figure first reported\./u);
+  const unknown = reactions({}, {}, restated(null));
+  assert.equal(unknown.company.earnings_reactions.status, "ok");
+  assert.deepEqual(unknown.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "the diluted EPS first reported is not on file" });
+  const same = reactions({}, {}, restated("1.2340"));
+  assert.equal(same.company.earnings_reactions.status, "ok");
+  assert.equal(same.company.earnings_reactions.data.rows[0]!.call?.kind, "in_line");
+  assert.deepEqual(same.section("### Earnings-day reactions"), reactions().section("### Earnings-day reactions"));
+});
+
 test("a capture with no EPS to hold it against declines the call; a capture after the release is never used", () => {
   const facts = QUARTERS.filter((row) => !(row.metric_key === "eps_diluted" && row.period_end === "2026-06-28"));
   const { company } = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.23")] }, {}, facts);

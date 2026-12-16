@@ -350,6 +350,12 @@ function callOf(release: ReleaseRow, revenue: FactRow, eps: FactRow | undefined,
     .sort((a, b) => b.captured_on.localeCompare(a.captured_on) || a.source_id.localeCompare(b.source_id) || a.capture_id.localeCompare(b.capture_id))[0];
   if (capture === undefined) return null;
   if (eps === undefined) return declined("diluted EPS is not on file");
+  // The release reported the quarter's figure as first filed; a later filing restating it to another is not what the move answered (#941).
+  if (eps.first_reported !== undefined) {
+    const first = eps.first_reported === null ? null : rational(eps.first_reported);
+    if (first === null) return declined("the diluted EPS first reported is not on file");
+    if (compareRationals(first, rational(eps.value)!) !== 0) return declined("the diluted EPS on file restates the figure first reported");
+  }
   // Each figure is on its own date's share count, so a split between the capture and the EPS filing makes them incomparable.
   if (eps.adjustment_basis != null && eps.adjustment_basis !== "as_filed") return declined("diluted EPS is not on its as-filed share basis");
   const filedOn = eps.as_filed_on ?? eps.reported_at?.slice(0, 10) ?? null;

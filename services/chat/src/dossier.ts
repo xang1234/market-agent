@@ -176,6 +176,9 @@ export type FactRow = Readonly<{
   adjustment_basis?: string | null;
   // Split-basis date stored on fact_financial_contexts.as_filed_on (count date for shares_outstanding, filing date for EPS/diluted shares).
   as_filed_on?: IsoDate | null;
+  // On a later filing's restatement: the value first reported for the period, the root of its facts.supersedes chain,
+  // or null when that row is not on file. Absent on a figure never restated.
+  first_reported?: string | null;
   // Concept scope flags stored on facts.quality_flags (e.g. continuing_operations_ocf, continuing_operations_eps, productive_assets_capex).
   concept_scopes?: ReadonlyArray<ConceptScopeV1["kind"]>;
 }>;
