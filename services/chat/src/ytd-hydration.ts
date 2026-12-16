@@ -1,13 +1,12 @@
 // Fetch a YTD request's daily bars before the snapshot cutoff (#232).
 //
 // Chat charts only stored bars (perf-block.ts). For a live YTD request it first
-// asks the market service for the required window, from a year back (before
-// the prior year's last sessions) to the last completed session, which
-// fetches through the cached adapter and persists the bars. The turn captures
-// its cutoff only afterwards, so the stored bars are inside it. Charting and its named gaps are
-// unchanged: a fetch that fails or times out rejects, its callers carry on
-// without it, and the chart says what is missing; a stored window that is no
-// longer current is a gap too (#256).
+// asks the market service for two years of bars to the last completed session
+// (barsRequestRange), which fetches through the cached adapter and persists
+// the bars. The turn captures its cutoff only afterwards, so the stored bars
+// are inside it. Charting and its named gaps are unchanged: a fetch that fails
+// or times out rejects, its callers carry on without it, and the chart says
+// what is missing; a stored window that is no longer current is a gap too (#256).
 //
 // Frozen data modes (no-keys, analyst) never hydrate: the golden dataset
 // answers from seeded bars, and live bars must not mix into it.
@@ -101,24 +100,23 @@ export async function hydrateYtdBars(input: {
   return outcomes();
 }
 
-// The range a listing's window is requested over, to the end of its
-// exchange's last completed session, never into a session still trading,
-// whose bar would be cached as its close. It starts at the UTC midnight a year
-// and two weeks before that end, for the one-year return's start close
-// (dossier-loaders.ts ONE_YEAR_LOOKBACK), or at Dec 20 of the prior year for
-// the YTD baseline, if earlier (no exchange is more than 14 hours behind UTC,
-// so that year is never later than the cutoff's local year). Either way it
-// stays well inside Polygon's two years of daily bars. Two cutoffs with the
-// same range fetch the same bars.
-export function ytdRequestRange(now: string, timeZone: string): { start: string; end: string } {
+// How many years of daily bars a listing is asked for: the two the Polygon key
+// serves, which the floor math's own-low P/E (floor-math.ts) needs at least.
+export const BAR_HISTORY_YEARS = 2;
+
+// The range a listing's bars are requested over, to the end of its exchange's
+// last completed session, never into a session still trading, whose bar would
+// be cached as its close. It starts at the UTC midnight two years and a week
+// before that end: the key serves two years to the day (Polygon answers an
+// earlier start from its first bar), so the week asks for every bar it serves
+// whatever day it counts from. Two years hold the one-year return's start close
+// and the YTD baseline. Two cutoffs with the same range fetch the same bars.
+export function barsRequestRange(now: string, timeZone: string): { start: string; end: string } {
   const end = completedSessionsEnd(now, timeZone);
-  const yearBefore = new Date(end);
-  yearBefore.setUTCFullYear(yearBefore.getUTCFullYear() - 1);
-  yearBefore.setUTCDate(yearBefore.getUTCDate() - 14);
-  const oneYear = `${yearBefore.toISOString().slice(0, 10)}T00:00:00.000Z`;
-  const year = new Date(Date.parse(now) - 14 * 60 * 60 * 1000).getUTCFullYear();
-  const ytd = `${year - 1}-12-20T00:00:00.000Z`;
-  return { start: oneYear < ytd ? oneYear : ytd, end };
+  const start = new Date(end);
+  start.setUTCFullYear(start.getUTCFullYear() - BAR_HISTORY_YEARS);
+  start.setUTCDate(start.getUTCDate() - 7);
+  return { start: `${start.toISOString().slice(0, 10)}T00:00:00.000Z`, end };
 }
 
 // One series request per range: each listing's bars, and the reason for each
@@ -134,7 +132,7 @@ async function fetchWindows(
 ): Promise<{ bars: Map<string, DailyClose[]>; failed: Map<string, string> }> {
   const byRange = new Map<string, { range: { start: string; end: string }; group: HydrationListing[] }>();
   for (const listing of listings) {
-    const range = ytdRequestRange(now, listing.timeZone);
+    const range = barsRequestRange(now, listing.timeZone);
     const key = `${range.start}/${range.end}`;
     byRange.set(key, { range, group: [...(byRange.get(key)?.group ?? []), listing] });
   }
