@@ -74,7 +74,7 @@ test("a two-year stack adds the two y/y growths, labelled as a stack and never c
   assert.equal(stack.label, "Revenue two-year stack (two y/y changes added, not compounded)");
   assert.equal(stack.period, "Q2 FY2024 to Q2 FY2026");
   // Fiscal years by end date: 400 vs 350 (labelled FY2023) vs 300 (labelled FY2024), 1/7 + 1/6 exactly.
-  assert.deepEqual(cell("revenue", "fy_yoy"), ["14.2857142857", "50000000"]);
+  assert.deepEqual(cell("revenue", "fy_yoy"), ["14.2857142857"], "a fiscal year's change in $ is left to the fiscal-year table");
   const [fyYoy, fyStack] = [grid.rows[0]!.cells.fy_yoy[0], grid.rows[0]!.cells.fy_stack[0]].map((part) => entry((part as { id: string }).id));
   assert.equal(fyYoy!.period, "FY2023 to FY2025");
   assert.equal(fyStack!.period, "FY2024 to FY2025");
@@ -85,7 +85,7 @@ test("the LTM sums the four quarters to the latest, with its y/y against the fou
   const { cell } = gridOf([...quarters(), ...YEARS]);
   // 130 + 120 + 110 + 105 against 100 + 95 + 90 + 88.
   assert.deepEqual(cell("revenue", "ltm"), ["465000000"]);
-  assert.deepEqual(cell("revenue", "ltm_yoy"), ["24.6648793566", "92000000"]);
+  assert.deepEqual(cell("revenue", "ltm_yoy"), ["24.6648793566"], "an LTM's change in $ is left out");
   // A margin's LTM divides the sums: operating income 52 + 24 + 22 + 21 over revenue 465.
   assert.deepEqual(cell("operating_margin", "ltm"), ["25.5913978495"]);
   const gap = gridOf([...quarters((at, values) => (at === 2 ? null : values)), ...YEARS]);
@@ -95,6 +95,17 @@ test("the LTM sums the four quarters to the latest, with its y/y against the fou
   const earlier = gridOf([...quarters((at, values) => (at === 6 ? null : values)), ...YEARS]);
   assert.deepEqual(earlier.cell("revenue", "ltm"), ["465000000"]);
   assert.deepEqual(earlier.cell("revenue", "ltm_yoy"), ["the LTM a year earlier is not formed: no quarter ending 6 quarters before Q2 FY2026 is on file"]);
+});
+
+test("LTM diluted EPS is the dossier's one TTM figure, not four quarterly EPS summed", () => {
+  // Q4 EPS is never stored. TTM to Q2 FY2026 is FY2025 plus Q1-Q2 FY2026 less the same quarters a year earlier:
+  // 4.00 + 1.30 + 1.20 − 1.00 − 0.95. A year earlier, 3.50 (the year ending 2024-12-31) + 1.00 + 0.95 − 0.80 − 0.78.
+  const { cell, grid, entry } = gridOf([...quarters((at, { eps_diluted, ...values }) => (at === 2 ? values : { ...values, eps_diluted: eps_diluted! })), ...YEARS]);
+  assert.deepEqual(cell("eps_diluted", "ltm"), ["4.55"]);
+  assert.deepEqual(cell("eps_diluted", "ltm_yoy"), ["17.5710594315"]);
+  const ltm = entry((grid.rows.find((row) => row.line === "eps_diluted")!.cells.ltm[0] as { id: string }).id);
+  assert.equal(ltm.operand_fact_ids.length, 5);
+  assert.match(ltm.formula, /a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier/);
 });
 
 test("a margin changes in basis points, an exact percentage-point value shown in bps", () => {
@@ -168,10 +179,10 @@ test("the one-off test needs six earlier changes, and says how many it had", () 
 test("the grid renders one row a line, each value not formed marked with its reason once", () => {
   const { section } = gridOf([...quarters((at, values) => (at === 2 ? null : values)), ...YEARS], { splits: null });
   const lines = section.split("\n");
-  assert.equal(lines[0], "### Change grid: Q/Q, Y/Y and 2-yr stack for Q2 FY2026 (ended 2026-06-30), LTM to it, and FY2025 (earlier periods found by end date; growth, then the change in $ or per share for EPS; margins change in bps; a 2-yr stack adds two Y/Y changes and is not compounded growth)");
+  assert.equal(lines[0], "### Change grid: Q/Q, Y/Y and 2-yr stack for Q2 FY2026 (ended 2026-06-30), LTM to it, and FY2025 (earlier periods found by end date; growth, then for Q/Q and Y/Y the change in $ or per share for EPS; margins change in bps; a 2-yr stack adds two Y/Y changes and is not compounded growth)");
   assert.equal(lines[1], "| Line | Q/Q | Y/Y | 2-yr stack | LTM | LTM Y/Y | FY Y/Y | FY 2-yr stack |");
-  assert.match(lines[3]!, /^\| Revenue \| 8\.33% \[D\d+\], \$10\.00M \[D\d+\] \| 30\.00% \[D\d+\], \$30\.00M \[D\d+\] \| 55\.00% \[D\d+\] \| not formed \(a\) \| not formed \(a\) \| 14\.29% \[D\d+\], \$50\.00M \[D\d+\] \| 30\.95% \[D\d+\] \|$/);
-  assert.equal(lines[7], "| Diluted EPS | not formed (b) | not formed (b) | not formed (b) | not formed (a) | not formed (a) | not formed (b) | not formed (b) |");
+  assert.match(lines[3]!, /^\| Revenue \| 8\.33% \[D\d+\], \$10\.00M \[D\d+\] \| 30\.00% \[D\d+\], \$30\.00M \[D\d+\] \| 55\.00% \[D\d+\] \| not formed \(a\) \| not formed \(a\) \| 14\.29% \[D\d+\] \| 30\.95% \[D\d+\] \|$/);
+  assert.equal(lines[7], "| Diluted EPS | not formed (b) | not formed (b) | not formed (b) | not formed (b) | not formed (b) | not formed (b) | not formed (b) |", "TTM EPS does not need the missing Q4");
   assert.equal(lines.at(-1), "- Not formed or not checked: (a) the LTM is not formed: no quarter ending 2 quarters before Q2 FY2026 is on file; (b) the split history is not verified through the cutoff, so diluted EPS cannot be put on one share basis.");
   assert.equal(lines.length, 3 + 10 + 2);
 });
@@ -185,7 +196,7 @@ test("the grid reads the same whatever order the rows arrive in", () => {
 test("with no fiscal quarter the quarter columns say so, and with nothing on file there is no grid", () => {
   const { cell, section } = gridOf(YEARS);
   assert.deepEqual(cell("revenue", "qoq"), ["no fiscal quarter is on file"]);
-  assert.deepEqual(cell("revenue", "fy_yoy"), ["14.2857142857", "50000000"]);
+  assert.deepEqual(cell("revenue", "fy_yoy"), ["14.2857142857"], "a fiscal year's change in $ is left to the fiscal-year table");
   assert.match(section, /^### Change grid: Q\/Q, Y\/Y and 2-yr stack for the latest quarter \(none on file\), LTM to it, and FY2025/);
   const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([])] });
   assert.equal(dossier.companies[0]!.change_grid.status, "not_on_file");

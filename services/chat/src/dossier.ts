@@ -680,7 +680,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
-    change_grid: facts.status === "ok" ? changeGrid(periodsOf(facts.data, "fiscal_q"), years, company, book, basis) : passThrough(facts),
+    change_grid: facts.status === "ok" ? changeGrid(periodsOf(facts.data, "fiscal_q"), years, facts.data, company, book, basis) : passThrough(facts),
   };
 }
 
