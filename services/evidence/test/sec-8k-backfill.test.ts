@@ -114,7 +114,7 @@ test("backfillIssuer8k stores nothing when the issuer's CIK moves to another iss
   assert.equal(docs.rows[0]!.n, 0, "nothing written for the issuer that lost the CIK");
 });
 
-test("a chat turn's company gets its latest 8-Ks of the last year, kept without raw bytes where no blob store runs (#853)", async (t) => {
+test("a chat turn's company gets its latest 8-Ks of the last two years, kept without raw bytes where no blob store runs (#853, #940)", async (t) => {
   if (!dockerAvailable()) {
     t.skip("docker unavailable");
     return;
@@ -125,8 +125,8 @@ test("a chat turn's company gets its latest 8-Ks of the last year, kept without 
   await client.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Apple Inc.', '0000320193'), ($2, 'No CIK Corp.', null)`, [apple, bare]);
   const fetchCount = { n: 0 };
   const deps = { db: client as unknown as QueryExecutor, objectStore: null, secClient: fakeClient(fetchCount) };
-  // A year back from here reaches the 8-K filed 2026-04-30, not the one filed 2025-01-01.
-  const now = () => new Date("2026-06-20T00:00:00.000Z");
+  // Two years back from here reach the 8-K filed 2026-04-30, over a year old, not the one filed 2025-01-01.
+  const now = () => new Date("2027-06-20T00:00:00.000Z");
 
   assert.deepEqual(await hydrateIssuerRecent8k(deps, apple, now), { status: "stored", rows: [{ ingested: 1, skipped: 0 }] });
   const docs = await client.query<{ raw_blob_id: string; provider_doc_id: string }>(`select raw_blob_id, provider_doc_id from documents`);

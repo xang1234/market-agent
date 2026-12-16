@@ -1102,8 +1102,7 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
 
 // How far before the cutoff a stored range must start to hold a one-year
 // return's start close: a year, and the week that close may fall in. Turn
-// hydration asks for no less (ytdRequestRange), and asks again for a listing
-// with no range this long (turn-hydration.ts listingsToPrice).
+// hydration asks for two years (barsRequestRange).
 export const ONE_YEAR_LOOKBACK = "1 year 7 days";
 
 // The latest completed split-adjusted close by the cutoff and the latest on or

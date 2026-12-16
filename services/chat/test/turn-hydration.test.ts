@@ -24,7 +24,7 @@ import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerEvents, loadIssuerFacts, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { buildTurnDossier, renderDossierMarkdown, type DossierEntry } from "../src/dossier.ts";
 import { createTurnHydrator, issuersWithoutFilings, type SplitListing } from "../src/turn-hydration.ts";
-import { hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
+import { barsRequestRange, hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
 import { companyRead, LISTING as FIXTURE_LISTING, ok, PRICE_SOURCE } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
@@ -302,7 +302,7 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(new Date().toISOString(), "America/New_York"), "America/New_York");
     const { rows: [range] } = await db.query<{ bar_range_id: string }>(
       `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
-       values ($1, $2, 'polygon', '1d', 'split_adjusted', $3::timestamptz - interval '1 year 14 days', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
+       values ($1, $2, 'polygon', '1d', 'split_adjusted', $3::timestamptz - interval '2 years 7 days', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
        returning bar_range_id::text as bar_range_id`,
       [LISTING, IDS.sourceV1, lastSession],
     );
@@ -357,11 +357,11 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     }
   });
 
-  await t.test("current bars stored over a YTD range are fetched once for a year of them; a year range holding a recent listing's few months is not fetched again, and reads no one-year return", async () => {
+  await t.test("current bars stored over a range from less than two years back are fetched once for two years of them; a two-year range holding a recent listing's few months is not fetched again, and reads no one-year return (#940)", async () => {
     const NY = "America/New_York";
     const now = new Date().toISOString();
     const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(now, NY), NY);
-    for (const [since, fetched] of [["3 months", true], ["1 year 14 days", false]] as const) {
+    for (const [since, fetched] of [["3 months", true], ["1 year 14 days", true], ["2 years 7 days", false]] as const) {
       const { rows: [range] } = await db.query<{ bar_range_id: string }>(
         `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
          values ($1, $2, 'polygon', '1d', 'split_adjusted', $3::timestamptz - $4::interval, $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz, '2126-02-01')
@@ -385,6 +385,33 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
       } finally {
         await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
       }
+    }
+  });
+
+  await t.test("a listing's bars stored over the range hydration asks for are current, so the next turn does not fetch them again (#940)", async () => {
+    const NY = "America/New_York";
+    // A market that stores the range it is asked for, with a bar from the last completed session in it.
+    const store = async (_origin: string, listings: ReadonlyArray<HydrationListing>, cutoff: string) => {
+      const range = barsRequestRange(cutoff, NY);
+      const lastSession = zonedDateStartUtcIso(lastRegularSessionDate(cutoff, NY), NY);
+      const { rows: [stored] } = await db.query<{ bar_range_id: string }>(
+        `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+         values ($1, $2, 'polygon', '1d', 'split_adjusted', $3, $4, $5, 'eod', 'USD', $6, '2126-02-01')
+         returning bar_range_id::text as bar_range_id`,
+        [LISTING, IDS.sourceV1, range.start, range.end, lastSession, cutoff],
+      );
+      await db.query(`insert into market_bars (bar_range_id, ts, open, high, low, close, volume) values ($1, $2, 100, 100, 100, 100, 1000)`, [stored!.bar_range_id, lastSession]);
+      return barsOutcomes(listings);
+    };
+    try {
+      const calls: string[] = [];
+      const hydrator = () => createTurnHydrator({ db: pool, env: { MARKET_ORIGIN: "http://market.test" }, fetchFilings: async () => EMPTY, fetchBars: async (origin, listings, cutoff) => { calls.push(cutoff); return store(origin, listings, cutoff); } });
+      await hydrator()([{ issuer_id: ZETA, label: "ZETA" }], recorder().turn);
+      // A new process, so no minute's cooldown hides a fetch: only the stored range answers.
+      await hydrator()([{ issuer_id: ZETA, label: "ZETA" }], recorder().turn);
+      assert.equal(calls.length, 1);
+    } finally {
+      await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
     }
   });
 
