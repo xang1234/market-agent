@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hashCanonical } from "../src/canonical.ts";
-import type { DerivationProofV1 } from "../src/contracts.ts";
+import type { PeriodDifferenceProofV1 } from "../src/contracts.ts";
 import { derivationIssue, type DerivedFact } from "../src/derivation.ts";
 
 const OWN = "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee";
 const EARLIER = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
 
-type Term = DerivationProofV1["terms"][number];
+type Term = PeriodDifferenceProofV1["terms"][number];
 
 function term(sign: "+" | "-", fiscal_period: Term["fiscal_period"], start: string, end: string, raw_token: string, filed: string, source_id = EARLIER): Term {
   return {
@@ -23,7 +23,7 @@ function term(sign: "+" | "-", fiscal_period: Term["fiscal_period"], start: stri
   };
 }
 
-const proof = (terms: Term[]): DerivationProofV1 => ({ version: "period_difference.v1", concept: "Revenues", unit: "USD", terms });
+const proof = (terms: Term[]): PeriodDifferenceProofV1 => ({ version: "period_difference.v1", concept: "Revenues", unit: "USD", terms });
 
 const YEAR = term("+", "FY", "2024-01-01", "2024-12-31", "620", "2025-02-15", OWN);
 const Q1 = term("-", "Q1", "2024-01-01", "2024-03-31", "140", "2024-05-01");
@@ -83,4 +83,25 @@ test("a derivation is the one its recorded hash binds (#481)", () => {
   assert.equal(issueOf(FOURTH, Q4_FACT, "f".repeat(64)), "proof_hash_mismatch");
   assert.equal(issueOf(FOURTH, Q4_FACT, null), "proof_hash_mismatch");
   assert.equal(issueOf({ ...FOURTH, version: "period_difference.v0" }, Q4_FACT, "f".repeat(64)), "invalid_derivation", "a malformed proof is invalid before its hash is read");
+});
+
+test("a total its filing states only as parts is their sum, from that filing, for the fact's own period (#914)", () => {
+  const part = (concept: string, raw_token: string, source_id = OWN) => ({
+    concept, fiscal_year: 2025, start: "2025-01-01", end: "2025-12-31", raw_token, token_proof_hash: "c".repeat(64),
+    source: { source_id, accession: "0000063908-26-000035", form: "10-K", filed: "2026-02-24", locator: `loc:${concept}` },
+  });
+  const sum = (terms: ReturnType<typeof part>[]) => ({ version: "parts_sum.v1", unit: "USD", terms });
+  const PARTS = sum([part("IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic", "3291000000"), part("IncomeLossFromContinuingOperationsBeforeIncomeTaxesForeign", "7606000000")]);
+  const fact: Fact = { value_kind: "flow", source_id: OWN, value_text: "10897000000", period: { start: "2025-01-01", end: "2025-12-31", fiscal_year: 2025 } };
+  assert.equal(issueOf(PARTS, fact), null);
+  const cases: Array<[string, unknown, Fact]> = [
+    ["value_mismatch", PARTS, { ...fact, value_text: "10898000000" }],
+    ["own_term_source", sum([PARTS.terms[0]!, { ...PARTS.terms[1]!, source: { ...PARTS.terms[1]!.source, source_id: EARLIER } }]), fact],
+    ["periods_not_contiguous", PARTS, { ...fact, period: { ...fact.period, start: "2025-04-01" } }],
+    ["fiscal_year_mismatch", PARTS, { ...fact, period: { ...fact.period, fiscal_year: 2024 } }],
+    ["invalid_derivation", { ...PARTS, terms: [{ ...PARTS.terms[0]!, sign: "+" }, PARTS.terms[1]!] }, fact],
+    ["invalid_derivation", sum([PARTS.terms[0]!]), fact],
+    ["not_a_flow", PARTS, { ...fact, value_kind: "share_count" }],
+  ];
+  for (const [issue, derivation, against] of cases) assert.equal(issueOf(derivation, against), issue, issue);
 });
