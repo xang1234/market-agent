@@ -107,7 +107,7 @@ export function reinvestmentProfile(input: ProfileInput): SectionStatus<Reinvest
       const period = window[at]!.label;
       const figure: ProfileFigure = result.ok
         ? { kind: "value", id: entry(name, period, ratio(result.capex, result.base, unit), unit, `capex / ${baseName}`, result.rows) }
-        : { kind: "declined", reason_code: result.reason_code, text: `${period} not computed: ${result.why}` };
+        : { kind: "declined", reason_code: result.reason_code, text: `not computed: ${result.why}` };
       return { period, figure };
     });
     // The leading years whose ratio is computed in the latest's currencies and concepts.
@@ -202,8 +202,17 @@ export function reinvestmentProfileMarkdown(data: ReinvestmentProfile, named: (i
   const shown = (figure: ProfileFigure | ReturnFigure) => (figure.kind === "value" ? named(figure.id) : figure.text);
   const out = [`### Reinvestment profile, ${data.period}`];
   for (const row of data.capex) {
-    const years = row.years.map(({ period, figure }) => (figure.kind === "value" ? `${period} ${tagged(figure.id)}` : figure.text));
-    out.push(`- ${row.name}: ${years.join("; ")}; ${shown(row.total)}`);
+    // Adjacent years not computed for one reason read as one range, oldest first, as consecutive years allow.
+    const runs: Array<{ periods: string[]; text: string; value: boolean }> = [];
+    for (const { period, figure } of row.years) {
+      const text = figure.kind === "value" ? tagged(figure.id)! : figure.text;
+      const last = runs.at(-1);
+      if (figure.kind === "declined" && last && !last.value && last.text === text) last.periods.push(period);
+      else runs.push({ periods: [period], text, value: figure.kind === "value" });
+    }
+    const years = runs.map(({ periods, text }) => `${periods.length === 1 ? periods[0] : `${periods.at(-1)} to ${periods[0]}`} ${text}`);
+    // With no year computed, the sum's decline repeats the years'.
+    out.push(`- ${row.name}: ${years.join("; ")}${runs.some((run) => run.value) ? `; ${shown(row.total)}` : ""}`);
   }
   if ("kind" in data.buybacks) out.push(`- ${data.buybacks.text}`);
   else {

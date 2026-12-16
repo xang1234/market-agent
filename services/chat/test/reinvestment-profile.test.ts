@@ -112,7 +112,7 @@ test("diluted share counts are put on the cutoff's split basis, and an unverifie
 test("a year missing a line declines alone, and the sum runs over the years before it", () => {
   const { ratio, windows } = profileOf(without(without(rows(), "depreciation_and_amortization", "2023-12-31"), "share_repurchases", "2024-12-31"));
   const da = ratio("Capex / D&A");
-  assert.deepEqual(da.years[2], ["missing_input", "FY2023 not computed: D&A is not on file"]);
+  assert.deepEqual(da.years[2], ["missing_input", "not computed: D&A is not on file"]);
   // (300 + 100) / (150 + 100)
   assert.deepEqual(da.total, ["FY2024 to FY2025", "1.6"]);
   assert.deepEqual(ratio("Capex / OCF").total, ["FY2021 to FY2025", "15.5555555556"]);
@@ -121,6 +121,11 @@ test("a year missing a line declines alone, and the sum runs over the years befo
     [3, "missing_input", "Buyback effectiveness over 3 years is not computed: FY2024 share repurchases is not on file."],
     [5, "missing_input", "Buyback effectiveness over 5 years is not computed: FY2024 share repurchases is not on file."],
   ]);
+
+  // Adjacent years declined for one reason read as one range; with no year computed, the sum's decline would only repeat them.
+  const noDa = rows().flatMap((row) => (row.metric_key !== "depreciation_and_amortization" ? [row] : row.period_end === "2022-12-31" ? [{ ...row, value: "0" }] : []));
+  assert.match(profileOf(noDa).markdown,
+    /^- Capex \/ D&A: FY2023 to FY2025 not computed: D&A is not on file; FY2022 not computed: D&A is not positive; FY2021 not computed: D&A is not on file$/mu);
 });
 
 test("years are found by end date: a missing fiscal year ends the run, and a window that needs it declines", () => {
@@ -137,7 +142,7 @@ test("years are found by end date: a missing fiscal year ends the run, and a win
 test("non-positive D&A and free cash flow denominators decline with their reason", () => {
   const noDa = changed(rows(), (row) => row.metric_key === "depreciation_and_amortization" && row.period_end === "2025-12-31", { value: "0" });
   const da = profileOf(noDa).ratio("Capex / D&A");
-  assert.deepEqual(da.years[0], ["nonpositive_denominator", "FY2025 not computed: D&A is not positive"]);
+  assert.deepEqual(da.years[0], ["nonpositive_denominator", "not computed: D&A is not positive"]);
   assert.deepEqual(da.total, ["nonpositive_denominator", "Capex / D&A summed over consecutive years is not computed: FY2025 D&A is not positive."]);
 
   const burn = changed(rows(), (row) => row.metric_key === "operating_cash_flow" && row.period_end === "2025-12-31", { value: M(200) });
