@@ -77,6 +77,11 @@ test("buybacks over 1, 3 and 5 years sit beside the diluted share count's change
   ]);
   const flat = rows(TABLE.map(([end, fiscalYear, ocf, capex, da]) => [end, fiscalYear, ocf, capex, da, 0, 100] as const));
   assert.deepEqual(profileOf(flat).windows().map((window) => window.at(-1)), ["no_buybacks", "no_buybacks", "no_buybacks"]);
+  // The same falling share counts with buybacks filed as zero: the count fell, but not through buybacks.
+  const noBuys = rows(TABLE.map(([end, fiscalYear, ocf, capex, da, , shares]) => [end, fiscalYear, ocf, capex, da, 0, shares] as const));
+  const zero = profileOf(noBuys);
+  assert.deepEqual(zero.windows().map((window) => window.at(-1)), ["shrink_without_buybacks", "no_buybacks", "shrink_without_buybacks"]);
+  assert.match(zero.markdown, /Over 1 year: .*; the share count fell while buybacks are filed as zero, so the fall is not from buybacks\./u);
 });
 
 test("the SBC share of FCF and the reinvestment payout are the fiscal-year row's and returns on capital's entries, not recomputed", () => {

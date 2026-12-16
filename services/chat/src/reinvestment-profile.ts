@@ -15,7 +15,7 @@ export type ProfileFigure = Readonly<{ kind: "value"; id: string }> | ProfileDec
 // One capex ratio for each consecutive fiscal year ending at the latest, newest first, and its sum over sum across the
 // leading years that share the latest's currency and concepts.
 export type CapexRatio = Readonly<{ name: string; years: ReadonlyArray<Readonly<{ period: string; figure: ProfileFigure }>>; total: ProfileFigure }>;
-export type BuybackReading = "net_shrink" | "offset_only" | "no_buybacks";
+export type BuybackReading = "net_shrink" | "offset_only" | "shrink_without_buybacks" | "no_buybacks";
 // Entry ids: the diluted share count's change from the year `years` before the latest, and the buybacks of the `years` years since over their FCF.
 export type BuybackWindow = Readonly<{ years: number; figure: Readonly<{ kind: "value"; shares: string; buybacks: string; reading: BuybackReading }> | ProfileDecline }>;
 export type ReinvestmentProfile = Readonly<{
@@ -52,7 +52,13 @@ const YEARS_IN_WORDS: Readonly<Record<number, string>> = { 1: "a year", 2: "two 
 const READINGS: Readonly<Record<BuybackReading, string>> = {
   net_shrink: "the share count fell, a net shrink",
   offset_only: "the share count did not fall, so the buybacks only offset dilution",
+  shrink_without_buybacks: "the share count fell while buybacks are filed as zero, so the fall is not from buybacks",
   no_buybacks: "buybacks are filed as zero and the share count did not fall",
+};
+// The reading by whether the share count fell, then whether buybacks were filed above zero.
+const READING: Readonly<Record<"fell" | "held", Readonly<Record<"bought" | "none", BuybackReading>>>> = {
+  fell: { bought: "net_shrink", none: "shrink_without_buybacks" },
+  held: { bought: "offset_only", none: "no_buybacks" },
 };
 const ONE = rationalFromDecimal({ coefficient: 1n, scale: 0 })!;
 const HUNDRED = rationalFromDecimal({ coefficient: 100n, scale: 0 })!;
@@ -172,7 +178,7 @@ export function reinvestmentProfile(input: ProfileInput): SectionStatus<Reinvest
           shares: entry("Diluted share count change", `${earlier.label} to ${latest.label}`, change, "percent",
             `diluted shares ${latest.label} / diluted shares ${earlier.label} − 1, each on the cutoff's split basis`, shareRows),
           buybacks: entry("Buybacks as % of FCF", years, ratio(repurchased, fcf, "percent"), "percent", `Σ share repurchases / Σ (operating cash flow − capex), ${years}`, cash),
-          reading: rationalSign(change) < 0 ? "net_shrink" : rationalSign(repurchased) > 0 ? "offset_only" : "no_buybacks",
+          reading: READING[rationalSign(change) < 0 ? "fell" : "held"][rationalSign(repurchased) > 0 ? "bought" : "none"],
         },
       };
     });
