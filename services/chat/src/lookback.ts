@@ -31,9 +31,11 @@ import {
   type ConsensusRow,
   type FactRow,
   type Period,
+  type PeriodMetric,
+  type PeriodRow,
   type SectionStatus,
 } from "./dossier.ts";
-import { roicHistory, type YearRoic } from "./returns-on-capital.ts";
+import { roicHistory, type ReturnsOnCapital, type YearRoic } from "./returns-on-capital.ts";
 
 type IsoDate = string;
 
@@ -65,11 +67,12 @@ const TWO = rational("2")!;
 const listed = (names: ReadonlyArray<string>) => (names.length === 1 ? names[0]! : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`);
 const oneCurrency = (rows: ReadonlyArray<FactRow>) => new Set(rows.map((row) => row.currency?.trim().toUpperCase() ?? "")).size <= 1;
 
-// A margin's numerator lines, each added or subtracted, over the year's revenue: the formula the annual table uses.
+// A margin's numerator lines, each added or subtracted, over the year's revenue: the formula the annual table uses,
+// and the table's column when it shows the margin.
 type Line = readonly [name: string, metric: string, sign: 1 | -1];
-const MARGINS: ReadonlyArray<Readonly<{ name: string; metric: string; formula: string; lines: ReadonlyArray<Line> }>> = [
-  { name: "Gross margin", metric: "gross_profit", formula: "gross profit / revenue", lines: [["gross profit", "gross_profit", 1]] },
-  { name: "Operating margin", metric: "operating_income", formula: "operating income / revenue", lines: [["operating income", "operating_income", 1]] },
+const MARGINS: ReadonlyArray<Readonly<{ name: string; metric: string; formula: string; lines: ReadonlyArray<Line>; column?: PeriodMetric }>> = [
+  { name: "Gross margin", metric: "gross_profit", formula: "gross profit / revenue", lines: [["gross profit", "gross_profit", 1]], column: "gross_margin" },
+  { name: "Operating margin", metric: "operating_income", formula: "operating income / revenue", lines: [["operating income", "operating_income", 1]], column: "operating_margin" },
   { name: "FCF margin", metric: "free_cash_flow", formula: "(operating cash flow − capex) / revenue", lines: [["operating cash flow", "operating_cash_flow", 1], ["capex", "capex", -1]] },
 ];
 const scopeOf = (rows: ReadonlyArray<FactRow | undefined>) => [...new Set(rows.flatMap((row) => row?.concept_scopes ?? []))].sort((a, b) => a.localeCompare(b));
@@ -92,25 +95,35 @@ function marginOf(year: Period, formula: string, lines: ReadonlyArray<Line>, sco
 
 const fromRoic = (roic: YearRoic): YearFigure => (roic.ok ? { ok: true, value: roic.percent, formula: roic.formula, rows: roic.rows, sources: roic.sources } : { ok: false, why: roic.why });
 
+// The entries the fiscal-year rows and the returns section already hold, by period end. A year computed here
+// reads the same facts as theirs, so it is the same figure and keeps their entry; only the years they lack are new.
+export type ShownEntries = Readonly<{ annual: SectionStatus<ReadonlyArray<PeriodRow>>; returns: SectionStatus<ReturnsOnCapital> }>;
+type Held = ReadonlyMap<IsoDate, string>;
+
 /** Each series over the company's fiscal years (newest first), its range from the years computed. */
-export function marginHistory(read: CompanyRead, rows: ReadonlyArray<FactRow>, years: ReadonlyArray<Period>, company: Company, book: Book): SectionStatus<MarginHistory> {
+export function marginHistory(read: CompanyRead, rows: ReadonlyArray<FactRow>, years: ReadonlyArray<Period>, company: Company, book: Book, shown: ShownEntries): SectionStatus<MarginHistory> {
   if (years.length === 0) return { status: "not_on_file" };
-  const figures: ReadonlyArray<readonly [string, ReadonlyArray<YearFigure>]> = [
-    ...MARGINS.map(({ name, metric, formula, lines }) => {
+  const annual = shown.annual.status === "ok" ? shown.annual.data : [];
+  const returns = shown.returns.status === "ok" && shown.returns.data.returns.kind === "value" ? shown.returns.data.returns : null;
+  const figures: ReadonlyArray<readonly [string, ReadonlyArray<YearFigure>, Held]> = [
+    ...MARGINS.map(({ name, metric, formula, lines, column }) => {
       // Every year on the newest year's scope, as the reverse DCF's FCF margin history reads it (reverse-dcf-checks.ts fcfMargins).
+      // A scoped series' name says so; a year off that scope is not computed, so it never takes a row's figure on another scope.
       const scope = scopeOf(lines.map(([, key]) => years[0]!.facts.get(key)));
-      const shown = scope.length === 0 ? name : `${figureLabel(metric, scope) ?? name} margin`;
-      return [shown, years.map((year) => marginOf(year, formula, lines, scope))] as const;
+      const named = scope.length === 0 ? name : `${figureLabel(metric, scope) ?? name} margin`;
+      const held = new Map(column === undefined ? [] : annual.flatMap((row) => (row.values[column] ? [[row.period_end, row.values[column]!] as const] : [])));
+      return [named, years.map((year) => marginOf(year, formula, lines, scope)), held] as const;
     }),
-    ["ROIC", roicHistory(read, rows, years).map(fromRoic)],
+    // The returns section's ROIC is the newest year's on the same capital basis (roicHistory).
+    ["ROIC", roicHistory(read, rows, years).map(fromRoic), new Map(returns ? [[years[0]!.end, returns.roic]] : [])],
   ];
   return {
     status: "ok",
-    data: { first: years.at(-1)!.label, last: years[0]!.label, years: years.length, series: figures.map(([name, perYear]) => seriesOf(name, years, perYear, company, book)) },
+    data: { first: years.at(-1)!.label, last: years[0]!.label, years: years.length, series: figures.map(([name, perYear, held]) => seriesOf(name, years, perYear, held, company, book)) },
   };
 }
 
-function seriesOf(name: string, years: ReadonlyArray<Period>, perYear: ReadonlyArray<YearFigure>, company: Company, book: Book): HistorySeries {
+function seriesOf(name: string, years: ReadonlyArray<Period>, perYear: ReadonlyArray<YearFigure>, held: Held, company: Company, book: Book): HistorySeries {
   const computed = years.flatMap((year, index) => {
     const figure = perYear[index]!;
     return figure.ok ? [{ year, figure }] : [];
@@ -132,7 +145,7 @@ function seriesOf(name: string, years: ReadonlyArray<Period>, perYear: ReadonlyA
     const known = ids.get(point);
     if (known !== undefined) return known;
     const { year, figure } = point;
-    const id = book.derived({ company, label: name, period: year.label, period_end: year.end, value: figure.value, unit: "percent", formula: figure.formula, primary: figure.rows[0] ?? null, operands: figure.rows, sources: figure.sources });
+    const id = held.get(year.end) ?? book.derived({ company, label: name, period: year.label, period_end: year.end, value: figure.value, unit: "percent", formula: figure.formula, primary: figure.rows[0] ?? null, operands: figure.rows, sources: figure.sources });
     ids.set(point, id);
     return id;
   };

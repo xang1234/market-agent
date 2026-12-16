@@ -102,16 +102,29 @@ const RETURNS: FactRow[] = [
 test("each year's ROIC is the returns section's own: the latest equals it, and a year with no opening balance says so", () => {
   const { company, entry } = built(RETURNS);
   assert.ok(company.margin_history.status === "ok" && company.returns_on_capital.status === "ok" && company.returns_on_capital.data.returns.kind === "value");
-  const sectionRoic = entry(company.returns_on_capital.data.returns.roic);
   const roic = company.margin_history.data.series.find((series) => series.name === "ROIC")!;
   assert.equal(roic.kind, "range");
-  const latest = entry(roic.latest.id);
-  assert.equal(latest.numeric_value, sectionRoic.numeric_value);
-  assert.equal(latest.formula, sectionRoic.formula);
-  assert.deepEqual(latest.operand_fact_ids, sectionRoic.operand_fact_ids);
+  assert.equal(roic.latest.id, company.returns_on_capital.data.returns.roic, "the latest year is the returns section's own entry");
   // FY2024: 720 / ((3,900 + 3,900) / 2); FY2023 has no balance sheet a year before it.
   assert.deepEqual([roic.low.year, entry(roic.low.id).numeric_value, roic.high.year], ["FY2024", "18.4615384615", "FY2025"]);
   assert.deepEqual(roic.gaps, [{ years: ["FY2023"], why: "no balance sheet a year before the year's end is on file" }]);
+});
+
+test("a year the fiscal-year rows show keeps the row's margin entry, and only the years before them are new entries", () => {
+  // Seven fiscal years, gross margins 30% in FY2019 rising 5 points a year to 60% in FY2025; the rows show FY2021 to FY2025.
+  const rows = [2019, 2020, 2021, 2022, 2023, 2024, 2025].flatMap((fiscalYear, index) =>
+    year(`${fiscalYear}-12-31`, fiscalYear, { revenue: M(1000), gross_profit: M(300 + 50 * index), operating_income: M(100) }));
+  const { dossier, company, entry } = built(rows);
+  assert.ok(company.margin_history.status === "ok" && company.annual_financials.status === "ok");
+  const annual = company.annual_financials.data;
+  const shown = (end: string, metric: "gross_margin" | "operating_margin") => annual.find((row) => row.period_end === end)!.values[metric];
+  const [gross, operating] = company.margin_history.data.series;
+  assert.ok(gross?.kind === "range" && operating?.kind === "range");
+  assert.deepEqual([gross.median.id, gross.high.id, gross.latest.id], [shown("2022-12-31", "gross_margin"), shown("2025-12-31", "gross_margin"), shown("2025-12-31", "gross_margin")]);
+  assert.equal(operating.latest.id, shown("2025-12-31", "operating_margin"));
+  assert.deepEqual([gross.low.year, entry(gross.low.id).label, entry(gross.low.id).numeric_value], ["FY2019", "Gross margin", "30"]);
+  const keys = [...dossier.entries.values()].flatMap((figure) => (figure.kind === "derived" ? [`${figure.company} ${figure.label} ${figure.period}`] : []));
+  assert.deepEqual(keys.filter((key, index) => keys.indexOf(key) !== index), [], "no two derived entries share a company, label and period");
 });
 
 test("years failing for one reason at their own balance dates share one line", () => {

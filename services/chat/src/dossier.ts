@@ -653,7 +653,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const reverse = valuation.status === "ok" ? valuation.data.reverse_dcf : null;
   const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
   const basis = splitBasis(read, asOf);
-  return {
+  const sections: Omit<CompanyDossier, "margin_history" | "earnings_reactions"> = {
     issuer_id: read.issuer_id,
     company: read.company,
     profile: read.profile,
@@ -683,7 +683,11 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
-    margin_history: facts.status === "ok" ? marginHistory(read, facts.data, years, company, book) : passThrough(facts),
+  };
+  // Last, so the history reuses the entries the rows and the returns section hold and numbers its own after them.
+  return {
+    ...sections,
+    margin_history: facts.status === "ok" ? marginHistory(read, facts.data, years, company, book, { annual, returns: sections.returns_on_capital }) : passThrough(facts),
     earnings_reactions: earningsReactions(read.earnings, { quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book }),
   };
 }
