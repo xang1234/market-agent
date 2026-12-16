@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { hashCanonical } from "../../financial-core/src/canonical.ts";
-import type { DerivationProofV1 } from "../../financial-core/src/contracts.ts";
+import type { PeriodDifferenceProofV1 } from "../../financial-core/src/contracts.ts";
 import {
   FinancialAttestationError,
   recordFactFinancialContexts,
@@ -134,7 +134,7 @@ test("financial attestation writers", { timeout: 180_000 }, async (t) => {
                '2023-01-10T00:00:00Z', '2023-01-10T00:00:00Z', '2023-02-01T00:00:00Z', $4, 'reported', 'authoritative', 'filing_time', 'full', '["app"]'::jsonb, 1)`,
       [q4, IDS.issuer, IDS.metric, IDS.sourceV1],
     );
-    type Term = DerivationProofV1["terms"][number];
+    type Term = PeriodDifferenceProofV1["terms"][number];
     const term = (sign: "+" | "-", fiscal_period: "FY" | "Q1" | "Q2" | "Q3", start: string, end: string, raw_token: string, filed: string): Term => ({
       sign,
       span: fiscal_period === "FY" ? "fiscal_year" : "quarter",

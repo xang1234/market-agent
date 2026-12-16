@@ -2,127 +2,236 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://example.com/schemas/financial_derivation_proof_schema.json",
   "title": "DerivationProofV1",
-  "description": "A value no filing states, derived from values filings do state: present exactly when precision_status is derived_from_source_tokens. The value is the exact sum of sign x raw_token over the terms, and numeric.raw_token is that sum.",
-  "type": "object",
-  "additionalProperties": false,
-  "required": [
-    "version",
-    "concept",
-    "unit",
-    "terms"
+  "description": "A value no filing states, derived from values filings do state: present exactly when precision_status is derived_from_source_tokens. The value is the exact sum of sign x raw_token over the terms (a part's sign is +), and numeric.raw_token is that sum.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/PeriodDifference"
+    },
+    {
+      "$ref": "#/$defs/PartsSum"
+    }
   ],
-  "properties": {
-    "version": {
-      "const": "period_difference.v1"
-    },
-    "concept": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 200
-    },
-    "unit": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 64
-    },
-    "terms": {
-      "type": "array",
-      "minItems": 2,
-      "maxItems": 4,
-      "items": {
-        "type": "object",
-        "additionalProperties": false,
-        "required": [
-          "sign",
-          "span",
-          "fiscal_year",
-          "fiscal_period",
-          "start",
-          "end",
-          "raw_token",
-          "token_proof_hash",
-          "source"
-        ],
-        "properties": {
-          "sign": {
-            "enum": [
-              "+",
-              "-"
-            ]
-          },
-          "span": {
-            "enum": [
-              "fiscal_year",
-              "quarter",
-              "year_to_date"
-            ]
-          },
-          "fiscal_year": {
-            "type": "integer",
-            "minimum": 1900,
-            "maximum": 2200
-          },
-          "fiscal_period": {
-            "enum": [
-              "FY",
-              "Q1",
-              "Q2",
-              "Q3"
-            ]
-          },
-          "start": {
-            "$ref": "#/$defs/IsoDate"
-          },
-          "end": {
-            "$ref": "#/$defs/IsoDate"
-          },
-          "raw_token": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 256
-          },
-          "token_proof_hash": {
-            "$ref": "#/$defs/Sha256Hex"
-          },
-          "source": {
+  "$defs": {
+    "PeriodDifference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "concept",
+        "unit",
+        "terms"
+      ],
+      "properties": {
+        "version": {
+          "const": "period_difference.v1"
+        },
+        "concept": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "terms": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 4,
+          "items": {
             "type": "object",
             "additionalProperties": false,
             "required": [
-              "source_id",
-              "accession",
-              "form",
-              "filed",
-              "locator"
+              "sign",
+              "span",
+              "fiscal_year",
+              "fiscal_period",
+              "start",
+              "end",
+              "raw_token",
+              "token_proof_hash",
+              "source"
             ],
             "properties": {
-              "source_id": {
-                "$ref": "#/$defs/UUID"
+              "sign": {
+                "enum": [
+                  "+",
+                  "-"
+                ]
               },
-              "accession": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 64
+              "span": {
+                "enum": [
+                  "fiscal_year",
+                  "quarter",
+                  "year_to_date"
+                ]
               },
-              "form": {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 32
+              "fiscal_year": {
+                "type": "integer",
+                "minimum": 1900,
+                "maximum": 2200
               },
-              "filed": {
+              "fiscal_period": {
+                "enum": [
+                  "FY",
+                  "Q1",
+                  "Q2",
+                  "Q3"
+                ]
+              },
+              "start": {
                 "$ref": "#/$defs/IsoDate"
               },
-              "locator": {
+              "end": {
+                "$ref": "#/$defs/IsoDate"
+              },
+              "raw_token": {
                 "type": "string",
                 "minLength": 1,
-                "maxLength": 1000
+                "maxLength": 256
+              },
+              "token_proof_hash": {
+                "$ref": "#/$defs/Sha256Hex"
+              },
+              "source": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "source_id",
+                  "accession",
+                  "form",
+                  "filed",
+                  "locator"
+                ],
+                "properties": {
+                  "source_id": {
+                    "$ref": "#/$defs/UUID"
+                  },
+                  "accession": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "form": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "filed": {
+                    "$ref": "#/$defs/IsoDate"
+                  },
+                  "locator": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "description": "A period difference: a fourth quarter is its fiscal year less the first three quarters, and a cash-flow quarter its year to date less the previous one."
+    },
+    "PartsSum": {
+      "description": "A sum of parts: a total its filing states only as parts, each a value the fact's own filing states for the fact's own period under its own concept (#914).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "version",
+        "unit",
+        "terms"
+      ],
+      "properties": {
+        "version": {
+          "const": "parts_sum.v1"
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "terms": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 4,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "concept",
+              "fiscal_year",
+              "start",
+              "end",
+              "raw_token",
+              "token_proof_hash",
+              "source"
+            ],
+            "properties": {
+              "concept": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200
+              },
+              "fiscal_year": {
+                "type": "integer",
+                "minimum": 1900,
+                "maximum": 2200
+              },
+              "start": {
+                "$ref": "#/$defs/IsoDate"
+              },
+              "end": {
+                "$ref": "#/$defs/IsoDate"
+              },
+              "raw_token": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256
+              },
+              "token_proof_hash": {
+                "$ref": "#/$defs/Sha256Hex"
+              },
+              "source": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "source_id",
+                  "accession",
+                  "form",
+                  "filed",
+                  "locator"
+                ],
+                "properties": {
+                  "source_id": {
+                    "$ref": "#/$defs/UUID"
+                  },
+                  "accession": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64
+                  },
+                  "form": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 32
+                  },
+                  "filed": {
+                    "$ref": "#/$defs/IsoDate"
+                  },
+                  "locator": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 1000
+                  }
+                }
               }
             }
           }
         }
       }
-    }
-  },
-  "$defs": {
+    },
     "IsoDate": {
       "type": "string",
       "pattern": "^[0-9]{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])$"

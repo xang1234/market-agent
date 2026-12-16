@@ -296,6 +296,8 @@ const SCOPE_LABELS: Readonly<Record<ConceptScopeV1["kind"], ReadonlyArray<Readon
   all_classes_dividends: [{ metric_key: "dividends_paid", label: "Dividends paid (all classes, may include preferred and noncontrolling-interest dividends)" }],
   all_equity_repurchases: [{ metric_key: "share_repurchases", label: "Share repurchases (all equity, may include preferred stock)" }],
   nonoperating_interest_expense: [{ metric_key: "interest_expense", label: "Interest expense (nonoperating, leaves out interest classified as operating)" }],
+  without_depletion_da: [{ metric_key: "depreciation_and_amortization", label: "Depreciation and amortization (leaves out depletion)" }],
+  depreciation_only_da: [{ metric_key: "depreciation_and_amortization", label: "Depreciation (leaves out amortization and depletion)" }],
 };
 
 /**

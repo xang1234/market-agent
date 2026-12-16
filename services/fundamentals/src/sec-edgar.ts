@@ -23,6 +23,9 @@ import {
   assertUuid,
 } from "./validators.ts";
 import { boundedInteger, isSourceNumber } from "./lossless-financial-json.ts";
+import { correctSecTaggingErrors } from "./sec-tagging-errors.ts";
+import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { addRationals, rationalFromDecimal, rationalToValue } from "../../financial-core/src/rational.ts";
 
 // --- Companyfacts schema ---------------------------------------------------
 
@@ -41,7 +44,12 @@ export type SecConceptValue = {
   frame?: string;
   /** A value computed from others (a discrete quarter): the filed values it came from. */
   derived_from?: Readonly<{ minuend: SecConceptValue; subtrahends: ReadonlyArray<SecConceptValue> }>;
+  /** A share count filed without its scale, and the same filing's figures that prove it (correctSecTaggingErrors). */
+  scale?: SecShareScale;
 };
+
+/** The scale a share count is read at, `factor` times its token, because the same filing's net income over this EPS ties to it only there (#932). */
+export type SecShareScale = Readonly<{ factor: string; eps_concept: string; eps: string; net_income: string }>;
 
 export type SecConcept = {
   label: string;
@@ -94,7 +102,7 @@ export async function fetchCompanyFacts(
   const { json, ...evidence } = await fetcher(companyFactsPath(cik));
   const raw = fromLosslessCompanyFacts(json);
   assertCompanyFacts(raw, "fetchCompanyFacts.response");
-  return { facts: raw, evidence };
+  return { facts: correctSecTaggingErrors(raw), evidence };
 }
 
 // A lossless response carries SourceNumber tokens where the companyfacts
@@ -286,7 +294,13 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   PaymentsToAcquireProductiveAssets: "capex",
   ShareBasedCompensation: "stock_based_compensation",
   // The cash flow add-back. Depletion is zero for a filer with no natural resources.
+  // A filer whose add-back leaves out depletion (MCD) or amortization (UNP) tags
+  // a narrower concept, which certifies with that scope recorded; a filing that
+  // tags more than one is read as the broadest its own figures do not refute
+  // (correctSecTaggingErrors).
   DepreciationDepletionAndAmortization: "depreciation_and_amortization",
+  DepreciationAndAmortization: "depreciation_and_amortization",
+  Depreciation: "depreciation_and_amortization",
   // Payments, reported as positive outflows (#910). Some filers (AAPL, NVDA) tag
   // dividends to every class, which can include preferred and noncontrolling
   // interests, and a few tag repurchases of any equity, instead of the common
@@ -371,10 +385,12 @@ export type SecSourceToken = Readonly<{
   filed: string;
   start: string | null;
   end: string;
+  /** The token is a count filed without this scale (#932). */
+  scale?: SecShareScale;
 }>;
 
 /** Where companyfacts states a value: a token's place, or a derived value's own filing and period. */
-export type SecValueLocation = Omit<SecSourceToken, "token">;
+export type SecValueLocation = Omit<SecSourceToken, "token" | "scale">;
 
 export function secTokenLocator(cik: number, token: SecValueLocation): string {
   return `sec_edgar:companyfacts:CIK${String(cik).padStart(10, "0")}#${token.concept}|${token.unit}|${token.accn}|${token.start ?? ""}..${token.end}`;
@@ -424,6 +440,8 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
   derivations: ReadonlyMap<string, SecDerivation>;
   // For each line that stands in for the other net income, why it may.
   inferences: ReadonlyMap<string, NoncontrollingInterestInferenceV1>;
+  // For each line its filing states only as parts, the parts and what corroborates their sum (#914).
+  sums: ReadonlyMap<string, SecPartsSum>;
 } {
   const familyKeys = FAMILY_KEYS[input.family];
   const select = FAMILY_SELECTORS[input.family];
@@ -473,6 +491,10 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
 
       const match = select(values, selection, unitCode);
       if (!match) continue;
+      // Depreciation alone stands for D&A only where the filing charges no
+      // amortization of intangibles for the period: MSFT and ORCL do, so their
+      // depreciation is a part of the add-back, not it (#932).
+      if (conceptName === "Depreciation" && chargesAmortization(usGaap, match)) continue;
 
       // Period agreement: every matched value must share the same
       // (start, end). XBRL typos and restatements should fail loudly here
@@ -502,7 +524,7 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
         metric_key: metricKey,
         value_num: match.val,
         unit: lineUnit.unit,
-        scale: 1,
+        scale: match.scale ? Number(match.scale.factor) : 1,
         coverage_level: "full",
       };
       if (lineUnit.currency !== undefined) {
@@ -520,6 +542,7 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
           filed: match.filed,
           start: match.start ?? null,
           end: match.end,
+          ...(match.scale ? { scale: match.scale } : {}),
         });
       }
       if (match.derived_from !== undefined) {
@@ -548,6 +571,17 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
     if (derivation) derivations.set(to, derivation);
     inferences.set(to, { kind: "no_noncontrolling_interest", concept: conceptOf.get(from)!, checked: [...NONCONTROLLING_INTEREST_CHECKED] });
     seenKeys.add(to);
+  }
+  const sums = new Map<string, SecPartsSum>();
+  const parts = input.family === "income" && input.fiscal_period === "FY" && !seenKeys.has("pretax_income") && !seenKeys.has("pretax_income_before_equity_method")
+    && resolvedPeriodStart !== null && tokens.get("net_income")?.accn !== undefined
+    ? pretaxFromParts(usGaap, tokens.get("net_income")!.accn, resolvedPeriodStart, resolvedPeriodEnd, !reportsNoncontrollingInterest(usGaap, resolvedPeriodStart, resolvedPeriodEnd))
+    : null;
+  if (parts !== null) {
+    lines.push({ metric_key: "pretax_income", value_num: Number(parts.total), unit: "currency", currency: "USD", scale: 1, coverage_level: "full" });
+    observedCurrencies.add("USD");
+    sums.set("pretax_income", parts);
+    seenKeys.add("pretax_income");
   }
   if (observedCurrencies.size > 1) {
     throw new Error(
@@ -579,7 +613,64 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
     source_id: input.source_id,
     lines,
   };
-  return { statement, tokens, derivations, inferences };
+  return { statement, tokens, derivations, inferences, sums };
+}
+
+function chargesAmortization(usGaap: Record<string, SecConcept>, at: SecConceptValue): boolean {
+  return (usGaap.AmortizationOfIntangibleAssets?.units?.USD ?? []).some((value) =>
+    value.accn === at.accn && value.start === at.start && value.end === at.end && value.val !== 0);
+}
+
+/** A total its filing states only as parts: the parts, their exact sum, and the filed figures that corroborate it (#914). */
+export type SecPartsSum = Readonly<{
+  concept: string;
+  unit: string;
+  total: string;
+  parts: ReadonlyArray<Readonly<{ concept: string; value: SecConceptValue }>>;
+  corroborated_by: ReadonlyArray<string>;
+}>;
+
+export const SEC_PRETAX_TOTAL_CONCEPTS = [
+  "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+  "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+] as const;
+const PRETAX_PARTS = ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic", "IncomeLossFromContinuingOperationsBeforeIncomeTaxesForeign"] as const;
+
+/**
+ * Pretax income a filing tags only as its domestic and foreign parts (MCD,
+ * #914), when that filing's own net income including noncontrolling interest
+ * plus income tax expense for the period equals their sum exactly: the parts
+ * sum to a filed total in 1,871 of the 1,945 FY2025 10-Ks that tag both, so
+ * the sum alone proves nothing. ProfitLoss is that net income, or NetIncomeLoss
+ * where the filer reports no noncontrolling interest. Null when any filing
+ * states a total for the period that is not the sum.
+ */
+function pretaxFromParts(usGaap: Record<string, SecConcept>, accession: string, start: string, end: string, parentIsConsolidated: boolean): SecPartsSum | null {
+  const own = (concept: string) => {
+    const values = (usGaap[concept]?.units?.USD ?? []).filter((value) => value.accn === accession && value.start === start && value.end === end);
+    const tokens = new Set(values.map((value) => value.val_token));
+    return tokens.size === 1 && values[0]!.val_token !== undefined ? values[0]! : null;
+  };
+  const parts = PRETAX_PARTS.map((concept) => ({ concept, value: own(concept) }));
+  const income = own("ProfitLoss") ? "ProfitLoss" : parentIsConsolidated && own("NetIncomeLoss") ? "NetIncomeLoss" : null;
+  const tax = own("IncomeTaxExpenseBenefit");
+  if (income === null || tax === null || parts.some((part) => part.value === null)) return null;
+  const total = exactSum(parts.map((part) => part.value!.val_token!));
+  if (total === null || total !== exactSum([own(income)!.val_token!, tax.val_token!])) return null;
+  const stated = SEC_PRETAX_TOTAL_CONCEPTS.flatMap((concept) => (usGaap[concept]?.units?.USD ?? []).filter((value) => value.start === start && value.end === end));
+  if (stated.some((value) => value.val_token === undefined || exactSum([value.val_token]) !== total)) return null;
+  return { concept: SEC_PRETAX_TOTAL_CONCEPTS[0], unit: "USD", total, parts: parts.map((part) => ({ concept: part.concept, value: part.value! })), corroborated_by: [income, "IncomeTaxExpenseBenefit"] };
+}
+
+function exactSum(tokens: ReadonlyArray<string>): string | null {
+  let sum = rationalFromDecimal({ coefficient: 0n, scale: 0 });
+  for (const token of tokens) {
+    const parsed = parseFinancialDecimal(token);
+    const value = parsed.ok ? rationalFromDecimal(parsed.value) : null;
+    sum = sum && value && addRationals(sum, value);
+  }
+  const represented = sum && rationalToValue(sum);
+  return represented?.exact ? canonicalDecimalString(represented.value) : null;
 }
 
 /**

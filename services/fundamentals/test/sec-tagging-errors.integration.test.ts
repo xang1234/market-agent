@@ -117,7 +117,7 @@ test("counts filed without their scale and refuted D&A lines store as their fili
     ]);
   });
 
-  await t.test("a count stored at scale 1 before this reading is repaired by a backfill", async (t) => {
+  await t.test("a count and a D&A line stored as main read them are repaired by a backfill", async (t) => {
     const { db, rows, backfill } = await store(t, "fin-932-repair", MCD, [2025]);
     // As main stored it: the token at scale 1, with no scale flag.
     await db.query(
@@ -125,8 +125,15 @@ test("counts filed without their scale and refuted D&A lines store as their fili
         where m.metric_id = f.metric_id and f.subject_id = $1 and m.metric_key = 'weighted_average_diluted_shares' and f.fiscal_year = 2025`,
       [ISSUER_ID],
     );
+    // And its D&A as main read it, the 457M DepreciationDepletionAndAmortization line.
+    await db.query(
+      `update facts f set value_num = 457000000, quality_flags = '[]'::jsonb from metrics m
+        where m.metric_id = f.metric_id and f.subject_id = $1 and m.metric_key = 'depreciation_and_amortization' and f.fiscal_year = 2025`,
+      [ISSUER_ID],
+    );
     await backfill();
     assert.deepEqual(shown(await rows()).filter((row) => row.metric_key === "weighted_average_diluted_shares" && row.fiscal_year === 2025).map((row) => [row.value, row.scale, row.proved]), [["716.4", "1000000", true]]);
+    assert.deepEqual(shown(await rows()).filter((row) => row.metric_key === "depreciation_and_amortization" && row.fiscal_year === 2025).map((row) => [row.value, row.flags, row.proved]), [["2199000000", [WITHOUT_DEPLETION], true]]);
   });
 
   await t.test("every hydration order and value order stores identical rows, proofs included", async (t) => {
