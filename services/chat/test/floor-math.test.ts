@@ -59,7 +59,7 @@ const declined = (reading: { kind: string; reason_code?: string; text?: string }
 const without = (rows: ReadonlyArray<FactRow>, metric: string, end: string, kind?: FactRow["period_kind"]) =>
   rows.filter((row) => row.metric_key !== metric || row.period_end !== end || (kind !== undefined && row.period_kind !== kind));
 
-test("the EPS the price requires at 10x and at its own five-year low P/E, and the nightmare case on flattened EPS below TTM EPS", () => {
+test("the EPS the price requires at 10x and at its own low P/E over five years of closes, and the nightmare case on flattened EPS below TTM EPS", () => {
   const dossier = build(ROWS);
   const floor = floorOf(dossier);
   assert.equal(floor.kind, "value");
@@ -71,9 +71,9 @@ test("the EPS the price requires at 10x and at its own five-year low P/E, and th
   assert.equal(low!.kind, "value");
   if (low!.kind !== "value") return;
   // $36 / $3.00 = 12x; $100 / 12 = $8.33.
-  assert.equal(low!.label, "the lowest trailing P/E of the 5 years to 2026-08-31 (the 2023-03-15 close on TTM EPS to 2022-12-31)");
-  assert.equal(shown(dossier, low!.multiple), "Lowest trailing P/E of the 5 years to 2026-08-31, 2023-03-15 close / TTM diluted EPS to 2022-12-31: 12.00x");
-  assert.equal(shown(dossier, low!.eps), "EPS the price requires at the lowest trailing P/E of the 5 years to 2026-08-31, at the 2026-08-31 price: $8.33");
+  assert.equal(low!.label, "the lowest trailing P/E, 2021-08-31 to 2026-08-31 (the 2023-03-15 close on TTM EPS to 2022-12-31)");
+  assert.equal(shown(dossier, low!.multiple), "Lowest trailing P/E, 2021-08-31 to 2026-08-31, 2023-03-15 close / TTM diluted EPS to 2022-12-31: 12.00x");
+  assert.equal(shown(dossier, low!.eps), "EPS the price requires at the lowest trailing P/E, 2021-08-31 to 2026-08-31, at the 2026-08-31 price: $8.33");
 
   // 15% median net margin × $100B trailing revenue / 10B shares = $1.50, below $3.00: 10 × $1.50 = $15, 85% under $100.
   const night = floor.nightmare;
@@ -147,21 +147,39 @@ test("the nightmare case declines without five fiscal years, diluted shares, rev
   assert.deepEqual(nightmare(build(euro, { price: ok({ ...CLOSE, currency: "EUR" }) })), ["incompatible_currency", "Flattened EPS is not computed: revenue is not in EUR, the price's currency."]);
 });
 
-test("the own-low floor declines on a gap in the closes or the EPS, a TTM at or below zero inside the window, or a close off the split basis", () => {
+test("the own-low floor reads the longest run of closes to the price with no gap over a week, two years at least and five at most", () => {
+  const lowOf = (closes: ReadonlyArray<DailyClose>) => {
+    const dossier = build(ROWS, { daily_closes: ok(closes) });
+    const low = (floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).floors[1]!;
+    return low.kind === "value" ? [low.label, shown(dossier, low.eps)] : declined(low);
+  };
+  const needs = "and the floor needs 2 years of closes, back to 2024-08-31.";
+  // A $15 close the day before the five years is not read.
+  assert.deepEqual(lowOf([close("2021-08-30", "15"), ...CLOSES]), [
+    "the lowest trailing P/E, 2021-08-31 to 2026-08-31 (the 2023-03-15 close on TTM EPS to 2022-12-31)",
+    "EPS the price requires at the lowest trailing P/E, 2021-08-31 to 2026-08-31, at the 2026-08-31 price: $8.33"]);
+  // A gap in February 2024 ends the run there, leaving the 2023 low out: $60 / $3.00 = 20x.
+  assert.deepEqual(lowOf(CLOSES.filter((row) => row.date < "2024-02-01" || row.date > "2024-02-09")), [
+    "the lowest trailing P/E, 2024-02-12 to 2026-08-31 (the 2024-02-12 close on TTM EPS to 2023-12-31)",
+    "EPS the price requires at the lowest trailing P/E, 2024-02-12 to 2026-08-31, at the 2026-08-31 price: $5.00"]);
+  // Two years back is 2024-08-31: a run from a week after it still covers them, from eight days after it does not.
+  const after = CLOSES.filter((row) => row.date >= "2024-09-09");
+  assert.deepEqual(lowOf([close("2024-09-07"), ...after])[0], "the lowest trailing P/E, 2024-09-07 to 2026-08-31 (the 2024-09-07 close on TTM EPS to 2024-06-30)");
+  assert.deepEqual(lowOf([close("2024-09-08"), ...after]), ["missing_input", `No stored daily close falls between 2021-08-31 and 2024-09-08, ${needs}`]);
+  assert.deepEqual(lowOf(CLOSES.filter((row) => row.date >= "2025-12-19")), ["missing_input", `No stored daily close falls between 2021-08-31 and 2025-12-19, ${needs}`]);
+  assert.deepEqual(lowOf(CLOSES.filter((row) => row.date <= "2026-08-20")), ["missing_input", `No stored daily close falls between 2026-08-20 and 2026-08-31, ${needs}`]);
+  assert.deepEqual(lowOf([]), ["missing_input", `No stored daily close falls between 2021-08-31 and 2026-08-31, ${needs}`]);
+});
+
+test("the own-low floor declines on unreadable closes, a gap in the EPS, a TTM at or below zero inside the window, or a close off the split basis", () => {
   const low = (dossier: TurnDossier) => declined((floorOf(dossier) as Extract<FloorMath, { kind: "value" }>).floors[1]!);
-  const recent = CLOSES.filter((row) => row.date >= "2025-12-19");
-  assert.deepEqual(low(build(ROWS, { daily_closes: ok(recent) })), ["missing_input",
-    "No stored daily close falls between 2021-08-31 and 2025-12-19."]);
   assert.deepEqual(low(build(ROWS, { daily_closes: { status: "not_on_file" } }))[0], "missing_input");
-  const holed = CLOSES.filter((row) => row.date < "2024-02-01" || row.date > "2024-02-09");
-  assert.deepEqual(low(build(ROWS, { daily_closes: ok(holed) })), ["missing_input",
-    "No stored daily close falls between 2024-01-31 and 2024-02-12."]);
   assert.deepEqual(low(build(ROWS, { daily_closes: { status: "read_failed", reason: "timeout" } })), ["read_failed", "The stored closes could not be read: timeout."]);
 
   // Q3 2025 not on file: October to December 2025 would read June's TTM.
   assert.deepEqual(low(build(without(ROWS, "eps_diluted", "2025-09-30"))), ["missing_input", "No diluted EPS period on file ends between 2025-06-30 and 2025-12-31."]);
   const crash = ROWS.map((row) => (row.metric_key === "eps_diluted" && row.period_end === "2023-03-31" ? { ...row, value: "-5.00" } : row));
-  assert.deepEqual(low(build(crash)), ["non_positive_denominator", "TTM diluted EPS to 2023-03-31 is -2.75 a share, so the trailing P/E is undefined on part of the 5 years to 2026-08-31."]);
+  assert.deepEqual(low(build(crash)), ["non_positive_denominator", "TTM diluted EPS to 2023-03-31 is -2.75 a share, so the trailing P/E is undefined on part of 2021-08-31 to 2026-08-31."]);
   // FY2021 diluted EPS filed for continuing operations: January to March 2022 would read a TTM of another scope than today's.
   const scoped = ROWS.map((row) => (row.metric_key === "eps_diluted" && row.period_kind === "fiscal_y" && row.period_end === "2021-12-31" ? { ...row, concept_scopes: ["continuing_operations_eps" as const] } : row));
   assert.deepEqual(low(build(scoped)), ["incompatible_definition", "TTM diluted EPS to 2021-12-31 and to 2025-12-31 are filed under different scopes (continuing operations and total)."]);
@@ -179,7 +197,7 @@ test("a close stored before a split is restated to the cutoff's basis before it 
   const dossier = build(ROWS, { splits, daily_closes: ok(closes) });
   const floor = floorOf(dossier) as Extract<FloorMath, { kind: "value" }>;
   const low = floor.floors[1]!;
-  assert.equal(low.kind === "value" && shown(dossier, low.multiple), "Lowest trailing P/E of the 5 years to 2026-08-31, 2023-12-29 close / TTM diluted EPS to 2023-09-30: 8.33x");
+  assert.equal(low.kind === "value" && shown(dossier, low.multiple), "Lowest trailing P/E, 2021-08-31 to 2026-08-31, 2023-12-29 close / TTM diluted EPS to 2023-09-30: 8.33x");
 });
 
 test("the writer reads the floor math after the valuation, every value tagged, whatever order the rows and closes arrive in", () => {
@@ -192,7 +210,7 @@ test("the writer reads the floor math after the valuation, every value tagged, w
   assert.deepEqual(lines.slice(at + 1, at + 5).map((line) => line.replace(/ \[D\d+\]/gu, " [id]")), [
     "- TTM diluted EPS to 2025-12-31: $3.00 [id]",
     "- EPS the price requires at 10x: $10.00 [id]",
-    "- EPS the price requires at the lowest trailing P/E of the 5 years to 2026-08-31 (the 2023-03-15 close on TTM EPS to 2022-12-31), 12.00x [id]: $8.33 [id]",
+    "- EPS the price requires at the lowest trailing P/E, 2021-08-31 to 2026-08-31 (the 2023-03-15 close on TTM EPS to 2022-12-31), 12.00x [id]: $8.33 [id]",
     "- Nightmare case, 10x flattened EPS: $15.00 [id], -85.00% [id] from the 2026-08-31 price. Flattened EPS $1.50 [id] is below TTM diluted EPS.",
   ]);
   assert.equal(lines[at + 5], "", "no -20% line when the move is not milder");

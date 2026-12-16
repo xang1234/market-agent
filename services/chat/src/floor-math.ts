@@ -1,8 +1,8 @@
 // Floor math (#929), after Gregory Blotnick's test of a long: how far the price stands above a floor multiple. A stated table of
-// floor P/Es gives the EPS the price requires at each: 10x, his nightmare multiple, and the stock's own lowest trailing P/E of the
-// five years to the price. The nightmare case is 10x the lower of TTM diluted EPS and flattened EPS (the median fiscal-year net
-// margin the peak-margin flag reads, on trailing revenue: multiple-flags.ts), with its move from the price. Arithmetic at stated
-// multiples, never a forecast or a probability (ADR 0005, ADR 0006).
+// floor P/Es gives the EPS the price requires at each: 10x, his nightmare multiple, and the stock's own lowest trailing P/E over two
+// to five years of stored closes to the price. The nightmare case is 10x the lower of TTM diluted EPS and flattened EPS (the median
+// fiscal-year net margin of multiple-flags.ts's mid-cycle EPS, on trailing revenue), with its move from the price. Arithmetic at
+// stated multiples, never a forecast or a probability (ADR 0005, ADR 0006).
 
 import type { IsoDate } from "../../financial-core/src/contracts.ts";
 import { figureLabel } from "../../financial-core/src/definitions.ts";
@@ -55,7 +55,9 @@ export type FloorInput = Readonly<{
 
 const integer = (value: bigint) => rationalFromDecimal({ coefficient: value, scale: 0 })!;
 const NIGHTMARE_MULTIPLE = integer(10n);
+// The own low reads at most this many years of closes (the loader's window), and needs at least OWN_LOW_MIN_YEARS of them.
 export const OWN_LOW_YEARS = 5;
+const OWN_LOW_MIN_YEARS = 2;
 // Blotnick: "If your bear case is anything less than down 20%, it's probably wrong."
 const BEAR_FLOOR_PERCENT = integer(-20n);
 // The most calendar days between stored closes that still cover the days between: a long weekend beside a market closure.
@@ -86,27 +88,33 @@ const FLOORS: ReadonlyArray<(context: Context) => FloorReading> = [
   ownLowFloor,
 ];
 
-// The lowest of price / TTM EPS over every session of the five years to the price: each stored close on the cutoff's split basis over
-// TTM diluted EPS to the latest fiscal period end on or before it. Closes must leave no gap over a week, and EPS no quarter out.
+// The lowest of price / TTM EPS over the longest run of stored closes to the price with no gap over a week, at most five years and at
+// least two: each close on the cutoff's split basis over TTM diluted EPS to the latest fiscal period end on or before it. EPS may
+// leave no quarter out.
 function ownLowFloor(context: Context): FloorReading {
   const { closes, basis } = context.input;
-  const start = yearsBefore(context.date, OWN_LOW_YEARS);
-  const span = `the ${OWN_LOW_YEARS} years to ${context.date}`;
-  const not = (reason_code: string, text: string): FloorReading => ({ label: `the lowest trailing P/E of ${span}`, ...declined(reason_code, text) });
-  if (closes?.status === "read_failed") return not("read_failed", `The stored closes could not be read: ${closes.reason}.`);
+  const { date } = context;
+  const earliest = yearsBefore(date, OWN_LOW_YEARS);
+  const least = yearsBefore(date, OWN_LOW_MIN_YEARS);
+  const noRun = (reason_code: string, text: string): FloorReading => ({ label: `the lowest trailing P/E, up to ${OWN_LOW_YEARS} years to ${date}`, ...declined(reason_code, text) });
+  if (closes?.status === "read_failed") return noRun("read_failed", `The stored closes could not be read: ${closes.reason}.`);
   const window = (closes?.status === "ok" ? closes.data : [])
-    .filter((close) => close.date >= start && close.date <= context.date)
+    .filter((close) => close.date >= earliest && close.date <= date)
     .sort((a, b) => a.date.localeCompare(b.date));
-  const dates = [start, ...window.map((close) => close.date), context.date];
-  for (let i = 1; i < dates.length; i += 1) {
-    if (dayNumber(dates[i]!) - dayNumber(dates[i - 1]!) > MAX_CLOSE_GAP_DAYS) {
-      return not("missing_input", `No stored daily close falls between ${dates[i - 1]} and ${dates[i]}.`);
-    }
+  // Back from the price to the first gap over a week.
+  let from = window.length;
+  while (from > 0 && dayNumber(window[from]?.date ?? date) - dayNumber(window[from - 1]!.date) <= MAX_CLOSE_GAP_DAYS) from -= 1;
+  const run = window.slice(from);
+  const first = run[0]?.date ?? date;
+  if (dayNumber(first) - dayNumber(least) > MAX_CLOSE_GAP_DAYS) {
+    return noRun("missing_input", `No stored daily close falls between ${window[from - 1]?.date ?? earliest} and ${first}, and the floor needs ${OWN_LOW_MIN_YEARS} years of closes, back to ${least}.`);
   }
+  const span = `${first} to ${date}`;
+  const not = (reason_code: string, text: string): FloorReading => ({ label: `the lowest trailing P/E, ${span}`, ...declined(reason_code, text) });
 
   const ttms = new Map<IsoDate, Ttm>();
   let low: Readonly<{ close: DailyClose; ttm: Ttm; pe: ExactRational }> | null = null;
-  for (const close of window) {
+  for (const close of run) {
     const end = context.eps.ends.find((date) => date <= close.date);
     if (end === undefined) return not("missing_input", `No diluted EPS period on file ends on or before ${close.date}.`);
     let ttm = ttms.get(end);
@@ -127,15 +135,17 @@ function ownLowFloor(context: Context): FloorReading {
   for (let i = 1; i < used.length; i += 1) {
     if (!endsQuartersApart(used[i - 1]!, used[i]!, 1)) return not("missing_input", `No diluted EPS period on file ends between ${used[i]} and ${used[i - 1]}.`);
   }
-  // A window with no gap over a week holds closes, so a low is set.
+  // A run that reaches two years back holds closes, so a low is set.
   const { close, ttm, pe } = low!;
-  const label = `the lowest trailing P/E of ${span} (the ${close.date} close on TTM EPS to ${ttm.end})`;
   const multiple = context.entry({
-    label: `Lowest trailing P/E of ${span}`, period: `${close.date} close / TTM diluted EPS to ${ttm.end}`, value: pe, unit: "multiple",
-    formula: `the lowest, over every stored session from ${start} to ${context.date}, of the split-adjusted close / TTM diluted EPS to the latest fiscal period end on or before it; ${TTM_RULE}`,
+    label: `Lowest trailing P/E, ${span}`, period: `${close.date} close / TTM diluted EPS to ${ttm.end}`, value: pe, unit: "multiple",
+    formula: `the lowest, over every stored session from ${first} to ${date} (the longest run of closes to the price with no gap over a week, ${OWN_LOW_MIN_YEARS} to ${OWN_LOW_YEARS} years), of the split-adjusted close / TTM diluted EPS to the latest fiscal period end on or before it; ${TTM_RULE}`,
     operands: ttm.rows, sources: [close.source_id],
   });
-  return { label, kind: "value", multiple, eps: context.required(pe, `the lowest trailing P/E of ${span}`, "price / the lowest trailing P/E", ttm.rows, [close.source_id]) };
+  return {
+    label: `the lowest trailing P/E, ${span} (the ${close.date} close on TTM EPS to ${ttm.end})`, kind: "value", multiple,
+    eps: context.required(pe, `the lowest trailing P/E, ${span}`, "price / the lowest trailing P/E", ttm.rows, [close.source_id]),
+  };
 }
 
 // 10x the lower of TTM diluted EPS and flattened EPS, and its move from the price.
