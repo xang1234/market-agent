@@ -13,9 +13,9 @@ const CHANNEL_ENV = {
   LITELLM_MODEL: "fixture/recorded",
 };
 
-async function replayFile(replies: ReadonlyArray<{ match: string | ReadonlyArray<string>; text: string }>): Promise<string> {
+async function replayFile(replies: ReadonlyArray<{ match: string | ReadonlyArray<string>; text: string }>, cites?: Record<string, string[]>): Promise<string> {
   const path = join(await mkdtemp(join(tmpdir(), "llm-replay-")), "replies.json");
-  await writeFile(path, JSON.stringify({ replies }));
+  await writeFile(path, JSON.stringify({ replies, ...(cites ? { cites } : {}) }));
   return path;
 }
 
@@ -80,5 +80,46 @@ test("LLM_REPLAY_FILE fails loudly when no recorded reply matches", async () => 
     router.complete({ messages: [{ role: "user", content: "Analyze NVDA" }] }),
     (error: { attempts?: ReadonlyArray<{ message: string }> }) =>
       /no recorded reply matches/.test(error.attempts?.[0]?.message ?? ""),
+  );
+});
+
+const AMD_GROSS_MARGIN = { "AMD Q2 FY2026 gross margin": ["## AMD", "- Q2 FY2026 (ended", "gross margin 54.02%"] };
+const failedWith = (pattern: RegExp) => (error: { attempts?: ReadonlyArray<{ message: string }> }) => pattern.test(error.attempts?.[0]?.message ?? "");
+
+test("a recorded reply cites an entry by name and gets the tag the request shows it under, however entries before it renumber it", async () => {
+  const router = await createLlmRouterFromEnv({
+    ...CHANNEL_ENV,
+    LLM_REPLAY_FILE: await replayFile([{ match: "Compare", text: "AMD's 54.0% {{AMD Q2 FY2026 gross margin}}." }], AMD_GROSS_MARGIN),
+  });
+  assert.ok(router);
+  // The same label and value under another company and another quarter come first, so only the whole walk finds the entry.
+  const dossier = (first: number) => [
+    "## NVDA", `- Q2 FY2026 (ended 2025-07-27): gross margin 54.02% [D${first}]`,
+    "## AMD", `- Q3 FY2026 (ended 2026-09-26): gross margin 54.02% [D${first + 1}]`, `- Q2 FY2026 (ended 2026-06-27): revenue $11.20B [F9]; gross margin 54.02% [D${first + 2}]`,
+  ].join("\n");
+  const ask = async (first: number) =>
+    (await router.complete({ messages: [{ role: "system", content: dossier(first) }, { role: "user", content: "Compare" }] })).text;
+
+  assert.equal(await ask(42), "AMD's 54.0% [D44].");
+  assert.equal(await ask(46), "AMD's 54.0% [D48].");
+});
+
+test("a cite the request does not show with a tag fails the call, and a reply naming no recorded cite is refused when it loads", async () => {
+  const router = await createLlmRouterFromEnv({
+    ...CHANNEL_ENV,
+    LLM_REPLAY_FILE: await replayFile([{ match: "Compare", text: "54.0% {{AMD Q2 FY2026 gross margin}}" }], AMD_GROSS_MARGIN),
+  });
+  assert.ok(router);
+  for (const dossier of ["## NVDA\n- Q2 FY2026 (ended 2025-07-27): gross margin 54.02% [D1]", "## AMD\n- Q2 FY2026 (ended 2026-06-27): gross margin 54.02%"]) {
+    await assert.rejects(
+      router.complete({ messages: [{ role: "system", content: dossier }, { role: "user", content: "Compare" }] }),
+      failedWith(/cite "AMD Q2 FY2026 gross margin"/),
+      dossier,
+    );
+  }
+
+  await assert.rejects(
+    createLlmRouterFromEnv({ ...CHANNEL_ENV, LLM_REPLAY_FILE: await replayFile([{ match: "Compare", text: "54.0% {{AMD gross margin}}" }], AMD_GROSS_MARGIN) }),
+    /reply 0 names no recorded cite "AMD gross margin"/,
   );
 });
