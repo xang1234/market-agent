@@ -1,3 +1,5 @@
+import { INCOME_ITEMS, PERIOD_FIELDS, PROPOSABLE_METRICS, SCOPE_FACETS } from "./research-scope.ts";
+
 // The chat UI sends the user's message but no explicit subject, and the resolver
 // only matches bare identifiers ("MU"), not sentences ("tell me about MU"). The
 // coordinator tries the whole message first (a bare ticker, name, or theme),
@@ -41,12 +43,18 @@ const CALENDAR_WORDS = new Set([
 
 /**
  * Every ticker-like token and every name a message writes, in the order
- * written. A name is a run of capitalized words ("Texas Instruments") after
+ * written, but one written only inside a metric's or facet's name ("FREE CASH
+ * FLOW"). A name is a run of capitalized words ("Texas Instruments") after
  * the message's first word, which a capital marks by grammar alone: "Hello"
  * opening a message is not Hello Group (#668), but "how is Apple doing" names
  * Apple. A word in capitals is a ticker's, not a name's.
  */
 export function subjectMentionsIn(text: string | null | undefined): Array<{ text: string; name: boolean }> {
+  const named = companyNameIn(text ?? "");
+  return writtenMentions(text).filter((mention) => named(mention.text, { capital: mention.name }));
+}
+
+function writtenMentions(text: string | null | undefined): Array<{ text: string; name: boolean }> {
   const mentions: Array<{ text: string; name: boolean }> = [];
   const add = (mention: string, name: boolean) => {
     if (!mentions.some((seen) => seen.text === mention)) mentions.push({ text: mention, name });
@@ -78,6 +86,52 @@ export function subjectMentionsIn(text: string | null | undefined): Array<{ text
   endRun();
   return mentions;
 }
+
+// Whether a question writes a name as a company's: as whole words (wordsOf),
+// at least once outside a phrase of research-scope.ts's closed catalogs ("CASH"
+// of "FREE CASH FLOW" is the metric), and, with capital, with a capital letter in its
+// first word as written ("eBay", not "it"). Without capital, a name no whole
+// word matches ("NVDA" of "NVDA/AMD") is kept: nothing shows it is a metric's.
+function companyNameIn(question: string): (name: string, options?: { capital?: boolean }) => boolean {
+  const written = wordsOf(question);
+  const lower = written.map((word) => word.toLowerCase());
+  const inCatalog = lower.map(() => false);
+  for (const phrase of CATALOG_PHRASES) {
+    for (const start of runsOf(phrase, lower)) phrase.forEach((_, offset) => inCatalog[start + offset] = true);
+  }
+  return (name, { capital = false } = {}) => {
+    const words = wordsOf(name).map((word) => word.toLowerCase());
+    const runs = runsOf(words, lower);
+    if (!capital && runs.length === 0) return words.length > 0;
+    return words.length > 0 && runs.some((start) =>
+      (!capital || /\p{Lu}/u.test(written[start]!)) && words.some((_, offset) => !inCatalog[start + offset]));
+  };
+}
+
+// A text's words as written: split at whitespace, each without the quotes,
+// brackets, emphasis, cashtag or hashtag sign and sentence punctuation around
+// it or a possessive, so a dotted or dashed ticker ("BRK.B.") is one word.
+function wordsOf(text: string): string[] {
+  return text.split(/\s+/u)
+    .map((word) => word.replace(/^["'“‘(\[*$#]+|[.,;:?!)\]*"'”’]+$/gu, "").replace(/['’]s$/u, ""))
+    .filter(Boolean);
+}
+
+// Where the words run, in order, through the question's words.
+function runsOf(words: ReadonlyArray<string>, question: ReadonlyArray<string>): number[] {
+  const starts: number[] = [];
+  for (let start = 0; start + words.length <= question.length; start++) {
+    if (words.every((word, offset) => question[start + offset] === word)) starts.push(start);
+  }
+  return starts;
+}
+
+const CATALOG_PHRASES = [
+  ...PROPOSABLE_METRICS.flatMap(({ metric_key, label }) => [metric_key, label]),
+  ...SCOPE_FACETS,
+  ...PERIOD_FIELDS,
+  ...INCOME_ITEMS,
+].map((phrase) => wordsOf(phrase.replaceAll("_", " ")).map((word) => word.toLowerCase()));
 
 // An SEC form a question names, which would split into a ticker: "8-K" and
 // "10-K" into "K" (Kellanova), "20-F" and "13F" into "F" (Ford), "S-1" into "S".
