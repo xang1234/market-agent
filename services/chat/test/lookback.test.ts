@@ -231,11 +231,14 @@ test("a reported figure below the capture at its printed decimals is a miss; wit
   assert.match(markdown, /^- Consensus is Finviz's "EPS next Q"/mu);
 });
 
-test("a split between the capture and the EPS filing, or a split history not verified through the filing, calls nothing", () => {
+test("a split between the capture and the EPS filing, EPS not as filed, or a split history not verified through the filing, calls nothing", () => {
   const split = reactions({}, { splits: { ...SPLITS, splits: [{ execution_date: "2026-08-01", split_from: "1", split_to: "2", provider_ref: null }] } });
   assert.equal(split.company.earnings_reactions.status, "ok");
   assert.deepEqual(split.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "a stock split executed from 2026-07-20 to 2026-08-05" });
   assert.match(split.markdown, /; no beat or miss: a stock split executed from 2026-07-20 to 2026-08-05\./u);
+  const restated = reactions({}, {}, QUARTERS.map((row) => (row.metric_key === "eps_diluted" ? { ...row, adjustment_basis: "split_adjusted" } : row)));
+  assert.equal(restated.company.earnings_reactions.status, "ok");
+  assert.deepEqual(restated.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "diluted EPS is not on its as-filed share basis" });
   const unverified = reactions({}, { splits: { ...SPLITS, checked_at: "2026-08-01T00:00:00.000Z" } });
   assert.equal(unverified.company.earnings_reactions.status, "ok");
   assert.deepEqual(unverified.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "the split history is not verified through 2026-08-05" });

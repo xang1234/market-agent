@@ -334,6 +334,7 @@ function callOf(release: ReleaseRow, revenue: FactRow, eps: FactRow | undefined,
   if (capture === undefined) return null;
   if (eps === undefined) return declined("diluted EPS is not on file");
   // Each figure is on its own date's share count, so a split between the capture and the EPS filing makes them incomparable.
+  if (eps.adjustment_basis != null && eps.adjustment_basis !== "as_filed") return declined("diluted EPS is not on its as-filed share basis");
   const filedOn = eps.as_filed_on ?? eps.reported_at?.slice(0, 10) ?? null;
   const splits = context.splits;
   if (filedOn === null) return declined("the diluted EPS filing date is not on file");
