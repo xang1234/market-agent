@@ -368,7 +368,7 @@ type FactDbRow = Omit<FactRow, "as_of" | "reported_at" | "concept_scopes" | "cov
 };
 
 type DisclosureLink = Pick<FactDbRow, "fact_id" | "supersedes" | "disclosure_relation">;
-type FactAncestryRow = DisclosureLink & Pick<FactDbRow, "reported_at" | "as_of" | "publication">;
+type FactAncestryRow = DisclosureLink & Pick<FactDbRow, "value" | "reported_at" | "as_of" | "publication">;
 
 const ISO_UTC = `'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'`;
 
@@ -461,6 +461,20 @@ function disclosureLevel(row: DisclosureLink, ancestry: ReadonlyMap<string, Disc
   if (relation === "original" || row.supersedes === null || seen.has(row.fact_id)) return "original";
   const target = ancestry.get(row.supersedes);
   return target ? disclosureLevel(target, ancestry, new Set([...seen, row.fact_id])) : "original";
+}
+
+// What a restated figure was first reported as: the root of its supersession chain (#941).
+function firstReported(row: FactAncestryRow, ancestry: ReadonlyMap<string, FactAncestryRow>): Pick<FactRow, "first_reported"> {
+  if (disclosureLevel(row, ancestry) !== "restated") return {};
+  let link = row;
+  const seen = new Set<string>();
+  while (link.supersedes !== null && !seen.has(link.fact_id)) {
+    seen.add(link.fact_id);
+    const next = ancestry.get(link.supersedes);
+    if (next === undefined) return { first_reported: null };
+    link = next;
+  }
+  return { first_reported: link.value };
 }
 
 function effectiveFiledAt(row: FactAncestryRow, ancestry: ReadonlyMap<string, FactAncestryRow>, cutoff: string, seen = new Set<string>()): number {
@@ -724,7 +738,7 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
   const out: FactRow[] = [];
   for (const group of groups.values()) {
     const resolved = resolveFactGroup(group, ancestry, read.as_of);
-    if (resolved !== null) out.push(factRow(resolved));
+    if (resolved !== null) out.push({ ...factRow(resolved), ...firstReported(resolved, ancestry) });
   }
   if (shareRows.length > 0) {
     const shareFiledAt = (row: FactDbRow) => Date.parse(row.reported_at === null ? `${row.period_end}T00:00:00.000Z` : iso(row.reported_at));
