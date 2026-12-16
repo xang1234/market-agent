@@ -39,6 +39,7 @@ import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./pri
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
+import { changeGrid, changeGridMarkdown, type ChangeGrid } from "./change-grid.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 
@@ -375,6 +376,7 @@ export type CompanyDossier = Readonly<{
   returns_on_capital: SectionStatus<ReturnsOnCapital>;
   financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
+  change_grid: SectionStatus<ChangeGrid>;
 }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
@@ -561,11 +563,11 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
         ...(row.currency ? { currency: row.currency } : {}),
       });
     },
-    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) =>
+    derived: (input: { company: Company; label: string; period: string; period_end?: IsoDate; value: ExactRational; unit: DossierUnit; currency?: string; value_text?: string; formula: string; primary: FactRow | null; operands: ReadonlyArray<FactRow>; sources?: ReadonlyArray<string>; label_figures?: ReadonlyArray<LabelFigure> }) =>
       add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
-        value_text: displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
+        value_text: input.value_text ?? displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
         primary_fact_id: input.primary?.fact_id ?? null,
         ...derivedProvenance(input.operands, input.sources),
         ...(input.label_figures ? { label_figures: input.label_figures } : {}),
@@ -678,6 +680,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
+    change_grid: facts.status === "ok" ? changeGrid(periodsOf(facts.data, "fiscal_q"), years, facts.data, company, book, basis) : passThrough(facts),
   };
 }
 
@@ -1796,7 +1799,7 @@ const SCOPED_LABELS: Readonly<Partial<Record<PeriodMetric, string | null>>> = {
 };
 
 const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
-  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["returns_on_capital", "returns on capital"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
+  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
   ["price_move", "price move split"],
@@ -1848,6 +1851,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     };
     periods("Quarters (newest first)", company.quarterly_financials);
     periods("Fiscal years (newest first)", company.annual_financials);
+    if (company.change_grid.status === "ok") out.push("", ...changeGridMarkdown(company.change_grid.data, tagged));
     if (company.returns_on_capital.status === "ok") out.push("", ...returnsOnCapitalMarkdown(company.returns_on_capital.data, named, tagged));
     if (company.financial_bridges.status === "ok") out.push("", ...financialBridgesMarkdown(company.financial_bridges.data, named, tagged));
     if (company.valuation.status === "ok") {
