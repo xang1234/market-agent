@@ -12,7 +12,7 @@ import { compareRationals, divideRationals, multiplyRationals, rationalFromDecim
 import { fixed } from "../../financial-core/src/value-text.ts";
 import { rational, type Book, type Company, type DossierUnit, type FactRow, type Period, type PriceSectionStatus, type SectionStatus, type SplitBasis } from "./dossier.ts";
 import { midCycleInputs } from "./multiple-flags.ts";
-import { epsTables, priceOnBasis, TTM_RULE, ttmAt, yearsBefore, type Ttm } from "./price-move.ts";
+import { priceOnBasis, TTM_RULE, ttmAt, ttmTables, yearsBefore, type Ttm } from "./price-move.ts";
 
 /** A stored split-adjusted daily close, dated by its exchange-local session, and the date its split basis is as of (loadDailyCloses). */
 export type DailyClose = Readonly<{ date: IsoDate; close: string; source_id: string; as_filed_on: IsoDate }>;
@@ -125,7 +125,7 @@ function ownLowFloor(context: Context): FloorReading {
     const known = filings.filter((day) => day < close.date).at(-1) ?? "";
     let ttm = ttms.get(known);
     if (ttm === undefined) {
-      const tables = epsTables(eps.filter((figure) => figure.filed <= known).map((figure) => figure.row));
+      const tables = ttmTables(eps.filter((figure) => figure.filed <= known).map((figure) => figure.row), "eps_diluted");
       const end = tables.ends[0];
       if (end === undefined) return not("missing_input", `No diluted EPS on file was filed before the ${close.date} close.`);
       const read = ttmAt(tables, end, basis, context.currency);
@@ -215,7 +215,7 @@ export function floorMath(input: FloorInput): SectionStatus<FloorMath> {
   if (price === "stale_input") return not("stale_input", "the latest stored price is older than the last completed trading session.");
   if (price === "split_history_unverified") return not("split_history_unverified", "the split history is not verified through the cutoff, so the price and EPS cannot be put on one share basis.");
   const currency = end.currency.trim().toUpperCase();
-  const eps = epsTables(input.rows);
+  const eps = ttmTables(input.rows, "eps_diluted");
   if (eps.ends.length === 0) return not("missing_input", "no diluted EPS is on file.");
   const ttm = ttmAt(eps, eps.ends[0]!, basis, currency);
   if (ttm.kind === "declined") return not(ttm.reason_code, ttm.text);

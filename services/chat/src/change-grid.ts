@@ -1,6 +1,6 @@
 // The change grid (#928), Blotnick's modeling step 4: before forming a view, read each line's changes. For the latest
-// quarter, q/q and y/y and the two-year stack; the LTM (its four quarters summed, but diluted EPS is the dossier's one
-// TTM figure) with its y/y; and the latest fiscal year's y/y and stack. Every prior period is found by end date, never by
+// quarter, q/q and y/y and the two-year stack; the LTM (each figure the dossier's one TTM rule, a margin dividing two
+// of them) with its y/y; and the latest fiscal year's y/y and stack. Every prior period is found by end date, never by
 // fiscal label, and the arithmetic is exact. A flow line changes in %, and a quarter's change also in $ (per share for
 // EPS, on the cutoff's split basis); a margin changes in basis points. A two-year stack adds two y/y changes and is never
 // compounded growth. A quarter's q/q or y/y far outside the line's own earlier changes is flagged as a possible one-off,
@@ -20,7 +20,7 @@ import {
 } from "../../financial-core/src/rational.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import { rational, type Book, type Company, type DossierUnit, type FactRow, type Period, type SectionStatus, type SplitBasis } from "./dossier.ts";
-import { epsTables, ttmAt, TTM_RULE, type Declined as TtmDecline } from "./price-move.ts";
+import { FLOW_NAMES, ttmAt, ttmTables, TTM_RULE, TTM_SUM, type Declined as TtmDecline, type Flow, type TtmTables } from "./price-move.ts";
 
 type IsoDate = string;
 type DeclineCode = "missing_input" | "incompatible_currency" | "incompatible_definition" | "nonpositive_denominator" | "split_history_unverified" | "incompatible_basis" | "short_history" | TtmDecline["reason_code"];
@@ -43,7 +43,7 @@ export type ChangeGrid = Readonly<{
 }>;
 
 // A line sums its parts in each period; a margin is that sum over revenue.
-type Line = Readonly<{ key: LineKey; name: string; kind: "currency" | "per_share" | "margin"; parts: ReadonlyArray<readonly [metric: string, sign: 1 | -1]> }>;
+type Line = Readonly<{ key: LineKey; name: string; kind: "currency" | "per_share" | "margin"; parts: ReadonlyArray<readonly [metric: Flow, sign: 1 | -1]> }>;
 const LINES = [
   { key: "revenue", name: "Revenue", kind: "currency", parts: [["revenue", 1]] },
   { key: "gross_profit", name: "Gross profit", kind: "currency", parts: [["gross_profit", 1]] },
@@ -59,11 +59,6 @@ const LINES = [
 ] as const satisfies ReadonlyArray<Line>;
 export type LineKey = "revenue" | "gross_profit" | "operating_income" | "net_income" | "eps_diluted" | "operating_cash_flow" | "free_cash_flow" | "gross_margin" | "operating_margin" | "net_margin";
 
-const METRIC_NAMES: Readonly<Record<string, string>> = {
-  revenue: "revenue", gross_profit: "gross profit", operating_income: "operating income", net_income: "net income",
-  eps_diluted: "diluted EPS", operating_cash_flow: "operating cash flow", capex: "capex",
-};
-
 // ponytail: Tukey's far-out fences (k = 3, quartiles by nearest rank) over at least 6 earlier changes, fixed from #928
 // and never tuned to a result. Seasonal lines get wide fences from their own swings; a seasonal model if that misleads.
 const FENCE_IQRS = rational("3")!;
@@ -78,46 +73,47 @@ const isDeclined = (value: object): value is GridDecline => "kind" in value && v
 // "Diluted EPS" reads "diluted EPS" mid-sentence.
 const lower = (name: string) => (/^[A-Z][a-z]/u.test(name) ? `${name[0]!.toLowerCase()}${name.slice(1)}` : name);
 const currencyOf = (row: FactRow) => (row.currency ?? "").trim().toUpperCase();
-const scopeOf = (row: FactRow) => [...(row.concept_scopes ?? [])].sort((a, b) => a.localeCompare(b)).join(",");
 
-// One quarter, the four quarters of an LTM, or one fiscal year.
-type Span = Readonly<{ label: string; end: IsoDate; periods: ReadonlyArray<Period> }>;
-// A line over a span: the summed value (a margin in percent), the facts it read, their one currency and their scopes.
+// One quarter, one fiscal year, or a TTM: what a figure is labelled and dated.
+type Span = Readonly<{ label: string; end: IsoDate }>;
+// One metric over a span: its value (diluted EPS on the cutoff's split basis) and the facts it read.
+type Sum = Readonly<{ value: ExactRational; rows: ReadonlyArray<FactRow> }>;
+// A line over a span: its value (a margin in percent), the facts it read, their one currency and their scopes.
 type Figure = Readonly<{ line: Line; span: Span; value: ExactRational; rows: ReadonlyArray<FactRow>; currency: string; scope: string }>;
 
-function figureOf(line: Line, span: Span | GridDecline, basis: SplitBasis): Figure | GridDecline {
-  if (isDeclined(span)) return span;
-  const parts = line.kind === "margin" ? [...line.parts, ["revenue", 0] as const] : line.parts;
-  const sums = new Map<string, ExactRational>();
-  const rows: FactRow[] = [];
-  for (const [metric] of parts) {
-    const scopes = new Set<string>();
-    for (const period of span.periods) {
-      const row = period.facts.get(metric);
-      if (row === undefined) return declined("missing_input", `${period.label} ${METRIC_NAMES[metric]} is not on file`);
-      let value = rational(row.value)!;
-      if (line.kind === "per_share") {
-        const restated = basis.restateFact(row, "per_share");
-        if (restated.status === "split_history_unverified") return declined("split_history_unverified", "the split history is not verified through the cutoff, so diluted EPS cannot be put on one share basis");
-        if (restated.status !== "ok") return declined("incompatible_basis", `${period.label} diluted EPS has no verifiable as-filed split basis`);
-        value = restated.value;
-      }
-      sums.set(metric, add(sums.get(metric) ?? ZERO, value));
-      scopes.add(scopeOf(row));
-      rows.push(row);
-    }
-    if (scopes.size > 1) return declined("incompatible_definition", `${span.label} ${METRIC_NAMES[metric]} mixes figures filed under different scopes`);
+// A line from each of its metrics over one span: the parts added (free cash flow is OCF less capex), a margin over revenue.
+function lineFigure(line: Line, span: Span, sumOf: (metric: Flow) => Sum | GridDecline): Figure | GridDecline {
+  const sums = new Map<Flow, Sum>();
+  for (const metric of [...line.parts.map(([metric]) => metric), ...(line.kind === "margin" ? ["revenue" as const] : [])]) {
+    const sum = sumOf(metric);
+    if (isDeclined(sum)) return sum;
+    sums.set(metric, sum);
   }
+  const rows = [...sums.values()].flatMap((sum) => sum.rows);
   const currencies = new Set(rows.map(currencyOf));
   if (currencies.size > 1) return declined("incompatible_currency", `${span.label} ${lower(line.name)} figures are not in one currency`);
-  const total = line.parts.reduce((sum, [metric, sign]) => (sign === 1 ? add(sum, sums.get(metric)!) : sub(sum, sums.get(metric)!)), ZERO);
+  const total = line.parts.reduce((sum, [metric, sign]) => (sign === 1 ? add : sub)(sum, sums.get(metric)!.value), ZERO);
   let value = total;
   if (line.kind === "margin") {
-    const revenue = sums.get("revenue")!;
+    const revenue = sums.get("revenue")!.value;
     if (rationalSign(revenue) <= 0) return declined("nonpositive_denominator", `${span.label} revenue is zero or negative, so there is no margin`);
     value = multiplyRationals(divideRationals(total, revenue)!, HUNDRED)!;
   }
   return { line, span, value, rows, currency: [...currencies][0]!, scope: [...new Set(rows.flatMap((row) => row.concept_scopes ?? []))].sort((a, b) => a.localeCompare(b)).join(",") };
+}
+
+// A line in one fiscal quarter or year, from the one fact each metric has there.
+function figureOf(line: Line, period: Period | GridDecline, basis: SplitBasis): Figure | GridDecline {
+  if (isDeclined(period)) return period;
+  return lineFigure(line, period, (metric) => {
+    const row = period.facts.get(metric);
+    if (row === undefined) return declined("missing_input", `${period.label} ${FLOW_NAMES[metric]} is not on file`);
+    if (line.kind !== "per_share") return { value: rational(row.value)!, rows: [row] };
+    const restated = basis.restateFact(row, "per_share");
+    if (restated.status === "split_history_unverified") return declined("split_history_unverified", "the split history is not verified through the cutoff, so diluted EPS cannot be put on one share basis");
+    if (restated.status !== "ok") return declined("incompatible_basis", `${period.label} diluted EPS has no verifiable as-filed split basis`);
+    return { value: restated.value, rows: [row] };
+  });
 }
 
 // The newer figure less the older, and its growth over the older (for a flow line, whose base must be positive).
@@ -139,40 +135,33 @@ function changeOf(newer: Figure | GridDecline, older: Figure | GridDecline): Cha
 // What a margin's change is read in (percentage points), else the flow's growth: the figure a stack adds and a one-off test reads.
 const headline = (change: Change) => (change.newer.line.kind === "margin" ? change.diff : change.growth);
 
-/** The grid from a company's fiscal quarters and years on file, newest first, one per end date, and its fact rows for TTM EPS; EPS on the cutoff's split basis. */
+/** The grid from a company's fiscal quarters and years on file, newest first, one per end date, and its fact rows for each TTM; EPS on the cutoff's split basis. */
 export function changeGrid(quarters: ReadonlyArray<Period>, years: ReadonlyArray<Period>, facts: ReadonlyArray<FactRow>, company: Company, book: Book, basis: SplitBasis): SectionStatus<ChangeGrid> {
   const q0 = quarters[0];
   const fy0 = years[0];
   if (q0 === undefined && fy0 === undefined) return { status: "not_on_file" };
-  const one = (period: Period): Span => ({ label: period.label, end: period.end, periods: [period] });
-  const quarterBack = (steps: number): Period | undefined => (steps === 0 ? q0 : quarters.find((quarter) => endsQuartersApart(q0!.end, quarter.end, steps)));
-  const quarter = (steps: number): Span | GridDecline => {
+  const quarter = (steps: number): Period | GridDecline => {
     if (q0 === undefined) return declined("missing_input", "no fiscal quarter is on file");
-    const found = quarterBack(steps);
-    return found ? one(found) : declined("missing_input", `no quarter ending ${steps} quarters before ${q0.label} is on file`);
+    const found = steps === 0 ? q0 : quarters.find((candidate) => endsQuartersApart(q0.end, candidate.end, steps));
+    return found ?? declined("missing_input", `no quarter ending ${steps} quarters before ${q0.label} is on file`);
   };
-  const ltm = (steps: number): Span | GridDecline => {
-    if (q0 === undefined) return declined("missing_input", "no fiscal quarter is on file");
-    const four = [steps, steps + 1, steps + 2, steps + 3].map(quarterBack);
-    const gap = four.findIndex((period) => period === undefined);
-    if (gap !== -1) return declined("missing_input", `the LTM ${steps === 0 ? "" : "a year earlier "}is not formed: no quarter ending ${steps + gap} quarters before ${q0.label} is on file`);
-    const [newest] = four as Period[];
-    return { label: `LTM to ${newest!.label}`, end: newest!.end, periods: four as Period[] };
-  };
-  const year = (steps: number): Span | GridDecline => {
+  const year = (steps: number): Period | GridDecline => {
     if (fy0 === undefined) return declined("missing_input", "no fiscal year is on file");
     const found = steps === 0 ? fy0 : years.find((candidate) => endsStepsApart(fy0.end, candidate.end, 12 * steps));
-    return found ? one(found) : declined("missing_input", `no fiscal year ending ${steps === 1 ? "a year" : `${steps} years`} before ${fy0.label} is on file`);
+    return found ?? declined("missing_input", `no fiscal year ending ${steps === 1 ? "a year" : `${steps} years`} before ${fy0.label} is on file`);
   };
-  const spans = { q0: quarter(0), q1: quarter(1), q4: quarter(4), q8: quarter(8), ltm0: ltm(0), ltm4: ltm(4), fy0: year(0), fy1: year(1), fy2: year(2) };
-  // Diluted EPS does not add across quarters (each has its own share count), so its LTM is the dossier's one TTM figure.
-  const eps = epsTables(facts);
-  const ttm = (line: Line, steps: number): Figure | GridDecline => {
+  const spans = { q0: quarter(0), q1: quarter(1), q4: quarter(4), q8: quarter(8), fy0: year(0), fy1: year(1), fy2: year(2) };
+  // A line's LTM: each metric's TTM by the dossier's one rule, to the quarter `steps` before the latest, else to the fiscal
+  // year ending then (a Q4 is often on file only as its year).
+  const tables = Object.fromEntries(Object.keys(FLOW_NAMES).map((metric) => [metric, ttmTables(facts, metric as Flow)])) as Record<Flow, TtmTables>;
+  const ltm = (line: Line, steps: number): Figure | GridDecline => {
     const at = quarter(steps);
-    if (isDeclined(at)) return at;
-    const found = ttmAt(eps, at.end, basis, null);
-    if (found.kind === "declined") return declined(found.reason_code, lower(found.text).replace(/\.$/u, ""));
-    return { line, span: { ...at, label: `LTM to ${at.label}` }, value: found.value, rows: found.rows, currency: currencyOf(found.rows[0]!), scope: found.scope };
+    const end = isDeclined(at) ? years.find((candidate) => q0 !== undefined && endsQuartersApart(q0.end, candidate.end, steps)) ?? at : at;
+    if (isDeclined(end)) return end;
+    return lineFigure(line, { label: `LTM to ${end.label}`, end: end.end }, (metric) => {
+      const found = ttmAt(tables[metric], end.end, basis, null);
+      return found.kind === "declined" ? declined(found.reason_code, lower(found.text).replace(/\.$/u, "")) : found;
+    });
   };
 
   const entry = (figures: ReadonlyArray<Figure>, label: string, value: ExactRational, unit: DossierUnit, formula: string) => {
@@ -205,11 +194,10 @@ export function changeGrid(quarters: ReadonlyArray<Period>, years: ReadonlyArray
   };
   const ltmShown = (line: Line, ltm: Figure | GridDecline): GridCell => {
     if (isDeclined(ltm)) return [ltm];
-    const [how, formula] = line.kind === "per_share"
-      ? ["TTM", `diluted EPS ${ltm.span.label}; ${TTM_RULE}`]
-      : [`four quarters summed${line.kind === "margin" ? ", then divided" : ""}`,
-        `${line.kind === "margin" ? `sum of ${line.parts[0]![0].replaceAll("_", " ")} / sum of revenue` : `sum of ${what(line)}`} over the four quarters to ${q0!.label}, each found by end date`];
-    return [{ kind: "value", id: entry([ltm], `${nameOf(line, ltm)}, LTM (${how})`, ltm.value, line.kind === "margin" ? "percent" : line.kind, formula) }];
+    const formula = line.kind === "margin"
+      ? `TTM ${FLOW_NAMES[line.parts[0]![0]]} / TTM revenue, ${ltm.span.label}; ${TTM_SUM}`
+      : `${what(line)} ${ltm.span.label}; ${line.kind === "per_share" ? TTM_RULE : TTM_SUM}`;
+    return [{ kind: "value", id: entry([ltm], `${nameOf(line, ltm)}, LTM (TTM${line.kind === "margin" ? " sums divided" : ""})`, ltm.value, line.kind === "margin" ? "percent" : line.kind, formula) }];
   };
   const stacked = (line: Line, now: Change | GridDecline, before: Change | GridDecline): GridCell => {
     if (isDeclined(now)) return [now];
@@ -226,9 +214,9 @@ export function changeGrid(quarters: ReadonlyArray<Period>, years: ReadonlyArray
   const rows: GridRow[] = [];
   const oneOffs: OneOffCheck[] = [];
   for (const line of LINES) {
-    const figure = (span: Span | GridDecline) => figureOf(line, span, basis);
+    const figure = (period: Period | GridDecline) => figureOf(line, period, basis);
     const [fq0, fq4, ffy0, ffy1] = [spans.q0, spans.q4, spans.fy0, spans.fy1].map(figure);
-    const [fltm0, fltm4] = line.kind === "per_share" ? [ttm(line, 0), ttm(line, 4)] : [figure(spans.ltm0), figure(spans.ltm4)];
+    const [fltm0, fltm4] = [ltm(line, 0), ltm(line, 4)];
     const qoq = changeOf(fq0!, figure(spans.q1));
     const yoy = changeOf(fq0!, fq4!);
     const fyYoy = changeOf(ffy0!, ffy1!);
@@ -257,7 +245,7 @@ export function changeGrid(quarters: ReadonlyArray<Period>, years: ReadonlyArray
     const history = quarters.slice(1).flatMap((newer) => {
       const older = quarters.find((candidate) => endsQuartersApart(newer.end, candidate.end, steps));
       if (older === undefined) return [];
-      const change = changeOf(figureOf(line, one(newer), basis), figureOf(line, one(older), basis));
+      const change = changeOf(figureOf(line, newer, basis), figureOf(line, older, basis));
       const measure = isDeclined(change) ? change : headline(change);
       return isDeclined(change) || isDeclined(measure) || change.newer.scope !== latest.newer.scope ? [] : [{ change, measure }];
     });
