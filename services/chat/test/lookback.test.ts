@@ -22,6 +22,12 @@ function built(facts: ReadonlyArray<FactRow>, overrides: Partial<CompanyRead> = 
   return { dossier, company: dossier.companies[0]!, markdown, section, entry: (id: string) => dossier.entries.get(id) as DerivedEntry };
 }
 
+// One figure is one entry: no two derived entries share a company, label and period.
+function assertNoTwins(dossier: ReturnType<typeof built>["dossier"]) {
+  const keys = [...dossier.entries.values()].flatMap((figure) => (figure.kind === "derived" ? [`${figure.company} ${figure.label} ${figure.period}`] : []));
+  assert.deepEqual(keys.filter((key, index) => keys.indexOf(key) !== index), [], "no two derived entries share a company, label and period");
+}
+
 // ---------------------------------------------------------------------------
 // Margin and ROIC history
 
@@ -123,8 +129,7 @@ test("a year the fiscal-year rows show keeps the row's margin entry, and only th
   assert.deepEqual([gross.median.id, gross.high.id, gross.latest.id], [shown("2022-12-31", "gross_margin"), shown("2025-12-31", "gross_margin"), shown("2025-12-31", "gross_margin")]);
   assert.equal(operating.latest.id, shown("2025-12-31", "operating_margin"));
   assert.deepEqual([gross.low.year, entry(gross.low.id).label, entry(gross.low.id).numeric_value], ["FY2019", "Gross margin", "30"]);
-  const keys = [...dossier.entries.values()].flatMap((figure) => (figure.kind === "derived" ? [`${figure.company} ${figure.label} ${figure.period}`] : []));
-  assert.deepEqual(keys.filter((key, index) => keys.indexOf(key) !== index), [], "no two derived entries share a company, label and period");
+  assertNoTwins(dossier);
 });
 
 test("years failing for one reason at their own balance dates share one line", () => {
@@ -232,6 +237,17 @@ test("each release's move brackets its filing date, beside its quarter's EPS and
     "- Not measured: 2 earlier releases filed 2025-05-01 to 2025-08-01, since stored daily bars start 2025-11-05; this Polygon key serves at most the last two years.",
   ]);
   assert.equal(entry(first.call.consensus).formula, "attributed consensus as captured (eps_next_q); Finviz does not state its EPS basis; never a model input");
+});
+
+test("a quarter's revenue growth keeps the quarterly row's entry, and a capture the consensus section shows keeps its entry", () => {
+  // The capture job stopped before the release, so the newest capture is the one the call is held against.
+  const { dossier, company } = reactions({}, { consensus: ok([capture("FY2026 Q2", "2026-07-20", "1.23")]) });
+  assert.ok(company.earnings_reactions.status === "ok" && company.quarterly_financials.status === "ok" && company.consensus.status === "ok");
+  const first = company.earnings_reactions.data.rows[0]!;
+  assert.ok(first.figures.kind === "value" && first.call?.kind === "in_line");
+  assert.equal(first.figures.revenue_growth, company.quarterly_financials.data.find((row) => row.period_end === "2026-06-28")!.values.revenue_growth_yoy);
+  assert.match(company.consensus.data.lines[0]!, new RegExp(`\\[${first.call.consensus}\\]$`, "u"));
+  assertNoTwins(dossier);
 });
 
 test("a reported figure below the capture at its printed decimals is a miss; with no call, no consensus caveat", () => {

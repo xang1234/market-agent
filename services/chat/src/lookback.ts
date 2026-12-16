@@ -28,6 +28,7 @@ import {
   type Book,
   type Company,
   type CompanyRead,
+  type ConsensusData,
   type ConsensusRow,
   type FactRow,
   type Period,
@@ -257,6 +258,8 @@ export type ReactionContext = Readonly<{
   splits: CompanyRead["splits"];
   company: Company;
   book: Book;
+  // The quarterly rows' revenue growth and the consensus section's captures: the same figure keeps their entry.
+  shown: Readonly<{ quarters: SectionStatus<ReadonlyArray<PeriodRow>>; consensus: SectionStatus<ConsensusData> }>;
 }>;
 
 /** Each release's move and its quarter's figures, newest first, and where the stored bars stop. */
@@ -320,9 +323,10 @@ function reactionRow(release: ReleaseRow, end: IsoDate | null, ranges: ReadonlyA
   const revenue = quarter.facts.get("revenue")!;
   const priorRevenue = prior?.facts.get("revenue");
   const growth = priorRevenue === undefined || !oneCurrency([revenue, priorRevenue]) ? null : growthPercent(rational(revenue.value)!, rational(priorRevenue.value)!);
+  const shownGrowth = context.shown.quarters.status === "ok" ? context.shown.quarters.data.find((row) => row.period_end === end)?.values.revenue_growth_yoy : undefined;
   const revenueGrowth = growth === null
     ? declined(priorRevenue === undefined ? "no quarter ending a year earlier is on file" : "the quarter a year earlier is not comparable")
-    : book.derived({
+    : shownGrowth ?? book.derived({
       company, label: `Revenue growth vs ${prior!.label}`, period: quarter.label, period_end: end, value: growth, unit: "percent",
       formula: "(revenue − revenue a year earlier) / revenue a year earlier, matched by period end", primary: revenue, operands: [revenue, priorRevenue!],
     });
@@ -359,7 +363,8 @@ function callOf(release: ReleaseRow, revenue: FactRow, eps: FactRow | undefined,
   const printed = capture.raw_value.replace(/[%,$\s]/gu, "").split(".")[1]?.length ?? 0;
   const reported = rationalFromDecimal(roundRational(rational(eps.value)!, printed))!;
   const order = compareRationals(reported, consensus);
-  const id = context.book.derived({
+  const shown = context.shown.consensus.status === "ok" ? context.shown.consensus.data.ids[capture.capture_id] : undefined;
+  const id = shown ?? context.book.derived({
     company: context.company, label: `Analyst consensus: ${capture.raw_label} (${capture.fiscal_period})`, period: `captured ${capture.captured_on}`,
     value: consensus, unit: "per_share", formula: "attributed consensus as captured (eps_next_q); Finviz does not state its EPS basis; never a model input",
     primary: null, operands: [], sources: [capture.source_id],

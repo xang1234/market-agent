@@ -357,7 +357,8 @@ export type GuidanceData = Readonly<{ rows: ReadonlyArray<string>; summary: Read
 export type NonGaapData = Readonly<{ quarters: ReadonlyArray<string>; recurring: ReadonlyArray<string> }>;
 export type HoldersData = Readonly<{ filing_period: IsoDate; ids: ReadonlyArray<string> }>;
 // Each latest capture with its changes, then the windows with no capture; growth puts consensus beside reported and required growth.
-export type ConsensusData = Readonly<{ lines: ReadonlyArray<string>; growth: ReadonlyArray<string> }>;
+// ids: each shown capture's entry by capture id, for a section that holds a figure against the same capture (lookback.ts).
+export type ConsensusData = Readonly<{ lines: ReadonlyArray<string>; growth: ReadonlyArray<string>; ids: Readonly<Record<string, string>> }>;
 
 export type CompanyDossier = Readonly<{
   issuer_id: string;
@@ -684,11 +685,14 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
       : passThrough(facts),
   };
-  // Last, so the history reuses the entries the rows and the returns section hold and numbers its own after them.
+  // Last, so the lookback reuses the entries the sections above hold and numbers its own after them.
   return {
     ...sections,
     margin_history: facts.status === "ok" ? marginHistory(read, facts.data, years, company, book, { annual, returns: sections.returns_on_capital }) : passThrough(facts),
-    earnings_reactions: earningsReactions(read.earnings, { quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book }),
+    earnings_reactions: earningsReactions(read.earnings, {
+      quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book,
+      shown: { quarters: sections.quarterly_financials, consensus: sections.consensus },
+    }),
   };
 }
 
@@ -1591,7 +1595,10 @@ function consensusSection(captures: ReadonlyArray<ConsensusRow>, context: Consen
   });
   if (shown.length === 0) return { status: "not_on_file" };
   const gaps = windows.filter(({ captured }) => !captured).map(({ days, from, to }) => `No ${days}-day change: no capture on file from ${from} to ${to}.`);
-  return { status: "ok", data: { lines: [...shown.map(({ line }) => line), ...gaps], growth: growthLines(shown.filter(({ row }) => GROWTH_FIELDS.has(row.field_key)), context, named) } };
+  return {
+    status: "ok",
+    data: { lines: [...shown.map(({ line }) => line), ...gaps], growth: growthLines(shown.filter(({ row }) => GROWTH_FIELDS.has(row.field_key)), context, named), ids: Object.fromEntries(shown.map(({ row, id }) => [row.capture_id, id])) },
+  };
 }
 
 // Reported growth, consensus growth and the growth the price requires, side by side, and the gap
