@@ -72,8 +72,9 @@ test("the reactions read every Item 2.02 8-K, completed split-adjusted close and
   // Bars stamped at New York midnight; the overnight-stamped one (20:30 EDT on Aug 27) is the Aug 28 session, fetched before it closed.
   const stored = await range("split_adjusted", "2026-08-31T22:00:00Z", [["2026-08-25", 180], ["2026-08-27", 171], ["2026-08-28T00:30:00.000Z", 1]]);
   const mine = new Set([stored, await range("split_adjusted", "2026-08-28T15:00:00Z", [["2026-08-28T00:30:00.000Z", 2]])]);
-  // Fetched after the cutoff's reference date, and dividend-adjusted: neither is read.
+  // Fetched after the cutoff's reference date, fetched after the cutoff on its New York date, and dividend-adjusted: none is read.
   mine.add(await range("split_adjusted", "2026-09-05T22:00:00Z", [["2026-08-25", 999]]));
+  mine.add(await range("split_adjusted", "2026-09-01T01:00:00Z", [["2026-08-25", 555]]));
   mine.add(await range("split_and_div_adjusted", "2026-08-31T22:00:00Z", [["2026-08-25", 777]]));
 
   const capture = (day: string, retrieved: string, field: string, value: string, period: string | null) => client.query(

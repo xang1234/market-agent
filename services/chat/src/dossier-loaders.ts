@@ -1036,7 +1036,7 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
          join sources s on s.source_id = r.source_id
         where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
-          and r.as_of <= $2::timestamptz and b.ts <= $2::timestamptz
+          and r.as_of <= $2::timestamptz and b.ts <= $2::timestamptz and r.fetched_at <= $2::timestamptz
           and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))`,
       [listing.id, read.as_of, read.user_id],
     ),
