@@ -24,7 +24,7 @@ import {
 } from "../../financial-core/src/rational.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
-import type { FactRow, PriceSectionStatus, SectionStatus, SplitBasis } from "./dossier.ts";
+import type { FactRow, PriceRead, PriceSectionStatus, SectionStatus, SplitBasis } from "./dossier.ts";
 
 type IsoDate = string;
 
@@ -96,7 +96,14 @@ export function yearsBefore(date: IsoDate, years: number): IsoDate {
 // Each end's one diluted EPS of a quarter's or a fiscal year's length; an end
 // holding two different figures holds none (null).
 type EpsByEnd = ReadonlyMap<IsoDate, FactRow | null>;
-type EpsTables = Readonly<{ quarters: EpsByEnd; years: EpsByEnd }>;
+export type EpsTables = Readonly<{ quarters: EpsByEnd; years: EpsByEnd; ends: ReadonlyArray<IsoDate> }>;
+
+/** Each period end's diluted EPS of a quarter's and of a fiscal year's length, and every end on file, newest first. */
+export function epsTables(rows: ReadonlyArray<FactRow>): EpsTables {
+  const quarters = epsByEnd(rows, "fiscal_q");
+  const years = epsByEnd(rows, "fiscal_y");
+  return { quarters, years, ends: [...new Set([...quarters.keys(), ...years.keys()])].sort((a, b) => b.localeCompare(a)) };
+}
 
 function epsByEnd(rows: ReadonlyArray<FactRow>, kind: "fiscal_q" | "fiscal_y"): EpsByEnd {
   const length = kind === "fiscal_q" ? "quarter" : "annual";
@@ -144,13 +151,13 @@ function ttmTerms(eps: EpsTables, end: IsoDate): Term[] | null {
   return null;
 }
 
-type Ttm = Readonly<{ kind: "value"; end: IsoDate; value: ExactRational; rows: ReadonlyArray<FactRow>; scope: string }>;
+export type Ttm = Readonly<{ kind: "value"; end: IsoDate; value: ExactRational; rows: ReadonlyArray<FactRow>; scope: string }>;
 
 const declined = (reason_code: Declined["reason_code"], text: string): Declined => ({ kind: "declined", reason_code, text });
 
-const TTM_RULE = "a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier, each figure on the cutoff's split basis";
+export const TTM_RULE = "a TTM is the fiscal year ending then, or the prior fiscal year plus the year's quarters to date less the same quarters a year earlier, each figure on the cutoff's split basis";
 
-function ttmAt(eps: EpsTables, end: IsoDate, basis: SplitBasis, currency: string): Ttm | Declined {
+export function ttmAt(eps: EpsTables, end: IsoDate, basis: SplitBasis, currency: string): Ttm | Declined {
   const terms = ttmTerms(eps, end);
   if (terms === null) return declined("incomplete_quarter_set", `TTM diluted EPS to ${end} cannot be formed: the fiscal year or quarters it sums are not all on file.`);
   const rows = terms.map((term) => term.row);
@@ -172,6 +179,13 @@ const nonPositive = (ttm: Ttm): Declined | null => (rationalSign(ttm.value) > 0
 
 const percentChange = (value: ExactRational) => multiplyRationals(subtractRationals(value, ONE)!, HUNDRED)!;
 
+/** The price on the cutoff's split basis, or why it has none: older than the last completed session, or a split history not verified through the cutoff. */
+export function priceOnBasis(end: PriceRead, asOf: string, basis: SplitBasis): ExactRational | "stale_input" | "split_history_unverified" {
+  if (!end.frozen && end.trade_date < lastRegularSessionDate(asOf, basis.zone)) return "stale_input";
+  const value = basis.splits === null ? null : end.as_filed_on === null ? ratio(end.value) : basis.restate(ratio(end.value)!, "price", end.as_filed_on);
+  return value ?? "split_history_unverified";
+}
+
 /**
  * Each window's split of the move from its start close to the dossier's price,
  * with TTM EPS at the latest period end on file and at the end 1, 3 or 5 years
@@ -192,14 +206,12 @@ export function priceMoveSection(input: Readonly<{
   const closes = input.closes ?? { status: "not_on_file" };
   if (closes.status === "read_failed") return closes;
   const end = price.data;
-  if (!end.frozen && end.trade_date < lastRegularSessionDate(input.asOf, basis.zone)) {
-    return ok(declined("stale_input", "The price move is not split: the latest stored price is older than the last completed trading session."));
-  }
-  const endPrice = basis.splits === null ? null : end.as_filed_on === null ? ratio(end.value) : basis.restate(ratio(end.value)!, "price", end.as_filed_on);
-  if (endPrice === null) return ok(declined("split_history_unverified", "The price move is not split: the split history is not verified through the cutoff, so closes and EPS cannot be put on one share basis."));
+  const endPrice = priceOnBasis(end, input.asOf, basis);
+  if (endPrice === "stale_input") return ok(declined("stale_input", "The price move is not split: the latest stored price is older than the last completed trading session."));
+  if (endPrice === "split_history_unverified") return ok(declined("split_history_unverified", "The price move is not split: the split history is not verified through the cutoff, so closes and EPS cannot be put on one share basis."));
 
-  const eps: EpsTables = { quarters: epsByEnd(input.rows, "fiscal_q"), years: epsByEnd(input.rows, "fiscal_y") };
-  const ends = [...new Set([...eps.quarters.keys(), ...eps.years.keys()])].sort((a, b) => b.localeCompare(a));
+  const eps = epsTables(input.rows);
+  const { ends } = eps;
   if (ends.length === 0) return ok(declined("missing_input", "The price move is not split: no diluted EPS is on file."));
   const currency = end.currency.trim().toUpperCase();
   const last = ttmAt(eps, ends[0]!, basis, currency);

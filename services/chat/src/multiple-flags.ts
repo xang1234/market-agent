@@ -4,6 +4,7 @@
 // A rule is present or absent with the entries it read, or declined with its reason, so a missing input
 // never reads as no warning.
 
+import type { ReasonCode } from "../../financial-core/src/contracts.ts";
 import { figureLabel } from "../../financial-core/src/definitions.ts";
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
@@ -188,7 +189,7 @@ function divergenceInputs({ years }: FlagInput): Divergence | Declined {
   };
 }
 
-type Peak = Readonly<{
+export type Peak = Readonly<{
   // Newest first.
   quarters: ReadonlyArray<Period>;
   history: ReadonlyArray<Period>;
@@ -197,12 +198,14 @@ type Peak = Readonly<{
   rank: number;
   median_net_margin: ExactRational;
   rows: Readonly<{ quarters: ReadonlyArray<FactRow>; history: ReadonlyArray<FactRow> }>;
-  mid_cycle: Readonly<{ pe: ExactRational; shares: FactRow }> | Readonly<{ why: string }>;
+  // The price over the mid-cycle EPS is the mid-cycle P/E.
+  mid_cycle: Readonly<{ eps: ExactRational; shares: FactRow }> | Readonly<{ reason_code: ReasonCode; why: string }>;
 }>;
 
 const MARGIN_METRICS = ["revenue", "operating_income", "net_income"] as const;
 
-function peakInputs({ years, quarters, price, restate_shares }: FlagInput): Peak | Declined {
+/** The trailing four quarters' operating margin against the fiscal years before them, and the mid-cycle EPS at their median net margin. */
+export function peakInputs({ years, quarters, price, restate_shares }: Pick<FlagInput, "years" | "quarters" | "price" | "restate_shares">): Peak | Declined {
   const latest = quarters[0];
   if (!latest) return decline("missing_input", "No fiscal quarter is on file.");
   const earlier = [1, 2, 3].map((steps) => quarters.find((quarter) => endsQuartersApart(latest.end, quarter.end, steps)));
@@ -243,19 +246,19 @@ function peakInputs({ years, quarters, price, restate_shares }: FlagInput): Peak
     ? netMargins[(n - 1) / 2]!.value
     : ratio(addRationals(netMargins[n / 2 - 1]!.value, netMargins[n / 2]!.value)!, amountOf("2"));
 
-  // Mid-cycle P/E: price / (median net margin × trailing revenue / the latest fiscal year's diluted shares),
-  // the shares the P/E's diluted EPS was divided by.
+  // Mid-cycle EPS: median net margin × trailing revenue / the latest fiscal year's diluted shares, the shares
+  // the P/E's diluted EPS was divided by.
   const shareRow = newestYear?.facts.get("weighted_average_diluted_shares");
   const shares = shareRow && (shareRow.coverage_level === undefined || shareRow.coverage_level === "full") ? restate_shares(shareRow) : null;
   const mid_cycle = shareRow === undefined || shares === null
-    ? { why: "the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis" }
+    ? { reason_code: "ineligible_input" as const, why: "the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis" }
     : rationalSign(shares) <= 0
-      ? { why: "the latest fiscal year's diluted share count is zero or less" }
+      ? { reason_code: "non_positive_denominator" as const, why: "the latest fiscal year's diluted share count is zero or less" }
     : currencyOf(revenue) !== price.currency
-      ? { why: `revenue is not in ${price.currency}, the price's currency` }
+      ? { reason_code: "incompatible_currency" as const, why: `revenue is not in ${price.currency}, the price's currency` }
       : rationalSign(median) <= 0
-        ? { why: "the median net margin is zero or negative" }
-        : { pe: ratio(price.value, ratio(multiplyRationals(median, ttmRevenue)!, shares)), shares: shareRow };
+        ? { reason_code: "non_positive_base" as const, why: "the median net margin is zero or negative" }
+        : { eps: ratio(multiplyRationals(median, ttmRevenue)!, shares), shares: shareRow };
 
   return {
     quarters: four, history,
@@ -344,9 +347,9 @@ const RULES = [
         cite.derived({ label: `80th-percentile fiscal-year operating margin (nearest rank, ${n} years)`, period: years, period_end: peak.history[0]!.end, value: percent(peak.threshold), unit: "percent", formula: `the ${peak.rank}th lowest of ${n} fiscal-year operating margins (operating income / revenue)`, primary: null, operands: historyRows("operating_income") }),
         cite.derived({ label: `Median fiscal-year net margin (${n} years)`, period: years, period_end: peak.history[0]!.end, value: percent(peak.median_net_margin), unit: "percent", formula: "median of fiscal-year net income / revenue", primary: null, operands: historyRows("net_income") }),
       ];
-      if ("pe" in peak.mid_cycle) {
+      if ("eps" in peak.mid_cycle) {
         ids.push(cite.derived({
-          label: "Mid-cycle P/E", period: cite.price.period, value: peak.mid_cycle.pe, unit: "multiple", currency: cite.price.currency,
+          label: "Mid-cycle P/E", period: cite.price.period, value: ratio(cite.price.value, peak.mid_cycle.eps), unit: "multiple", currency: cite.price.currency,
           formula: "price / (median fiscal-year net margin × trailing four quarters' revenue / latest fiscal year's diluted shares, split-restated)", primary: null,
           operands: [...historyRows("net_income"), ...peak.rows.quarters.filter((row) => row.metric_key === "revenue"), peak.mid_cycle.shares], sources: cite.price.source_ids,
         }));

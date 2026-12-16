@@ -37,6 +37,7 @@ import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
+import { floorMath, floorMathLines, type DailyClose, type FloorMath } from "./floor-math.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
@@ -306,6 +307,8 @@ export type CompanyRead = Readonly<{
   consensus: SectionStatus<ReadonlyArray<ConsensusRow>>;
   // Each price-move window's start close, when the price was read (price-move.ts).
   window_closes?: SectionStatus<ReadonlyArray<WindowClose>>;
+  // Every close of the floor math's five-year window, when the price was read (floor-math.ts).
+  daily_closes?: SectionStatus<ReadonlyArray<DailyClose>>;
 }>;
 
 // ---------------------------------------------------------------------------
@@ -375,6 +378,7 @@ export type CompanyDossier = Readonly<{
   returns_on_capital: SectionStatus<ReturnsOnCapital>;
   financial_bridges: SectionStatus<FinancialBridges>;
   price_move: SectionStatus<PriceMoveSection>;
+  floor_math: SectionStatus<FloorMath>;
 }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
@@ -677,6 +681,9 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     financial_bridges: facts.status === "ok" ? financialBridges(years, company, book, basis) : passThrough(facts),
     price_move: facts.status === "ok"
       ? priceMoveSection({ price: read.price, closes: read.window_closes, rows: facts.data, asOf, basis, derive: (entry) => book.derived({ company, primary: null, ...entry }) })
+      : passThrough(facts),
+    floor_math: facts.status === "ok"
+      ? floorMath({ company, book, price: read.price, closes: read.daily_closes, rows: facts.data, years, quarters: periodsOf(facts.data, "fiscal_q"), asOf, basis })
       : passThrough(facts),
   };
 }
@@ -1799,7 +1806,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["returns_on_capital", "returns on capital"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
   ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
-  ["price_move", "price move split"],
+  ["price_move", "price move split"], ["floor_math", "floor math"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -1863,6 +1870,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       out.push(...flagLines(v.flags, named));
       for (const note of v.notes) out.push(`- ${note}`);
     }
+    if (company.floor_math.status === "ok") out.push("", ...floorMathLines(company.floor_math.data, tagged));
     if (company.segments.status === "ok") {
       const s = company.segments.data;
       out.push("", `### Segments, ${s.period}${s.period_count === 1 ? " (only period on file; no prior segment history)" : ""}`);
