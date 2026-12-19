@@ -90,9 +90,11 @@ Run it on a checkout whose stack `./scripts/dev-shell.sh up` has set up once (pa
 
 1. `backfill:sec-8k -- --tracked --since-days 7`: new 8-Ks of every issuer that already has one stored, one SEC submissions request per issuer. The week of lookback catches up a missed run.
 2. `extract:non-gaap`: the non-GAAP reconciliations of new releases, from the stored bytes, with no model call. A release a chat turn stored without its bytes is read from EDGAR's copy, one SEC fetch each (#860).
-3. `extract:earnings-releases -- --limit 300`: management's explanations and guidance, one SEC fetch and a model call per prompt for each release (a long exhibit takes several prompts). `DAILY_RELEASE_LIMIT` caps releases, not model calls, so a backlog drains over several days.
+3. `extract:earnings-releases -- --limit 300`: management's explanations and guidance, one SEC fetch and a model call per prompt for each release (a long exhibit takes several prompts). `DAILY_RELEASE_LIMIT` caps releases, not model calls, so a backlog drains over several days. Releases never tried come first, the newest filing first.
 
-A failed step does not stop the later ones, but the command exits non-zero. Each run prints `=== <time> daily releases start` and `exit <status>`. A step that left a filing unread retries it on the next run.
+A failed step does not stop the later ones, but the command exits non-zero. Each run prints `=== <time> daily releases start` and `exit <status>`.
+
+When the model's reply to a release cannot be read, step 3 tries that release again after 1, 2, 4, 8, 16, and then every 32 days. This does not make the run exit non-zero. A failed SEC fetch or model call does, and so does step 3 stopping before its `done:` line. The next run reads those releases again. Step 3's `done:` line counts this run's `unparseable` releases, every release still waiting for another try (`deferred`), and the model's quotes that were not stored because they are not whole sentences of the filing, word for word and 20 to 600 characters long (`quotes dropped`).
 
 To run it daily, use launchd rather than cron, because launchd runs a job missed while the Mac slept once it wakes. Save this as `~/Library/LaunchAgents/com.market-agent.daily-releases.plist`, then run `launchctl load` on it. Use a checkout outside `~/Documents`, which macOS blocks launchd jobs from reading.
 

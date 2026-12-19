@@ -10,7 +10,11 @@
 // Finds Item 2.02 8-Ks not yet processed, re-fetches each, and stores the
 // verbatim management statements a model picks from its EX-99 exhibits. A batch
 // step, never the atomic crawl (the model call is external and slow).
-// Idempotent: enriched_at marks each Item 2.02 claim processed.
+// Idempotent: figures_read_at marks each Item 2.02 claim read. A release whose
+// reply could not be read is tried again on a later run, after 1, 2, 4, 8, 16
+// and then every 32 days, and releases never tried go first (#948). The run
+// exits non-zero only for what someone must act on: a failed fetch or model
+// call, or a run that did not reach its end.
 // --rebind instead binds explanations already stored with no fiscal period, in
 // place, reading each release once (#542). --retry first clears the marks on
 // those a rebind read but could not bind, so it reads them again. --limit N
@@ -29,6 +33,10 @@ import {
 import { SecEdgarClient } from "./sec-edgar.ts";
 
 async function main(): Promise<void> {
+  // A run is a failure until it ends. Node exits 0 when a promise never settles
+  // and nothing else is left to run, which is how the 2026-12-07 run stopped
+  // after 105 of its 300 releases.
+  process.exitCode = 1;
   const { values: flags } = parseArgs({ options: { rebind: { type: "boolean" }, retry: { type: "boolean" }, limit: { type: "string" } } });
   const limit = flags.limit === undefined ? undefined : Number(flags.limit);
   if (limit !== undefined && !(Number.isInteger(limit) && limit > 0)) throw new Error("--limit takes a whole number of releases");
@@ -67,25 +75,33 @@ async function main(): Promise<void> {
       );
       incomplete = drainIncomplete(result);
     } else {
-      const result = await runReleaseExtractionDrain({ db: pool, llm, secClient }, { limit, onClaim: (candidate, outcome) => report(candidate.accession, outcome) });
+      const result = await runReleaseExtractionDrain({ db: pool, llm, secClient }, {
+        now: new Date(),
+        limit,
+        onClaim: (candidate, read) =>
+          report(candidate.accession, "error" in read ? read
+            : read.outcome === "unparseable" ? `unparseable (${read.cause})`
+            : read.dropped > 0 ? `${read.outcome}, ${read.dropped} quotes dropped` : read.outcome),
+      });
       console.log(
         `done: ${result.extracted} extracted, ${result.empty} empty, ${result.unparseable} unparseable, ` +
-          `${result.no_exhibits} without exhibits, ${result.noop} already-done, ${result.failed} failed`,
+          `${result.no_exhibits} without exhibits, ${result.noop} already-done, ${result.failed} failed; ` +
+          `${result.dropped} quotes dropped, ${result.deferred} releases deferred`,
       );
       incomplete = drainIncomplete(result);
     }
   } finally {
     await pool.end();
   }
-  // Per-filing failures are logged and the drain continues, but automation must
-  // still see a non-zero exit when any filing is left to retry.
-  if (incomplete) process.exitCode = 1;
+  process.exitCode = incomplete ? 1 : 0;
 }
 
-// A filing that failed, or that the model answered badly, is left unread for
-// the next run, as is a stored sentence a rebind could not locate.
+// Whether a run left something for someone to act on. Any failure is. An
+// extraction's unparseable release is not, since a later run tries it again. A
+// rebind has no such schedule, so a release it could not read, or a stored
+// sentence it could not locate, waits for someone to run it again.
 export function drainIncomplete(result: ExtractReleaseDrainResult | RebindDrainResult): boolean {
-  return result.failed > 0 || result.unparseable > 0 || ("unlocated" in result && result.unlocated > 0);
+  return result.failed > 0 || ("unlocated" in result && (result.unparseable > 0 || result.unlocated > 0));
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {

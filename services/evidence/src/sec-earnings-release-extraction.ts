@@ -8,8 +8,10 @@
 //
 // A batch step like 8-K enrichment (sec-8k-enrichment.ts), never the atomic
 // crawl: candidates are Item 2.02 claims (material_event.guidance_update) not
-// yet processed, and enriched_at marks them processed. (High-severity
-// enrichment reads other predicates, so the two never share a claim.)
+// yet read, and figures_read_at marks them read. (High-severity enrichment
+// reads other predicates, so the two never share a claim.) A release whose
+// model reply could not be read is tried again at growing gaps, after those
+// never tried (findReleaseCandidates).
 //
 // Each verified quote becomes a claim:
 // - predicate management.explanation.<metric> or guidance.<metric>, metric from
@@ -110,12 +112,29 @@ export type ReleaseReply = { quarterEnd: IsoDate | null; statements: ReleaseStat
 // "extracted": at least one verified statement stored. "noop": a concurrent
 // run already processed the claim.
 export type ExtractReleaseOutcome = "extracted" | "empty" | "unparseable" | "no_exhibits" | "noop";
+// Why a prompt's text counts as unread: its reply was cut off at the token limit,
+// was not the expected shape, or quoted no whole sentence of text that has some
+// to store (readsUnstorable).
+export type UnreadCause = "truncated" | "malformed" | "misquoted";
+// dropped counts the model's quotes that were not stored: not in the filing,
+// or not a whole sentence of it (verifyStatement).
+export type ExtractReleaseResult =
+  | { outcome: "unparseable"; cause: UnreadCause }
+  | { outcome: Exclude<ExtractReleaseOutcome, "unparseable">; dropped: number };
 
-// Item 2.02 claims whose release is not yet read for figures, with what is
-// needed to fetch the filing. One read before figures existed is read again.
+// The days a release whose read failed waits for its next try: 1, 2, 4, 8, 16,
+// then 32 each time, so none is given up for good. Days, not hours, so a daily
+// run that starts a little earlier than the last one still finds it due.
+const RETRY_DUE_SQL = `(c.figures_tried_at at time zone 'UTC')::date + (1 << least(c.figures_tries - 1, 5)) <= ($1::timestamptz at time zone 'UTC')::date`;
+
+// Item 2.02 claims whose release is not yet read for figures and is due at
+// `now`, with what is needed to fetch the filing. One read before figures
+// existed is read again. Those never tried come first, the newest filing first,
+// so a release filed today never waits behind a backlog or a failed one. Then
+// those whose reads failed, the longest since its last try first.
 export async function findReleaseCandidates(
   db: QueryExecutor,
-  opts: { afterClaimId?: string; limit?: number } = {},
+  opts: { now: Date; limit?: number },
 ): Promise<ReleaseCandidate[]> {
   const { rows } = await db.query<{
     claim_id: string;
@@ -126,39 +145,38 @@ export async function findReleaseCandidates(
     source_id: string;
     effective_time: Date | string | null;
   }>(
-    `select distinct on (c.claim_id)
-            c.claim_id::text as claim_id,
-            d.provider_doc_id as accession,
-            i.cik,
-            ca.subject_id::text as issuer_id,
-            c.document_id::text as document_id,
-            c.reported_by_source_id::text as source_id,
-            c.effective_time
-       from claims c
-       join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
-       join documents d on d.document_id = c.document_id
-       join issuers i on i.issuer_id = ca.subject_id
-      where c.predicate = 'material_event.guidance_update'
-        and c.figures_read_at is null
-        and i.cik is not null
-        and c.claim_id > $1::uuid
-      order by c.claim_id
+    `select claim_id, accession, cik, issuer_id, document_id, source_id, effective_time
+       from (select distinct on (c.claim_id)
+                    c.claim_id::text as claim_id,
+                    d.provider_doc_id as accession,
+                    i.cik,
+                    ca.subject_id::text as issuer_id,
+                    c.document_id::text as document_id,
+                    c.reported_by_source_id::text as source_id,
+                    c.effective_time,
+                    c.figures_tried_at
+               from claims c
+               join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
+               join documents d on d.document_id = c.document_id
+               join issuers i on i.issuer_id = ca.subject_id
+              where c.predicate = 'material_event.guidance_update'
+                and c.figures_read_at is null
+                and i.cik ~ '^0*[1-9][0-9]*$'
+                and (c.figures_tried_at is null or ${RETRY_DUE_SQL})
+              order by c.claim_id, ca.subject_id) due
+      order by figures_tried_at nulls first, effective_time desc nulls last, accession desc, claim_id
       limit $2`,
-    [opts.afterClaimId ?? ZERO_UUID, opts.limit ?? 100],
+    [opts.now, opts.limit ?? null],
   );
-  return rows.flatMap((row) => {
-    const issuerCik = Number(row.cik);
-    if (!Number.isInteger(issuerCik) || issuerCik <= 0) return [];
-    return [{
-      claimId: row.claim_id,
-      accession: row.accession,
-      issuerCik,
-      issuerId: row.issuer_id,
-      documentId: row.document_id,
-      sourceId: row.source_id,
-      effectiveTime: row.effective_time == null ? null : new Date(row.effective_time).toISOString(),
-    }];
-  });
+  return rows.map((row) => ({
+    claimId: row.claim_id,
+    accession: row.accession,
+    issuerCik: Number(row.cik),
+    issuerId: row.issuer_id,
+    documentId: row.document_id,
+    sourceId: row.source_id,
+    effectiveTime: row.effective_time == null ? null : new Date(row.effective_time).toISOString(),
+  }));
 }
 
 // The EX-99 exhibits of a full EDGAR submission (.txt), each as plain text.
@@ -330,6 +348,34 @@ export function verifyStatement<S extends { quote: string }>(
   return null;
 }
 
+// Whether a prompt none of whose quotes can be stored was read all the same: it
+// holds one word for word, in text with nothing to store there. A slide deck
+// files a slide's text as one run of bullets, so the sentence around a quote of
+// it is longer than a stored one may be (#948). A clause of an ordinary
+// sentence shows no such thing: the sentence could have been stored, and
+// another read may quote it whole.
+function readsUnstorable(statements: ReadonlyArray<{ quote: string }>, prompt: string, exhibits: ReadonlyArray<ReleaseExhibit>): boolean {
+  return statements.some((statement) => {
+    const quote = canonicalText(statement.quote);
+    if (quote.length < MIN_QUOTE_CHARS || !prompt.includes(quote)) return false;
+    return !exhibits.some((exhibit) => {
+      for (let at = exhibit.text.indexOf(quote); at >= 0; at = exhibit.text.indexOf(quote, at + 1)) {
+        if (inStorableSentence(exhibit, at)) return true;
+      }
+      return false;
+    });
+  });
+}
+
+// Whether the sentence that holds the character at `at` is short enough to store.
+function inStorableSentence(exhibit: ReleaseExhibit, at: number): boolean {
+  let start = at;
+  while (start > 0 && at - start <= MAX_QUOTE_CHARS && !startsSentence(exhibit, start)) start -= 1;
+  let end = at + 1;
+  while (end < exhibit.text.length && end - start <= MAX_QUOTE_CHARS && !endsSentence(exhibit, end)) end += 1;
+  return end - start <= MAX_QUOTE_CHARS;
+}
+
 // A block ending in a colon, semicolon, comma or dash, or in a word that joins
 // it to more ("but", "and", "of"), runs on into the next ("This is not company
 // guidance -", "due to stronger demand,", "This is not company guidance but"):
@@ -485,20 +531,22 @@ export async function completeLogged(
   });
 }
 
-// Extract one candidate's statements and store the verified ones. Transport
-// errors propagate, so a drain fails-and-retries the item later. The stored
-// claims, the enriched_at stamp and the audit row are one transaction, and the
-// stamp is rowCount-guarded: a concurrent run makes this one a "noop".
+// Extract one candidate's statements and store the verified ones. A reply that
+// cannot be read is a failed try of the filing, dated `now`. A transport error
+// propagates and is no try, so the next run reads the filing again. The stored
+// claims, the figures_read_at stamp and the audit row are one transaction, and
+// the stamp is rowCount-guarded: a concurrent run makes this one a "noop".
 export async function extractReleaseStatements(
   deps: ExtractReleaseDeps,
   candidate: ReleaseCandidate,
-): Promise<ExtractReleaseOutcome> {
+  now: Date,
+): Promise<ExtractReleaseResult> {
   const exhibits = await fetchReleaseExhibits(deps.secClient, candidate.issuerCik, candidate.accession);
   let model: string | null = null;
   // Every prompt is read.
   const proposed: ReleaseStatement[] = [];
   const ends: Array<IsoDate | null> = [];
-  let unparseable = false;
+  let unread: UnreadCause | null = null;
   const prompts = releasePrompts(exhibits);
   for (const [index, prompt] of prompts.entries()) {
     const completion = await completeLogged(
@@ -511,11 +559,15 @@ export async function extractReleaseStatements(
     );
     model = completion.model;
     const reply = parseReleaseReply(completion.text);
-    // A prompt none of whose quotes is in the filing has its text unread, as
-    // one answered badly does, whatever the others found.
-    if (reply === null || (reply.statements.length > 0 && !reply.statements.some((statement) => verifyStatement(statement, exhibits)))) {
-      unparseable = true;
-    }
+    // A prompt none of whose quotes can be stored has its text unread, as one
+    // answered badly does, whatever the others found, unless its text has
+    // nothing to store.
+    if (reply === null) unread ??= completion.truncated ? "truncated" : "malformed";
+    else if (
+      reply.statements.length > 0 &&
+      !reply.statements.some((statement) => verifyStatement(statement, exhibits)) &&
+      !readsUnstorable(reply.statements, prompt, exhibits)
+    ) unread ??= "misquoted";
     proposed.push(...(reply?.statements ?? []));
     ends.push(reply?.quarterEnd ?? null);
   }
@@ -536,19 +588,22 @@ export async function extractReleaseStatements(
     const period = explainedPeriod(quarterEnd, { kind: pick.kind, about: abouts.get(pick.quote) ?? "other" });
     verified.set(key, { ...pick, predicate, period });
   }
-  // A prompt answered badly, or with no quote that is in the filing, leaves its
-  // text unread: nothing is stored or stamped, so the next drain reads the
-  // filing again (as after a transport error); the attempt is still recorded
-  // for audit. Only replies of no statements make it "empty". ponytail: one the
-  // model always answers badly is retried every run.
-  if (unparseable) {
+  // A prompt left unread leaves the release so: no statement is stored and the
+  // release is not marked read, but the try is counted, so a later drain reads
+  // it again (RETRY_DUE_SQL). It is recorded for audit too.
+  if (unread !== null) {
+    const tried = await deps.db.query(
+      `update claims set figures_tries = figures_tries + 1, figures_tried_at = $2 where claim_id = $1 and figures_read_at is null`,
+      [candidate.claimId, now],
+    );
+    if ((tried.rowCount ?? 0) === 0) return { outcome: "noop", dropped: 0 };
     await writeToolCallLog(deps.db, {
       tool_name: "extract_earnings_release",
       args: { claim_id: candidate.claimId, accession: candidate.accession, model },
-      result: { outcome: "unparseable", exhibits: exhibits.map((exhibit) => exhibit.type), proposed: proposed.length },
+      result: { outcome: "unparseable", cause: unread, exhibits: exhibits.map((exhibit) => exhibit.type), proposed: proposed.length },
       status: "partial",
     });
-    return "unparseable";
+    return { outcome: "unparseable", cause: unread };
   }
   // The figures of each guide for the next quarter and of each of the
   // quarter's actuals, read only once the release's quarter is known. Without
@@ -556,7 +611,7 @@ export async function extractReleaseStatements(
   const filedOn = candidate.effectiveTime?.slice(0, 10) ?? null;
   const figured = quarterEnd === null || filedOn === null ? [] : found.filter((pick) =>
     pick.kind === "guidance" ? pick.target === "next_quarter" : pick.kind === "result" && pick.about === "quarter");
-  const outcome: ExtractReleaseOutcome = exhibits.length === 0
+  const outcome = exhibits.length === 0
     ? "no_exhibits"
     : verified.size > 0 || figured.length > 0
     ? "extracted"
@@ -654,37 +709,36 @@ export async function extractReleaseStatements(
       status: outcome === "extracted" ? "ok" : "skipped",
     });
   });
-  return applied ? outcome : "noop";
+  return applied ? { outcome, dropped: proposed.length - found.length } : { outcome: "noop", dropped: 0 };
 }
 
-export type ExtractReleaseDrainResult = Record<ExtractReleaseOutcome | "failed", number>;
+// deferred counts every release a failed read has left unread, in this run or
+// an earlier one, each to be tried again.
+export type ExtractReleaseDrainResult = Record<ExtractReleaseOutcome | "failed" | "dropped" | "deferred", number>;
 
-// Drain the backlog by a claim_id keyset, advancing past failures so one bad
-// filing never blocks the rest; a failed claim stays a candidate for next time.
+// Read the releases due at `now`, at most `limit` of them, going on past
+// failures so one bad filing never blocks the rest.
 export async function runReleaseExtractionDrain(
   deps: ExtractReleaseDeps,
-  opts: { limit?: number; pageSize?: number; onClaim?: (candidate: ReleaseCandidate, result: ExtractReleaseOutcome | { error: unknown }) => void } = {},
+  opts: { now: Date; limit?: number; onClaim?: (candidate: ReleaseCandidate, result: ExtractReleaseResult | { error: unknown }) => void },
 ): Promise<ExtractReleaseDrainResult> {
-  const result: ExtractReleaseDrainResult = { extracted: 0, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0 };
-  let cursor = ZERO_UUID;
-  // ponytail: a release left unread is read again first each run, so it spends
-  // that run's limit; skip such releases by age if they ever crowd the limit out.
-  for (let left = opts.limit ?? Infinity; left > 0;) {
-    const page = await findReleaseCandidates(deps.db, { afterClaimId: cursor, limit: Math.min(opts.pageSize ?? 100, left) });
-    if (page.length === 0) break;
-    for (const candidate of page) {
-      cursor = candidate.claimId;
-      left -= 1;
-      try {
-        const outcome = await extractReleaseStatements(deps, candidate);
-        result[outcome] += 1;
-        opts.onClaim?.(candidate, outcome);
-      } catch (error) {
-        result.failed += 1;
-        opts.onClaim?.(candidate, { error });
-      }
+  const result: ExtractReleaseDrainResult = { extracted: 0, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0, dropped: 0, deferred: 0 };
+  for (const candidate of await findReleaseCandidates(deps.db, opts)) {
+    try {
+      const read = await extractReleaseStatements(deps, candidate, opts.now);
+      result[read.outcome] += 1;
+      if (read.outcome !== "unparseable") result.dropped += read.dropped;
+      opts.onClaim?.(candidate, read);
+    } catch (error) {
+      result.failed += 1;
+      opts.onClaim?.(candidate, { error });
     }
   }
+  const { rows } = await deps.db.query<{ deferred: number }>(
+    `select count(*)::int as deferred from claims
+      where predicate = 'material_event.guidance_update' and figures_read_at is null and figures_tries > 0`,
+  );
+  result.deferred = rows[0]!.deferred;
   return result;
 }
 
@@ -840,8 +894,8 @@ export async function rebindRelease(deps: ExtractReleaseDeps, candidate: RebindC
   });
 }
 
-// Drain the rebind backlog by a document_id keyset, as the extraction drain
-// does, reading at most `limit` releases. An "unasked" release made no model
+// Drain the rebind backlog by a document_id keyset, advancing past failures,
+// reading at most `limit` releases. An "unasked" release made no model
 // call, so it is not one of them: it stays a candidate, and every run starts
 // from the first release, so it would otherwise use up each run's limit.
 export async function runRebindDrain(

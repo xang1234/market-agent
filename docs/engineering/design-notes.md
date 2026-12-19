@@ -462,8 +462,8 @@ claims used to be keyword hits, so most "why" questions got "the data does not s
 an 8-K Item 2.02 files the press release and CFO commentary as EX-99 exhibits
 (`services/evidence/src/sec-earnings-release-extraction.ts`).
 
-- **Candidates:** Item 2.02 claims (`material_event.guidance_update`, written by the 8-K handler) whose `enriched_at`
-  is unset. High-severity 8-K enrichment reads other predicates, so the two never share a claim. `enriched_at` marks
+- **Candidates:** Item 2.02 claims (`material_event.guidance_update`, written by the 8-K handler) whose `figures_read_at`
+  is unset. High-severity 8-K enrichment reads other predicates, so the two never share a claim. `figures_read_at` marks
   each processed, rowCount-guarded like the enrichment, so a concurrent run is a no-op.
 - **The model picks, the filing decides.** The model gets the EX-99 exhibits as plain text (tags dropped, entities
   decoded, typographic quotes and dashes made plain) and returns up to 8 `{kind, metric, about, quote}`: kind explanation or
@@ -473,8 +473,18 @@ an 8-K Item 2.02 files the press release and CFO commentary as EX-99 exhibits
   "the U.S. due to" nor "the U.S. Data Center market" is a boundary). So a clause cut from a sentence ("decline due to weaker demand" out of "Revenue did not decline due
   to weaker demand") is rejected, while a sentence after a heading block is whole. (A plain-text exhibit's blocks are
   its paragraphs, with an all-caps heading line its own.) The stored text is the exhibit's own, never the model's
-  string. Paraphrases and invented causes are dropped. A reply that isn't JSON leaves the filing unprocessed, to be
-  read again by the next run.
+  string. Paraphrases and invented causes are dropped.
+- **Read or not (#948):** a release is marked read only when every prompt's text was read. A prompt's text is unread when
+  its reply was cut off at the token limit (`truncated`), was not the expected shape (`malformed`), or quoted no whole
+  sentence (`misquoted`), and the job log names which. One exception: a slide deck files a slide's text as one run of
+  bullets, so the sentence around a quote of it is longer than the 600 characters a stored quote may have. A prompt with
+  such a quote, word for word, was read and has nothing to store there. A clause of a shorter sentence is no such proof,
+  since another read may quote that sentence whole. The job log counts each release's dropped quotes, and the summary line
+  their total.
+- **Tries (#948):** an unread release adds one to `claims.figures_tries` and sets `figures_tried_at` (migration 0095). It
+  is due again after 1, 2, 4, 8, 16 and then every 32 days, so none is given up for good. A failed SEC fetch or model call
+  is no try. A run reads the releases never tried first, the newest filing first, then the due ones that failed, the
+  longest since its last try first.
 - **Claims:** `management.explanation.<metric>` or `guidance.<metric>`, modality `quoted`, attributed to the issuer,
   dated by the filing, confidence 0.8 (the words are verified; reading them as an explanation is the model's). A
   `claim_evidence` row locates each one (exhibit, character span, quote hash).

@@ -509,7 +509,13 @@ create table claims (
   -- (#733); null until read, so a release read before figures existed is read
   -- once more.
   figures_read_at timestamptz,
-  constraint claims_period_pair check (num_nulls(period_kind, period_end, period_bound_at) in (0, 3))
+  -- How many reads of that release failed on the model's reply, and the run
+  -- that made the last one (#948). A release never tried is read first, and a
+  -- failed one waits longer before each next try. A transport error is no try.
+  figures_tries integer not null default 0,
+  figures_tried_at timestamptz,
+  constraint claims_period_pair check (num_nulls(period_kind, period_end, period_bound_at) in (0, 3)),
+  constraint claims_figures_tries_pair check (figures_tries >= 0 and (figures_tries = 0) = (figures_tried_at is null))
 );
 create function prevent_claim_period_rebinding() returns trigger
 language plpgsql

@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { canonicalText } from "../src/canonical-text.ts";
 import {
-  extractReleaseStatements,
-  findReleaseCandidates,
+  extractReleaseStatements as readRelease,
+  findReleaseCandidates as releaseCandidates,
   parseRebindReply,
   parseReleaseReply,
   releaseExhibits,
@@ -13,13 +18,20 @@ import {
   findRebindCandidates,
   reportedQuarterEnd,
   runRebindDrain,
-  runReleaseExtractionDrain,
+  runReleaseExtractionDrain as drainReleases,
   verifyStatement,
   type ExtractReleaseDeps,
 } from "../src/sec-earnings-release-extraction.ts";
 import { drainIncomplete } from "../src/sec-earnings-release-cli.ts";
 import type { QueryExecutor } from "../src/types.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
+
+// The run's clock, and the next day's, when a release whose read failed is due.
+const NOW = new Date("2026-12-19T00:45:00Z");
+const NEXT_DAY = new Date("2026-12-20T00:45:00Z");
+const runReleaseExtractionDrain = (deps: ExtractReleaseDeps, opts: Partial<Parameters<typeof drainReleases>[1]> = {}) => drainReleases(deps, { now: NOW, ...opts });
+const findReleaseCandidates = (db: QueryExecutor, now = NOW) => releaseCandidates(db, { now });
+const extractReleaseStatements = (deps: ExtractReleaseDeps, candidate: Parameters<typeof readRelease>[1]) => readRelease(deps, candidate, NOW);
 
 const NVDA_CIK = 1045810;
 const ACCESSION = "0001045810-25-000115";
@@ -317,7 +329,7 @@ function fakeSec(submission: string): ExtractReleaseDeps["secClient"] {
 // An Item 2.02 claim as persist8kFiling writes it, dated by the filing.
 async function seedItem202(
   client: { query: QueryExecutor["query"] },
-  filing: { name: string; cik: number; accession: string; filedOn: string } = { name: "NVIDIA Corp", cik: NVDA_CIK, accession: ACCESSION, filedOn: "2025-05-28" },
+  filing: { name: string; cik: number; accession: string; filedOn: string; claimId?: string } = { name: "NVIDIA Corp", cik: NVDA_CIK, accession: ACCESSION, filedOn: "2025-05-28" },
 ): Promise<{ claimId: string; issuerId: string; documentId: string }> {
   const issuer = await client.query<{ id: string }>(
     `insert into issuers (legal_name, cik) values ($1, $2) returning issuer_id::text as id`,
@@ -338,11 +350,11 @@ async function seedItem202(
   const claim = await client.query<{ id: string }>(
     `insert into claims
        (document_id, predicate, text_canonical, polarity, modality, reported_by_source_id,
-        attributed_to_type, attributed_to_id, effective_time, confidence, status)
+        attributed_to_type, attributed_to_id, effective_time, confidence, status, claim_id)
      values ($1, 'material_event.guidance_update', 'Material event reported via 8-K: guidance update (2.02).',
-             'neutral', 'asserted', $2, 'issuer', $3, $4::timestamptz, 0.9, 'extracted')
+             'neutral', 'asserted', $2, 'issuer', $3, $4::timestamptz, 0.9, 'extracted', coalesce($5::uuid, gen_random_uuid()))
      returning claim_id::text as id`,
-    [documentId, sourceId, issuerId, `${filing.filedOn}T00:00:00Z`],
+    [documentId, sourceId, issuerId, `${filing.filedOn}T00:00:00Z`, filing.claimId ?? null],
   );
   const claimId = claim.rows[0]!.id;
   await client.query(
@@ -372,7 +384,8 @@ test("an earnings release's verified quotes become management claims, once", { s
   const [candidate] = await findReleaseCandidates(client);
   assert.equal(candidate?.claimId, seeded.claimId);
   assert.equal(candidate?.accession, ACCESSION);
-  assert.equal(await extractReleaseStatements(deps, candidate!), "extracted");
+  // The invented quote is dropped.
+  assert.deepEqual(await extractReleaseStatements(deps, candidate!), { outcome: "extracted", dropped: 1 });
   // The model saw both exhibits, and only them.
   assert.match(calls[0]!, /\[EX-99\.1\][\s\S]*\[EX-99\.2\]/);
   assert.doesNotMatch(calls[0]!, /xs:schema/);
@@ -403,7 +416,7 @@ test("an earnings release's verified quotes become management claims, once", { s
 
   // Processed once: no longer a candidate, and a second pass over it changes nothing.
   assert.deepEqual(await findReleaseCandidates(client), []);
-  assert.equal(await extractReleaseStatements(deps, candidate!), "noop");
+  assert.equal((await extractReleaseStatements(deps, candidate!)).outcome, "noop");
   assert.equal((await client.query(`select 1 from claims where predicate like 'management.%' or predicate like 'guidance.%'`)).rowCount, 3);
 });
 
@@ -414,15 +427,15 @@ test("a release the model answers badly stays a candidate, with nothing stored",
   const { llm } = fakeLlm("Sorry, I can't help with that.");
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(SUBMISSION) });
   assert.equal(result.unparseable, 1);
-  // Unread, so the next drain reads it again.
-  assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+  // Unread, so the next day's drain reads it again.
+  assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
   assert.equal((await client.query(`select 1 from claims where claim_id <> $1`, [seeded.claimId])).rowCount, 0);
   // The model call is still recorded for audit.
   const audit = await client.query(`select 1 from tool_call_logs where tool_name = 'extract_earnings_release' and status = 'partial'`);
   assert.equal(audit.rowCount, 1);
-  // And a run leaving it unread does not finish clean.
-  assert.equal(drainIncomplete(result), true);
-  assert.equal(drainIncomplete({ extracted: 1, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0 }), false);
+  // It is counted as left for a later run, which nobody has to act on.
+  assert.equal(result.deferred, 1);
+  assert.equal(drainIncomplete(result), false);
 });
 
 test("a reply whose every quote fails verification is read again, not marked empty", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -431,11 +444,13 @@ test("a reply whose every quote fails verification is read again, not marked emp
   const seeded = await seedItem202(client);
   const { llm } = fakeLlm(JSON.stringify({ quarter_end: "2025-04-27", statements: [
     { kind: "explanation", metric: "revenue", about: "quarter", quote: "Revenue grew because every hyperscaler doubled its orders." },
+    // In any release, so it shows no reading of this one.
+    { kind: "result", metric: "revenue", about: "quarter", quote: "Revenue" },
   ] }));
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(SUBMISSION) });
   assert.equal(result.unparseable, 1);
   assert.equal(result.empty, 0);
-  assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+  assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
 });
 
 test("a prompt whose every quote fails verification leaves the filing to read again, whatever the others found", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -458,7 +473,91 @@ test("a prompt whose every quote fails verification leaves the filing to read ag
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(submission) });
   assert.ok(calls > 1, "the release took several prompts");
   assert.equal(result.unparseable, 1);
-  assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+  assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
+});
+
+// Citizens' Q2 2026 8-K (0000759944-26-000133): a sentence of its EX-99.1, and
+// two slides of its EX-99.2. The deck files each slide as an image with the
+// slide's text in one hidden run, so no quote of it is a sentence, and the run
+// around each is too long to store.
+const CITIZENS_NII = "Net interest income of $1.6 billion increased 4.4%, reflecting a higher net interest margin along with a 2% increase in average interest-earning assets.";
+const CITIZENS_SLIDES = [
+  "5 3.14% 0.06% 0.01% (0.02)% (0.02)% 3.17% 1Q26 Terminated swaps &amp; Non-Core impact Fixed-rate asset repricing Balance sheet mix &amp; pricing Day count &amp; other impacts 2Q26 $196.3B $197.6B $199.2B $201.9B $206.8B $1,437 $1,488 $1,537 $1,562 $1,631 2.95% 3.00% 3.07% 3.14% 3.17% 2Q25 3Q25 4Q25 1Q26 2Q26 ■ NII up 4.4%, reflects higher NIM and a 2% increase in average interest-earning assets - NIM of 3.17%, up 3 bps QoQ, reflecting the benefit of lower terminated swap impacts and Non-Core runoff, and fixed-rate asset repricing, partially offset by increased funding costs ■ Interest-earning assets yield of 4.90%, up 9 bps ■ Interest-bearing deposit costs up 4 bps to 2.08%; cumulative interest-bearing deposit down-beta of ~48% ■ Total deposit costs up 3 bps to 1.63%; total cost of funds up 5 bps to 1.85% Net interest income NII and NIM Average interest-earning assets Net interest income NIM, FTE Linked Quarter NIM 1Q26 to 2Q26 $s in millions, except earning assets",
+  "17 3Q26 outlook vs. 2Q26 2Q26 3Q26 Outlook Net interest income $1,631MM ■ Up 2.5-3.5% Noninterest income $652MM ■ Up ~1% Noninterest expense $1,394MM ■ Stable to up slightly Net charge-offs $135MM; 37 bps ■ Stable to down slightly CET1 ratio(1) 10.4% ■ ~10.5%; ~$125 million in share repurchases Tax rate 22.3% ■ ~22% See pages 29-30 for notes. ■ 2026 performance continues to trend favorably vs. January guidance - Expect NII above the guidance range and fees towards the high end; expenses slightly higher given strong revenue performance - Positioned to generate ~600+ bps of positive operating leverage in FY2026 - Continuing favorable credit trends across net charge-offs and other credit metrics FY2026 Commentary",
+];
+const SLIDE_FRAGMENTS = [
+  "NII up 4.4%, reflects higher NIM and a 2% increase in average interest-earning assets",
+  "Expect NII above the guidance range and fees towards the high end; expenses slightly higher given strong revenue performance",
+];
+const slideDeck = (slides: ReadonlyArray<string>) =>
+  slides.map((slide) => `<div><img src="slide.jpg"><div><font size="1" style="font-size:1pt;color:white">${slide}</font></div></div>`).join("");
+// Paragraphs enough to make the exhibit that holds them a prompt of its own.
+const FILLER = Array.from({ length: 800 }, (_, n) => `<p>Paragraph ${n} restates a figure from the quarter.</p>`).join("");
+const exhibit = (type: string, body: string) => `<DOCUMENT>\n<TYPE>${type}\n<TEXT>\n<html><body>${body}</body></html>\n</TEXT>\n</DOCUMENT>`;
+
+test("a release whose slide deck gives only fragments is read: its sentences are stored, the fragments dropped and counted", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-slides");
+  const client = await connectedClient(t, databaseUrl);
+  const seeded = await seedItem202(client, { name: "Citizens Financial Group Inc", cik: 759944, accession: "0000759944-26-000133", filedOn: "2026-07-16" });
+  const submission = [exhibit("EX-99.1", `<p>${CITIZENS_NII}</p>${FILLER}`), exhibit("EX-99.2", slideDeck(CITIZENS_SLIDES) + FILLER)].join("\n");
+  const { llm, calls } = scriptedLlm([
+    { quarter_end: "2026-06-30", statements: [explains("revenue", "quarter", CITIZENS_NII)] },
+    { quarter_end: "2026-06-30", statements: SLIDE_FRAGMENTS.map((quote) => explains("other", "quarter", quote)) },
+  ]);
+  const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(submission) });
+  assert.equal(calls.length, 2);
+  assert.equal(result.extracted, 1);
+  assert.equal(result.dropped, 2);
+  assert.deepEqual(periodsOf(await releaseClaims(client, seeded.documentId)), [
+    ["management.explanation.revenue", CITIZENS_NII, "fiscal_q", "2026-06-30"],
+  ]);
+  assert.deepEqual(await findReleaseCandidates(client), []);
+});
+
+test("a reply that stores nothing of text with sentences to store leaves the release to read again, and says why", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-clipped");
+  const client = await connectedClient(t, databaseUrl);
+  const sentence = "Revenue did not decline due to weaker demand, and gross margin expanded 200 bps on higher data center mix.";
+  const paragraph = [
+    "Gross margin declined 420 basis points year over year, primarily due to the $4.5 billion inventory charge associated with export controls on our flagship data center products.",
+    "Operating income was further reduced by higher research and development investments in next-generation architecture and by expanded manufacturing capacity across our global supply chain.",
+    "Demand from cloud service providers and enterprise customers remained strong in all major geographic regions, and channel inventory ended the quarter within our normal range of weeks.",
+    "Looking ahead, management expects supply to improve in each of the next two quarters as new packaging capacity comes online.",
+  ].join(" ");
+  assert.ok(paragraph.length > 600, "the passage is too long to store, though each sentence is not");
+  const deck = exhibit("EX-99.1", `<p>${CITIZENS_NII}</p>${slideDeck(CITIZENS_SLIDES)}${FILLER}`);
+  const quoting = (...quotes: string[]) => ({ text: JSON.stringify({ quarter_end: null, statements: quotes.map((quote) => explains("other", "quarter", quote)) }) });
+  const cases = [
+    { name: "a clause of a sentence", submission: exhibit("EX-99.1", `<p>${sentence}</p>`), replies: [quoting("decline due to weaker demand")], cause: "misquoted" },
+    { name: "sentences quoted in one piece too long to store", submission: exhibit("EX-99.1", `<p>${paragraph}</p>`), replies: [quoting(paragraph)], cause: "misquoted" },
+    { name: "a slide of another prompt's text", submission: `${deck}\n${exhibit("EX-99.2", FILLER)}`, replies: [quoting(CITIZENS_NII), quoting(SLIDE_FRAGMENTS[0]!)], cause: "misquoted" },
+    { name: "a reply cut off at the token limit", submission: exhibit("EX-99.1", `<p>${sentence}</p>`), replies: [{ text: '{"quarter_end":null,"statements":[{"kind":"explan', truncated: true }], cause: "truncated" },
+  ];
+  for (const [n, { name, submission, replies, cause }] of cases.entries()) {
+    const seeded = await seedItem202(client, { name, cik: n + 1, accession: `000000000${n}-26-000001`, filedOn: "2026-07-16" });
+    const candidate = (await findReleaseCandidates(client)).find((due) => due.claimId === seeded.claimId)!;
+    let calls = 0;
+    const llm: ExtractReleaseDeps["llm"] = { complete: async () => ({ ...replies[calls++]!, deployment: { channel: "test", model: "test-model" } }) };
+    assert.deepEqual(await extractReleaseStatements({ db: client, llm, secClient: fakeSec(submission) }, candidate), { outcome: "unparseable", cause }, name);
+    assert.equal(calls, replies.length, name);
+    assert.deepEqual(await releaseClaims(client, seeded.documentId), [], name);
+    assert.ok((await findReleaseCandidates(client, NEXT_DAY)).some((due) => due.claimId === seeded.claimId), `${name}: due the next day`);
+  }
+});
+
+test("a run that finishes after another has read the release changes nothing and counts nothing", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-late-run");
+  const client = await connectedClient(t, databaseUrl);
+  await seedItem202(client);
+  const [candidate] = await findReleaseCandidates(client);
+  const read = (text: string) => extractReleaseStatements({ db: client, llm: fakeLlm(text).llm, secClient: fakeSec(SUBMISSION) }, candidate!);
+  const good = JSON.stringify({ quarter_end: "2025-04-27", statements: [explains("gross_margin", "quarter", H20_EXPLANATION), explains("revenue", "quarter", "Revenue grew because every hyperscaler doubled its orders.")] });
+  assert.deepEqual(await read(good), { outcome: "extracted", dropped: 1 });
+  const stored = async () => (await client.query(`select figures_tries, figures_tried_at, figures_read_at, (select count(*)::int from tool_call_logs where tool_name = 'extract_earnings_release') as audited from claims where claim_id = $1`, [candidate!.claimId])).rows;
+  const before = await stored();
+  assert.deepEqual(await read(good), { outcome: "noop", dropped: 0 });
+  assert.deepEqual(await read("Sorry, I can't help with that."), { outcome: "noop", dropped: 0 });
+  assert.deepEqual(await stored(), before);
 });
 
 test("a model call that fails is recorded for audit, and the filing stays a candidate", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -470,7 +569,123 @@ test("a model call that fails is recorded for audit, and the filing stays a cand
   assert.equal(result.failed, 1);
   const calls = await client.query(`select 1 from tool_call_logs where tool_name = 'extract_earnings_release.prompt' and status = 'error'`);
   assert.equal(calls.rowCount, 1);
+  // Not the filing's fault, so no try of it: a run the same day reads it again,
+  // and someone has to act on it.
   assert.equal((await findReleaseCandidates(client)).length, 1);
+  assert.equal(result.deferred, 0);
+  assert.equal(drainIncomplete(result), true);
+});
+
+// A daily job over releases filed as their accession alone, the model answering
+// `unreadable` ones with prose. A run gives the releases it fetched, in order.
+// Each day's run starts a second earlier than the day before's, as launchd's may.
+function dailyJob(db: QueryExecutor, unreadable: Set<string>) {
+  return async (day: number, limit?: number) => {
+    const read: string[] = [];
+    const secClient = {
+      fetchFiling: async ({ accession_number }: { accession_number: string }) => {
+        read.push(accession_number);
+        return { bytes: new TextEncoder().encode(`<DOCUMENT>\n<TYPE>EX-99.1\n<TEXT>\n<html><body><p>Results of ${accession_number}.</p></body></html>\n</TEXT>\n</DOCUMENT>`) };
+      },
+    } as unknown as ExtractReleaseDeps["secClient"];
+    const llm: ExtractReleaseDeps["llm"] = {
+      complete: async (request) => {
+        const asked = read.at(-1)!;
+        assert.ok(request.messages.at(-1)!.content.includes(asked));
+        return { text: unreadable.has(asked) ? "Sorry, I can't help with that." : '{"quarter_end":null,"statements":[]}', deployment: { channel: "test", model: "test-model" } };
+      },
+    };
+    const result = await runReleaseExtractionDrain({ db, llm, secClient }, { now: new Date(Date.UTC(2026, 11, 19 + day, 0, 45, 0) - day * 1_000), limit });
+    return { read, result };
+  };
+}
+
+test("a limited run reads releases never tried first, newest filed first, then failed ones, longest waiting first", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-order");
+  const client = await connectedClient(t, databaseUrl);
+  // Four releases the model never reads, whose claim ids sort first and which
+  // outnumber the run's limit.
+  const stuck = [1, 2, 3, 4].map((n) => `0000000001-26-00000${n}`);
+  for (const [at, accession] of stuck.entries()) {
+    await seedItem202(client, { name: `Stuck ${at + 1}`, cik: at + 1, accession, filedOn: `2026-10-2${at + 1}`, claimId: `00000000-0000-4000-8000-00000000000${at + 1}` });
+  }
+  const run = dailyJob(client, new Set(stuck));
+  const [first, second, third, fourth] = stuck;
+
+  const day0 = await run(0, 3);
+  assert.deepEqual(day0.read, [fourth, third, second]);
+
+  // Two are filed the next day. They are read before anything that failed.
+  for (const n of [1, 2]) {
+    await seedItem202(client, { name: `New ${n}`, cik: 10 + n, accession: `0000000002-26-00000${n}`, filedOn: `2026-12-1${7 + n}`, claimId: `ffffffff-ffff-4fff-8fff-fffffffffff${n}` });
+  }
+  const day1 = await run(1, 3);
+  assert.deepEqual(day1.read, ["0000000002-26-000002", "0000000002-26-000001", first]);
+  assert.equal(day1.result.empty, 2);
+  assert.equal(day1.result.unparseable, 1);
+  assert.equal(day1.result.deferred, 4, "every failed release is counted, read in this run or not");
+  assert.equal(drainIncomplete(day1.result), false);
+
+  // Only failed ones are left: those of day 0 have waited longest.
+  assert.deepEqual((await run(2, 3)).read, [fourth, third, second]);
+  assert.deepEqual((await run(3, 3)).read, [first]);
+});
+
+test("a release whose reads keep failing is tried at growing gaps, up to 32 days, and never given up", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-gaps");
+  const client = await connectedClient(t, databaseUrl);
+  await seedItem202(client);
+  const unreadable = new Set([ACCESSION]);
+  const run = dailyJob(client, unreadable);
+  const tried: number[] = [];
+  for (let day = 0; day < 159; day += 1) if ((await run(day)).read.length > 0) tried.push(day);
+  assert.deepEqual(tried, [0, 1, 3, 7, 15, 31, 63, 95, 127]);
+  // Read at last, it is done.
+  unreadable.clear();
+  const last = await run(159);
+  assert.deepEqual(last.read, [ACCESSION]);
+  assert.equal(last.result.empty, 1);
+  assert.equal(last.result.deferred, 0);
+  assert.deepEqual((await run(400)).read, []);
+});
+
+test("the job exits 0 when all it leaves is to be tried again, and 1 when SEC fails or a run stops before its end", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-exit");
+  const client = await connectedClient(t, databaseUrl);
+  await seedItem202(client);
+  await seedItem202(client, AMD_Q2);
+  const dir = mkdtempSync(join(tmpdir(), "release-exit-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const replies = join(dir, "replies.json");
+  writeFileSync(replies, JSON.stringify({ replies: [
+    { match: "NVIDIA Announces Financial Results", text: JSON.stringify({ quarter_end: "2025-04-27", statements: [{ kind: "explanation", metric: "gross_margin", about: "quarter", quote: H20_EXPLANATION }] }) },
+    { match: "AMD Reports Second Quarter 2025", text: "Sorry, I can't help with that." },
+  ] }));
+  // The job as launchd runs it, with SEC's answers standing in for the network.
+  const job = (sec: string) => spawnSync(process.execPath, [
+    "--experimental-strip-types", "--no-warnings", "--import", `data:text/javascript,${encodeURIComponent(sec)}`,
+    fileURLToPath(new URL("../src/sec-earnings-release-cli.ts", import.meta.url)), "--limit", "5",
+  ], {
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, DATABASE_URL: databaseUrl, SEC_EDGAR_USER_AGENT: "market-agent test (test@example.com)", LLM_REPLAY_FILE: replies,
+      LLM_CHANNELS: "test", LLM_TEST_PROTOCOL: "openai", LLM_TEST_BASE_URL: "http://127.0.0.1:9/v1", LLM_TEST_API_KEY: "unused", LLM_TEST_MODELS: "test-model", LITELLM_MODEL: "test/test-model",
+    },
+  });
+
+  // A request that never answers leaves node nothing to run, and it stops.
+  const hung = job("const timer = setTimeout; globalThis.setTimeout = (...args) => timer(...args).unref(); globalThis.fetch = () => new Promise(() => {});");
+  assert.doesNotMatch(hung.stdout, /done:/);
+  assert.equal(hung.status, 1, hung.stderr);
+
+  const down = job('globalThis.fetch = async () => new Response("", { status: 503 });');
+  assert.match(down.stdout, /2 failed/);
+  assert.equal(down.status, 1);
+
+  const up = job(`globalThis.fetch = async (url) => new Response(String(url).includes(${JSON.stringify(ACCESSION)}) ? ${JSON.stringify(SUBMISSION)} : ${JSON.stringify(AMD_Q2_SUBMISSION)});`);
+  assert.match(up.stdout, /1 extracted.* 1 unparseable.* 0 failed.* 1 releases deferred/);
+  assert.match(up.stdout, /^0000002488-25-000106: unparseable \(malformed\)$/m);
+  assert.equal(up.status, 0, up.stderr);
 });
 
 test("a filing without EX-99 exhibits is marked processed without a model call", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -638,7 +853,7 @@ test("two Item 2.02 claims of one release, extracted at once, store each sentenc
   const { llm } = fakeLlm(amdQ2Reply("2025-06-28"));
   const sessions = [await racing(), await racing()];
   const outcomes = await Promise.all(candidates.map((candidate, n) => extractReleaseStatements({ db: sessions[n]!, llm, secClient: fakeSec(AMD_Q2_SUBMISSION) }, candidate)));
-  assert.deepEqual(outcomes, ["extracted", "extracted"]);
+  assert.deepEqual(outcomes.map((read) => read.outcome), ["extracted", "extracted"]);
   assert.deepEqual(periodsOf(await releaseClaims(client, seeded.documentId)), [
     ["guidance.revenue", AMD_GUIDANCE, null, null],
     ["management.explanation.gross_margin", MI308_EXPLANATION, "fiscal_q", "2025-06-28"],
