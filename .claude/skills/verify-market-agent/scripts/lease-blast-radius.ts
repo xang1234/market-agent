@@ -95,11 +95,11 @@ await after.query(readFileSync(`${headDir}/db/seed/metrics.sql`, "utf8"));
 async function bringReadsForward(issuer: Issuer): Promise<void> {
   const cik = Number(issuer.cik);
   const { rows } = await after.query(
-    `select distinct on (period_end, source_id) period_end::text, source_id::text, evidence_ref, unread_debt_lines
+    `select distinct on (period_end, source_id) period_end::text, source_id::text, evidence_ref, unread_debt_lines, (reported_at at time zone 'UTC')::date::text as filed
        from balance_sheet_face_reads where issuer_id = $1 and failure is null order by period_end, source_id, observed_at desc`, [issuer.issuer_id]);
   if (rows.length === 0) return;
   const facts = JSON.parse(companyFacts(cik).toString("utf8"));
-  for (const read of rows as Array<{ period_end: string; source_id: string; evidence_ref: string; unread_debt_lines: string[] }>) {
+  for (const read of rows as Array<{ period_end: string; source_id: string; evidence_ref: string; unread_debt_lines: string[]; filed: string }>) {
     const digits = /\/(\d{10})(\d{2})(\d{6})\/MetaLinks\.json$/u.exec(read.evidence_ref);
     if (digits === null) throw new Error(`${read.evidence_ref} names no accession`);
     const lines = new Set((await after.query(
@@ -107,7 +107,7 @@ async function bringReadsForward(issuer: Issuer): Promise<void> {
         where f.subject_kind = 'issuer' and f.subject_id = $1 and f.period_end = $2 and f.invalidated_at is null and f.superseded_by is null`, [issuer.issuer_id, read.period_end],
     )).rows.map((row: { metric_key: string }) => row.metric_key));
     const face = (concepts: string[]) => ({ role: "stored read", concepts: new Map(concepts.map((concept) => [concept, "credit" as const])), assets: new Set<string>(), dimensional: false });
-    const filing = { issuerId: issuer.issuer_id, cik, accessionNumber: digits.slice(1).join("-"), balanceDate: read.period_end, lines, facts };
+    const filing = { issuerId: issuer.issuer_id, cik, accessionNumber: digits.slice(1).join("-"), balanceDate: read.period_end, filed: read.filed, lines, facts };
     // A lease concept is stated in a note as often as on the balance sheet, so the stored read alone says it is on a line of its own.
     const presented = [...secStatedConcepts(facts, filing.accessionNumber, read.period_end) as Set<string>].filter((concept) => !FINANCE_LEASE_KEYS.includes(head.US_GAAP_TO_METRIC_KEY[concept]));
     const nowRead = (concept: string) => !(concept in base.US_GAAP_TO_METRIC_KEY)
