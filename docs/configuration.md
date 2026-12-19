@@ -94,7 +94,7 @@ Run it on a checkout whose stack `./scripts/dev-shell.sh up` has set up once (pa
 
 A failed step does not stop the later ones, but the command exits non-zero. Each run prints `=== <time> daily releases start` and `exit <status>`.
 
-When the model's reply to a release cannot be read, step 3 tries that release again after 1, 2, 4, 8, 16, and then every 32 days. This does not make the run exit non-zero. A failed SEC fetch or model call does, and so does step 3 stopping before its `done:` line. The next run reads those releases again. Step 3's `done:` line counts this run's `unparseable` releases, every release still waiting for another try (`deferred`), and the model's quotes that were not stored because they are not whole sentences of the filing (`quotes dropped`).
+When the model's reply to a release cannot be read, step 3 tries that release again after 1, 2, 4, 8, 16, and then every 32 days. This does not make the run exit non-zero. A failed SEC fetch or model call does, and so does step 3 stopping before its `done:` line. The next run reads those releases again. Step 3's `done:` line counts this run's `unparseable` releases, every release still waiting for another try (`deferred`), and the model's quotes that were not stored because they are not whole sentences of the filing, word for word and 20 to 600 characters long (`quotes dropped`).
 
 To run it daily, use launchd rather than cron, because launchd runs a job missed while the Mac slept once it wakes. Save this as `~/Library/LaunchAgents/com.market-agent.daily-releases.plist`, then run `launchctl load` on it. Use a checkout outside `~/Documents`, which macOS blocks launchd jobs from reading.
 

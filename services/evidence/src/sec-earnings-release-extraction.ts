@@ -113,7 +113,8 @@ export type ReleaseReply = { quarterEnd: IsoDate | null; statements: ReleaseStat
 // run already processed the claim.
 export type ExtractReleaseOutcome = "extracted" | "empty" | "unparseable" | "no_exhibits" | "noop";
 // Why a prompt's text counts as unread: its reply was cut off at the token limit,
-// was not the expected shape, or quoted nothing that is in the filing.
+// was not the expected shape, or quoted no whole sentence of text that has some
+// to store (readsUnstorable).
 export type UnreadCause = "truncated" | "malformed" | "misquoted";
 // dropped counts the model's quotes that were not stored: not in the filing,
 // or not a whole sentence of it (verifyStatement).
@@ -347,15 +348,32 @@ export function verifyStatement<S extends { quote: string }>(
   return null;
 }
 
-// Whether the model read the text: some quote is in an exhibit word for word,
-// a whole sentence or not. A slide deck's text is one run of bullets with no
-// sentence in it, so verifyStatement stores none of its quotes though each is
-// copied exactly (#948).
-function quotesFiling(statements: ReadonlyArray<{ quote: string }>, exhibits: ReadonlyArray<ReleaseExhibit>): boolean {
+// Whether a prompt none of whose quotes can be stored was read all the same: it
+// holds one word for word, in text with nothing to store there. A slide deck
+// files a slide's text as one run of bullets, so the sentence around a quote of
+// it is longer than a stored one may be (#948). A clause of an ordinary
+// sentence shows no such thing: the sentence could have been stored, and
+// another read may quote it whole.
+function readsUnstorable(statements: ReadonlyArray<{ quote: string }>, prompt: string, exhibits: ReadonlyArray<ReleaseExhibit>): boolean {
   return statements.some((statement) => {
     const quote = canonicalText(statement.quote);
-    return quote.length >= MIN_QUOTE_CHARS && exhibits.some((exhibit) => exhibit.text.includes(quote));
+    if (quote.length < MIN_QUOTE_CHARS || !prompt.includes(quote)) return false;
+    return !exhibits.some((exhibit) => {
+      for (let at = exhibit.text.indexOf(quote); at >= 0; at = exhibit.text.indexOf(quote, at + 1)) {
+        if (inStorableSentence(exhibit, at)) return true;
+      }
+      return false;
+    });
   });
+}
+
+// Whether the sentence that holds the character at `at` is short enough to store.
+function inStorableSentence(exhibit: ReleaseExhibit, at: number): boolean {
+  let start = at;
+  while (start > 0 && at - start <= MAX_QUOTE_CHARS && !startsSentence(exhibit, start)) start -= 1;
+  let end = at + 1;
+  while (end < exhibit.text.length && end - start <= MAX_QUOTE_CHARS && !endsSentence(exhibit, end)) end += 1;
+  return end - start <= MAX_QUOTE_CHARS;
 }
 
 // A block ending in a colon, semicolon, comma or dash, or in a word that joins
@@ -541,10 +559,15 @@ export async function extractReleaseStatements(
     );
     model = completion.model;
     const reply = parseReleaseReply(completion.text);
-    // A prompt none of whose quotes is in the filing has its text unread, as
-    // one answered badly does, whatever the others found.
+    // A prompt none of whose quotes can be stored has its text unread, as one
+    // answered badly does, whatever the others found, unless its text has
+    // nothing to store.
     if (reply === null) unread ??= completion.truncated ? "truncated" : "malformed";
-    else if (reply.statements.length > 0 && !quotesFiling(reply.statements, exhibits)) unread ??= "misquoted";
+    else if (
+      reply.statements.length > 0 &&
+      !reply.statements.some((statement) => verifyStatement(statement, exhibits)) &&
+      !readsUnstorable(reply.statements, prompt, exhibits)
+    ) unread ??= "misquoted";
     proposed.push(...(reply?.statements ?? []));
     ends.push(reply?.quarterEnd ?? null);
   }
@@ -565,15 +588,15 @@ export async function extractReleaseStatements(
     const period = explainedPeriod(quarterEnd, { kind: pick.kind, about: abouts.get(pick.quote) ?? "other" });
     verified.set(key, { ...pick, predicate, period });
   }
-  // A prompt answered badly, or with no quote that is in the filing, leaves its
-  // text unread: no statement is stored and the release is not marked read, but
-  // the try is counted, so a later drain reads it again (RETRY_DUE_SQL). It is
-  // recorded for audit too.
+  // A prompt left unread leaves the release so: no statement is stored and the
+  // release is not marked read, but the try is counted, so a later drain reads
+  // it again (RETRY_DUE_SQL). It is recorded for audit too.
   if (unread !== null) {
-    await deps.db.query(
+    const tried = await deps.db.query(
       `update claims set figures_tries = figures_tries + 1, figures_tried_at = $2 where claim_id = $1 and figures_read_at is null`,
       [candidate.claimId, now],
     );
+    if ((tried.rowCount ?? 0) === 0) return { outcome: "noop", dropped: 0 };
     await writeToolCallLog(deps.db, {
       tool_name: "extract_earnings_release",
       args: { claim_id: candidate.claimId, accession: candidate.accession, model },
@@ -686,7 +709,7 @@ export async function extractReleaseStatements(
       status: outcome === "extracted" ? "ok" : "skipped",
     });
   });
-  return { outcome: applied ? outcome : "noop", dropped: proposed.length - found.length };
+  return applied ? { outcome, dropped: proposed.length - found.length } : { outcome: "noop", dropped: 0 };
 }
 
 // deferred counts every release a failed read has left unread, in this run or

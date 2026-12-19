@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -476,29 +476,30 @@ test("a prompt whose every quote fails verification leaves the filing to read ag
   assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
 });
 
-// Citizens' Q2 2026 8-K (0000759944-26-000133), cut down: a sentence of its
-// EX-99.1, and two slides of its EX-99.2. The deck files each slide as an image
-// with the slide's text in one hidden run, so no quote of it is a sentence.
+// Citizens' Q2 2026 8-K (0000759944-26-000133): a sentence of its EX-99.1, and
+// two slides of its EX-99.2. The deck files each slide as an image with the
+// slide's text in one hidden run, so no quote of it is a sentence, and the run
+// around each is too long to store.
 const CITIZENS_NII = "Net interest income of $1.6 billion increased 4.4%, reflecting a higher net interest margin along with a 2% increase in average interest-earning assets.";
 const CITIZENS_SLIDES = [
-  "Strong ACL coverage of 1.48% ■ EPS of $1.30, up 15% QoQ, and 41% YoY, reflecting strong PPNR growth ■ ROTCE of 13.9%, up 172 bps QoQ",
-  "Noninterest expense of $1.4 billion, up 1% - Salaries and benefits decreased $13 million, primarily reflecting lower payroll taxes given seasonality - Outside services increased $12 million",
+  "5 3.14% 0.06% 0.01% (0.02)% (0.02)% 3.17% 1Q26 Terminated swaps &amp; Non-Core impact Fixed-rate asset repricing Balance sheet mix &amp; pricing Day count &amp; other impacts 2Q26 $196.3B $197.6B $199.2B $201.9B $206.8B $1,437 $1,488 $1,537 $1,562 $1,631 2.95% 3.00% 3.07% 3.14% 3.17% 2Q25 3Q25 4Q25 1Q26 2Q26 ■ NII up 4.4%, reflects higher NIM and a 2% increase in average interest-earning assets - NIM of 3.17%, up 3 bps QoQ, reflecting the benefit of lower terminated swap impacts and Non-Core runoff, and fixed-rate asset repricing, partially offset by increased funding costs ■ Interest-earning assets yield of 4.90%, up 9 bps ■ Interest-bearing deposit costs up 4 bps to 2.08%; cumulative interest-bearing deposit down-beta of ~48% ■ Total deposit costs up 3 bps to 1.63%; total cost of funds up 5 bps to 1.85% Net interest income NII and NIM Average interest-earning assets Net interest income NIM, FTE Linked Quarter NIM 1Q26 to 2Q26 $s in millions, except earning assets",
+  "17 3Q26 outlook vs. 2Q26 2Q26 3Q26 Outlook Net interest income $1,631MM ■ Up 2.5-3.5% Noninterest income $652MM ■ Up ~1% Noninterest expense $1,394MM ■ Stable to up slightly Net charge-offs $135MM; 37 bps ■ Stable to down slightly CET1 ratio(1) 10.4% ■ ~10.5%; ~$125 million in share repurchases Tax rate 22.3% ■ ~22% See pages 29-30 for notes. ■ 2026 performance continues to trend favorably vs. January guidance - Expect NII above the guidance range and fees towards the high end; expenses slightly higher given strong revenue performance - Positioned to generate ~600+ bps of positive operating leverage in FY2026 - Continuing favorable credit trends across net charge-offs and other credit metrics FY2026 Commentary",
 ];
 const SLIDE_FRAGMENTS = [
-  "EPS of $1.30, up 15% QoQ, and 41% YoY, reflecting strong PPNR growth",
-  "Salaries and benefits decreased $13 million, primarily reflecting lower payroll taxes given seasonality",
+  "NII up 4.4%, reflects higher NIM and a 2% increase in average interest-earning assets",
+  "Expect NII above the guidance range and fees towards the high end; expenses slightly higher given strong revenue performance",
 ];
+const slideDeck = (slides: ReadonlyArray<string>) =>
+  slides.map((slide) => `<div><img src="slide.jpg"><div><font size="1" style="font-size:1pt;color:white">${slide}</font></div></div>`).join("");
+// Paragraphs enough to make the exhibit that holds them a prompt of its own.
+const FILLER = Array.from({ length: 800 }, (_, n) => `<p>Paragraph ${n} restates a figure from the quarter.</p>`).join("");
+const exhibit = (type: string, body: string) => `<DOCUMENT>\n<TYPE>${type}\n<TEXT>\n<html><body>${body}</body></html>\n</TEXT>\n</DOCUMENT>`;
 
 test("a release whose slide deck gives only fragments is read: its sentences are stored, the fragments dropped and counted", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
   const { databaseUrl } = await bootstrapDatabase(t, "release-slides");
   const client = await connectedClient(t, databaseUrl);
   const seeded = await seedItem202(client, { name: "Citizens Financial Group Inc", cik: 759944, accession: "0000759944-26-000133", filedOn: "2026-07-16" });
-  // Each exhibit long enough to be a prompt of its own.
-  const filler = Array.from({ length: 800 }, (_, n) => `<p>Paragraph ${n} restates a figure from the quarter.</p>`).join("");
-  const submission = [
-    `<DOCUMENT>\n<TYPE>EX-99.1\n<TEXT>\n<html><body><p>${CITIZENS_NII}</p>${filler}</body></html>\n</TEXT>\n</DOCUMENT>`,
-    `<DOCUMENT>\n<TYPE>EX-99.2\n<TEXT>\n<html><body>${CITIZENS_SLIDES.map((slide) => `<div><img src="slide.jpg"><div><font size="1" style="font-size:1pt;color:white">${slide}</font></div></div>`).join("")}${filler}</body></html>\n</TEXT>\n</DOCUMENT>`,
-  ].join("\n");
+  const submission = [exhibit("EX-99.1", `<p>${CITIZENS_NII}</p>${FILLER}`), exhibit("EX-99.2", slideDeck(CITIZENS_SLIDES) + FILLER)].join("\n");
   const { llm, calls } = scriptedLlm([
     { quarter_end: "2026-06-30", statements: [explains("revenue", "quarter", CITIZENS_NII)] },
     { quarter_end: "2026-06-30", statements: SLIDE_FRAGMENTS.map((quote) => explains("other", "quarter", quote)) },
@@ -511,6 +512,52 @@ test("a release whose slide deck gives only fragments is read: its sentences are
     ["management.explanation.revenue", CITIZENS_NII, "fiscal_q", "2026-06-30"],
   ]);
   assert.deepEqual(await findReleaseCandidates(client), []);
+});
+
+test("a reply that stores nothing of text with sentences to store leaves the release to read again, and says why", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-clipped");
+  const client = await connectedClient(t, databaseUrl);
+  const sentence = "Revenue did not decline due to weaker demand, and gross margin expanded 200 bps on higher data center mix.";
+  const paragraph = [
+    "Gross margin declined 420 basis points year over year, primarily due to the $4.5 billion inventory charge associated with export controls on our flagship data center products.",
+    "Operating income was further reduced by higher research and development investments in next-generation architecture and by expanded manufacturing capacity across our global supply chain.",
+    "Demand from cloud service providers and enterprise customers remained strong in all major geographic regions, and channel inventory ended the quarter within our normal range of weeks.",
+    "Looking ahead, management expects supply to improve in each of the next two quarters as new packaging capacity comes online.",
+  ].join(" ");
+  assert.ok(paragraph.length > 600, "the passage is too long to store, though each sentence is not");
+  const deck = exhibit("EX-99.1", `<p>${CITIZENS_NII}</p>${slideDeck(CITIZENS_SLIDES)}${FILLER}`);
+  const quoting = (...quotes: string[]) => ({ text: JSON.stringify({ quarter_end: null, statements: quotes.map((quote) => explains("other", "quarter", quote)) }) });
+  const cases = [
+    { name: "a clause of a sentence", submission: exhibit("EX-99.1", `<p>${sentence}</p>`), replies: [quoting("decline due to weaker demand")], cause: "misquoted" },
+    { name: "sentences quoted in one piece too long to store", submission: exhibit("EX-99.1", `<p>${paragraph}</p>`), replies: [quoting(paragraph)], cause: "misquoted" },
+    { name: "a slide of another prompt's text", submission: `${deck}\n${exhibit("EX-99.2", FILLER)}`, replies: [quoting(CITIZENS_NII), quoting(SLIDE_FRAGMENTS[0]!)], cause: "misquoted" },
+    { name: "a reply cut off at the token limit", submission: exhibit("EX-99.1", `<p>${sentence}</p>`), replies: [{ text: '{"quarter_end":null,"statements":[{"kind":"explan', truncated: true }], cause: "truncated" },
+  ];
+  for (const [n, { name, submission, replies, cause }] of cases.entries()) {
+    const seeded = await seedItem202(client, { name, cik: n + 1, accession: `000000000${n}-26-000001`, filedOn: "2026-07-16" });
+    const candidate = (await findReleaseCandidates(client)).find((due) => due.claimId === seeded.claimId)!;
+    let calls = 0;
+    const llm: ExtractReleaseDeps["llm"] = { complete: async () => ({ ...replies[calls++]!, deployment: { channel: "test", model: "test-model" } }) };
+    assert.deepEqual(await extractReleaseStatements({ db: client, llm, secClient: fakeSec(submission) }, candidate), { outcome: "unparseable", cause }, name);
+    assert.equal(calls, replies.length, name);
+    assert.deepEqual(await releaseClaims(client, seeded.documentId), [], name);
+    assert.ok((await findReleaseCandidates(client, NEXT_DAY)).some((due) => due.claimId === seeded.claimId), `${name}: due the next day`);
+  }
+});
+
+test("a run that finishes after another has read the release changes nothing and counts nothing", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-late-run");
+  const client = await connectedClient(t, databaseUrl);
+  await seedItem202(client);
+  const [candidate] = await findReleaseCandidates(client);
+  const read = (text: string) => extractReleaseStatements({ db: client, llm: fakeLlm(text).llm, secClient: fakeSec(SUBMISSION) }, candidate!);
+  const good = JSON.stringify({ quarter_end: "2025-04-27", statements: [explains("gross_margin", "quarter", H20_EXPLANATION), explains("revenue", "quarter", "Revenue grew because every hyperscaler doubled its orders.")] });
+  assert.deepEqual(await read(good), { outcome: "extracted", dropped: 1 });
+  const stored = async () => (await client.query(`select figures_tries, figures_tried_at, figures_read_at, (select count(*)::int from tool_call_logs where tool_name = 'extract_earnings_release') as audited from claims where claim_id = $1`, [candidate!.claimId])).rows;
+  const before = await stored();
+  assert.deepEqual(await read(good), { outcome: "noop", dropped: 0 });
+  assert.deepEqual(await read("Sorry, I can't help with that."), { outcome: "noop", dropped: 0 });
+  assert.deepEqual(await stored(), before);
 });
 
 test("a model call that fails is recorded for audit, and the filing stays a candidate", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -607,7 +654,9 @@ test("the job exits 0 when all it leaves is to be tried again, and 1 when SEC fa
   const client = await connectedClient(t, databaseUrl);
   await seedItem202(client);
   await seedItem202(client, AMD_Q2);
-  const replies = join(mkdtempSync(join(tmpdir(), "release-exit-")), "replies.json");
+  const dir = mkdtempSync(join(tmpdir(), "release-exit-"));
+  t.after(() => rmSync(dir, { recursive: true }));
+  const replies = join(dir, "replies.json");
   writeFileSync(replies, JSON.stringify({ replies: [
     { match: "NVIDIA Announces Financial Results", text: JSON.stringify({ quarter_end: "2025-04-27", statements: [{ kind: "explanation", metric: "gross_margin", about: "quarter", quote: H20_EXPLANATION }] }) },
     { match: "AMD Reports Second Quarter 2025", text: "Sorry, I can't help with that." },

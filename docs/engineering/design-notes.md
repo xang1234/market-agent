@@ -475,10 +475,12 @@ an 8-K Item 2.02 files the press release and CFO commentary as EX-99 exhibits
   its paragraphs, with an all-caps heading line its own.) The stored text is the exhibit's own, never the model's
   string. Paraphrases and invented causes are dropped.
 - **Read or not (#948):** a release is marked read only when every prompt's text was read. A prompt's text is unread when
-  its reply was cut off at the token limit (`truncated`), was not the expected shape (`malformed`), or quoted nothing that is
-  in the filing (`misquoted`), and the job log names which. A quote that is in the filing word for word shows the text was
-  read even when it is no whole sentence, since a slide deck files its text as one run of bullets with no sentence in it.
-  Such a quote is not stored. The job log counts each release's dropped quotes, and the summary line their total.
+  its reply was cut off at the token limit (`truncated`), was not the expected shape (`malformed`), or quoted no whole
+  sentence (`misquoted`), and the job log names which. One exception: a slide deck files a slide's text as one run of
+  bullets, so the sentence around a quote of it is longer than the 600 characters a stored quote may have. A prompt with
+  such a quote, word for word, was read and has nothing to store there. A clause of a shorter sentence is no such proof,
+  since another read may quote that sentence whole. The job log counts each release's dropped quotes, and the summary line
+  their total.
 - **Tries (#948):** an unread release adds one to `claims.figures_tries` and sets `figures_tried_at` (migration 0095). It
   is due again after 1, 2, 4, 8, 16 and then every 32 days, so none is given up for good. A failed SEC fetch or model call
   is no try. A run reads the releases never tried first, the newest filing first, then the due ones that failed, the
