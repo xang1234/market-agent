@@ -183,7 +183,7 @@ const statingAt = (facts: SecCompanyFacts, concept: string, end: string, val?: n
 
 test("a 10-K's comparative column reads the earlier year's stored statement from the same index: IBM's FY2025 10-K names 2024's current maturities (#890)", async () => {
   const comparative = secComparativeBalanceSheet(IBM_FY2025, "2024-12-31", IBM_2024);
-  assert.deepEqual(comparative && { ...comparative, lines: [...comparative.lines] }, { ...IBM_FY2025, balanceDate: "2024-12-31", lines: [...IBM_2024.keys()] },
+  assert.deepEqual(comparative && { ...comparative, lines: [...comparative.lines] }, { ...IBM_FY2025, balanceDate: "2024-12-31", leasesAtZero: new Set(), lines: [...IBM_2024.keys()] },
     "the FY2025 10-K, filed 2026-02-24, at 2024-12-31");
   const read = await ibmRead(comparative!);
   assert.deepEqual([read.failure, read.unread_debt_lines, read.off_face_debt_lines], [null, [], ["LongTermDebtAndCapitalLeaseObligationsCurrent"]],

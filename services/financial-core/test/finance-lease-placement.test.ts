@@ -29,7 +29,10 @@ function place({ figures, debt, kinds }: Case): FinanceLeasePlacement[] {
   );
 }
 
-/** What each certified reading must satisfy, or why it does not. */
+/**
+ * What each certified reading must satisfy, or why it does not. A figure that cannot be used may still be held: a debt and
+ * lease line holds its term's lease by definition, whatever that lease comes to, so the sum does not need it.
+ */
 function wrong(input: Case, placed: ReadonlyArray<FinanceLeasePlacement>): string | null {
   const { figures, debt, kinds } = input;
   const [current, noncurrent, whole] = FINANCE_LEASE_KEYS.map((key) => figures[key]);
@@ -39,6 +42,7 @@ function wrong(input: Case, placed: ReadonlyArray<FinanceLeasePlacement>): strin
   const stated = FINANCE_LEASE_KEYS.filter((key) => figures[key] !== undefined);
   const counted = placed.filter((lease) => lease.placed === "counted");
   if (stated.some((key) => figures[key] === null) && (counted.some((lease) => figures[lease.metric_key] == null) || !placed.some((lease) => lease.placed === "held"))) return "a figure that cannot be used is certified";
+  if (stated.some((key) => figures[key] === null && !placed.some((lease) => lease.metric_key === key || lease.metric_key === WHOLE))) return "a figure that cannot be used is left out";
   const parts = [current, noncurrent];
   if (whole != null && parts.every((part) => part != null) && Math.abs(parts[0]! + parts[1]! - whole) > 1.5) return "parts and an undivided figure that disagree";
   if (whole != null && parts.some((part) => part != null && part > whole + 1)) return "a part above the undivided figure";
@@ -55,9 +59,16 @@ function wrong(input: Case, placed: ReadonlyArray<FinanceLeasePlacement>): strin
     for (const term of covers) {
       const value = terms[term];
       if (value === 0) continue;
-      const kind = kinds[term] !== undefined && figures[term] !== undefined ? kinds[term] : figures[WHOLE] !== undefined ? kinds[WHOLE] : undefined;
+      const namer = kinds[term] !== undefined && figures[term] !== undefined ? term : WHOLE;
+      const kind = figures[namer] === undefined ? undefined : kinds[namer];
+      const ofTerm = Object.entries(debt).filter(([key]) => key.endsWith("_noncurrent") === (term === NONCURRENT)).map(([, amount]) => amount);
       if (kind === "split") return `${term} is in a line shared with debt`;
       if (lease.placed === "counted" && kind === "debt") return `${term} is in a debt line and counted again`;
+      if (lease.placed === "counted" && kind === undefined && ofTerm.some((amount) => amount > 0 && amount >= (value ?? 0))) return `${term} is counted beside a debt line that may hold it`;
+      if (lease.placed === "held" && kind === "debt") {
+        const lines = DEBT_LINE[namer].map((key) => debt[key] ?? 0);
+        if (lines.some((amount) => amount <= 0) || lines.reduce((sum, amount) => sum + amount, 0) < (value ?? 0)) return `${term} is left out, and the debt line named cannot hold it`;
+      }
       if (lease.placed === "held" && (kind === "own" || kind === "other")) return `${term} is in no debt line and left out`;
       if (lease.placed === "held" && kind === undefined && (holders[term] <= 0 || (value != null && holders[term] < value))) return `${term} is left out, and its debt and lease line cannot hold it`;
     }

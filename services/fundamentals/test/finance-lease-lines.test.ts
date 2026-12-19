@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { financeLeaseLines, secBalanceSheetFace, unreadBalanceLines, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
+import { financeLeaseLines, secBalanceSheetFace, secComparativeBalanceSheet, unreadBalanceLines, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { extractStatementWithTokens, type SecCompanyFacts } from "../src/sec-edgar.ts";
 
 // Which balance sheet line holds each finance lease a 10-K states (#949), from the newest 10-Ks of large caps, each
@@ -98,7 +98,27 @@ test("a finance lease no line is known to hold is named with none; one stated at
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: 0 }), {});
   // Cytokinetics FY2025 paid its last finance lease off in the year and states zero due.
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: { val: 204_000, start: "2025-01-01" } }), {});
+  // A liability at zero settles it too: Aon FY2025 and Ovintiv FY2025 state both parts at zero, VF FY2026 the undivided figure, Benchmark FY2025 the current part alone.
+  const paid = { FinanceLeasePrincipalPayments: { val: 15_000_000, start: "2025-01-01" } };
+  const zeros: ReadonlyArray<Readonly<Record<string, number>>> = [{ FinanceLeaseLiabilityCurrent: 0, FinanceLeaseLiabilityNoncurrent: 0 }, { FinanceLeaseLiability: 0 }, { FinanceLeaseLiabilityCurrent: 0 }];
+  for (const zero of zeros) assert.deepEqual(linesOf(brkr, { ...zero, ...paid }), {});
+  // A lease in its last year has no noncurrent part: CleanSpark FY2024 states that part alone at zero.
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityNoncurrent: 0, ...paid }), { finance_lease: null });
+  // Payments still due outweigh a zero liability: Tallgrass FY2019 states 19.566M due, Core Scientific FY2022 80.649M.
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: 0, FinanceLeaseLiabilityPaymentsDue: 19_566_000 }), { finance_lease: null });
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 150_000_000, FinanceLeaseLiabilityNoncurrent: 94_000_000 }), { finance_lease_noncurrent: null }, "payments beside a liability add no second lease");
+});
+
+test("a lease the year's own 10-K states at zero stays paid off where the next 10-K's comparative column leaves it out (#949)", () => {
+  const brkr = BORROWERS.BRKR!;
+  const before = { end: "2024-12-31" };
+  const facts = factsOf(brkr, { Assets: { val: 6_000_000_000, ...before }, LiabilitiesAndStockholdersEquity: { val: 6_000_000_000, ...before }, FinanceLeasePrincipalPayments: { val: 15_000_000, start: "2024-01-01", ...before } });
+  const next = { issuerId: "11111111-1111-4111-8111-111111111111", cik: brkr.cik, accessionNumber: brkr.accn, sourceId: "22222222-2222-4222-8222-222222222222", balanceDate: brkr.date, filed: "2026-02-20", lines: new Set<string>(), facts, logger: console } as Parameters<typeof secComparativeBalanceSheet>[0];
+  const read = (stored: ReadonlyArray<readonly [string, number]>) => financeLeaseLines(secBalanceSheetFace(brkr.metaLinks)!, secComparativeBalanceSheet(next, before.end, new Map(stored))!);
+  assert.deepEqual(read([["finance_lease_current", 0], ["finance_lease_noncurrent", 0]]), {});
+  assert.deepEqual(read([["finance_lease", 0]]), {});
+  assert.deepEqual(read([["finance_lease_current", 4_000_000]]), { finance_lease_current: null }, "above zero it stays stated, in no line known");
+  assert.deepEqual(read([]), { finance_lease: null }, "principal paid, and no 10-K gives a liability");
 });
 
 test("a balance statement reads a year's finance leases under either name, and leaves out one dated another day (#949)", () => {

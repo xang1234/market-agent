@@ -643,6 +643,8 @@ export type SecBalanceSheetFiling = Readonly<{
   balanceDate: string;
   filed: string;
   lines: ReadonlySet<string>;
+  /** The finance leases the store holds at zero for a comparative date, which this 10-K may leave out. */
+  leasesAtZero?: ReadonlySet<string>;
   facts: SecCompanyFacts;
   logger: Pick<Console, "warn">;
 }>;
@@ -707,11 +709,14 @@ function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, nu
  * The finance leases a 10-K states for a balance date, or the store holds for
  * it, at a figure other than zero, each with the face line that holds it: its
  * own line, or the issuer's reviewed one (REVIEWED_LEASE_LINES). A 10-K that
- * states finance lease payments, due after the date or made in the year to it,
- * and no liability has a lease with no figure, under the undivided key: INTC
- * states 133M due at FY2025, FCX 37M paid in it.
+ * states finance lease payments still due and no liability above zero has a
+ * lease with no figure, under the undivided key: INTC states 133M due at FY2025.
+ * So has one that states neither payments due nor a liability, and principal
+ * paid in the year (FCX, 37M). A liability at zero says that lease is paid off
+ * (Aon FY2025), unless it is the noncurrent part alone, which a lease in its
+ * last year does not have.
  */
-export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBalanceSheetFiling, "cik" | "accessionNumber" | "balanceDate" | "lines" | "facts">): FinanceLeaseLines {
+export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBalanceSheetFiling, "cik" | "accessionNumber" | "balanceDate" | "lines" | "leasesAtZero" | "facts">): FinanceLeaseLines {
   const stated = (concept: string) => (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? [])
     .filter((value) => value.accn === input.accessionNumber && value.end === input.balanceDate);
   const lines: Partial<Record<FinanceLeaseKey, string | null>> = {};
@@ -723,9 +728,11 @@ export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBala
     lines[key] = concepts.find((concept) => face.concepts.has(concept) && stated(concept).length > 0)
       ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
   }
+  if (Object.keys(lines).length > 0) return lines;
   const due = stated("FinanceLeaseLiabilityPaymentsDue");
-  const payments = due.length > 0 ? due : stated("FinanceLeasePrincipalPayments");
-  return Object.keys(lines).length === 0 && payments.some((value) => value.val !== 0) ? { finance_lease: null } : lines;
+  const paidOff = (["finance_lease", "finance_lease_current"] as const).some((key) => input.leasesAtZero?.has(key) || LEASE_CONCEPTS.get(key)!.some((concept) => stated(concept).length > 0));
+  const payments = due.length > 0 ? due : paidOff ? [] : stated("FinanceLeasePrincipalPayments");
+  return payments.some((value) => value.val !== 0) ? { finance_lease: null } : lines;
 }
 
 /**
@@ -748,9 +755,10 @@ export function secComparativeBalanceSheet(
 ): SecBalanceSheetFiling | null {
   const stated = secStatedConcepts(tenK.facts, tenK.accessionNumber, balanceDate);
   if (balanceDate >= tenK.balanceDate || !stated.has("Assets") || !stated.has("LiabilitiesAndStockholdersEquity")) return null;
-  const emptyZero = (metricKey: string, figure: number | null) =>
-    figure === 0 && SIDE_OF_METRIC.get(metricKey) === "debt" && !stated.has(CONCEPT_OF_METRIC.get(metricKey)!);
-  return { ...tenK, balanceDate, lines: new Set([...stored].filter(([metricKey, figure]) => !emptyZero(metricKey, figure)).map(([metricKey]) => metricKey)) };
+  const debtConcepts = (metricKey: string) => LEASE_CONCEPTS.get(metricKey) ?? (SIDE_OF_METRIC.get(metricKey) === "debt" ? [CONCEPT_OF_METRIC.get(metricKey)!] : null);
+  const emptyZero = (metricKey: string, figure: number | null) => figure === 0 && debtConcepts(metricKey)?.some((concept) => stated.has(concept)) === false;
+  const leasesAtZero = new Set([...stored].filter(([metricKey, figure]) => figure === 0 && LEASE_CONCEPTS.has(metricKey)).map(([metricKey]) => metricKey));
+  return { ...tenK, balanceDate, leasesAtZero, lines: new Set([...stored].filter(([metricKey, figure]) => !emptyZero(metricKey, figure)).map(([metricKey]) => metricKey)) };
 }
 
 /**

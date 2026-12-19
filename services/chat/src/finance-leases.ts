@@ -51,8 +51,11 @@ export function financeLeasesAt(input: Readonly<{
   for (const key of FINANCE_LEASE_KEYS) {
     const row = balances.get(key);
     if (row !== undefined) {
+      // A zero beside a lease the 10-K's balance sheet read states, such as one with payments still due, is no figure for it.
       const value = rational(row.value);
-      leases.set(key, value !== null && rationalSign(value) >= 0 ? value : null);
+      const sign = value === null ? -1 : rationalSign(value);
+      const usable = sign > 0 || (sign === 0 && !(stated !== null && Object.hasOwn(stated, key)));
+      leases.set(key, usable ? value : null);
     } else {
       // The two parts explain an undivided figure left out, and it a part. At zero they do not explain one the 10-K states.
       const others = (key === "finance_lease" ? ["finance_lease_current", "finance_lease_noncurrent"] : ["finance_lease"]).map((other) => balances.get(other));
@@ -85,7 +88,7 @@ export function financeLeasesAt(input: Readonly<{
     const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
     return value && rationalSign(value) > 0 ? [`a ${term}finance lease liability of ${money(key, value)}`] : [];
   });
-  if (figures.length === 0) return withheld("the filing states finance leases with no liability figure on file for them, so the sum would leave them out");
+  if (figures.length === 0) return withheld("the filing states finance leases with no usable liability figure on file for them, so the sum would leave them out");
   const them = figures.length === 1 ? "it" : "them";
   return withheld(`the filing states ${figures.join(" and ")}, and what was read of it does not settle whether a debt line already holds ${them}`);
 }
