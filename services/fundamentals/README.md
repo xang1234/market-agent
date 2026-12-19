@@ -226,10 +226,11 @@ npm test         # contract + AAPL FY2024 income statement verification
   `other_short_term_investments`, unclassified
   `marketable_securities`, current and noncurrent AFS debt securities
   with and without accrued interest, and noncurrent notes and loans and
-  convertible notes (#887), each under its own key. Concepts
+  convertible notes (#887), and finance lease liabilities, current,
+  noncurrent and undivided (#949), each under its own key. Concepts
   that are not the same figure keep their own keys, and no key sums tags:
   total and net debt are engine definitions over these keys
-  (`total_debt.v2`, `net_cash.v2`, ADR 0006), never stored figures.
+  (`total_debt.v3`, `net_cash.v3`, ADR 0006), never stored figures.
 - A 10-K's comparative for an earlier year that differs from the figure
   that stands for it, walking filings by filing date, is stored as a
   restatement: `method = 'restated'`, on the later filing's source,
