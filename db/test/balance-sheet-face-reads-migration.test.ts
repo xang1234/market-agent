@@ -47,6 +47,7 @@ test("0093 balance sheet face reads", { timeout: 300_000 }, async (t) => {
     await applyMigration(db, "0093", "up");
     await applyMigration(db, "0093", "up");
     await applyMigration(db, "0094", "up");
+    await applyMigration(db, "0096", "up");
     assert.deepEqual(await catalogSnapshot(db), canonical);
   });
 });
