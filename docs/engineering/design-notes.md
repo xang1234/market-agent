@@ -171,7 +171,7 @@ filing's cash flow and balance sheet are extracted from it and stored in the sam
 - A family that cannot be extracted or mapped is logged and left out; only a database failure fails the ingestion.
 - **Mapped:** operating cash flow, capex (`PaymentsToAcquirePropertyPlantAndEquipment`, else NVDA-style
   `PaymentsToAcquireProductiveAssets`), cash and equivalents, total assets, liabilities and equity. **Not mapped:**
-  total debt as one tag (filers split it across tags; the engine's `total_debt.v3` sums the debt lines and finance leases, ADR 0006),
+  total debt as one tag (filers split it across tags; the dossier sums the debt lines and finance leases, `total_debt.v3` in ADR 0006),
   EBITDA, dividends.
 - **Backfill:** a period whose income facts were stored earlier is read from facts without a download, so a lookup
   never adds its other families. `npm run backfill:sec-statements [-- <issuer_uuid> ...]` (in `services/fundamentals`)
