@@ -1,10 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { canonicalText } from "../src/canonical-text.ts";
 import {
-  extractReleaseStatements,
-  findReleaseCandidates,
+  extractReleaseStatements as readRelease,
+  findReleaseCandidates as releaseCandidates,
   parseRebindReply,
   parseReleaseReply,
   releaseExhibits,
@@ -13,13 +18,20 @@ import {
   findRebindCandidates,
   reportedQuarterEnd,
   runRebindDrain,
-  runReleaseExtractionDrain,
+  runReleaseExtractionDrain as drainReleases,
   verifyStatement,
   type ExtractReleaseDeps,
 } from "../src/sec-earnings-release-extraction.ts";
 import { drainIncomplete } from "../src/sec-earnings-release-cli.ts";
 import type { QueryExecutor } from "../src/types.ts";
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
+
+// The run's clock, and the next day's, when a release whose read failed is due.
+const NOW = new Date("2026-12-19T00:45:00Z");
+const NEXT_DAY = new Date("2026-12-20T00:45:00Z");
+const runReleaseExtractionDrain = (deps: ExtractReleaseDeps, opts: Partial<Parameters<typeof drainReleases>[1]> = {}) => drainReleases(deps, { now: NOW, ...opts });
+const findReleaseCandidates = (db: QueryExecutor, now = NOW) => releaseCandidates(db, { now });
+const extractReleaseStatements = (deps: ExtractReleaseDeps, candidate: Parameters<typeof readRelease>[1]) => readRelease(deps, candidate, NOW);
 
 const NVDA_CIK = 1045810;
 const ACCESSION = "0001045810-25-000115";
@@ -317,7 +329,7 @@ function fakeSec(submission: string): ExtractReleaseDeps["secClient"] {
 // An Item 2.02 claim as persist8kFiling writes it, dated by the filing.
 async function seedItem202(
   client: { query: QueryExecutor["query"] },
-  filing: { name: string; cik: number; accession: string; filedOn: string } = { name: "NVIDIA Corp", cik: NVDA_CIK, accession: ACCESSION, filedOn: "2025-05-28" },
+  filing: { name: string; cik: number; accession: string; filedOn: string; claimId?: string } = { name: "NVIDIA Corp", cik: NVDA_CIK, accession: ACCESSION, filedOn: "2025-05-28" },
 ): Promise<{ claimId: string; issuerId: string; documentId: string }> {
   const issuer = await client.query<{ id: string }>(
     `insert into issuers (legal_name, cik) values ($1, $2) returning issuer_id::text as id`,
@@ -338,11 +350,11 @@ async function seedItem202(
   const claim = await client.query<{ id: string }>(
     `insert into claims
        (document_id, predicate, text_canonical, polarity, modality, reported_by_source_id,
-        attributed_to_type, attributed_to_id, effective_time, confidence, status)
+        attributed_to_type, attributed_to_id, effective_time, confidence, status, claim_id)
      values ($1, 'material_event.guidance_update', 'Material event reported via 8-K: guidance update (2.02).',
-             'neutral', 'asserted', $2, 'issuer', $3, $4::timestamptz, 0.9, 'extracted')
+             'neutral', 'asserted', $2, 'issuer', $3, $4::timestamptz, 0.9, 'extracted', coalesce($5::uuid, gen_random_uuid()))
      returning claim_id::text as id`,
-    [documentId, sourceId, issuerId, `${filing.filedOn}T00:00:00Z`],
+    [documentId, sourceId, issuerId, `${filing.filedOn}T00:00:00Z`, filing.claimId ?? null],
   );
   const claimId = claim.rows[0]!.id;
   await client.query(
@@ -415,15 +427,15 @@ test("a release the model answers badly stays a candidate, with nothing stored",
   const { llm } = fakeLlm("Sorry, I can't help with that.");
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(SUBMISSION) });
   assert.equal(result.unparseable, 1);
-  // Unread, so the next drain reads it again.
-  assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+  // Unread, so the next day's drain reads it again.
+  assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
   assert.equal((await client.query(`select 1 from claims where claim_id <> $1`, [seeded.claimId])).rowCount, 0);
   // The model call is still recorded for audit.
   const audit = await client.query(`select 1 from tool_call_logs where tool_name = 'extract_earnings_release' and status = 'partial'`);
   assert.equal(audit.rowCount, 1);
-  // And a run leaving it unread does not finish clean.
-  assert.equal(drainIncomplete(result), true);
-  assert.equal(drainIncomplete({ extracted: 1, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0, dropped: 0 }), false);
+  // It is counted as left for a later run, which nobody has to act on.
+  assert.equal(result.deferred, 1);
+  assert.equal(drainIncomplete(result), false);
 });
 
 test("a reply whose every quote fails verification is read again, not marked empty", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -438,7 +450,7 @@ test("a reply whose every quote fails verification is read again, not marked emp
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(SUBMISSION) });
   assert.equal(result.unparseable, 1);
   assert.equal(result.empty, 0);
-  assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+  assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
 });
 
 test("a prompt whose every quote fails verification leaves the filing to read again, whatever the others found", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -461,7 +473,7 @@ test("a prompt whose every quote fails verification leaves the filing to read ag
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(submission) });
   assert.ok(calls > 1, "the release took several prompts");
   assert.equal(result.unparseable, 1);
-  assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+  assert.deepEqual((await findReleaseCandidates(client, NEXT_DAY)).map((candidate) => candidate.claimId), [seeded.claimId]);
 });
 
 // Citizens' Q2 2026 8-K (0000759944-26-000133), cut down: a sentence of its
@@ -510,7 +522,121 @@ test("a model call that fails is recorded for audit, and the filing stays a cand
   assert.equal(result.failed, 1);
   const calls = await client.query(`select 1 from tool_call_logs where tool_name = 'extract_earnings_release.prompt' and status = 'error'`);
   assert.equal(calls.rowCount, 1);
+  // Not the filing's fault, so no try of it: a run the same day reads it again,
+  // and someone has to act on it.
   assert.equal((await findReleaseCandidates(client)).length, 1);
+  assert.equal(result.deferred, 0);
+  assert.equal(drainIncomplete(result), true);
+});
+
+// A daily job over releases filed as their accession alone, the model answering
+// `unreadable` ones with prose. A run gives the releases it fetched, in order.
+// Each day's run starts a second earlier than the day before's, as launchd's may.
+function dailyJob(db: QueryExecutor, unreadable: Set<string>) {
+  return async (day: number, limit?: number) => {
+    const read: string[] = [];
+    const secClient = {
+      fetchFiling: async ({ accession_number }: { accession_number: string }) => {
+        read.push(accession_number);
+        return { bytes: new TextEncoder().encode(`<DOCUMENT>\n<TYPE>EX-99.1\n<TEXT>\n<html><body><p>Results of ${accession_number}.</p></body></html>\n</TEXT>\n</DOCUMENT>`) };
+      },
+    } as unknown as ExtractReleaseDeps["secClient"];
+    const llm: ExtractReleaseDeps["llm"] = {
+      complete: async (request) => {
+        const asked = read.at(-1)!;
+        assert.ok(request.messages.at(-1)!.content.includes(asked));
+        return { text: unreadable.has(asked) ? "Sorry, I can't help with that." : '{"quarter_end":null,"statements":[]}', deployment: { channel: "test", model: "test-model" } };
+      },
+    };
+    const result = await runReleaseExtractionDrain({ db, llm, secClient }, { now: new Date(Date.UTC(2026, 11, 19 + day, 0, 45, 0) - day * 1_000), limit });
+    return { read, result };
+  };
+}
+
+test("a limited run reads releases never tried first, newest filed first, then failed ones, longest waiting first", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-order");
+  const client = await connectedClient(t, databaseUrl);
+  // Four releases the model never reads, whose claim ids sort first and which
+  // outnumber the run's limit.
+  const stuck = [1, 2, 3, 4].map((n) => `0000000001-26-00000${n}`);
+  for (const [at, accession] of stuck.entries()) {
+    await seedItem202(client, { name: `Stuck ${at + 1}`, cik: at + 1, accession, filedOn: `2026-10-2${at + 1}`, claimId: `00000000-0000-4000-8000-00000000000${at + 1}` });
+  }
+  const run = dailyJob(client, new Set(stuck));
+  const [first, second, third, fourth] = stuck;
+
+  const day0 = await run(0, 3);
+  assert.deepEqual(day0.read, [fourth, third, second]);
+
+  // Two are filed the next day. They are read before anything that failed.
+  for (const n of [1, 2]) {
+    await seedItem202(client, { name: `New ${n}`, cik: 10 + n, accession: `0000000002-26-00000${n}`, filedOn: `2026-12-1${7 + n}`, claimId: `ffffffff-ffff-4fff-8fff-fffffffffff${n}` });
+  }
+  const day1 = await run(1, 3);
+  assert.deepEqual(day1.read, ["0000000002-26-000002", "0000000002-26-000001", first]);
+  assert.equal(day1.result.empty, 2);
+  assert.equal(day1.result.unparseable, 1);
+  assert.equal(day1.result.deferred, 4, "every failed release is counted, read in this run or not");
+  assert.equal(drainIncomplete(day1.result), false);
+
+  // Only failed ones are left: those of day 0 have waited longest.
+  assert.deepEqual((await run(2, 3)).read, [fourth, third, second]);
+  assert.deepEqual((await run(3, 3)).read, [first]);
+});
+
+test("a release whose reads keep failing is tried at growing gaps, up to 32 days, and never given up", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-gaps");
+  const client = await connectedClient(t, databaseUrl);
+  await seedItem202(client);
+  const unreadable = new Set([ACCESSION]);
+  const run = dailyJob(client, unreadable);
+  const tried: number[] = [];
+  for (let day = 0; day < 159; day += 1) if ((await run(day)).read.length > 0) tried.push(day);
+  assert.deepEqual(tried, [0, 1, 3, 7, 15, 31, 63, 95, 127]);
+  // Read at last, it is done.
+  unreadable.clear();
+  const last = await run(159);
+  assert.deepEqual(last.read, [ACCESSION]);
+  assert.equal(last.result.empty, 1);
+  assert.equal(last.result.deferred, 0);
+  assert.deepEqual((await run(400)).read, []);
+});
+
+test("the job exits 0 when all it leaves is to be tried again, and 1 when SEC fails or a run stops before its end", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-exit");
+  const client = await connectedClient(t, databaseUrl);
+  await seedItem202(client);
+  await seedItem202(client, AMD_Q2);
+  const replies = join(mkdtempSync(join(tmpdir(), "release-exit-")), "replies.json");
+  writeFileSync(replies, JSON.stringify({ replies: [
+    { match: "NVIDIA Announces Financial Results", text: JSON.stringify({ quarter_end: "2025-04-27", statements: [{ kind: "explanation", metric: "gross_margin", about: "quarter", quote: H20_EXPLANATION }] }) },
+    { match: "AMD Reports Second Quarter 2025", text: "Sorry, I can't help with that." },
+  ] }));
+  // The job as launchd runs it, with SEC's answers standing in for the network.
+  const job = (sec: string) => spawnSync(process.execPath, [
+    "--experimental-strip-types", "--no-warnings", "--import", `data:text/javascript,${encodeURIComponent(sec)}`,
+    fileURLToPath(new URL("../src/sec-earnings-release-cli.ts", import.meta.url)), "--limit", "5",
+  ], {
+    encoding: "utf8",
+    env: {
+      PATH: process.env.PATH, DATABASE_URL: databaseUrl, SEC_EDGAR_USER_AGENT: "market-agent test (test@example.com)", LLM_REPLAY_FILE: replies,
+      LLM_CHANNELS: "test", LLM_TEST_PROTOCOL: "openai", LLM_TEST_BASE_URL: "http://127.0.0.1:9/v1", LLM_TEST_API_KEY: "unused", LLM_TEST_MODELS: "test-model", LITELLM_MODEL: "test/test-model",
+    },
+  });
+
+  // A request that never answers leaves node nothing to run, and it stops.
+  const hung = job("const timer = setTimeout; globalThis.setTimeout = (...args) => timer(...args).unref(); globalThis.fetch = () => new Promise(() => {});");
+  assert.doesNotMatch(hung.stdout, /done:/);
+  assert.equal(hung.status, 1, hung.stderr);
+
+  const down = job('globalThis.fetch = async () => new Response("", { status: 503 });');
+  assert.match(down.stdout, /2 failed/);
+  assert.equal(down.status, 1);
+
+  const up = job(`globalThis.fetch = async (url) => new Response(String(url).includes(${JSON.stringify(ACCESSION)}) ? ${JSON.stringify(SUBMISSION)} : ${JSON.stringify(AMD_Q2_SUBMISSION)});`);
+  assert.match(up.stdout, /1 extracted.* 1 unparseable.* 0 failed.* 1 releases deferred/);
+  assert.match(up.stdout, /^0000002488-25-000106: unparseable \(malformed\)$/m);
+  assert.equal(up.status, 0, up.stderr);
 });
 
 test("a filing without EX-99 exhibits is marked processed without a model call", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {

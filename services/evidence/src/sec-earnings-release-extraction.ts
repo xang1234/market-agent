@@ -8,8 +8,10 @@
 //
 // A batch step like 8-K enrichment (sec-8k-enrichment.ts), never the atomic
 // crawl: candidates are Item 2.02 claims (material_event.guidance_update) not
-// yet processed, and enriched_at marks them processed. (High-severity
-// enrichment reads other predicates, so the two never share a claim.)
+// yet read, and figures_read_at marks them read. (High-severity enrichment
+// reads other predicates, so the two never share a claim.) A release whose
+// model reply could not be read is tried again at growing gaps, after those
+// never tried (findReleaseCandidates).
 //
 // Each verified quote becomes a claim:
 // - predicate management.explanation.<metric> or guidance.<metric>, metric from
@@ -110,7 +112,7 @@ export type ReleaseReply = { quarterEnd: IsoDate | null; statements: ReleaseStat
 // "extracted": at least one verified statement stored. "noop": a concurrent
 // run already processed the claim.
 export type ExtractReleaseOutcome = "extracted" | "empty" | "unparseable" | "no_exhibits" | "noop";
-// Why a prompt's text counts as unread: its reply stopped at the token limit,
+// Why a prompt's text counts as unread: its reply was cut off at the token limit,
 // was not the expected shape, or quoted nothing that is in the filing.
 export type UnreadCause = "truncated" | "malformed" | "misquoted";
 // dropped counts the model's quotes that were not stored: not in the filing,
@@ -119,11 +121,19 @@ export type ExtractReleaseResult =
   | { outcome: "unparseable"; cause: UnreadCause }
   | { outcome: Exclude<ExtractReleaseOutcome, "unparseable">; dropped: number };
 
-// Item 2.02 claims whose release is not yet read for figures, with what is
-// needed to fetch the filing. One read before figures existed is read again.
+// The days a release whose read failed waits for its next try: 1, 2, 4, 8, 16,
+// then 32 each time, so none is given up for good. Days, not hours, so a daily
+// run that starts a little earlier than the last one still finds it due.
+const RETRY_DUE_SQL = `(c.figures_tried_at at time zone 'UTC')::date + (1 << least(c.figures_tries - 1, 5)) <= ($1::timestamptz at time zone 'UTC')::date`;
+
+// Item 2.02 claims whose release is not yet read for figures and is due at
+// `now`, with what is needed to fetch the filing. One read before figures
+// existed is read again. Those never tried come first, the newest filing first,
+// so a release filed today never waits behind a backlog or a failed one. Then
+// those whose reads failed, the longest since its last try first.
 export async function findReleaseCandidates(
   db: QueryExecutor,
-  opts: { afterClaimId?: string; limit?: number } = {},
+  opts: { now: Date; limit?: number },
 ): Promise<ReleaseCandidate[]> {
   const { rows } = await db.query<{
     claim_id: string;
@@ -134,39 +144,38 @@ export async function findReleaseCandidates(
     source_id: string;
     effective_time: Date | string | null;
   }>(
-    `select distinct on (c.claim_id)
-            c.claim_id::text as claim_id,
-            d.provider_doc_id as accession,
-            i.cik,
-            ca.subject_id::text as issuer_id,
-            c.document_id::text as document_id,
-            c.reported_by_source_id::text as source_id,
-            c.effective_time
-       from claims c
-       join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
-       join documents d on d.document_id = c.document_id
-       join issuers i on i.issuer_id = ca.subject_id
-      where c.predicate = 'material_event.guidance_update'
-        and c.figures_read_at is null
-        and i.cik is not null
-        and c.claim_id > $1::uuid
-      order by c.claim_id
+    `select claim_id, accession, cik, issuer_id, document_id, source_id, effective_time
+       from (select distinct on (c.claim_id)
+                    c.claim_id::text as claim_id,
+                    d.provider_doc_id as accession,
+                    i.cik,
+                    ca.subject_id::text as issuer_id,
+                    c.document_id::text as document_id,
+                    c.reported_by_source_id::text as source_id,
+                    c.effective_time,
+                    c.figures_tried_at
+               from claims c
+               join claim_arguments ca on ca.claim_id = c.claim_id and ca.subject_kind = 'issuer'
+               join documents d on d.document_id = c.document_id
+               join issuers i on i.issuer_id = ca.subject_id
+              where c.predicate = 'material_event.guidance_update'
+                and c.figures_read_at is null
+                and i.cik ~ '^0*[1-9][0-9]*$'
+                and (c.figures_tried_at is null or ${RETRY_DUE_SQL})
+              order by c.claim_id, ca.subject_id) due
+      order by figures_tried_at nulls first, effective_time desc nulls last, accession desc, claim_id
       limit $2`,
-    [opts.afterClaimId ?? ZERO_UUID, opts.limit ?? 100],
+    [opts.now, opts.limit ?? null],
   );
-  return rows.flatMap((row) => {
-    const issuerCik = Number(row.cik);
-    if (!Number.isInteger(issuerCik) || issuerCik <= 0) return [];
-    return [{
-      claimId: row.claim_id,
-      accession: row.accession,
-      issuerCik,
-      issuerId: row.issuer_id,
-      documentId: row.document_id,
-      sourceId: row.source_id,
-      effectiveTime: row.effective_time == null ? null : new Date(row.effective_time).toISOString(),
-    }];
-  });
+  return rows.map((row) => ({
+    claimId: row.claim_id,
+    accession: row.accession,
+    issuerCik: Number(row.cik),
+    issuerId: row.issuer_id,
+    documentId: row.document_id,
+    sourceId: row.source_id,
+    effectiveTime: row.effective_time == null ? null : new Date(row.effective_time).toISOString(),
+  }));
 }
 
 // The EX-99 exhibits of a full EDGAR submission (.txt), each as plain text.
@@ -504,13 +513,15 @@ export async function completeLogged(
   });
 }
 
-// Extract one candidate's statements and store the verified ones. Transport
-// errors propagate, so a drain fails-and-retries the item later. The stored
-// claims, the enriched_at stamp and the audit row are one transaction, and the
-// stamp is rowCount-guarded: a concurrent run makes this one a "noop".
+// Extract one candidate's statements and store the verified ones. A reply that
+// cannot be read is a failed try of the filing, dated `now`. A transport error
+// propagates and is no try, so the next run reads the filing again. The stored
+// claims, the figures_read_at stamp and the audit row are one transaction, and
+// the stamp is rowCount-guarded: a concurrent run makes this one a "noop".
 export async function extractReleaseStatements(
   deps: ExtractReleaseDeps,
   candidate: ReleaseCandidate,
+  now: Date,
 ): Promise<ExtractReleaseResult> {
   const exhibits = await fetchReleaseExhibits(deps.secClient, candidate.issuerCik, candidate.accession);
   let model: string | null = null;
@@ -555,11 +566,14 @@ export async function extractReleaseStatements(
     verified.set(key, { ...pick, predicate, period });
   }
   // A prompt answered badly, or with no quote that is in the filing, leaves its
-  // text unread: nothing is stored or stamped, so the next drain reads the
-  // filing again (as after a transport error); the attempt is still recorded
-  // for audit. Only replies of no statements make it "empty". ponytail: one the
-  // model always answers badly is retried every run.
+  // text unread: no statement is stored and the release is not marked read, but
+  // the try is counted, so a later drain reads it again (RETRY_DUE_SQL). It is
+  // recorded for audit too.
   if (unread !== null) {
+    await deps.db.query(
+      `update claims set figures_tries = figures_tries + 1, figures_tried_at = $2 where claim_id = $1 and figures_read_at is null`,
+      [candidate.claimId, now],
+    );
     await writeToolCallLog(deps.db, {
       tool_name: "extract_earnings_release",
       args: { claim_id: candidate.claimId, accession: candidate.accession, model },
@@ -675,35 +689,33 @@ export async function extractReleaseStatements(
   return { outcome: applied ? outcome : "noop", dropped: proposed.length - found.length };
 }
 
-export type ExtractReleaseDrainResult = Record<ExtractReleaseOutcome | "failed" | "dropped", number>;
+// deferred counts every release a failed read has left unread, in this run or
+// an earlier one, each to be tried again.
+export type ExtractReleaseDrainResult = Record<ExtractReleaseOutcome | "failed" | "dropped" | "deferred", number>;
 
-// Drain the backlog by a claim_id keyset, advancing past failures so one bad
-// filing never blocks the rest; a failed claim stays a candidate for next time.
+// Read the releases due at `now`, at most `limit` of them, going on past
+// failures so one bad filing never blocks the rest.
 export async function runReleaseExtractionDrain(
   deps: ExtractReleaseDeps,
-  opts: { limit?: number; pageSize?: number; onClaim?: (candidate: ReleaseCandidate, result: ExtractReleaseResult | { error: unknown }) => void } = {},
+  opts: { now: Date; limit?: number; onClaim?: (candidate: ReleaseCandidate, result: ExtractReleaseResult | { error: unknown }) => void },
 ): Promise<ExtractReleaseDrainResult> {
-  const result: ExtractReleaseDrainResult = { extracted: 0, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0, dropped: 0 };
-  let cursor = ZERO_UUID;
-  // ponytail: a release left unread is read again first each run, so it spends
-  // that run's limit; skip such releases by age if they ever crowd the limit out.
-  for (let left = opts.limit ?? Infinity; left > 0;) {
-    const page = await findReleaseCandidates(deps.db, { afterClaimId: cursor, limit: Math.min(opts.pageSize ?? 100, left) });
-    if (page.length === 0) break;
-    for (const candidate of page) {
-      cursor = candidate.claimId;
-      left -= 1;
-      try {
-        const read = await extractReleaseStatements(deps, candidate);
-        result[read.outcome] += 1;
-        if (read.outcome !== "unparseable") result.dropped += read.dropped;
-        opts.onClaim?.(candidate, read);
-      } catch (error) {
-        result.failed += 1;
-        opts.onClaim?.(candidate, { error });
-      }
+  const result: ExtractReleaseDrainResult = { extracted: 0, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0, dropped: 0, deferred: 0 };
+  for (const candidate of await findReleaseCandidates(deps.db, opts)) {
+    try {
+      const read = await extractReleaseStatements(deps, candidate, opts.now);
+      result[read.outcome] += 1;
+      if (read.outcome !== "unparseable") result.dropped += read.dropped;
+      opts.onClaim?.(candidate, read);
+    } catch (error) {
+      result.failed += 1;
+      opts.onClaim?.(candidate, { error });
     }
   }
+  const { rows } = await deps.db.query<{ deferred: number }>(
+    `select count(*)::int as deferred from claims
+      where predicate = 'material_event.guidance_update' and figures_read_at is null and figures_tries > 0`,
+  );
+  result.deferred = rows[0]!.deferred;
   return result;
 }
 
@@ -859,8 +871,8 @@ export async function rebindRelease(deps: ExtractReleaseDeps, candidate: RebindC
   });
 }
 
-// Drain the rebind backlog by a document_id keyset, as the extraction drain
-// does, reading at most `limit` releases. An "unasked" release made no model
+// Drain the rebind backlog by a document_id keyset, advancing past failures,
+// reading at most `limit` releases. An "unasked" release made no model
 // call, so it is not one of them: it stays a candidate, and every run starts
 // from the first release, so it would otherwise use up each run's limit.
 export async function runRebindDrain(
