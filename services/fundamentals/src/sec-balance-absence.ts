@@ -307,11 +307,14 @@ const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string;
   { cik: 63908, name: "mcd:LongTermLeaseLiabilityNoncurrentNet", crdr: "credit" },
 ];
 // The balance sheet line one issuer's reviewed 10-K puts a finance lease in (#949), read while its balance sheet presents
-// that line. A 10-K states it as the value of FinanceLeaseLiability*StatementOfFinancialPositionExtensibleList, which is in
+// that line; a lease split between two lines has one entry for each, and is read while both are presented. A 10-K states it as the value of FinanceLeaseLiability*StatementOfFinancialPositionExtensibleList, which is in
 // its inline XBRL alone: MetaLinks.json lists that fact without its value, and companyfacts leaves it out.
 // - AAPL FY2026 (0000320193-26-000026): its ExtensibleLists.
 // - CRM FY2026, SHW, GD and LIN FY2025: their ExtensibleLists, read for the 2026-12-09 survey (ADR 0006). LIN's names its current lease's line alone.
 // - BKNG, HCA and NEE FY2025 (#887): their lease and debt notes. HCA's 46.492B of debt counts 758M of finance leases.
+// - COST FY2026 (0000909832-26-000093), KDP FY2025 (0001418135-26-000016) and BJ FY2025 (0001531152-26-000007): their ExtensibleLists, which name the same lines for both years shown.
+// - MSFT FY2026 (0001193125-26-323660): its lease note has no ExtensibleList, and its table puts 4.290B in other current liabilities
+//   and 62.304B in other long-term liabilities. Both parts and their total carry the one undivided concept.
 // - MCD FY2025: its lease note's table (REVIEWED_ISSUER_LINES). Its ExtensibleList names OperatingLeaseLiabilityNoncurrent, which its balance sheet does not present.
 // ponytail: grows by reviewed 10-K, as REVIEWED_ISSUER_LINES does; reading the ExtensibleList from each 10-K's own document would replace it.
 const REVIEWED_LEASE_LINES: ReadonlyArray<Readonly<{ cik: number; lease: FinanceLeaseKey; line: string }>> = [
@@ -328,6 +331,14 @@ const REVIEWED_LEASE_LINES: ReadonlyArray<Readonly<{ cik: number; lease: Finance
   { cik: 860730, lease: "finance_lease_current", line: "DebtCurrent" },
   { cik: 860730, lease: "finance_lease_noncurrent", line: "LongTermDebtNoncurrent" },
   { cik: 753308, lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 909832, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 909832, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1418135, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 1418135, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1531152, lease: "finance_lease_current", line: "AccruedLiabilitiesAndOtherLiabilities" },
+  { cik: 1531152, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 789019, lease: "finance_lease", line: "OtherLiabilitiesCurrent" },
+  { cik: 789019, lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
   { cik: 63908, lease: "finance_lease_current", line: "mcd:CurrentLeaseLiabilityNet" },
   { cik: 63908, lease: "finance_lease_noncurrent", line: "mcd:LongTermLeaseLiabilityNoncurrentNet" },
 ];
@@ -646,7 +657,7 @@ export type SecBalanceFaceRead = Readonly<{
   observed_at: string;
 }>;
 
-/** Each finance lease a 10-K states for a balance date, by metric key, with the balance sheet line that holds it: null where nothing on file names one, and {} when it states none (#949). */
+/** Each finance lease a 10-K states for a balance date, by metric key, with the balance sheet line that holds it, or two joined by " and ": null where nothing on file names one, and {} when it states none (#949). */
 export type FinanceLeaseLines = Readonly<Partial<Record<FinanceLeaseKey, string | null>>>;
 
 const DEBT_COMPONENTS: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === "debt");
@@ -706,9 +717,9 @@ export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBala
     const concepts = LEASE_CONCEPTS.get(key)!;
     const figures = concepts.flatMap(stated);
     if (figures.length === 0 ? !input.lines.has(key) : figures.every((value) => value.val === 0)) continue;
-    const reviewed = REVIEWED_LEASE_LINES.find((line) => line.cik === input.cik && line.lease === key)?.line;
+    const reviewed = REVIEWED_LEASE_LINES.filter((line) => line.cik === input.cik && line.lease === key).map(({ line }) => line);
     lines[key] = concepts.find((concept) => face.concepts.has(concept) && stated(concept).length > 0)
-      ?? (reviewed !== undefined && face.concepts.has(reviewed) ? reviewed : null);
+      ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
   }
   const paid = ["FinanceLeaseLiabilityPaymentsDue", "FinanceLeasePrincipalPayments"].some((concept) => stated(concept).some((value) => value.val !== 0));
   return Object.keys(lines).length === 0 && paid ? { finance_lease: null } : lines;

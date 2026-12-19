@@ -5,7 +5,8 @@
 //   BASE_CHECKOUT: `git archive origin/main services spec db` unpacked, each node_modules linked (as `verify debt-e2e` does).
 //   DATABASE: a restored backup on PG_URL with no open connection. AS_OF: an instant after its newest row.
 // A 10-K's index is not on hand, so each stored balance sheet read is brought forward instead of taken again: every line it
-// left unread is listed on it, and only the lease lines among those change. The control run is the base code on the copy
+// left unread is listed on it, and only the lease lines among those change. A lease's reviewed line is one the old read read,
+// so it counts as presented when the 10-K states it for the date. The control run is the base code on the copy
 // after the re-read, so any change the re-read itself makes shows apart from the rule's: the newest fiscal year compares the
 // database as it is, and earlier ones the control. An earlier balance date has a read only where the database holds one.
 import { execFileSync } from "node:child_process";
@@ -26,7 +27,8 @@ const base = await load(baseDir);
 const head = await load(headDir);
 const { backfillSecCompanionStatements } = await import(`${headDir}/services/fundamentals/src/sec-facts-repository.ts`);
 const { createSecCompanyFactsHttpFetcher } = await import(`${headDir}/services/fundamentals/src/sec-edgar-http.ts`);
-const { financeLeaseLines, unreadBalanceLines } = await import(`${headDir}/services/fundamentals/src/sec-balance-absence.ts`);
+const { financeLeaseLines, secStatedConcepts, unreadBalanceLines } = await import(`${headDir}/services/fundamentals/src/sec-balance-absence.ts`);
+const { FINANCE_LEASE_KEYS } = await import(`${headDir}/services/financial-core/src/definitions.ts`);
 
 const companyFacts = (cik: number) => execFileSync("unzip", ["-p", zip, `CIK${String(cik).padStart(10, "0")}.json`], { maxBuffer: 1 << 28 });
 // Read an hour before AS_OF, so a run at AS_OF sees what it stored.
@@ -106,13 +108,15 @@ async function bringReadsForward(issuer: Issuer): Promise<void> {
     )).rows.map((row: { metric_key: string }) => row.metric_key));
     const face = (concepts: string[]) => ({ role: "stored read", concepts: new Map(concepts.map((concept) => [concept, "credit" as const])), assets: new Set<string>(), dimensional: false });
     const filing = { issuerId: issuer.issuer_id, cik, accessionNumber: digits.slice(1).join("-"), balanceDate: read.period_end, lines, facts };
+    // A lease concept is stated in a note as often as on the balance sheet, so the stored read alone says it is on a line of its own.
+    const presented = [...secStatedConcepts(facts, filing.accessionNumber, read.period_end) as Set<string>].filter((concept) => !FINANCE_LEASE_KEYS.includes(head.US_GAAP_TO_METRIC_KEY[concept]));
     const nowRead = (concept: string) => !(concept in base.US_GAAP_TO_METRIC_KEY)
       && unreadBalanceLines(face([concept]), { cik, lines, stated: new Set([concept]) }).debt.length === 0;
     await after.query(
       `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, off_face_debt_lines, finance_lease_lines, reported_at, observed_at)
        select issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, $4::text[], off_face_debt_lines, $5::jsonb, reported_at, $6::timestamptz
          from balance_sheet_face_reads where issuer_id = $1 and period_end = $2 and source_id = $3 and failure is null order by observed_at desc limit 1`,
-      [issuer.issuer_id, read.period_end, read.source_id, read.unread_debt_lines.filter((line) => !nowRead(line)), JSON.stringify(financeLeaseLines(face(read.unread_debt_lines), filing)), readAt.toISOString()]);
+      [issuer.issuer_id, read.period_end, read.source_id, read.unread_debt_lines.filter((line) => !nowRead(line)), JSON.stringify(financeLeaseLines(face([...read.unread_debt_lines, ...presented]), filing)), readAt.toISOString()]);
   }
 }
 

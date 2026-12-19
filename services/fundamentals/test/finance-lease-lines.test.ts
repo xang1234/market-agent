@@ -8,7 +8,8 @@ import { extractStatementWithTokens, type SecCompanyFacts } from "../src/sec-edg
 // MetaLinks.json cut to its balance-sheet role, beside the lease figures its companyfacts states for the balance date.
 type Filing = Readonly<{ cik: number; accn: string; date: string; metaLinks: unknown }>;
 const filings = async (file: string) => JSON.parse(await readFile(new URL(`./sec-balance-sheet-metalinks-${file}.json`, import.meta.url), "utf8")) as Record<string, Filing>;
-const [SURVEYED, REVIEWED, LARGE_CAPS] = [await filings("2026-survey"), await filings("887-liabilities"), await filings("890")];
+const [SURVEYED, REVIEWED, BORROWERS, LARGE_CAPS] = [await filings("2026-survey"), await filings("887-liabilities"), await filings("887-borrowings"), await filings("890")];
+const KDP = (await filings("876") as Record<string, unknown>).KDP;
 
 type Value = number | Readonly<{ val: number; end?: string; accn?: string; start?: string }>;
 const factsOf = (filing: Filing, stated: Readonly<Record<string, Value | ReadonlyArray<Value>>>) => ({
@@ -40,11 +41,32 @@ test("an issuer's reviewed 10-K names the line that holds its finance lease, whi
   assert.deepEqual(linesOf(REVIEWED.BKNG!, { FinanceLeaseLiabilityCurrent: 6_000_000, FinanceLeaseLiability: 6_000_000 }), { finance_lease_current: "AccruedLiabilitiesCurrent", finance_lease: null });
   assert.deepEqual(linesOf(LARGE_CAPS.AAPL!, { FinanceLeaseLiabilityCurrent: 700_000_000, FinanceLeaseLiabilityNoncurrent: 756_000_000 }),
     { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" });
+  assert.deepEqual(linesOf(LARGE_CAPS.COST!, { FinanceLeaseLiabilityCurrent: 94_000_000, FinanceLeaseLiabilityNoncurrent: 1_319_000_000 }),
+    { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" });
   // A later 10-K whose balance sheet drops the line, and another issuer, name nothing.
   const crm = secBalanceSheetFace(SURVEYED.CRM!.metaLinks)!;
   const dropped = { ...crm, concepts: new Map([...crm.concepts].filter(([concept]) => concept !== "OtherLiabilitiesNoncurrent")) };
   assert.deepEqual(linesOf(SURVEYED.CRM!, { FinanceLeaseLiabilityNoncurrent: 260_000_000 }, { face: dropped }), { finance_lease_noncurrent: null });
   assert.deepEqual(linesOf(SURVEYED.CRM!, { FinanceLeaseLiabilityNoncurrent: 260_000_000 }, { cik: 1 }), { finance_lease_noncurrent: null });
+});
+
+test("an undivided finance lease a 10-K splits between two lines names both, while its balance sheet presents both (#949)", () => {
+  // MSFT tags its 4.290B current part, its 62.304B long-term part and their total with the one undivided concept.
+  const msft = LARGE_CAPS.MSFT!;
+  assert.deepEqual(linesOf(msft, { FinanceLeaseLiability: 66_594_000_000 }), { finance_lease: "OtherLiabilitiesCurrent and OtherLiabilitiesNoncurrent" });
+  const face = secBalanceSheetFace(msft.metaLinks)!;
+  const dropped = { ...face, concepts: new Map([...face.concepts].filter(([concept]) => concept !== "OtherLiabilitiesCurrent")) };
+  assert.deepEqual(linesOf(msft, { FinanceLeaseLiability: 66_594_000_000 }, { face: dropped }), { finance_lease: null });
+});
+
+test("KDP's and BJ's 10-Ks put their finance leases in liabilities that are no debt (#949)", () => {
+  const kdp: Filing = { cik: 1418135, accn: "0001418135-26-000016", date: "2025-12-31", metaLinks: KDP };
+  assert.deepEqual(linesOf(kdp, { FinanceLeaseLiabilityCurrent: 179_000_000, FinanceLeaseLiabilityNoncurrent: 745_000_000, FinanceLeaseLiability: 924_000_000 }),
+    { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null });
+  const face: SecBalanceSheetFace = { role: "r", concepts: new Map([["AccruedLiabilitiesAndOtherLiabilities", "credit"], ["OtherLiabilitiesNoncurrent", "credit"]]), assets: new Set(), dimensional: false };
+  const bj: Filing = { cik: 1531152, accn: "0001531152-26-000007", date: "2026-01-31", metaLinks: null };
+  assert.deepEqual(linesOf(bj, { FinanceLeaseLiabilityCurrent: 12_291_000, FinanceLeaseLiabilityNoncurrent: 37_748_000, FinanceLeaseLiability: 50_039_000 }, { face }),
+    { finance_lease_current: "AccruedLiabilitiesAndOtherLiabilities", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null });
 });
 
 test("McDonald's two lease lines read as lines that hold no debt, and its finance leases are in them (#949)", () => {
@@ -59,17 +81,17 @@ test("McDonald's two lease lines read as lines that hold no debt, and its financ
 });
 
 test("a finance lease no line is known to hold is named with none; one stated at zero, or by another filing, is not stated (#949)", () => {
-  const cost = LARGE_CAPS.COST!;
-  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityCurrent: 94_000_000, FinanceLeaseLiabilityNoncurrent: 1_319_000_000 }), { finance_lease_current: null, finance_lease_noncurrent: null });
-  assert.deepEqual(linesOf(cost, {}), {}, "a 10-K that states none");
-  assert.deepEqual(linesOf(cost, { FinanceLeaseLiability: 0 }, { stored: ["finance_lease"] }), {});
-  assert.deepEqual(linesOf(cost, { FinanceLeaseLiability: [{ val: 5, accn: "0000909832-27-000001" }, { val: 5, end: "2025-08-31" }] }), {});
-  assert.deepEqual(linesOf(cost, {}, { stored: ["finance_lease"] }), { finance_lease: null }, "a comparative column that leaves out the figure an earlier 10-K stated");
+  const brkr = BORROWERS.BRKR!;
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityCurrent: 94_000_000, FinanceLeaseLiabilityNoncurrent: 1_319_000_000 }), { finance_lease_current: null, finance_lease_noncurrent: null });
+  assert.deepEqual(linesOf(brkr, {}), {}, "a 10-K that states none");
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: 0 }, { stored: ["finance_lease"] }), {});
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: [{ val: 5, accn: "0001109354-27-000001" }, { val: 5, end: "2024-12-31" }] }), {});
+  assert.deepEqual(linesOf(brkr, {}, { stored: ["finance_lease"] }), { finance_lease: null }, "a comparative column that leaves out the figure an earlier 10-K stated");
   // INTC states lease payments due and no liability; FCX, payments made in the year and no liability.
-  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityPaymentsDue: 133_000_000 }), { finance_lease: null });
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 133_000_000 }), { finance_lease: null });
   assert.deepEqual(linesOf(REVIEWED.FCX!, { FinanceLeasePrincipalPayments: { val: 37_000_000, start: "2025-01-01" } }), { finance_lease: null });
-  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: 0 }), {});
-  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityPaymentsDue: 150_000_000, FinanceLeaseLiabilityNoncurrent: 94_000_000 }), { finance_lease_noncurrent: null }, "payments beside a liability add no second lease");
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: 0 }), {});
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 150_000_000, FinanceLeaseLiabilityNoncurrent: 94_000_000 }), { finance_lease_noncurrent: null }, "payments beside a liability add no second lease");
 });
 
 test("a balance statement reads a year's finance leases under either name, and leaves out one dated another day (#949)", () => {

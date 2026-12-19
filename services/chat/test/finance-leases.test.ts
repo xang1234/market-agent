@@ -99,10 +99,12 @@ test("a finance lease the filing puts inside a plain debt line is not added; one
 
   const COST = { cash_and_equivalents: "20207000000", long_term_debt_current: "2248000000", long_term_debt_noncurrent: "3914000000", finance_lease_current: "94000000", finance_lease_noncurrent: "1319000000", finance_lease: "1413000000" };
   const why = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a current finance lease liability of $94.00M and a noncurrent finance lease liability of $1.32B without naming a balance sheet line that holds them, so a debt line may already hold them`;
-  withheld("COST", read(COST, faces(faceAt({ finance_lease_current: null, finance_lease_noncurrent: null, finance_lease: null }))), why);
+  withheld("a COST whose 10-K names no line", read(COST, faces(faceAt({ finance_lease_current: null, finance_lease_noncurrent: null, finance_lease: null }))), why);
   withheld("COST with no read of the date's balance sheet", read(COST), why);
-  withheld("MSFT, which states its leases undivided", read({ cash_and_equivalents: "20935000000", long_term_debt_current: "9227000000", long_term_debt_noncurrent: "31067000000", finance_lease: "66594000000" }, faces(faceAt({ finance_lease: null }))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $66.59B without naming a balance sheet line that holds it, so a debt line may already hold it`);
+  const MSFT = { cash_and_equivalents: "20935000000", long_term_debt_current: "9227000000", long_term_debt_noncurrent: "31067000000", finance_lease: "66594000000" };
+  const undivided = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $66.59B without naming a balance sheet line that holds it, so a debt line may already hold it`;
+  withheld("MSFT, which states its leases undivided, with no line named", read(MSFT, faces(faceAt({ finance_lease: null }))), undivided);
+  withheld("an undivided lease split between a debt line and another", read(MSFT, faces(faceAt({ finance_lease: "LongTermDebtCurrent and OtherLiabilitiesNoncurrent" }))), undivided);
   withheld("INTC, which states lease payments due and no liability", read({ cash_and_equivalents: "14265000000", debt_current: "2499000000", long_term_debt_noncurrent: "44086000000" }, faces(faceAt({ finance_lease: null }))),
     `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases but no liability figure for them, so the sum would leave them out`);
 });
@@ -111,6 +113,11 @@ test("a finance lease inside a line that is no debt is counted from its own figu
   const GD = { cash_and_equivalents: "2333000000", debt_current: "1006000000", long_term_debt_noncurrent: "7007000000", finance_lease_current: "39000000", finance_lease_noncurrent: "353000000", finance_lease: "392000000" };
   certifies("GD", read(GD, faces(faceAt({ finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null }))), 8_405_000_000n, 2_333_000_000n,
     ["finance lease noncurrent counted as debt at its own stated figure, which the filing puts in us-gaap:OtherLiabilitiesNoncurrent"]);
+  certifies("COST", read({ cash_and_equivalents: "20207000000", long_term_debt_current: "2248000000", long_term_debt_noncurrent: "3914000000", finance_lease_current: "94000000", finance_lease_noncurrent: "1319000000", finance_lease: "1413000000" },
+    faces(faceAt({ finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null }))), 7_575_000_000n, 20_207_000_000n);
+  certifies("MSFT, whose one undivided lease is in two liabilities", read({ cash_and_equivalents: "20935000000", long_term_debt_current: "9227000000", long_term_debt_noncurrent: "31067000000", finance_lease: "66594000000" },
+    faces(faceAt({ finance_lease: "OtherLiabilitiesCurrent and OtherLiabilitiesNoncurrent" }))), 106_888_000_000n, 20_935_000_000n,
+    ["finance lease counted as debt at its own stated figure, which the filing puts in us-gaap:OtherLiabilitiesCurrent and us-gaap:OtherLiabilitiesNoncurrent"]);
   // NEE's are undivided, and MCD's sit with operating leases on two company lines, which are not mapped whole.
   certifies("NEE", read({ cash_and_equivalents: "2812000000", long_term_debt_current: "3500000000", long_term_debt_noncurrent: "89556000000", commercial_paper: "1955000000", other_short_term_borrowings: "608000000", finance_lease: "1143000000" },
     faces(faceAt({ finance_lease: "OtherLiabilitiesNoncurrent" }))), 96_762_000_000n, 2_812_000_000n);

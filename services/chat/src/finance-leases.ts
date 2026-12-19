@@ -89,14 +89,17 @@ export function financeLeaseText(lease: PlacedLease): string {
 }
 
 // A metric key reads as words, a us-gaap concept with its prefix, and a company's line as filed.
-const lineName = (line: string) => (line.includes(":") ? line : /^[a-z]/u.test(line) ? line.replaceAll("_", " ") : `us-gaap:${line}`);
+const lineName = (lines: string) => lines.split(" and ").map((line) => (line.includes(":") ? line : /^[a-z]/u.test(line) ? line.replaceAll("_", " ") : `us-gaap:${line}`)).join(" and ");
 
 function namedLines(stated: BalanceFaceRead["finance_lease_lines"]): ReadonlyMap<FinanceLeaseKey, FinanceLeaseLine> {
   return new Map(FINANCE_LEASE_KEYS.flatMap((key) => {
     const line = stated?.[key];
     if (line == null) return [];
-    const metric = US_GAAP_TO_METRIC_KEY[line];
-    const kind = metric === undefined ? "other" : LEASE_KEYS.has(metric) ? "own" : DEBT_KEYS.has(metric) ? "debt" : "other";
-    return [[key, { line, kind }] as const];
+    const kinds = new Set(line.split(" and ").map((each) => {
+      const metric = US_GAAP_TO_METRIC_KEY[each];
+      return metric === undefined ? "other" : LEASE_KEYS.has(metric) ? "own" : DEBT_KEYS.has(metric) ? "debt" : "other";
+    }));
+    // Split between a debt line and another, how much of it the debt line holds is not stated.
+    return kinds.size === 1 ? [[key, { line, kind: [...kinds][0]! }] as const] : [];
   }));
 }
