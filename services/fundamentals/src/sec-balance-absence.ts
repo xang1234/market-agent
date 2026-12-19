@@ -643,8 +643,6 @@ export type SecBalanceSheetFiling = Readonly<{
   balanceDate: string;
   filed: string;
   lines: ReadonlySet<string>;
-  /** The finance leases the store holds at zero for a comparative date, which this 10-K may leave out. */
-  leasesAtZero?: ReadonlySet<string>;
   facts: SecCompanyFacts;
   logger: Pick<Console, "warn">;
 }>;
@@ -706,31 +704,32 @@ function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, nu
 }
 
 /**
- * The finance leases a 10-K states for a balance date, or the store holds for
- * it, at a figure other than zero, each with the face line that holds it: its
- * own line, or the issuer's reviewed one (REVIEWED_LEASE_LINES). A 10-K that
- * states finance lease payments still due and no liability above zero has a
- * lease with no figure, under the undivided key: INTC states 133M due at FY2025.
- * So has one that states neither payments due nor a liability, and principal
- * paid in the year (FCX, 37M). A liability at zero says that lease is paid off
- * (Aon FY2025), unless it is the noncurrent part alone, which a lease in its
- * last year does not have.
+ * The finance leases a company has at a balance date, at a figure other than
+ * zero, each with the face line of this 10-K that holds it: its own line, or
+ * the issuer's reviewed one (REVIEWED_LEASE_LINES). Which leases there are is
+ * read from every 10-K filed by then, since a later one's comparative column
+ * repeats only some of it: INTC's FY2025 10-K leaves out the 235M its FY2024
+ * one states due. Payments still due and no liability above zero are a lease
+ * with no figure, under the undivided key. So is principal paid in the year
+ * where no 10-K states payments due or a liability (FCX, 37M). A liability at
+ * zero says that lease is paid off (Aon FY2025), unless it is the noncurrent
+ * part alone, which a lease in its last year does not have.
  */
-export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBalanceSheetFiling, "cik" | "accessionNumber" | "balanceDate" | "lines" | "leasesAtZero" | "facts">): FinanceLeaseLines {
+export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBalanceSheetFiling, "cik" | "accessionNumber" | "balanceDate" | "filed" | "facts">): FinanceLeaseLines {
   const stated = (concept: string) => (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? [])
-    .filter((value) => value.accn === input.accessionNumber && value.end === input.balanceDate);
+    .filter((value) => value.end === input.balanceDate && value.form.startsWith("10-K") && value.filed <= input.filed);
+  const statedHere = (concept: string) => stated(concept).some((value) => value.accn === input.accessionNumber);
   const lines: Partial<Record<FinanceLeaseKey, string | null>> = {};
   for (const key of FINANCE_LEASE_KEYS) {
     const concepts = LEASE_CONCEPTS.get(key)!;
-    const figures = concepts.flatMap(stated);
-    if (figures.length === 0 ? !input.lines.has(key) : figures.every((value) => value.val === 0)) continue;
+    if (concepts.flatMap(stated).every((value) => value.val === 0)) continue;
     const reviewed = REVIEWED_LEASE_LINES.filter((line) => line.cik === input.cik && line.lease === key && line.since <= input.balanceDate).map(({ line }) => line);
-    lines[key] = concepts.find((concept) => face.concepts.has(concept) && stated(concept).length > 0)
+    lines[key] = concepts.find((concept) => face.concepts.has(concept) && statedHere(concept))
       ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
   }
   if (Object.keys(lines).length > 0) return lines;
   const due = stated("FinanceLeaseLiabilityPaymentsDue");
-  const paidOff = (["finance_lease", "finance_lease_current"] as const).some((key) => input.leasesAtZero?.has(key) || LEASE_CONCEPTS.get(key)!.some((concept) => stated(concept).length > 0));
+  const paidOff = (["finance_lease", "finance_lease_current"] as const).some((key) => LEASE_CONCEPTS.get(key)!.some((concept) => stated(concept).length > 0));
   const payments = due.length > 0 ? due : paidOff ? [] : stated("FinanceLeasePrincipalPayments");
   return payments.some((value) => value.val !== 0) ? { finance_lease: null } : lines;
 }
@@ -755,10 +754,9 @@ export function secComparativeBalanceSheet(
 ): SecBalanceSheetFiling | null {
   const stated = secStatedConcepts(tenK.facts, tenK.accessionNumber, balanceDate);
   if (balanceDate >= tenK.balanceDate || !stated.has("Assets") || !stated.has("LiabilitiesAndStockholdersEquity")) return null;
-  const debtConcepts = (metricKey: string) => LEASE_CONCEPTS.get(metricKey) ?? (SIDE_OF_METRIC.get(metricKey) === "debt" ? [CONCEPT_OF_METRIC.get(metricKey)!] : null);
-  const emptyZero = (metricKey: string, figure: number | null) => figure === 0 && debtConcepts(metricKey)?.some((concept) => stated.has(concept)) === false;
-  const leasesAtZero = new Set([...stored].filter(([metricKey, figure]) => figure === 0 && LEASE_CONCEPTS.has(metricKey)).map(([metricKey]) => metricKey));
-  return { ...tenK, balanceDate, leasesAtZero, lines: new Set([...stored].filter(([metricKey, figure]) => !emptyZero(metricKey, figure)).map(([metricKey]) => metricKey)) };
+  const emptyZero = (metricKey: string, figure: number | null) =>
+    figure === 0 && SIDE_OF_METRIC.get(metricKey) === "debt" && !stated.has(CONCEPT_OF_METRIC.get(metricKey)!);
+  return { ...tenK, balanceDate, lines: new Set([...stored].filter(([metricKey, figure]) => !emptyZero(metricKey, figure)).map(([metricKey]) => metricKey)) };
 }
 
 /**

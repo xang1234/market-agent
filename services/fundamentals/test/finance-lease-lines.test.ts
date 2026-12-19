@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { financeLeaseLines, secBalanceSheetFace, secComparativeBalanceSheet, unreadBalanceLines, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
+import { financeLeaseLines, secBalanceSheetFace, unreadBalanceLines, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { extractStatementWithTokens, type SecCompanyFacts } from "../src/sec-edgar.ts";
 
 // Which balance sheet line holds each finance lease a 10-K states (#949), from the newest 10-Ks of large caps, each
@@ -11,7 +11,7 @@ const filings = async (file: string) => JSON.parse(await readFile(new URL(`./sec
 const [SURVEYED, REVIEWED, BORROWERS, LARGE_CAPS] = [await filings("2026-survey"), await filings("887-liabilities"), await filings("887-borrowings"), await filings("890")];
 const KDP = (await filings("876") as Record<string, unknown>).KDP;
 
-type Value = number | Readonly<{ val: number; end?: string; accn?: string; start?: string }>;
+type Value = number | Readonly<{ val: number; end?: string; accn?: string; start?: string; filed?: string; form?: string }>;
 const factsOf = (filing: Filing, stated: Readonly<Record<string, Value | ReadonlyArray<Value>>>) => ({
   cik: filing.cik, entityName: "",
   facts: { "us-gaap": Object.fromEntries(Object.entries(stated).map(([concept, values]) => [concept, {
@@ -19,9 +19,9 @@ const factsOf = (filing: Filing, stated: Readonly<Record<string, Value | Readonl
     units: { USD: [values].flat().map((value) => ({ end: filing.date, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-20", ...(typeof value === "number" ? { val: value } : value as object) })) },
   }])) },
 }) as unknown as SecCompanyFacts;
-const linesOf = (filing: Filing, stated: Parameters<typeof factsOf>[1], options: Readonly<{ cik?: number; stored?: ReadonlyArray<string>; face?: SecBalanceSheetFace }> = {}) =>
+const linesOf = (filing: Filing, stated: Parameters<typeof factsOf>[1], options: Readonly<{ cik?: number; face?: SecBalanceSheetFace }> = {}) =>
   financeLeaseLines(options.face ?? secBalanceSheetFace(filing.metaLinks)!, {
-    cik: options.cik ?? filing.cik, accessionNumber: filing.accn, balanceDate: filing.date, lines: new Set(options.stored ?? []), facts: factsOf(filing, stated),
+    cik: options.cik ?? filing.cik, accessionNumber: filing.accn, balanceDate: filing.date, filed: "2026-02-20", facts: factsOf(filing, stated),
   });
 
 test("a finance lease on a balance sheet line of its own is in that line, its undivided figure in none (#949)", () => {
@@ -89,9 +89,8 @@ test("a finance lease no line is known to hold is named with none; one stated at
   const brkr = BORROWERS.BRKR!;
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityCurrent: 94_000_000, FinanceLeaseLiabilityNoncurrent: 1_319_000_000 }), { finance_lease_current: null, finance_lease_noncurrent: null });
   assert.deepEqual(linesOf(brkr, {}), {}, "a 10-K that states none");
-  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: 0 }, { stored: ["finance_lease"] }), {});
-  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: [{ val: 5, accn: "0001109354-27-000001" }, { val: 5, end: "2024-12-31" }] }), {});
-  assert.deepEqual(linesOf(brkr, {}, { stored: ["finance_lease"] }), { finance_lease: null }, "a comparative column that leaves out the figure an earlier 10-K stated");
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: 0 }), {});
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiability: [{ val: 5, accn: "0001109354-27-000001", filed: "2027-02-20" }, { val: 5, end: "2024-12-31" }] }), {});
   // INTC states lease payments due and no liability; FCX, payments made in the year and no liability.
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 133_000_000 }), { finance_lease: null });
   assert.deepEqual(linesOf(REVIEWED.FCX!, { FinanceLeasePrincipalPayments: { val: 37_000_000, start: "2025-01-01" } }), { finance_lease: null });
@@ -109,16 +108,21 @@ test("a finance lease no line is known to hold is named with none; one stated at
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 150_000_000, FinanceLeaseLiabilityNoncurrent: 94_000_000 }), { finance_lease_noncurrent: null }, "payments beside a liability add no second lease");
 });
 
-test("a lease the year's own 10-K states at zero stays paid off where the next 10-K's comparative column leaves it out (#949)", () => {
+test("the next 10-K's comparative column knows a year's finance leases from that year's own 10-K too (#949)", () => {
   const brkr = BORROWERS.BRKR!;
-  const before = { end: "2024-12-31" };
-  const facts = factsOf(brkr, { Assets: { val: 6_000_000_000, ...before }, LiabilitiesAndStockholdersEquity: { val: 6_000_000_000, ...before }, FinanceLeasePrincipalPayments: { val: 15_000_000, start: "2024-01-01", ...before } });
-  const next = { issuerId: "11111111-1111-4111-8111-111111111111", cik: brkr.cik, accessionNumber: brkr.accn, sourceId: "22222222-2222-4222-8222-222222222222", balanceDate: brkr.date, filed: "2026-02-20", lines: new Set<string>(), facts, logger: console } as Parameters<typeof secComparativeBalanceSheet>[0];
-  const read = (stored: ReadonlyArray<readonly [string, number]>) => financeLeaseLines(secBalanceSheetFace(brkr.metaLinks)!, secComparativeBalanceSheet(next, before.end, new Map(stored))!);
-  assert.deepEqual(read([["finance_lease_current", 0], ["finance_lease_noncurrent", 0]]), {});
-  assert.deepEqual(read([["finance_lease", 0]]), {});
-  assert.deepEqual(read([["finance_lease_current", 4_000_000]]), { finance_lease_current: null }, "above zero it stays stated, in no line known");
-  assert.deepEqual(read([]), { finance_lease: null }, "principal paid, and no 10-K gives a liability");
+  const [end, own] = ["2024-12-31", { accn: "0001109354-25-000045", filed: "2025-03-03" }];
+  const paid = { val: 30_319_000, start: "2024-01-01", end };
+  // The next 10-K repeats the principal paid in the year, in its cash flow statement, and nothing else of the year's leases.
+  const read = (stated: Readonly<Record<string, number>>, repeated: Readonly<Record<string, Value>> = { FinanceLeasePrincipalPayments: paid }) =>
+    linesOf({ ...brkr, date: end }, { ...repeated, ...Object.fromEntries(Object.entries(stated).map(([concept, val]) => [concept, { val, end, ...own }])) });
+  assert.deepEqual(read({ FinanceLeaseLiability: 0, FinanceLeaseLiabilityPaymentsDue: 80_649_000 }), { finance_lease: null }, "Core Scientific FY2022: payments due beside a zero liability");
+  assert.deepEqual(read({ FinanceLeaseLiabilityPaymentsDue: 235_000_000 }, {}), { finance_lease: null }, "Intel FY2024: payments due and no liability");
+  assert.deepEqual(read({ FinanceLeaseLiabilityPaymentsDue: 0 }), {}, "Cytokinetics FY2025: nothing due");
+  assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: 0, FinanceLeaseLiabilityNoncurrent: 0 }), {}, "Aon FY2025: both parts at zero");
+  assert.deepEqual(read({}), { finance_lease: null }, "principal paid, and no 10-K gives a liability");
+  // A figure stays stated, in no line this 10-K's column presents it on.
+  assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: 4_000_000 }), { finance_lease_current: null });
+  assert.deepEqual(read({}, { FinanceLeaseLiabilityCurrent: { val: 4_000_000, end, form: "10-Q" } }), {}, "a 10-Q's figure is no 10-K's");
 });
 
 test("a balance statement reads a year's finance leases under either name, and leaves out one dated another day (#949)", () => {
