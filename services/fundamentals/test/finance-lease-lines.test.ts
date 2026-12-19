@@ -1,0 +1,90 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import { financeLeaseLines, secBalanceSheetFace, unreadBalanceLines, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
+import { extractStatementWithTokens, type SecCompanyFacts } from "../src/sec-edgar.ts";
+
+// Which balance sheet line holds each finance lease a 10-K states (#949), from the newest 10-Ks of large caps, each
+// MetaLinks.json cut to its balance-sheet role, beside the lease figures its companyfacts states for the balance date.
+type Filing = Readonly<{ cik: number; accn: string; date: string; metaLinks: unknown }>;
+const filings = async (file: string) => JSON.parse(await readFile(new URL(`./sec-balance-sheet-metalinks-${file}.json`, import.meta.url), "utf8")) as Record<string, Filing>;
+const [SURVEYED, REVIEWED, LARGE_CAPS] = [await filings("2026-survey"), await filings("887-liabilities"), await filings("890")];
+
+type Value = number | Readonly<{ val: number; end?: string; accn?: string; start?: string }>;
+const factsOf = (filing: Filing, stated: Readonly<Record<string, Value | ReadonlyArray<Value>>>) => ({
+  cik: filing.cik, entityName: "",
+  facts: { "us-gaap": Object.fromEntries(Object.entries(stated).map(([concept, values]) => [concept, {
+    label: concept, description: "",
+    units: { USD: [values].flat().map((value) => ({ end: filing.date, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-20", ...(typeof value === "number" ? { val: value } : value as object) })) },
+  }])) },
+}) as unknown as SecCompanyFacts;
+const linesOf = (filing: Filing, stated: Parameters<typeof factsOf>[1], options: Readonly<{ cik?: number; stored?: ReadonlyArray<string>; face?: SecBalanceSheetFace }> = {}) =>
+  financeLeaseLines(options.face ?? secBalanceSheetFace(filing.metaLinks)!, {
+    cik: options.cik ?? filing.cik, accessionNumber: filing.accn, balanceDate: filing.date, lines: new Set(options.stored ?? []), facts: factsOf(filing, stated),
+  });
+
+test("a finance lease on a balance sheet line of its own is in that line, its undivided figure in none (#949)", () => {
+  const wmt = { FinanceLeaseLiabilityCurrent: 856_000_000, FinanceLeaseLiabilityNoncurrent: 5_905_000_000, FinanceLeaseLiability: 6_761_000_000 };
+  assert.deepEqual(linesOf(SURVEYED.WMT!, wmt), { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease_noncurrent: "FinanceLeaseLiabilityNoncurrent", finance_lease: null });
+  // The line is the concept the balance sheet presents: a capital lease obligation on an older 10-K's.
+  const older: SecBalanceSheetFace = { role: "r", concepts: new Map([["CapitalLeaseObligationsNoncurrent", "credit"]]), assets: new Set(), dimensional: false };
+  assert.deepEqual(linesOf(SURVEYED.WMT!, { CapitalLeaseObligationsNoncurrent: 6_000_000_000 }, { face: older }), { finance_lease_noncurrent: "CapitalLeaseObligationsNoncurrent" });
+});
+
+test("an issuer's reviewed 10-K names the line that holds its finance lease, while its balance sheet presents that line (#949)", () => {
+  assert.deepEqual(linesOf(SURVEYED.CRM!, { FinanceLeaseLiabilityCurrent: 275_000_000, FinanceLeaseLiabilityNoncurrent: 260_000_000 }),
+    { finance_lease_current: "AccountsPayableAndOtherAccruedLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" }, "CRM: two liabilities that are no debt");
+  assert.deepEqual(linesOf(REVIEWED.HCA!, { FinanceLeaseLiabilityCurrent: 133_000_000, FinanceLeaseLiabilityNoncurrent: 625_000_000 }),
+    { finance_lease_current: "DebtCurrent", finance_lease_noncurrent: "LongTermDebtNoncurrent" }, "HCA: its debt lines");
+  assert.deepEqual(linesOf(REVIEWED.NEE!, { FinanceLeaseLiability: 1_143_000_000 }), { finance_lease: "OtherLiabilitiesNoncurrent" });
+  assert.deepEqual(linesOf(REVIEWED.BKNG!, { FinanceLeaseLiabilityCurrent: 6_000_000, FinanceLeaseLiability: 6_000_000 }), { finance_lease_current: "AccruedLiabilitiesCurrent", finance_lease: null });
+  assert.deepEqual(linesOf(LARGE_CAPS.AAPL!, { FinanceLeaseLiabilityCurrent: 700_000_000, FinanceLeaseLiabilityNoncurrent: 756_000_000 }),
+    { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" });
+  // A later 10-K whose balance sheet drops the line, and another issuer, name nothing.
+  const crm = secBalanceSheetFace(SURVEYED.CRM!.metaLinks)!;
+  const dropped = { ...crm, concepts: new Map([...crm.concepts].filter(([concept]) => concept !== "OtherLiabilitiesNoncurrent")) };
+  assert.deepEqual(linesOf(SURVEYED.CRM!, { FinanceLeaseLiabilityNoncurrent: 260_000_000 }, { face: dropped }), { finance_lease_noncurrent: null });
+  assert.deepEqual(linesOf(SURVEYED.CRM!, { FinanceLeaseLiabilityNoncurrent: 260_000_000 }, { cik: 1 }), { finance_lease_noncurrent: null });
+});
+
+test("McDonald's two lease lines read as lines that hold no debt, and its finance leases are in them (#949)", () => {
+  const concepts = new Map<string, "debit" | "credit">([["LongTermDebtNoncurrent", "credit"], ["mcd:CurrentLeaseLiabilityNet", "credit"], ["mcd:LongTermLeaseLiabilityNoncurrentNet", "credit"], ["mcd:AccruedExpensesAndOtherCurrentLiabilities", "credit"]]);
+  const face: SecBalanceSheetFace = { role: "r", concepts, assets: new Set(), dimensional: false };
+  const mcd: Filing = { cik: 63908, accn: "0000063908-26-000035", date: "2025-12-31", metaLinks: null };
+  assert.deepEqual(linesOf(mcd, { FinanceLeaseLiabilityCurrent: 23_000_000, FinanceLeaseLiabilityNoncurrent: 2_329_000_000, FinanceLeaseLiability: 2_352_000_000 }, { face }),
+    { finance_lease_current: "mcd:CurrentLeaseLiabilityNet", finance_lease_noncurrent: "mcd:LongTermLeaseLiabilityNoncurrentNet", finance_lease: null });
+  const unread = (cik: number) => unreadBalanceLines(face, { cik, lines: new Set(["long_term_debt_noncurrent"]), stated: new Set(["Assets", "LongTermDebtNoncurrent"]) }).debt;
+  assert.deepEqual(unread(63908), ["mcd:AccruedExpensesAndOtherCurrentLiabilities"], "its accrued expenses are no lease, and stay unread");
+  assert.equal(unread(1).length, 3, "on another issuer's balance sheet each may be any line");
+});
+
+test("a finance lease no line is known to hold is named with none; one stated at zero, or by another filing, is not stated (#949)", () => {
+  const cost = LARGE_CAPS.COST!;
+  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityCurrent: 94_000_000, FinanceLeaseLiabilityNoncurrent: 1_319_000_000 }), { finance_lease_current: null, finance_lease_noncurrent: null });
+  assert.deepEqual(linesOf(cost, {}), {}, "a 10-K that states none");
+  assert.deepEqual(linesOf(cost, { FinanceLeaseLiability: 0 }, { stored: ["finance_lease"] }), {});
+  assert.deepEqual(linesOf(cost, { FinanceLeaseLiability: [{ val: 5, accn: "0000909832-27-000001" }, { val: 5, end: "2025-08-31" }] }), {});
+  assert.deepEqual(linesOf(cost, {}, { stored: ["finance_lease"] }), { finance_lease: null }, "a comparative column that leaves out the figure an earlier 10-K stated");
+  // INTC states lease payments due and no liability; FCX, payments made in the year and no liability.
+  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityPaymentsDue: 133_000_000 }), { finance_lease: null });
+  assert.deepEqual(linesOf(REVIEWED.FCX!, { FinanceLeasePrincipalPayments: { val: 37_000_000, start: "2025-01-01" } }), { finance_lease: null });
+  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: 0 }), {});
+  assert.deepEqual(linesOf(cost, { FinanceLeaseLiabilityPaymentsDue: 150_000_000, FinanceLeaseLiabilityNoncurrent: 94_000_000 }), { finance_lease_noncurrent: null }, "payments beside a liability add no second lease");
+});
+
+test("a balance statement reads a year's finance leases under either name, and leaves out one dated another day (#949)", () => {
+  const filing: Filing = { cik: 909832, accn: "0000909832-18-000013", date: "2018-09-02", metaLinks: null };
+  const read = (stated: Parameters<typeof factsOf>[1]) => {
+    const facts = factsOf(filing, { Assets: 40_830_000_000, LongTermDebtNoncurrent: 6_487_000_000, ...stated });
+    const { statement, tokens } = extractStatementWithTokens({
+      facts, subject: { kind: "issuer", id: "11111111-1111-4111-8111-111111111111" }, family: "balance", fiscal_year: 2025, fiscal_period: "FY", accession_number: filing.accn,
+      as_of: "2026-12-19T00:00:00.000Z", reported_at: null, source_id: "22222222-2222-4222-8222-222222222222",
+    } as never);
+    return { lines: Object.fromEntries(statement.lines.filter((line) => line.metric_key.startsWith("finance_lease")).map((line) => [line.metric_key, line.value_num])), end: statement.period_end, tokens };
+  };
+  assert.deepEqual(read({ CapitalLeaseObligationsCurrent: 7_000_000, CapitalLeaseObligationsNoncurrent: 390_000_000 }).lines, { finance_lease_current: 7_000_000, finance_lease_noncurrent: 390_000_000 });
+  assert.deepEqual(read({ CapitalLeaseObligations: 397_000_000, FinanceLeaseLiability: 410_000_000 }).lines, { finance_lease: 410_000_000 }, "the current name over the older one");
+  // ASC 842's opening balance, stated in the year's 10-K for its adoption date.
+  const adopted = read({ FinanceLeaseLiability: { val: 410_000_000, end: "2018-09-03" } });
+  assert.deepEqual([adopted.lines, adopted.end], [{}, "2018-09-02"]);
+});

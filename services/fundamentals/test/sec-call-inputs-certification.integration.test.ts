@@ -52,6 +52,9 @@ function aliasFacts() {
         Revenues: concept("2025-01-01", "1000"),
         ...Object.fromEntries(FLOWS.map((key, index) => [alias(key), concept("2025-01-01", String(10 + index))])),
         ...Object.fromEntries(BALANCES.map((key, index) => [alias(key), concept(null, String(100 + index))])),
+        // The one pair reviewed as a single liability: a finance lease, and its capital lease name before ASC 842 (#949).
+        FinanceLeaseLiabilityCurrent: concept(null, "7"),
+        CapitalLeaseObligationsNoncurrent: concept(null, "70"),
       },
     },
   };
@@ -91,6 +94,8 @@ test("a Call input tagged under another concept is stored but not certified", { 
       ...FLOWS.map((key, index) => [key, String(10 + index), false]),
       ...BALANCES.map((key, index) => [key, String(100 + index), false]),
       ["revenue", "1000", true],
+      ["finance_lease_current", "7", true],
+      ["finance_lease_noncurrent", "70", true],
     ].sort(([a], [b]) => String(a).localeCompare(String(b))),
   );
 });

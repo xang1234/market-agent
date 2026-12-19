@@ -24,6 +24,7 @@ import {
 } from "./validators.ts";
 import { boundedInteger, isSourceNumber } from "./lossless-financial-json.ts";
 import { correctSecTaggingErrors } from "./sec-tagging-errors.ts";
+import { FINANCE_LEASE_KEYS } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
 import { addRationals, rationalFromDecimal, rationalToValue } from "../../financial-core/src/rational.ts";
 
@@ -343,6 +344,13 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   LongTermDebtAndCapitalLeaseObligationsCurrent: "long_term_debt_and_lease_current",
   LongTermDebtAndCapitalLeaseObligations: "long_term_debt_and_lease_noncurrent",
   DebtCurrent: "debt_current",
+  // Finance leases, debt by owner policy (#949), each beside its name before ASC 842 (2019): the same liability, so either certifies.
+  FinanceLeaseLiabilityCurrent: "finance_lease_current",
+  CapitalLeaseObligationsCurrent: "finance_lease_current",
+  FinanceLeaseLiabilityNoncurrent: "finance_lease_noncurrent",
+  CapitalLeaseObligationsNoncurrent: "finance_lease_noncurrent",
+  FinanceLeaseLiability: "finance_lease",
+  CapitalLeaseObligations: "finance_lease",
   RevenueRemainingPerformanceObligation: "remaining_performance_obligations",
   // ponytail: no total_debt. Filers split debt across LongTermDebt, its current and
   // noncurrent parts, and commercial paper; summing tags is a definition, not a
@@ -474,7 +482,7 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
   // Walk the MAPPING in declared order (not the response): this fixes the
   // collision policy at code-defined priority. First-mapped concept that
   // has a matching value wins. Resolve core lines first, then prior drop-alone
-  // lines (payouts and consolidated net income), and newly added optional lines
+  // lines (payouts, consolidated net income and finance leases), and newly added optional lines
   // (interest and D&A) last so an off-period optional line never anchors the
   // statement period ahead of an existing line.
   const entries = Object.entries(US_GAAP_TO_METRIC_KEY);
@@ -515,7 +523,8 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
         // A payout line dated past the statement's period is a subsequent event's
         // (Bluerock Homes' FY2025 Q1 10-Q tags dividends paid through
         // 2025-04-15), never the period's figure, so it alone is left out (#910).
-        // So is an interest or D&A line, so a line mapped later never fails a statement that extracted before it.
+        // So is an interest or D&A line, so a line mapped later never fails a statement that extracted before it, and a
+        // finance lease stated for the day a filer adopted ASC 842 and not for its balance date (#949).
         if (LEFT_OUT_ALONE.has(metricKey)) break;
         throw new Error(
           `extractStatement: concept "${conceptName}" period (${match.start ?? "—"}..${match.end}) disagrees with prior matches (${resolvedPeriodStart ?? "—"}..${resolvedPeriodEnd})`,
@@ -1020,7 +1029,7 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
 
 const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "depreciation_and_amortization", "dividends_paid", "share_repurchases"]);
 const NEW_OPTIONAL_KEYS: ReadonlySet<string> = new Set(["depreciation_and_amortization", "interest_expense"]);
-const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", ...NEW_OPTIONAL_KEYS]);
+const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", ...NEW_OPTIONAL_KEYS, ...FINANCE_LEASE_KEYS]);
 export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "total_assets",
   "total_liabilities",
@@ -1048,6 +1057,9 @@ export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "long_term_debt_and_lease_current",
   "long_term_debt_and_lease_noncurrent",
   "debt_current",
+  "finance_lease_current",
+  "finance_lease_noncurrent",
+  "finance_lease",
   "remaining_performance_obligations",
 ]);
 
