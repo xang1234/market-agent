@@ -67,10 +67,16 @@ async function main(): Promise<void> {
       );
       incomplete = drainIncomplete(result);
     } else {
-      const result = await runReleaseExtractionDrain({ db: pool, llm, secClient }, { limit, onClaim: (candidate, outcome) => report(candidate.accession, outcome) });
+      const result = await runReleaseExtractionDrain({ db: pool, llm, secClient }, {
+        limit,
+        onClaim: (candidate, read) =>
+          report(candidate.accession, "error" in read ? read
+            : read.outcome === "unparseable" ? `unparseable (${read.cause})`
+            : read.dropped > 0 ? `${read.outcome}, ${read.dropped} quotes dropped` : read.outcome),
+      });
       console.log(
         `done: ${result.extracted} extracted, ${result.empty} empty, ${result.unparseable} unparseable, ` +
-          `${result.no_exhibits} without exhibits, ${result.noop} already-done, ${result.failed} failed`,
+          `${result.no_exhibits} without exhibits, ${result.noop} already-done, ${result.failed} failed; ${result.dropped} quotes dropped`,
       );
       incomplete = drainIncomplete(result);
     }

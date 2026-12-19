@@ -110,6 +110,14 @@ export type ReleaseReply = { quarterEnd: IsoDate | null; statements: ReleaseStat
 // "extracted": at least one verified statement stored. "noop": a concurrent
 // run already processed the claim.
 export type ExtractReleaseOutcome = "extracted" | "empty" | "unparseable" | "no_exhibits" | "noop";
+// Why a prompt's text counts as unread: its reply stopped at the token limit,
+// was not the expected shape, or quoted nothing that is in the filing.
+export type UnreadCause = "truncated" | "malformed" | "misquoted";
+// dropped counts the model's quotes that were not stored: not in the filing,
+// or not a whole sentence of it (verifyStatement).
+export type ExtractReleaseResult =
+  | { outcome: "unparseable"; cause: UnreadCause }
+  | { outcome: Exclude<ExtractReleaseOutcome, "unparseable">; dropped: number };
 
 // Item 2.02 claims whose release is not yet read for figures, with what is
 // needed to fetch the filing. One read before figures existed is read again.
@@ -330,6 +338,17 @@ export function verifyStatement<S extends { quote: string }>(
   return null;
 }
 
+// Whether the model read the text: some quote is in an exhibit word for word,
+// a whole sentence or not. A slide deck's text is one run of bullets with no
+// sentence in it, so verifyStatement stores none of its quotes though each is
+// copied exactly (#948).
+function quotesFiling(statements: ReadonlyArray<{ quote: string }>, exhibits: ReadonlyArray<ReleaseExhibit>): boolean {
+  return statements.some((statement) => {
+    const quote = canonicalText(statement.quote);
+    return quote.length >= MIN_QUOTE_CHARS && exhibits.some((exhibit) => exhibit.text.includes(quote));
+  });
+}
+
 // A block ending in a colon, semicolon, comma or dash, or in a word that joins
 // it to more ("but", "and", "of"), runs on into the next ("This is not company
 // guidance -", "due to stronger demand,", "This is not company guidance but"):
@@ -492,13 +511,13 @@ export async function completeLogged(
 export async function extractReleaseStatements(
   deps: ExtractReleaseDeps,
   candidate: ReleaseCandidate,
-): Promise<ExtractReleaseOutcome> {
+): Promise<ExtractReleaseResult> {
   const exhibits = await fetchReleaseExhibits(deps.secClient, candidate.issuerCik, candidate.accession);
   let model: string | null = null;
   // Every prompt is read.
   const proposed: ReleaseStatement[] = [];
   const ends: Array<IsoDate | null> = [];
-  let unparseable = false;
+  let unread: UnreadCause | null = null;
   const prompts = releasePrompts(exhibits);
   for (const [index, prompt] of prompts.entries()) {
     const completion = await completeLogged(
@@ -513,9 +532,8 @@ export async function extractReleaseStatements(
     const reply = parseReleaseReply(completion.text);
     // A prompt none of whose quotes is in the filing has its text unread, as
     // one answered badly does, whatever the others found.
-    if (reply === null || (reply.statements.length > 0 && !reply.statements.some((statement) => verifyStatement(statement, exhibits)))) {
-      unparseable = true;
-    }
+    if (reply === null) unread ??= completion.truncated ? "truncated" : "malformed";
+    else if (reply.statements.length > 0 && !quotesFiling(reply.statements, exhibits)) unread ??= "misquoted";
     proposed.push(...(reply?.statements ?? []));
     ends.push(reply?.quarterEnd ?? null);
   }
@@ -541,14 +559,14 @@ export async function extractReleaseStatements(
   // filing again (as after a transport error); the attempt is still recorded
   // for audit. Only replies of no statements make it "empty". ponytail: one the
   // model always answers badly is retried every run.
-  if (unparseable) {
+  if (unread !== null) {
     await writeToolCallLog(deps.db, {
       tool_name: "extract_earnings_release",
       args: { claim_id: candidate.claimId, accession: candidate.accession, model },
-      result: { outcome: "unparseable", exhibits: exhibits.map((exhibit) => exhibit.type), proposed: proposed.length },
+      result: { outcome: "unparseable", cause: unread, exhibits: exhibits.map((exhibit) => exhibit.type), proposed: proposed.length },
       status: "partial",
     });
-    return "unparseable";
+    return { outcome: "unparseable", cause: unread };
   }
   // The figures of each guide for the next quarter and of each of the
   // quarter's actuals, read only once the release's quarter is known. Without
@@ -556,7 +574,7 @@ export async function extractReleaseStatements(
   const filedOn = candidate.effectiveTime?.slice(0, 10) ?? null;
   const figured = quarterEnd === null || filedOn === null ? [] : found.filter((pick) =>
     pick.kind === "guidance" ? pick.target === "next_quarter" : pick.kind === "result" && pick.about === "quarter");
-  const outcome: ExtractReleaseOutcome = exhibits.length === 0
+  const outcome = exhibits.length === 0
     ? "no_exhibits"
     : verified.size > 0 || figured.length > 0
     ? "extracted"
@@ -654,18 +672,18 @@ export async function extractReleaseStatements(
       status: outcome === "extracted" ? "ok" : "skipped",
     });
   });
-  return applied ? outcome : "noop";
+  return { outcome: applied ? outcome : "noop", dropped: proposed.length - found.length };
 }
 
-export type ExtractReleaseDrainResult = Record<ExtractReleaseOutcome | "failed", number>;
+export type ExtractReleaseDrainResult = Record<ExtractReleaseOutcome | "failed" | "dropped", number>;
 
 // Drain the backlog by a claim_id keyset, advancing past failures so one bad
 // filing never blocks the rest; a failed claim stays a candidate for next time.
 export async function runReleaseExtractionDrain(
   deps: ExtractReleaseDeps,
-  opts: { limit?: number; pageSize?: number; onClaim?: (candidate: ReleaseCandidate, result: ExtractReleaseOutcome | { error: unknown }) => void } = {},
+  opts: { limit?: number; pageSize?: number; onClaim?: (candidate: ReleaseCandidate, result: ExtractReleaseResult | { error: unknown }) => void } = {},
 ): Promise<ExtractReleaseDrainResult> {
-  const result: ExtractReleaseDrainResult = { extracted: 0, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0 };
+  const result: ExtractReleaseDrainResult = { extracted: 0, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0, dropped: 0 };
   let cursor = ZERO_UUID;
   // ponytail: a release left unread is read again first each run, so it spends
   // that run's limit; skip such releases by age if they ever crowd the limit out.
@@ -676,9 +694,10 @@ export async function runReleaseExtractionDrain(
       cursor = candidate.claimId;
       left -= 1;
       try {
-        const outcome = await extractReleaseStatements(deps, candidate);
-        result[outcome] += 1;
-        opts.onClaim?.(candidate, outcome);
+        const read = await extractReleaseStatements(deps, candidate);
+        result[read.outcome] += 1;
+        if (read.outcome !== "unparseable") result.dropped += read.dropped;
+        opts.onClaim?.(candidate, read);
       } catch (error) {
         result.failed += 1;
         opts.onClaim?.(candidate, { error });

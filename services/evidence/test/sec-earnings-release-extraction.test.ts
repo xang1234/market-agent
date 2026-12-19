@@ -372,7 +372,8 @@ test("an earnings release's verified quotes become management claims, once", { s
   const [candidate] = await findReleaseCandidates(client);
   assert.equal(candidate?.claimId, seeded.claimId);
   assert.equal(candidate?.accession, ACCESSION);
-  assert.equal(await extractReleaseStatements(deps, candidate!), "extracted");
+  // The invented quote is dropped.
+  assert.deepEqual(await extractReleaseStatements(deps, candidate!), { outcome: "extracted", dropped: 1 });
   // The model saw both exhibits, and only them.
   assert.match(calls[0]!, /\[EX-99\.1\][\s\S]*\[EX-99\.2\]/);
   assert.doesNotMatch(calls[0]!, /xs:schema/);
@@ -403,7 +404,7 @@ test("an earnings release's verified quotes become management claims, once", { s
 
   // Processed once: no longer a candidate, and a second pass over it changes nothing.
   assert.deepEqual(await findReleaseCandidates(client), []);
-  assert.equal(await extractReleaseStatements(deps, candidate!), "noop");
+  assert.equal((await extractReleaseStatements(deps, candidate!)).outcome, "noop");
   assert.equal((await client.query(`select 1 from claims where predicate like 'management.%' or predicate like 'guidance.%'`)).rowCount, 3);
 });
 
@@ -422,7 +423,7 @@ test("a release the model answers badly stays a candidate, with nothing stored",
   assert.equal(audit.rowCount, 1);
   // And a run leaving it unread does not finish clean.
   assert.equal(drainIncomplete(result), true);
-  assert.equal(drainIncomplete({ extracted: 1, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0 }), false);
+  assert.equal(drainIncomplete({ extracted: 1, empty: 0, unparseable: 0, no_exhibits: 0, noop: 0, failed: 0, dropped: 0 }), false);
 });
 
 test("a reply whose every quote fails verification is read again, not marked empty", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -431,6 +432,8 @@ test("a reply whose every quote fails verification is read again, not marked emp
   const seeded = await seedItem202(client);
   const { llm } = fakeLlm(JSON.stringify({ quarter_end: "2025-04-27", statements: [
     { kind: "explanation", metric: "revenue", about: "quarter", quote: "Revenue grew because every hyperscaler doubled its orders." },
+    // In any release, so it shows no reading of this one.
+    { kind: "result", metric: "revenue", about: "quarter", quote: "Revenue" },
   ] }));
   const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(SUBMISSION) });
   assert.equal(result.unparseable, 1);
@@ -459,6 +462,43 @@ test("a prompt whose every quote fails verification leaves the filing to read ag
   assert.ok(calls > 1, "the release took several prompts");
   assert.equal(result.unparseable, 1);
   assert.deepEqual((await findReleaseCandidates(client)).map((candidate) => candidate.claimId), [seeded.claimId]);
+});
+
+// Citizens' Q2 2026 8-K (0000759944-26-000133), cut down: a sentence of its
+// EX-99.1, and two slides of its EX-99.2. The deck files each slide as an image
+// with the slide's text in one hidden run, so no quote of it is a sentence.
+const CITIZENS_NII = "Net interest income of $1.6 billion increased 4.4%, reflecting a higher net interest margin along with a 2% increase in average interest-earning assets.";
+const CITIZENS_SLIDES = [
+  "Strong ACL coverage of 1.48% ■ EPS of $1.30, up 15% QoQ, and 41% YoY, reflecting strong PPNR growth ■ ROTCE of 13.9%, up 172 bps QoQ",
+  "Noninterest expense of $1.4 billion, up 1% - Salaries and benefits decreased $13 million, primarily reflecting lower payroll taxes given seasonality - Outside services increased $12 million",
+];
+const SLIDE_FRAGMENTS = [
+  "EPS of $1.30, up 15% QoQ, and 41% YoY, reflecting strong PPNR growth",
+  "Salaries and benefits decreased $13 million, primarily reflecting lower payroll taxes given seasonality",
+];
+
+test("a release whose slide deck gives only fragments is read: its sentences are stored, the fragments dropped and counted", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
+  const { databaseUrl } = await bootstrapDatabase(t, "release-slides");
+  const client = await connectedClient(t, databaseUrl);
+  const seeded = await seedItem202(client, { name: "Citizens Financial Group Inc", cik: 759944, accession: "0000759944-26-000133", filedOn: "2026-07-16" });
+  // Each exhibit long enough to be a prompt of its own.
+  const filler = Array.from({ length: 800 }, (_, n) => `<p>Paragraph ${n} restates a figure from the quarter.</p>`).join("");
+  const submission = [
+    `<DOCUMENT>\n<TYPE>EX-99.1\n<TEXT>\n<html><body><p>${CITIZENS_NII}</p>${filler}</body></html>\n</TEXT>\n</DOCUMENT>`,
+    `<DOCUMENT>\n<TYPE>EX-99.2\n<TEXT>\n<html><body>${CITIZENS_SLIDES.map((slide) => `<div><img src="slide.jpg"><div><font size="1" style="font-size:1pt;color:white">${slide}</font></div></div>`).join("")}${filler}</body></html>\n</TEXT>\n</DOCUMENT>`,
+  ].join("\n");
+  const { llm, calls } = scriptedLlm([
+    { quarter_end: "2026-06-30", statements: [explains("revenue", "quarter", CITIZENS_NII)] },
+    { quarter_end: "2026-06-30", statements: SLIDE_FRAGMENTS.map((quote) => explains("other", "quarter", quote)) },
+  ]);
+  const result = await runReleaseExtractionDrain({ db: client, llm, secClient: fakeSec(submission) });
+  assert.equal(calls.length, 2);
+  assert.equal(result.extracted, 1);
+  assert.equal(result.dropped, 2);
+  assert.deepEqual(periodsOf(await releaseClaims(client, seeded.documentId)), [
+    ["management.explanation.revenue", CITIZENS_NII, "fiscal_q", "2026-06-30"],
+  ]);
+  assert.deepEqual(await findReleaseCandidates(client), []);
 });
 
 test("a model call that fails is recorded for audit, and the filing stays a candidate", { skip: !dockerAvailable(), timeout: 180_000 }, async (t) => {
@@ -638,7 +678,7 @@ test("two Item 2.02 claims of one release, extracted at once, store each sentenc
   const { llm } = fakeLlm(amdQ2Reply("2025-06-28"));
   const sessions = [await racing(), await racing()];
   const outcomes = await Promise.all(candidates.map((candidate, n) => extractReleaseStatements({ db: sessions[n]!, llm, secClient: fakeSec(AMD_Q2_SUBMISSION) }, candidate)));
-  assert.deepEqual(outcomes, ["extracted", "extracted"]);
+  assert.deepEqual(outcomes.map((read) => read.outcome), ["extracted", "extracted"]);
   assert.deepEqual(periodsOf(await releaseClaims(client, seeded.documentId)), [
     ["guidance.revenue", AMD_GUIDANCE, null, null],
     ["management.explanation.gross_margin", MI308_EXPLANATION, "fiscal_q", "2025-06-28"],
