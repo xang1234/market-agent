@@ -313,20 +313,23 @@ export type FinanceLeasePlacement =
  * for one the filing has without a usable figure; `debt` each debt component
  * stated for the date; `named` the line the filing names for a lease.
  *
- * 1. A named line decides: a debt line on file and as large as the lease holds
- *    it, any other line does not, and one shared between the two cannot tell.
- * 2. A debt and lease line holds its term's lease by its definition, and beside
- *    a noncurrent one so does current debt ("current maturity of long-term debt
- *    and capital lease obligations"): MU's 10-K names both.
+ * A lease is read as its current and noncurrent terms: the parts stated, or one
+ * part and the rest of the undivided figure. Each term is placed on its own:
+ *
+ * 1. A named line decides: a debt line on file, above zero and as large as the
+ *    lease holds it, any other line does not, and one shared between the two
+ *    cannot tell. The line of an undivided figure is that of a part with none.
+ * 2. A debt and lease line holds its term's lease by its definition, on the same
+ *    terms, and beside a noncurrent one so does current debt ("current maturity
+ *    of long-term debt and capital lease obligations"): MU's 10-K names both.
  * 3. Where no debt line of its term is as large as the lease, none holds it.
  * 4. Otherwise nothing says. us-gaap defines long-term debt without leases, yet
  *    HCA's holds 758M of them, and equal figures cannot tell IBM, whose line
  *    holds its leases, from LIN, whose does not.
  *
- * The parts stand for the undivided figure they come to. Where the two disagree
- * neither is taken: Cencora's FY2019 10-K states 320.518M noncurrent beside an
- * undivided zero. One part beside a larger undivided figure leaves the rest in
- * no part, so the undivided figure stands where both are in the same place.
+ * Parts that do not come to the undivided figure leave neither to take: Cencora's
+ * FY2019 10-K states 320.518M noncurrent beside an undivided zero. The rest of an
+ * undivided figure has no row of its own, so it counts only with its part.
  */
 export function placeFinanceLeases(
   leases: ReadonlyMap<FinanceLeaseKey, ExactRational | null>,
@@ -335,15 +338,14 @@ export function placeFinanceLeases(
 ): FinanceLeasePlacement[] {
   const noncurrent = debt.has("long_term_debt_and_lease_noncurrent") ? ["long_term_debt_and_lease_noncurrent"] : [];
   const current = debt.has("long_term_debt_and_lease_current") ? ["long_term_debt_and_lease_current"] : noncurrent.length > 0 && debt.has("debt_current") ? ["debt_current"] : [];
-  const place = (metric_key: FinanceLeaseKey): FinanceLeasePlacement[] => {
-    const lease = leases.get(metric_key) ?? null;
+  const place = (metric_key: FinanceLeaseKey, lease: ExactRational | null, line: FinanceLeaseLine | undefined): FinanceLeasePlacement[] => {
     if (lease !== null && rationalSign(lease) === 0) return [];
     const heldBy = (by: string, keys: ReadonlyArray<MetricKey>): FinanceLeasePlacement[] => {
-      const together = total(keys.map((key) => debt.get(key) ?? null));
-      const holds = together !== null && rationalSign(together) > 0 && (lease === null || compareRationals(together, lease) >= 0);
+      const lines = keys.map((key) => debt.get(key) ?? ZERO);
+      const together = total(lines);
+      const holds = lines.every((value) => rationalSign(value) > 0) && together !== null && (lease === null || compareRationals(together, lease) >= 0);
       return [holds ? { metric_key, placed: "held", by } : { metric_key, placed: "unplaced" }];
     };
-    const line = named.get(metric_key);
     if (line?.kind === "debt") return heldBy(line.line, line.metric_keys);
     if (line !== undefined) return [lease === null || line.kind === "split" ? { metric_key, placed: "unplaced" } : { metric_key, placed: "counted", line }];
     const undivided = metric_key === "finance_lease";
@@ -356,38 +358,51 @@ export function placeFinanceLeases(
   };
 
   const whole = leases.get("finance_lease");
-  const parts = FINANCE_LEASE_KEYS.filter((key) => key !== "finance_lease" && leases.has(key));
-  if (whole === undefined) return parts.flatMap(place);
-  if (parts.length === 0) return place("finance_lease");
+  const parts = LEASE_TERMS.filter((key) => leases.has(key));
+  const line = named.get("finance_lease");
+  const placePart = (key: FinanceLeaseKey, lease: ExactRational | null) => place(key, lease, named.get(key) ?? line);
+  const placeParts = () => parts.flatMap((key) => placePart(key, leases.get(key)!));
+  if (whole === undefined) return placeParts();
+  if (parts.length === 0) return place("finance_lease", whole, line);
+
+  // The undivided figure where both terms are in debt lines or both are in none: the rest of it has no row to count apart.
+  const asOne = (figure: (key: FinanceLeaseKey) => ExactRational | null): FinanceLeasePlacement[] => {
+    const terms = LEASE_TERMS.flatMap((key) => placePart(key, figure(key)));
+    // Two lines of their own are two leases, the undivided concept on one of them.
+    const apart = line?.kind === "own" && parts.some((key) => named.get(key)?.kind === "own");
+    // Two parts at zero place nothing beside an undivided figure that cannot be used.
+    if (terms.length === 0) return [{ metric_key: "finance_lease", placed: "unplaced" }];
+    if (!apart && terms.every((term) => term.placed === "held")) return [{ metric_key: "finance_lease", placed: "held", by: [...new Set(terms.map(({ by }) => by))].join(" and ") }];
+    if (!apart && whole !== null && terms.every((term) => term.placed === "counted")) return [{ metric_key: "finance_lease", placed: "counted", line: line ?? null }];
+    return [{ metric_key: "finance_lease", placed: "unplaced" }];
+  };
   const figures = parts.map((key) => leases.get(key)!);
   const sum = total(figures);
-  const line = named.get("finance_lease");
-  if (whole !== null && sum !== null) {
-    if (agree(figures, sum, whole)) return line !== undefined && !parts.some((key) => named.has(key)) ? place("finance_lease") : parts.flatMap(place);
-    if (parts.length === 2 || compareRationals(sum, whole) > 0) return [{ metric_key: "finance_lease", placed: "unplaced", parts: sum }];
-  } else if (parts.length === 2) return parts.flatMap(place);
-  const [part] = place(parts[0]!);
-  const [rest] = place("finance_lease");
-  const partLine = named.get(parts[0]!);
-  // Two lines of their own are two leases, the undivided concept on the noncurrent one.
-  const together = part === undefined || (line === undefined ? part.placed === rest!.placed : partLine === undefined || (partLine.kind === line.kind && line.kind !== "own"));
-  return together ? [rest!] : [{ metric_key: "finance_lease", placed: "unplaced" }];
+  const rest = whole === null || sum === null ? null : subtractRationals(whole, sum);
+  if (whole === null || sum === null || rest === null) {
+    const above = whole !== null && figures.some((figure) => figure && compareRationals(figure, whole) > 0);
+    return above ? [{ metric_key: "finance_lease", placed: "unplaced" }] : asOne((key) => leases.get(key) ?? null);
+  }
+  // One part short of the undivided figure leaves a rest; a part is above it, or two parts differ from it, by rounding alone.
+  if (parts.length === 1 && rationalSign(rest) > 0) return asOne((key) => leases.get(key) ?? rest);
+  if (!roundsToZero(rest, [...figures, whole])) return [{ metric_key: "finance_lease", placed: "unplaced", parts: sum }];
+  return line !== undefined && !parts.some((key) => named.has(key)) ? place("finance_lease", whole, line) : placeParts();
 }
+
+const LEASE_TERMS = ["finance_lease_current", "finance_lease_noncurrent"] as const;
 
 function total(values: ReadonlyArray<ExactRational | null>): ExactRational | null {
   return values.reduce<ExactRational | null>((sum, value) => sum && value && addRationals(sum, value), ZERO);
 }
 
 /**
- * Whether stated parts come to an undivided figure: exactly, or for two parts within one unit of the last digit any of the
- * three is printed to. companyfacts keeps no printed decimals, so a unit is read from trailing zeros and is a million at most.
+ * Whether what is left between figures is their rounding: at most half a unit of the last digit each is printed to.
+ * companyfacts keeps no printed decimals, so a unit is read from trailing zeros and is a million at most.
  */
-function agree(parts: ReadonlyArray<ExactRational>, sum: ExactRational, whole: ExactRational): boolean {
-  if (parts.length < 2) return compareRationals(sum, whole) === 0;
-  const scale = Math.max(-6, ...[...parts, whole].filter((value) => rationalSign(value) !== 0).map(({ numerator }) => numerator.scale));
-  const unit = rationalFromDecimal({ coefficient: 1n, scale })!;
-  const apart = subtractRationals(sum, whole);
-  return apart !== null && compareRationals(apart, unit) <= 0 && compareRationals(subtractRationals(ZERO, apart)!, unit) <= 0;
+function roundsToZero(left: ExactRational, figures: ReadonlyArray<ExactRational>): boolean {
+  const halves = total(figures.map((value) => (rationalSign(value) === 0 ? ZERO : rationalFromDecimal({ coefficient: 5n, scale: Math.max(-6, value.numerator.scale) + 1 }))));
+  const size = rationalSign(left) < 0 ? subtractRationals(ZERO, left) : left;
+  return halves !== null && size !== null && compareRationals(size, halves) <= 0;
 }
 
 export function resolveMetricDefinition(metricKey: MetricKey): MetricDefinition | null {

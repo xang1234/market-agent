@@ -723,8 +723,9 @@ export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBala
     lines[key] = concepts.find((concept) => face.concepts.has(concept) && stated(concept).length > 0)
       ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
   }
-  const paid = ["FinanceLeaseLiabilityPaymentsDue", "FinanceLeasePrincipalPayments"].some((concept) => stated(concept).some((value) => value.val !== 0));
-  return Object.keys(lines).length === 0 && paid ? { finance_lease: null } : lines;
+  const due = stated("FinanceLeaseLiabilityPaymentsDue");
+  const payments = due.length > 0 ? due : stated("FinanceLeasePrincipalPayments");
+  return Object.keys(lines).length === 0 && payments.some((value) => value.val !== 0) ? { finance_lease: null } : lines;
 }
 
 /**

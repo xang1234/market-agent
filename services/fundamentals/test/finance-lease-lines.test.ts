@@ -96,6 +96,8 @@ test("a finance lease no line is known to hold is named with none; one stated at
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 133_000_000 }), { finance_lease: null });
   assert.deepEqual(linesOf(REVIEWED.FCX!, { FinanceLeasePrincipalPayments: { val: 37_000_000, start: "2025-01-01" } }), { finance_lease: null });
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: 0 }), {});
+  // Cytokinetics FY2025 paid its last finance lease off in the year and states zero due.
+  assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 0, FinanceLeasePrincipalPayments: { val: 204_000, start: "2025-01-01" } }), {});
   assert.deepEqual(linesOf(brkr, { FinanceLeaseLiabilityPaymentsDue: 150_000_000, FinanceLeaseLiabilityNoncurrent: 94_000_000 }), { finance_lease_noncurrent: null }, "payments beside a liability add no second lease");
 });
 

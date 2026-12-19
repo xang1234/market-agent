@@ -14,6 +14,7 @@ import { displayValue, rational, type BalanceComponentPresence, type BalanceFace
 
 const DEBT_KEYS: ReadonlySet<string> = new Set(BALANCE_COMPONENTS.filter(({ side }) => side === "debt").map(({ metric_key }) => metric_key));
 const LEASE_KEYS: ReadonlySet<string> = new Set(FINANCE_LEASE_KEYS);
+const ZERO = rational("0")!;
 
 export type PlacedLease = Exclude<FinanceLeasePlacement, { placed: "unplaced" }>;
 
@@ -53,17 +54,20 @@ export function financeLeasesAt(input: Readonly<{
       const value = rational(row.value);
       leases.set(key, value !== null && rationalSign(value) >= 0 ? value : null);
     } else {
-      const explained = key === "finance_lease" ? balances.has("finance_lease_current") && balances.has("finance_lease_noncurrent") : balances.has("finance_lease");
+      // The two parts explain an undivided figure left out, and it a part. At zero they do not explain one the 10-K states.
+      const others = (key === "finance_lease" ? ["finance_lease_current", "finance_lease_noncurrent"] : ["finance_lease"]).map((other) => balances.get(other));
+      const explained = others.every((other) => other !== undefined);
+      const positive = explained && others.some((other) => rationalSign(rational(other!.value) ?? ZERO) > 0);
       const reported = presence?.[key];
-      // A figure on file for the date that cannot be used, such as two filings' that differ, is unknown whatever a balance sheet states.
+      // A figure on file for the date that cannot be used, such as two filings' that differ, is unknown whatever else is stated.
       const disputed = reported?.ineligible_ends.includes(end) || stored.some((other) => other.metric_key === key && other.period_end === end);
       // With no read of the date's balance sheet, a lease an earlier filing reported is unknown here, never zero, as a debt line is.
       const earlier = stated === null && ((reported?.earliest_end != null && reported.earliest_end <= end)
         || stored.some((other) => other.metric_key === key && other.period_end !== null && other.period_end <= end));
-      if (!explained && (disputed || earlier)) {
+      if (disputed || (earlier && !explained)) {
         leases.set(key, null);
         unstated.add(key);
-      } else if (stated !== null && Object.hasOwn(stated, key)) leases.set(key, null);
+      } else if (stated !== null && Object.hasOwn(stated, key) && !positive) leases.set(key, null);
     }
   }
 
@@ -73,16 +77,17 @@ export function financeLeasesAt(input: Readonly<{
   if (apart !== undefined) return withheld(`the finance lease parts the filing states come to ${money("finance_lease", apart.parts)} where its undivided figure is ${money("finance_lease", leases.get("finance_lease")!)}`);
   const unplaced = placed.filter((lease) => lease.placed === "unplaced").map(({ metric_key }) => metric_key);
   if (unplaced.length === 0) return { status: "ok", leases: placed.filter((lease) => lease.placed !== "unplaced") };
-  const stating = unplaced.filter((key) => !unstated.has(key));
+  // A part nothing states leaves the undivided figure unplaced for that reason alone.
+  const stating = unplaced.filter((key) => !unstated.has(key) && !(key === "finance_lease" && unstated.size > 0));
   if (stating.length === 0) return { status: "unverified", reason: "missing" };
   const figures = stating.flatMap((key) => {
     const value = leases.get(key);
     const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
-    return value ? [`a ${term}finance lease liability of ${money(key, value)}`] : [];
+    return value && rationalSign(value) > 0 ? [`a ${term}finance lease liability of ${money(key, value)}`] : [];
   });
-  if (figures.length === 0) return withheld("the filing states finance leases but no liability figure for them, so the sum would leave them out");
+  if (figures.length === 0) return withheld("the filing states finance leases with no liability figure on file for them, so the sum would leave them out");
   const them = figures.length === 1 ? "it" : "them";
-  return withheld(`the filing states ${figures.join(" and ")} without naming a balance sheet line that holds ${them}, so a debt line may already hold ${them}`);
+  return withheld(`the filing states ${figures.join(" and ")}, and what was read of it does not settle whether a debt line already holds ${them}`);
 }
 
 /** How total debt reads each finance lease, for its formula and notes. */

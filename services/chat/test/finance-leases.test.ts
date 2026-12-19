@@ -89,7 +89,7 @@ test("a finance lease inside a debt and lease line is never counted twice (#949)
   certifies("TMO, which states its leases undivided", read(TMO, faces(faceAt({ finance_lease: null }))), 39_385_000_000n, 9_852_000_000n);
   // A line smaller than the lease cannot hold it, so what the definition says is not what the filer did.
   withheld("a debt and lease line smaller than the lease", read({ ...HD, long_term_debt_and_lease_noncurrent: "2000000000" }, faces(faceAt(none))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $2.68B without naming a balance sheet line that holds it, so a debt line may already hold it`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $2.68B, and what was read of it does not settle whether a debt line already holds it`);
 });
 
 test("a finance lease the filing puts inside a plain debt line is not added; one it places nowhere withholds total debt by name (#949)", () => {
@@ -98,15 +98,15 @@ test("a finance lease the filing puts inside a plain debt line is not added; one
     46_492_000_000n, 1_040_000_000n, ["finance lease current not added, since us-gaap:DebtCurrent already holds it"]);
 
   const COST = { cash_and_equivalents: "20207000000", long_term_debt_current: "2248000000", long_term_debt_noncurrent: "3914000000", finance_lease_current: "94000000", finance_lease_noncurrent: "1319000000", finance_lease: "1413000000" };
-  const why = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a current finance lease liability of $94.00M and a noncurrent finance lease liability of $1.32B without naming a balance sheet line that holds them, so a debt line may already hold them`;
+  const why = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a current finance lease liability of $94.00M and a noncurrent finance lease liability of $1.32B, and what was read of it does not settle whether a debt line already holds them`;
   withheld("a COST whose 10-K names no line", read(COST, faces(faceAt({ finance_lease_current: null, finance_lease_noncurrent: null, finance_lease: null }))), why);
   withheld("COST with no read of the date's balance sheet", read(COST), why);
   const MSFT = { cash_and_equivalents: "20935000000", long_term_debt_current: "9227000000", long_term_debt_noncurrent: "31067000000", finance_lease: "66594000000" };
-  const undivided = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $66.59B without naming a balance sheet line that holds it, so a debt line may already hold it`;
+  const undivided = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $66.59B, and what was read of it does not settle whether a debt line already holds it`;
   withheld("MSFT, which states its leases undivided, with no line named", read(MSFT, faces(faceAt({ finance_lease: null }))), undivided);
   withheld("an undivided lease split between a debt line and another", read(MSFT, faces(faceAt({ finance_lease: "LongTermDebtCurrent and OtherLiabilitiesNoncurrent" }))), undivided);
   withheld("INTC, which states lease payments due and no liability", read({ cash_and_equivalents: "14265000000", debt_current: "2499000000", long_term_debt_noncurrent: "44086000000" }, faces(faceAt({ finance_lease: null }))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases but no liability figure for them, so the sum would leave them out`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases with no liability figure on file for them, so the sum would leave them out`);
 });
 
 test("a finance lease inside a line that is no debt is counted from its own figure, and the line is named (#949)", () => {
@@ -147,10 +147,10 @@ test("one lease part beside a larger undivided figure stands only where both are
   const BA = { cash_and_equivalents, debt_current: "8461000000", long_term_debt_and_lease_noncurrent: "45637000000", finance_lease_current: "111000000", finance_lease: "250000000" };
   certifies("Boeing FY2025, both in its debt and lease lines", read(BA, faces(faceAt({ finance_lease_current: null, finance_lease: null }))), 54_098_000_000n, 900_000_000n);
   const unplaced = (why: string, lines: BalanceFaceRead["finance_lease_lines"]) => withheld(why, read(BA, faces(faceAt(lines))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $250.00M without naming a balance sheet line that holds it, so a debt line may already hold it`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $250.00M, and what was read of it does not settle whether a debt line already holds it`);
   unplaced("the current part on a line of its own, the rest in the debt and lease line", { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: null });
   withheld("an undivided figure with no amount, its current part on a line of its own", read({ ...BA, finance_lease: "-1" }, faces(faceAt({ finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: null }))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases but no liability figure for them, so the sum would leave them out`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases with no liability figure on file for them, so the sum would leave them out`);
   unplaced("two lease lines, the undivided concept on the noncurrent one", { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: "FinanceLeaseLiability" });
   unplaced("the part in a debt line, the undivided figure in another", { finance_lease_current: "DebtCurrent", finance_lease: "OtherLiabilitiesNoncurrent" });
 });
@@ -158,14 +158,14 @@ test("one lease part beside a larger undivided figure stands only where both are
 test("a debt line holds a lease only when it is on file and large enough, and a line shared with another liability never does (#949)", () => {
   const HCA = { cash_and_equivalents: "1040000000", long_term_debt_noncurrent: "41603000000", finance_lease_current: "133000000", finance_lease_noncurrent: "625000000", finance_lease: "758000000" };
   const lines = faces(faceAt({ finance_lease_current: "DebtCurrent", finance_lease_noncurrent: "LongTermDebtNoncurrent", finance_lease: null }));
-  const why = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a current finance lease liability of $133.00M without naming a balance sheet line that holds it, so a debt line may already hold it`;
+  const why = `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a current finance lease liability of $133.00M, and what was read of it does not settle whether a debt line already holds it`;
   withheld("the named debt line is not on file", read(HCA, lines), why);
   withheld("the named debt line is smaller than the lease", read({ ...HCA, debt_current: "100000000" }, lines), why);
   // Tribune Publishing FY2020: 7.036M of principal paid, no liability figure, and a debt and lease line at zero.
   withheld("a debt and lease line at zero", read({ cash_and_equivalents: "99000000", long_term_debt_and_lease_noncurrent: "0" }, faces(faceAt({ finance_lease: null }))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases but no liability figure for them, so the sum would leave them out`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases with no liability figure on file for them, so the sum would leave them out`);
   const split = (why: string, debt: Lines, line: string) => withheld(why, read({ cash_and_equivalents: "99000000", ...debt, finance_lease_noncurrent: "100000000" }, faces(faceAt({ finance_lease_noncurrent: line }))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $100.00M without naming a balance sheet line that holds it, so a debt line may already hold it`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $100.00M, and what was read of it does not settle whether a debt line already holds it`);
   split("split with a debt and lease line", { long_term_debt_and_lease_noncurrent: "500000000" }, "LongTermDebtAndCapitalLeaseObligations and OtherLiabilitiesNoncurrent");
   split("split with a debt line smaller than the lease", { long_term_debt_noncurrent: "50000000" }, "LongTermDebtNoncurrent and OtherLiabilitiesNoncurrent");
 });
@@ -196,7 +196,7 @@ test("a finance lease stated at zero adds nothing and says nothing, and an undiv
   certifies("one part at the undivided figure", read({ ...lines, finance_lease_current: "6000000", finance_lease: "6000000" }, faces(faceAt({ finance_lease_current: "AccruedLiabilitiesCurrent", finance_lease: null }))), 38_172_000_000n, 10_727_000_000n);
   // One part beside a larger undivided figure: the rest is in no line the part's own names.
   withheld("one part beside a larger undivided figure", read({ ...lines, finance_lease_current: "6000000", finance_lease: "9000000" }, faces(faceAt({ finance_lease_current: "AccruedLiabilitiesCurrent", finance_lease: null }))),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $9.00M without naming a balance sheet line that holds it, so a debt line may already hold it`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $9.00M, and what was read of it does not settle whether a debt line already holds it`);
 });
 
 test("a store read before finance leases counted as debt withholds total debt until its 10-K is read again (#949)", () => {
@@ -227,11 +227,18 @@ test("a finance lease an earlier 10-K reported and this one's facts leave out is
   assert.ok(unread.notes.some((note) => note.includes("a previously reported cash or debt balance component is missing")), unread.notes.join(" | "));
   // 3M's FY2024 10-K states its noncurrent lease and leaves out the current part its FY2022 one gives: the note names the figure stated.
   withheld("one part stated", read({ ...lines, finance_lease_noncurrent: "47000000" }, {}, prior),
-    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $47.00M without naming a balance sheet line that holds it, so a debt line may already hold it`);
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $47.00M, and what was read of it does not settle whether a debt line already holds it`);
   certifies("its balance sheet read, stating none", read(lines, faces(faceAt({})), prior), 38_166_000_000n, 10_727_000_000n);
+  // The next 10-K's comparative column states a noncurrent lease the year's own 10-K put at an undivided zero.
+  withheld("a lease the comparative column adds", read({ ...lines, finance_lease: "0" }, faces(faceAt({ finance_lease_noncurrent: null }))),
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases with no liability figure on file for them, so the sum would leave them out`);
+  certifies("the undivided figure on file covers a part the comparative column adds", read({ ...lines, finance_lease: "44000000" }, faces(faceAt({ finance_lease_noncurrent: null, finance_lease: "OtherLiabilitiesNoncurrent" }))), 38_210_000_000n, 10_727_000_000n);
   // A balance sheet that states none does not settle a figure the store holds for its date and cannot use.
   for (const [why, result] of [
     ["two filings' figures", read(lines, faces(faceAt({})), [point("finance_lease_noncurrent", "100000000"), point("finance_lease_noncurrent", "200000000")])],
+    ["two filings' undivided figures, beside parts that cannot be checked against either", read({ ...lines, finance_lease_current: "2303000", finance_lease_noncurrent: "12002000" },
+      faces(faceAt({ finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" })), [point("finance_lease", "14093000"), point("finance_lease", "14500000")])],
+    ["two filings' figures for a part, beside an undivided zero", read({ ...lines, finance_lease: "0" }, faces(faceAt({})), [point("finance_lease_noncurrent", "320518000"), point("finance_lease_noncurrent", "321000000")])],
     ["an unverified restatement", read(lines, { ...faces(faceAt({})), balance_presence: ok({ finance_lease_noncurrent: { earliest_end: null, ineligible_ends: [FY], absences: [] } }) })],
   ] as const) assert.deepEqual([result.debt, result.net_cash], [undefined, undefined], why);
   certifies("the undivided figure stands for both parts", read({ ...lines, finance_lease: "44000000" }, faces(faceAt({ finance_lease: "OtherLiabilitiesNoncurrent" })), prior), 38_210_000_000n, 10_727_000_000n);
@@ -265,5 +272,5 @@ test("invested capital and ROIC count finance leases as total debt does, and dec
   assert.equal((dossier.entries.get(data.invested_capital!) as DerivedEntry).numeric_value, "140413000000");
   const unplaced = returns({ finance_lease_current: null, finance_lease_noncurrent: null, finance_lease: null }).data.returns;
   assert.ok(unplaced.kind === "declined" && unplaced.reason_code === "absence_unverified");
-  assert.match(unplaced.text, /a noncurrent finance lease liability of \$5.90B without naming a balance sheet line that holds them/u);
+  assert.match(unplaced.text, /a noncurrent finance lease liability of \$5.90B, and what was read of it does not settle whether a debt line already holds them/u);
 });
