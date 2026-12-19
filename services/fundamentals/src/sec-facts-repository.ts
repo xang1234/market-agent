@@ -17,11 +17,13 @@ import {
   SEC_COVER_COUNT_CONCEPT,
   SEC_INCOME_METRIC_KEYS,
   SEC_METRIC_KEYS_BY_FAMILY,
+  SEC_PRETAX_TOTAL_CONCEPTS,
   US_GAAP_TO_METRIC_KEY,
   secCoverCountValues,
   secFiscalYearWindow,
   secTokenLocator,
   secTokenProofHash,
+  refutedCashFlowValues,
   selectSecConceptValue,
   sourceIdForAccession,
   type ExtractStatementInput,
@@ -33,12 +35,15 @@ import {
   type SecDerivation,
   type SecFetchEvidence,
   type SecSource,
+  type SecPartsSum,
+  type SecShareScale,
   type SecSourceToken,
   type SecValueLocation,
 } from "./sec-edgar.ts";
-import type { ConceptScopeV1, DerivationProofV1, NoncontrollingInterestInferenceV1 } from "../../financial-core/src/contracts.ts";
+import { DERIVATION_PROOF_VERSION, type ConceptScopeV1, type DerivationProofV1, type NoncontrollingInterestInferenceV1, type PeriodDifferenceProofV1, type PretaxFromPartsInferenceV1, type ShareCountScaleInferenceV1 } from "../../financial-core/src/contracts.ts";
 import { resolveMetricDefinition, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { derivationValue } from "../../financial-core/src/derivation.ts";
+import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
 import type { ShareBasis } from "../../financial-core/src/evidence-vocabulary.ts";
 import { explainedBySplits, filingRounding, sameRoundedFigure, splitHistoryCovers, splitsRestate, sumWithinRounding, type RoundedFigure } from "../../financial-core/src/split-adjustment.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
@@ -51,7 +56,7 @@ import {
 import { recordFactFinancialContext } from "../../evidence/src/financial-context.ts";
 import { withPinnedTransaction, type TransactionalQueryExecutor } from "./pinned-transaction.ts";
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
-import { secDerivedLine } from "./sec-derivation-proof.ts";
+import { secDerivedLine, secPartsSumLine } from "./sec-derivation-proof.ts";
 import { recordSecFilingAcceptances, type SecFilingRef } from "./sec-acceptance.ts";
 import { readSecBalanceFace, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secComparativeBalanceSheet, secFaceRetryDueSql, storeSecBalanceFaceRead, type SecBalanceFaceRead, type SecBalanceSheetFiling } from "./sec-balance-absence.ts";
 import { factActiveSql, factKnownAtSql } from "../../evidence/src/fact-activity.ts";
@@ -432,6 +437,7 @@ type Extracted = {
   tokens: ReadonlyMap<string, SecSourceToken>;
   derivations: ReadonlyMap<string, SecDerivation>;
   inferences: ReadonlyMap<string, NoncontrollingInterestInferenceV1>;
+  sums: ReadonlyMap<string, SecPartsSum>;
 };
 
 type IngestInput = {
@@ -798,17 +804,25 @@ async function storeFiling(
     if (!newest && (income?.inferences.size ?? 0) > 0) {
       input.logger?.warn(`sec: a download older than one stored for issuer ${input.issuerId} infers no net income`);
     }
-    // The repair retires stored income facts the filing contradicts, then
-    // stores the filing's in their place (the active identity is unique).
-    const stale = input.income === "repair" && income
-      ? await staleStatementFacts(client, input.issuerId, input.cik, income, input.fetched.facts)
-      : new Map<string, string[]>();
+    // The repair retires stored income and cash flow facts the filing
+    // contradicts, then stores the filing's in their place (the active identity
+    // is unique). A cash flow line can change concept too (#932: MCD's D&A).
+    const stale = new Map<string, string[]>();
+    if (input.income === "repair") {
+      for (const entry of mapped) {
+        if (entry.statement !== income?.statement && entry.statement.family !== "cashflow") continue;
+        for (const [metricKey, ids] of await staleStatementFacts(client, input.issuerId, input.cik, entry, input.fetched.facts)) stale.set(metricKey, ids);
+      }
+    }
     if (!newest) for (const metricKey of income?.inferences.keys() ?? []) stale.delete(metricKey);
     if (stale.size > 0) await invalidateWithDependents(client, input.issuerId, [...stale.values()].flat());
     // Before any fact is stored, so none conflicts with a refuted inference
     // still active. The download's own inferences are never refuted by it, so
     // once one filing has committed this, the rest need not.
-    if (!download.inferencesChecked) await retireRefutedInferences(client, input.issuerId, input.fetched.facts);
+    if (!download.inferencesChecked) {
+      await retireRefutedInferences(client, input.issuerId, input.fetched.facts);
+      await retireRefutedPartsSums(client, input.issuerId, input.fetched.facts);
+    }
     for (const entry of mapped) {
       const statement = newest ? entry.mapped : { ...entry.mapped, lines: entry.mapped.lines.filter((line) => !entry.inferences.has(line.metric_key)) };
       const inserted = await persistStatementFacts(client, statement, clock, {
@@ -816,10 +830,10 @@ async function storeFiling(
         tokens: entry.tokens,
         derivations: entry.derivations,
         inferences: entry.inferences,
+        sums: entry.sums,
         retrievedAt: asOf,
         logger: input.logger,
       });
-      if (entry.statement !== income?.statement) continue;
       for (const [metricKey, oldIds] of stale) {
         const newId = inserted.get(metricKey);
         if (newId) {
@@ -878,11 +892,12 @@ function mapSecStatement(registry: MetricRegistry, statement: NormalizedStatemen
 // contradicts, their ids by metric_key: a metric the statement has, with another value,
 // dates or inference basis; or one of its family the statement lacks, dated for
 // another period (the old selector's comparative, with nothing to replace it),
-// inferred, or an unproven net income that is the download's ProfitLoss for
-// its period (#342: ingestion once stored ProfitLoss as net income, with no
-// proof, and no longer yields it where the filer reports a noncontrolling
-// interest). A value is compared with its token as a precision
-// proof compares them, since one stored from a JS number may round it.
+// inferred, read from a D&A value its own filing refutes (#932), or an unproven
+// net income that is the download's ProfitLoss for its period (#342: ingestion
+// once stored ProfitLoss as net income, with no proof, and no longer yields it
+// where the filer reports a noncontrolling interest). A value is compared with
+// its token as a precision proof compares them, since one stored from a JS
+// number may round it.
 async function staleStatementFacts(
   db: FundamentalsQueryExecutor,
   issuerId: UUID,
@@ -894,6 +909,7 @@ async function staleStatementFacts(
     fact_id: string;
     metric_key: string;
     stored_value: string | null;
+    stored_scale: string;
     period_start: string | null;
     period_end: string;
     inference: NoncontrollingInterestInferenceV1 | null;
@@ -901,7 +917,7 @@ async function staleStatementFacts(
   }>(
     // Dates as text: pg reads a date column as a local-time Date, which can
     // shift a day when written back as ISO.
-    `select f.fact_id::text as fact_id, m.metric_key, f.value_num::text as stored_value,
+    `select f.fact_id::text as fact_id, m.metric_key, f.value_num::text as stored_value, f.scale::text as stored_scale,
             f.period_start::text as period_start, f.period_end::text as period_end, ${INFERENCE_SQL} as inference,
             exists (select 1 from current_fact_precision_attestations a
                      where a.fact_id = f.fact_id and a.precision_class <> 'legacy_unverified') as proven
@@ -923,6 +939,16 @@ async function staleStatementFacts(
   const isProfitLoss = (row: (typeof rows)[number]) => profitLoss.some((value) =>
     (value.start ?? null) === row.period_start && value.end === row.period_end
     && checkTokenAgainstStoredValue(value.val_token ?? String(value.val), row.stored_value).status === "match");
+  const refuted = statement.family === "cashflow"
+    ? refutedCashFlowValues(facts, {
+        fiscal_year: statement.fiscal_year,
+        fiscal_period: statement.fiscal_period,
+        accession_number: statementAccession(facts, statement.fiscal_year, statement.fiscal_period) ?? undefined,
+      })
+    : [];
+  const isRefuted = (row: (typeof rows)[number]) => row.metric_key === "depreciation_and_amortization" && refuted.some((value) =>
+    (value.start ?? null) === row.period_start && value.end === row.period_end
+    && checkTokenAgainstStoredValue(value.val_token ?? String(value.val), row.stored_value).status === "match");
   // A metric can have rows from several filings: every contradicted one goes.
   const stale = new Map<string, string[]>();
   for (const row of rows) {
@@ -930,11 +956,12 @@ async function staleStatementFacts(
     const otherDates = row.period_start !== statement.period_start || row.period_end !== statement.period_end;
     const derivation = derivations.get(row.metric_key);
     const exact = tokens.get(row.metric_key)?.token ?? (derivation && secDerivedLine(cik, statement, row.metric_key, derivation)?.sum);
-    const otherValue = exact
+    // A count read at another scale (#932) is another figure.
+    const otherValue = (line !== undefined && Number(row.stored_scale) !== line.scale) || (exact
       ? checkTokenAgainstStoredValue(exact, row.stored_value).status !== "match"
-      : (row.stored_value === null ? null : Number(row.stored_value)) !== line?.value_num;
+      : (row.stored_value === null ? null : Number(row.stored_value)) !== line?.value_num);
     const otherBasis = !isDeepStrictEqual(claimOf(row.inference), claimOf(inferences.get(row.metric_key)));
-    const unreproduced = line === undefined && (row.inference !== null || (row.metric_key === "net_income" && !row.proven && isProfitLoss(row)));
+    const unreproduced = line === undefined && (row.inference !== null || isRefuted(row) || (row.metric_key === "net_income" && !row.proven && isProfitLoss(row)));
     const contradicted = otherDates || (line !== undefined && (otherValue || otherBasis)) || unreproduced;
     if (contradicted) stale.set(row.metric_key, [...(stale.get(row.metric_key) ?? []), row.fact_id]);
   }
@@ -948,7 +975,7 @@ function claimOf(inference: NoncontrollingInterestInferenceV1 | null | undefined
 }
 
 function extracted(result: ReturnType<typeof extractStatementWithTokens>): Extracted {
-  return { statement: normalizedStatement(result.statement), tokens: result.tokens, derivations: result.derivations, inferences: result.inferences };
+  return { statement: normalizedStatement(result.statement), tokens: result.tokens, derivations: result.derivations, inferences: result.inferences, sums: result.sums };
 }
 
 // The statements of these families for the filing being ingested. A filer that
@@ -1404,6 +1431,7 @@ async function persistStatementFacts(
     tokens: ReadonlyMap<string, SecSourceToken>;
     derivations?: ReadonlyMap<string, SecDerivation>;
     inferences?: ReadonlyMap<string, NoncontrollingInterestInferenceV1>;
+    sums?: ReadonlyMap<string, SecPartsSum>;
     retrievedAt?: string;
     certify?: boolean;
     /** Every line is a balance at its fiscal year's closing date, whatever filing states it (#807). */
@@ -1417,13 +1445,15 @@ async function persistStatementFacts(
   for (const line of statement.lines) {
     const token = provenance.tokens.get(line.metric_key);
     const derivation = provenance.derivations?.get(line.metric_key);
-    const derived = derivation ? secDerivedLine(provenance.cik, statement, line.metric_key, derivation) : null;
-    if (derivation && derived?.status === "unproven") {
+    const partsSum = provenance.sums?.get(line.metric_key);
+    const derived = derivation ? secDerivedLine(provenance.cik, statement, line.metric_key, derivation)
+      : partsSum ? secPartsSumLine(provenance.cik, statement, line.metric_key, partsSum) : null;
+    if ((derivation || partsSum) && derived?.status === "unproven") {
       provenance.logger.warn("sec_edgar derived value left unproven", {
         reason: derived.issue,
         issuer_id: statement.subject.id,
         metric_key: line.metric_key,
-        accession: derivation.minuend.accn,
+        accession: derivation?.minuend.accn ?? partsSum?.parts[0]?.value.accn,
         period_start: statement.period_start,
         period_end: statement.period_end,
       });
@@ -1441,12 +1471,14 @@ async function persistStatementFacts(
           precision_class: "derived_from_source_tokens" as const,
           derivation: proven.proof,
           source_locator: proven.locator,
-          validation_method: "sec_companyfacts_period_difference.v1",
+          validation_method: partsSum ? "sec_companyfacts_parts_sum.v1" : "sec_companyfacts_period_difference.v1",
         };
     const inference = provenance.inferences?.get(line.metric_key) ?? null;
     const qualityFlags = [
       ...(derivation ? [await derivationLineage(db, derivation, provenance.cik, provenance.retrievedAt ?? observedAt, lineageSources)] : []),
       ...(inference ? [inference] : []),
+      ...(token?.scale ? [shareCountScale(token.concept, token.scale)] : []),
+      ...(partsSum && proven ? [pretaxFromParts(partsSum)] : []),
     ];
     const exact = token ? { value: token.token, at: token } : proven && { value: proven.sum, at: proven.at };
     lines.push({ line, derivation, attestation, inference, qualityFlags, exact, value: token?.token ?? derived?.sum ?? line.value_num });
@@ -1521,6 +1553,16 @@ async function persistStatementFacts(
   return insertedIds;
 }
 
+// A total filed only as parts certifies with its parts and the figures that corroborate their sum (#914).
+function pretaxFromParts(sum: SecPartsSum): PretaxFromPartsInferenceV1 {
+  return { kind: "pretax_from_parts", concept: sum.concept, parts: sum.parts.map((part) => part.concept), corroborated_by: [...sum.corroborated_by] };
+}
+
+// A count filed without its scale is read at it, with the figures that prove it (#932).
+function shareCountScale(concept: string, scale: SecShareScale): ShareCountScaleInferenceV1 {
+  return { kind: "share_count_scale", concept, scale: scale.factor, eps_concept: scale.eps_concept, eps: scale.eps, net_income: scale.net_income };
+}
+
 /** What facts are stored from: a statement's period, or a cover count's, and its lines. */
 type FactBatch = Pick<
   MappedStatement,
@@ -1540,8 +1582,8 @@ async function lockStoredExactFacts(
   if (lines.length === 0) return new Map();
   const { rows } = await db.query<{ metric_id: string; fact_id: string }>(
     `select f.metric_id::text as metric_id, f.fact_id::text as fact_id
-       from unnest($8::uuid[], $9::numeric[], $10::text[]) as l(metric_id, value_num, inference)
-       join facts f on f.metric_id = l.metric_id and f.value_num = l.value_num
+       from unnest($8::uuid[], $9::numeric[], $10::text[], $11::numeric[]) as l(metric_id, value_num, inference, scale)
+       join facts f on f.metric_id = l.metric_id and f.value_num = l.value_num and f.scale = l.scale
                    and (${INFERENCE_SQL} - 'checked') is not distinct from (l.inference::jsonb - 'checked')
       where f.subject_kind = 'issuer' and f.subject_id = $1 and f.period_kind = $2
         and f.fiscal_year = $3 and f.fiscal_period = $4 and f.source_id = $5 and f.method = 'reported'
@@ -1559,6 +1601,7 @@ async function lockStoredExactFacts(
       lines.map(({ line }) => line.metric_id),
       lines.map(({ exact }) => exact.value),
       lines.map(({ inference }) => (inference === null ? null : JSON.stringify(inference))),
+      lines.map(({ line }) => line.scale),
     ],
   );
   const locked = new Map<string, string>();
@@ -1646,6 +1689,29 @@ async function retireRefutedInferences(db: FundamentalsQueryExecutor, issuerId: 
   if (refuted.length > 0) await invalidateWithDependents(db, issuerId, refuted);
 }
 
+// A total derived from its parts holds only while no filing states another
+// total for its period (#914). Any download can be the first to, so every
+// filing's transaction checks them all, as it does inferred net income.
+async function retireRefutedPartsSums(db: FundamentalsQueryExecutor, issuerId: UUID, facts: SecCompanyFacts): Promise<void> {
+  const usGaap = facts.facts["us-gaap"];
+  // A download that states no total refutes none.
+  if (!usGaap || !SEC_PRETAX_TOTAL_CONCEPTS.some((concept) => (usGaap[concept]?.units?.USD ?? []).length > 0)) return;
+  const { rows } = await db.query<{ fact_id: string; period_start: string | null; period_end: string; value: string }>(
+    `select f.fact_id::text as fact_id, f.period_start::text as period_start,
+            f.period_end::text as period_end, f.value_num::text as value
+       from facts f
+       join sources s on s.source_id = f.source_id
+      where f.subject_kind = 'issuer' and f.subject_id = $1 and s.provider = 'sec_edgar'
+        and ${factActiveSql("f")}
+        and f.quality_flags @> '[{"kind": "pretax_from_parts"}]'::jsonb`,
+    [issuerId],
+  );
+  const refuted = rows.filter((row) => SEC_PRETAX_TOTAL_CONCEPTS.some((concept) => (usGaap[concept]?.units?.USD ?? []).some((value) =>
+    (value.start ?? null) === row.period_start && value.end === row.period_end
+      && checkTokenAgainstStoredValue(value.val_token ?? String(value.val), row.value).status !== "match"))).map((row) => row.fact_id);
+  if (refuted.length > 0) await invalidateWithDependents(db, issuerId, refuted);
+}
+
 // repair:issuer-splits keeps the live issuer of a golden ticker and moves the
 // golden dataset's illustrative figures onto it (issuer-splits.ts). Each one a
 // filing reports for its metric and period is retired as a stale fact is. The
@@ -1674,8 +1740,10 @@ export async function retireGoldenFacts(db: FundamentalsQueryExecutor, issuerId:
   );
 }
 
-// Invalidates the facts and every active fact of the issuer derived from one
-// (analyze's quality_flags input_fact_ids), at any depth.
+// Invalidates the facts and every active fact of the issuer that rests on one,
+// at any depth: derived from it (analyze's quality_flags input_fact_ids), or its
+// restatement, which as_restated would otherwise read over the replacement (#932).
+// The restatement walk stores again those that restate the replacement.
 async function invalidateWithDependents(db: FundamentalsQueryExecutor, issuerId: UUID, factIds: ReadonlyArray<string>): Promise<void> {
   await db.query(
     `with recursive refuted(fact_id) as (
@@ -1684,7 +1752,8 @@ async function invalidateWithDependents(db: FundamentalsQueryExecutor, issuerId:
        select d.fact_id
          from refuted r
          join facts d on d.subject_kind = 'issuer' and d.subject_id = $1 and d.invalidated_at is null
-                     and d.quality_flags @> jsonb_build_array(jsonb_build_object('input_fact_ids', jsonb_build_array(r.fact_id::text)))
+                     and (d.quality_flags @> jsonb_build_array(jsonb_build_object('input_fact_ids', jsonb_build_array(r.fact_id::text)))
+                       or (d.method = 'restated' and d.supersedes = r.fact_id))
      )
      update facts f set invalidated_at = now(), updated_at = now()
        from refuted r
@@ -1745,7 +1814,8 @@ export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
 // quality_flags: productive assets may include purchased intangibles, and a
 // continuing-operations line excludes discontinued operations. So do dividends
 // and repurchases a filer tags for every class of equity instead of common
-// stock (#910), and interest expense a filer tags only as nonoperating.
+// stock (#910), interest expense a filer tags only as nonoperating, and D&A a
+// filer tags without depletion (MCD) or as depreciation alone (UNP, #932).
 // Extraction reads a filing that tags both as its reviewed concept
 // (US_GAAP_TO_METRIC_KEY's order).
 function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | null {
@@ -1756,6 +1826,8 @@ function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | n
   if (metricKey === "dividends_paid" && concept === "PaymentsOfDividends") return { kind: "all_classes_dividends", concept };
   if (metricKey === "share_repurchases" && concept === "PaymentsForRepurchaseOfEquity") return { kind: "all_equity_repurchases", concept };
   if (metricKey === "interest_expense" && concept === "InterestExpenseNonoperating") return { kind: "nonoperating_interest_expense", concept };
+  if (metricKey === "depreciation_and_amortization" && concept === "DepreciationAndAmortization") return { kind: "without_depletion_da", concept };
+  if (metricKey === "depreciation_and_amortization" && concept === "Depreciation") return { kind: "depreciation_only_da", concept };
   return null;
 }
 
@@ -1950,7 +2022,9 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
       return known;
     };
     const roundings = roundingsFor(values);
-    const { derivation } = original;
+    // A sum of parts is revised by retirePartsSumsTotalsRefute, never walked as a period (#914).
+    if (original.derivation !== null && original.derivation.version !== DERIVATION_PROOF_VERSION) continue;
+    const derivation = original.derivation;
     const record = async (later: LaterStatement, relation: LaterRelation | null) => {
       const current = storedLater.get(`${original.fact_id}|${sourceIdForAccession(later.accession)}`);
       if (current !== undefined && current.disclosure_relation !== relation) {
@@ -1972,7 +2046,7 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
     const unordered = unorderedDates([statements, ...(derivation?.terms ?? []).map((term) => termStatements(values, term))], roundings);
     // Only a figure whose scope can switch is read in every order (#756).
     const sameDay = rescoped.length > 0 ? scopedFiguresByDate(statements, rescoped, roundings, originalFiled) : new Map<string, ScopedFigures[]>();
-    let standing: StatedFigure = { value: original.value, as_filed_on: original.as_filed_on, rounding: roundings.get(originalAccession!) ?? null };
+    let standing: StatedFigure = { value: atScale(original.value, original.scale), as_filed_on: original.as_filed_on, rounding: roundings.get(originalAccession!) ?? null };
     const inputs: RoundedFigure[] = derivation?.terms.map((term) => ({ value: term.raw_token, rounding: roundings.get(term.source.accession) ?? null })) ?? [];
     // A derived figure stands on its unmoved inputs, whose rounding a line may fall within.
     let asDerived = derivation !== null;
@@ -2052,24 +2126,42 @@ async function recordSecRestatements(db: FundamentalsQueryExecutor, input: Resta
 const FORMS_STATING_A_YEAR = ["10-K", "10-K/A"];
 const FORMS_STATING_A_QUARTER = [...FORMS_STATING_A_YEAR, "10-Q", "10-Q/A"];
 
-/** One filing's statement of a period. */
-type PeriodStatement = Readonly<{ accession: string; filed: string; form: string; token: string }>;
+/**
+ * One filing's statement of a period. `token` is the figure the walk compares:
+ * a count filed without its scale (#932) is that token times the scale, and
+ * `as_filed` keeps the filed token and the scale it is read at.
+ */
+type PeriodStatement = Readonly<{ accession: string; filed: string; form: string; token: string; as_filed?: Readonly<{ token: string; scale: SecShareScale }> }>;
 
 // Each filing's one statement of a period, in filing order. A 10-Q states a
 // year-end balance as a comparative, so a year reads 10-Ks only.
 function periodStatements(values: ReadonlyArray<SecConceptValue>, start: string | null, end: string, annual: boolean): PeriodStatement[] {
   const forms = annual ? FORMS_STATING_A_YEAR : FORMS_STATING_A_QUARTER;
-  const byFiling = new Map<string, { filed: string; form: string; tokens: Set<string | null> }>();
+  const byFiling = new Map<string, { filed: string; form: string; tokens: Map<string | null, PeriodStatement["as_filed"]> }>();
   for (const value of values) {
     if (!forms.includes(value.form) || (value.start ?? null) !== start || value.end !== end) continue;
-    const filing = byFiling.get(value.accn) ?? { filed: value.filed, form: value.form, tokens: new Set() };
-    filing.tokens.add(value.val_token ?? null);
+    const filing = byFiling.get(value.accn) ?? { filed: value.filed, form: value.form, tokens: new Map() };
+    filing.tokens.set(statedToken(value), value.scale && value.val_token !== undefined ? { token: value.val_token, scale: value.scale } : undefined);
     byFiling.set(value.accn, filing);
   }
   return [...byFiling].flatMap(([accession, { filed, form, tokens }]) => {
-    const [token, ...others] = tokens;
-    return others.length > 0 || token === null || token === undefined ? [] : [{ accession, filed, form, token }];
+    const [[token, as_filed] = [null, undefined], ...others] = tokens;
+    return others.length > 0 || token === null ? [] : [{ accession, filed, form, token, ...(as_filed ? { as_filed } : {}) }];
   }).sort((left, right) => left.filed.localeCompare(right.filed) || left.accession.localeCompare(right.accession));
+}
+
+// A value's figure as the walk compares it: its token, times the scale a count filed without one is read at (#932).
+function statedToken(value: Pick<SecConceptValue, "val_token" | "scale">): string | null {
+  return value.val_token === undefined ? null : atScale(value.val_token, value.scale?.factor ?? "1");
+}
+
+// An SEC fact's scale is 1 or the power of ten a count is read at.
+function atScale(token: string, factor: string): string {
+  if (factor === "1") return token;
+  const zeros = /^10+$/u.test(factor) ? factor.length - 1 : null;
+  const parsed = parseFinancialDecimal(token);
+  if (zeros === null || !parsed.ok) throw new Error(`sec_edgar: ${token} at scale ${factor} is not a filed figure at a power of ten`);
+  return canonicalDecimalString({ coefficient: parsed.value.coefficient, scale: parsed.value.scale - zeros });
 }
 
 /** A filing's line in the metric's reviewed concept, at that filing's rounding, for the period (term null) or one of a derived quarter's inputs. */
@@ -2097,12 +2189,12 @@ function reviewedLines(
     ({ ...statement, concept: reviewed, unit, rounding: roundings.get(statement.accession) ?? null, term, ...(input ? { input } : {}) });
   return [
     ...periodStatements(values, original.period_start, original.period_end, original.fiscal_period === "FY").map(line(null)),
-    ...(original.derivation?.terms ?? []).flatMap((input, term) =>
+    ...(original.derivation?.version === DERIVATION_PROOF_VERSION ? original.derivation.terms : []).flatMap((input, term) =>
       termStatements(values, input).filter(({ accession }) => accession !== input.source.accession).map(line(term, input))),
   ];
 }
 
-type DerivationTerm = DerivationProofV1["terms"][number];
+type DerivationTerm = PeriodDifferenceProofV1["terms"][number];
 
 function termStatements(values: ReadonlyArray<SecConceptValue>, term: DerivationTerm): PeriodStatement[] {
   return periodStatements(values, term.start, term.end, term.span === "fiscal_year").filter(({ filed }) => filed >= term.source.filed);
@@ -2171,7 +2263,7 @@ type WalkedFiling = { filed: string; accession: string; statement: PeriodStateme
 /** What each filing states of a period and of a derived quarter's inputs, in either scope, in filing order. */
 function filingsInOrder(
   statements: ReadonlyArray<PeriodStatement>,
-  derivation: DerivationProofV1 | null,
+  derivation: PeriodDifferenceProofV1 | null,
   values: ReadonlyArray<SecConceptValue>,
   rescoped: ReadonlyArray<RescopedLine>,
 ): WalkedFiling[] {
@@ -2190,7 +2282,7 @@ function filingsInOrder(
 }
 
 /** Whether a derived quarter's inputs, as they stand, sum to a line for it within their rounding. */
-function inputsGive(derivation: DerivationProofV1, inputs: ReadonlyArray<RoundedFigure>, line: RoundedFigure): boolean {
+function inputsGive(derivation: PeriodDifferenceProofV1, inputs: ReadonlyArray<RoundedFigure>, line: RoundedFigure): boolean {
   const sum = derivationValue({ ...derivation, terms: derivation.terms.map((term, index) => ({ ...term, raw_token: inputs[index]!.value })) });
   return sum !== null && sumWithinRounding(line, sum, inputs.map((input) => input.rounding));
 }
@@ -2200,8 +2292,10 @@ type FilingRoundings = ReadonlyMap<string, number | null>;
 
 function filingRoundings(values: ReadonlyArray<SecConceptValue>, valueKind: MetricValueKind): FilingRoundings {
   const tokens = new Map<string, string[]>();
-  for (const { accn, val_token } of values) {
-    if (val_token === undefined) continue;
+  for (const value of values) {
+    const { accn } = value;
+    const val_token = statedToken(value);
+    if (val_token === null) continue;
     const stated = tokens.get(accn);
     if (stated) stated.push(val_token);
     else tokens.set(accn, [val_token]);
@@ -2318,7 +2412,7 @@ async function storeLaterStatement(
   }
   if (alreadyStored) return;
   const sourceToken = (statement: LaterStatement): SecSourceToken => ({
-    token: statement.token,
+    token: statement.as_filed?.token ?? statement.token,
     concept: statement.concept,
     unit: statement.unit,
     accn: statement.accession,
@@ -2327,15 +2421,19 @@ async function storeLaterStatement(
     start: statement.input ? statement.input.start : original.period_start,
     end: statement.input ? statement.input.end : original.period_end,
   });
-  const proven = (token: SecSourceToken) => ({ value: token.token, proof: secTokenProofHash(input.cik, token), locator: secTokenLocator(input.cik, token) });
+  // A statement's own token, at the scale it is read at (#932).
+  const proven = (statement: LaterStatement) => {
+    const token = sourceToken(statement);
+    return { value: token.token, scale: statement.as_filed?.scale.factor ?? "1", proof: secTokenProofHash(input.cik, token), locator: secTokenLocator(input.cik, token), as_filed: statement.as_filed };
+  };
   // A changed input stores the figure that stands with its proof, and locates
   // the input. A change of scope stores the figure that stands, proved and
   // located in the filing that states it.
   const stored = later.stands === "original"
-    ? { value: original.value, proof: original.token_proof_hash!, locator: original.source_locator! }
-    : later.stands ? proven(sourceToken(later.stands))
-    : later.input ? { ...proven(sourceToken(later)), value: original.value, proof: original.token_proof_hash! }
-    : proven(sourceToken(later));
+    ? { value: original.value, scale: original.scale, proof: original.token_proof_hash!, locator: original.source_locator!, as_filed: undefined }
+    : later.stands ? proven(later.stands)
+    : later.input ? { ...proven(later), value: original.value, scale: original.scale, proof: original.token_proof_hash!, as_filed: undefined }
+    : proven(later);
   const inserted = await db.query<{ fact_id: string }>(
     `insert into facts (
        subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period,
@@ -2349,9 +2447,9 @@ async function storeLaterStatement(
      returning fact_id::text as fact_id`,
     [
       input.issuerId, original.metric_id, original.period_kind, original.period_start, original.period_end, original.fiscal_year,
-      stored.value, original.unit, original.currency, original.scale, asOf, input.clock().toISOString(), sourceId, original.fact_id,
+      stored.value, original.unit, original.currency, stored.scale, asOf, input.clock().toISOString(), sourceId, original.fact_id,
       later.filed,
-      JSON.stringify([original.inference, secConceptScope(original.metric_key, later.concept)].filter((flag) => flag !== null)),
+      JSON.stringify([original.inference, secConceptScope(original.metric_key, later.concept), stored.as_filed ? shareCountScale(later.concept, stored.as_filed.scale) : null].filter((flag) => flag !== null)),
       original.fiscal_period,
     ],
   );

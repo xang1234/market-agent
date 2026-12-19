@@ -71,7 +71,8 @@ function companyFacts(cik: number, filed: ReadonlyArray<string>, quirks: Quirks)
 const UNPROVEN = "sec_edgar derived value left unproven";
 
 function terms(candidate: FinancialInputCandidate | undefined): string[] {
-  return (candidate?.precision?.derivation?.terms ?? []).map((term) =>
+  const proof = candidate?.precision?.derivation;
+  return (proof?.version === "period_difference.v1" ? proof.terms : []).map((term) =>
     `${term.sign} ${term.span} ${term.fiscal_period} FY${term.fiscal_year} ${term.start}..${term.end} ${term.raw_token} ${term.source.form} filed ${term.source.filed}`);
 }
 

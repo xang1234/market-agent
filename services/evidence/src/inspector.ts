@@ -6,7 +6,7 @@ import {
 import { formatCompactCurrency, formatCurrency, formatPercent } from "../../shared/src/block-format.ts";
 import { closeLabel } from "../../market/src/perf-points.ts";
 import { isPricePeriod, PERIOD_WORDS } from "../../market/src/ytd-window.ts";
-import { inferenceNote, isConceptScopeKind } from "../../financial-core/src/contracts.ts";
+import { FACT_INFERENCE_KINDS, inferenceNote, type FactInferenceV1 } from "../../financial-core/src/contracts.ts";
 import { isRecord } from "../../shared/src/http.ts";
 
 export const EVIDENCE_INSPECTION_REF_KINDS = [
@@ -594,12 +594,13 @@ async function derivationInputs(
   });
 }
 
-// A value standing for a metric its concept does not name (#342, #731, #743, #875, #910) never reads as stated.
+// A value standing for a metric its concept does not name (#342, #731, #743, #875, #910), read at a scale it was not filed at (#932), or summed from its parts (#914), never reads as stated.
 function inferenceRows(qualityFlags: unknown): ReadonlyArray<{ label: string; value: string }> {
   return (Array.isArray(qualityFlags) ? qualityFlags : []).flatMap((flag) => {
     if (!isRecord(flag) || typeof flag.concept !== "string") return [];
-    if (flag.kind !== "no_noncontrolling_interest" && !isConceptScopeKind(flag.kind)) return [];
-    const { label, text } = inferenceNote({ kind: flag.kind, concept: flag.concept });
+    if (!FACT_INFERENCE_KINDS.includes(flag.kind as FactInferenceV1["kind"])) return [];
+    const field = (key: string) => (typeof flag[key] === "string" ? flag[key] as string : undefined);
+    const { label, text } = inferenceNote({ kind: flag.kind as FactInferenceV1["kind"], concept: flag.concept, scale: field("scale"), eps: field("eps"), net_income: field("net_income") });
     return [{ label, value: text }];
   });
 }

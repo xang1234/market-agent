@@ -166,9 +166,32 @@ npm test         # contract + AAPL FY2024 income statement verification
   `InterestExpense`, or from `InterestExpenseNonoperating` (added in the 2024
   taxonomy) for a filing that tags only that, with a
   `nonoperating_interest_expense` inference. Depreciation and amortization is
-  the cash flow add-back, `DepreciationDepletionAndAmortization`. A dividends,
+  the cash flow add-back, `DepreciationDepletionAndAmortization`, or for a
+  filing that tags only a narrower line, `DepreciationAndAmortization` (MCD)
+  with a `without_depletion_da` inference or `Depreciation` (UNP) with a
+  `depreciation_only_da` one (#932). `Depreciation` stands in only where the
+  filing reports no amortization of intangibles for the period. A dividends,
   repurchases, interest or D&A line whose period disagrees with its
   statement's is left out alone.
+  Every download is read through `correctSecTaggingErrors`
+  (`src/sec-tagging-errors.ts`) first (#932). A share count whose own filing's
+  net income over EPS ties to it only at a power of 1,000 times the filed
+  figure, within the printed digits of all three, keeps its token at that
+  scale with a `share_count_scale` inference (MCD files 716.4 diluted shares
+  from its FY2023 10-K on), and the restatement walk compares each filing's
+  count at its own scale. A D&A figure below a narrower D&A concept's figure of
+  the same filing and period, past both figures' printed digits, is a part
+  tagged as the whole and is left out (MCD's 457M
+  `DepreciationDepletionAndAmortization` beside its 2,199M add-back). Pretax
+  income a 10-K tags only as `...BeforeIncomeTaxesDomestic` and `...Foreign`
+  is their sum, proven by a `parts_sum.v1` derivation and certified with a
+  `pretax_from_parts` inference, only where that 10-K's net income including
+  noncontrolling interest plus income tax expense equals the sum exactly and
+  no filing states another total for the period; one that later does retires
+  it (#914). Issuers ingested before #932 gain these on the next
+  `npm run backfill:sec-statements`, which also retires a D&A fact read from a
+  refuted figure, a quarter derived from one included, when its filing states no
+  replacement. A retired fact's restatements are retired with it.
   Net income is
   `NetIncomeLoss`, attributable to the parent. `ProfitLoss`, which adds
   noncontrolling interest, is `net_income_consolidated`, the denominator
