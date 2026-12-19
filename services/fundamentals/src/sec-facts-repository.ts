@@ -1768,7 +1768,9 @@ const SEC_CONTEXT_VERSION = "sec_companyfacts_context.v1";
 // one, or a scoped one (secConceptScope). OCF and EPS are the totals, matching
 // capex's scope. Facts from the other concepts stay readable in statements but
 // get no context. A Call's inputs (#594) are each one reviewed concept, so an
-// alias mapped beside one later is never certified unreviewed.
+// alias mapped beside one later is never certified unreviewed. Finance leases
+// are left out: the two concepts each maps from, before and after ASC 842, are
+// both reviewed as the same liability (#949).
 export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
   capex: "PaymentsToAcquirePropertyPlantAndEquipment",
   operating_cash_flow: "NetCashProvidedByUsedInOperatingActivities",

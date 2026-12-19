@@ -1400,7 +1400,11 @@ create table balance_sheet_face_reads (
   -- The debt lines the 10-K states for the date on no line of its balance sheet that no presented
   -- debt line accounts for (#890, migration 0094). Null on a failure, and on a read stored before 0094.
   off_face_debt_lines text[],
-  constraint balance_sheet_face_reads_off_face_check check (failure is null or off_face_debt_lines is null)
+  constraint balance_sheet_face_reads_off_face_check check (failure is null or off_face_debt_lines is null),
+  -- The balance sheet line that holds each finance lease the 10-K states for the date, by metric key, null where
+  -- nothing names it; empty when it states none (#949, migration 0096). Null on a failure, and on a read stored before 0096.
+  finance_lease_lines jsonb,
+  constraint balance_sheet_face_reads_finance_lease_check check (finance_lease_lines is null or (failure is null and jsonb_typeof(finance_lease_lines) = 'object'))
 );
 create trigger balance_sheet_face_reads_append_only
 before update on balance_sheet_face_reads

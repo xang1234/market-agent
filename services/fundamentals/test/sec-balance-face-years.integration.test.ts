@@ -59,7 +59,7 @@ test("a 10-K's comparative column is read from its own index and committed with 
   // Each face read with the fiscal years of the facts committed in its transaction.
   const facesOf = async (issuerId: string) => (await pool.query(
     `select r.period_end::text as period_end, r.source_id::text as source_id, to_char(r.reported_at at time zone 'UTC', 'YYYY-MM-DD') as filed,
-            r.unread_debt_lines, r.off_face_debt_lines, r.failure,
+            r.unread_debt_lines, r.off_face_debt_lines, r.finance_lease_lines, r.failure,
             (select array_agg(distinct f.fiscal_year order by f.fiscal_year) from facts f where f.subject_id = r.issuer_id and f.xmin = r.xmin) as committed_with
        from balance_sheet_face_reads r where r.issuer_id = $1
       order by r.period_end, r.reported_at`,
@@ -92,8 +92,8 @@ test("a 10-K's comparative column is read from its own index and committed with 
     }), /connection reset/u);
     assert.deepEqual(requests.filter((path) => path.endsWith("/MetaLinks.json")), [index(K25)], "the newest 10-K's index, once");
     assert.deepEqual(await facesOf(issuerId), [
-      { period_end: "2024-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: OFF_FACE_2024, failure: null, committed_with: [2025] },
-      { period_end: "2025-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: [], failure: null, committed_with: [2025] },
+      { period_end: "2024-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: OFF_FACE_2024, finance_lease_lines: {}, failure: null, committed_with: [2025] },
+      { period_end: "2025-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null, committed_with: [2025] },
     ]);
   });
 
@@ -103,9 +103,9 @@ test("a 10-K's comparative column is read from its own index and committed with 
     assert.deepEqual(await backfillSecStatements(pool, ibmFetcher(requests), [issuerId], { log: () => {}, warn: () => {}, error: () => {} }, 2), { failures: 0 });
     assert.deepEqual(requests.filter((path) => path.endsWith("/MetaLinks.json")).sort(), [index(K24), index(K25)], "one request a 10-K");
     assert.deepEqual(await facesOf(issuerId), [
-      { period_end: "2024-12-31", source_id: sourceIdForAccession(K24), filed: "2025-02-25", unread_debt_lines: [], off_face_debt_lines: OFF_FACE_2024, failure: null, committed_with: [2024] },
-      { period_end: "2024-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: OFF_FACE_2024, failure: null, committed_with: [2025] },
-      { period_end: "2025-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: [], failure: null, committed_with: [2025] },
+      { period_end: "2024-12-31", source_id: sourceIdForAccession(K24), filed: "2025-02-25", unread_debt_lines: [], off_face_debt_lines: OFF_FACE_2024, finance_lease_lines: {}, failure: null, committed_with: [2024] },
+      { period_end: "2024-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: OFF_FACE_2024, finance_lease_lines: {}, failure: null, committed_with: [2025] },
+      { period_end: "2025-12-31", source_id: sourceIdForAccession(K25), filed: "2026-02-24", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null, committed_with: [2025] },
     ]);
     const before = requests.length;
     await backfillSecCompanionStatements(pool, { issuerId, fetcher: ibmFetcher(requests), sourceId: FALLBACK_SOURCE_ID, clock, logger: { warn: () => {} }, annualHistoryYears: 2 });
@@ -120,7 +120,7 @@ test("a 10-K's comparative column is read from its own index and committed with 
     });
     const [own] = await facesOf(issuerId);
     assert.deepEqual(own, {
-      period_end: "2024-12-31", source_id: sourceIdForAccession(K24), filed: "2025-02-25", unread_debt_lines: null, off_face_debt_lines: null,
+      period_end: "2024-12-31", source_id: sourceIdForAccession(K24), filed: "2025-02-25", unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null,
       failure: "its index could not be fetched (sec_edgar: HTTP 404)", committed_with: [2024],
     });
     // A FY2017 10-K's 404, which no later column reads.
@@ -136,6 +136,27 @@ test("a 10-K's comparative column is read from its own index and committed with 
       [issuerId, id],
     );
     assert.equal(await retryDue(issuerId, "2026-12-11T12:00:00.000Z"), false, "only the newest balance date's outage is retried");
+  });
+
+  await t.test("a newest 10-K read before finance leases were is fetched once more; a read that names them, or an index that never parsed, is final (#949)", async () => {
+    const issuerId = await issuer(7);
+    const read = async (columns: string, values: string, observed: string) => pool.query(
+      `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, reported_at, observed_at, ${columns})
+       values ($1::uuid, '2025-12-31', $2::uuid, $3, repeat('a', 64), '2026-02-24T00:00:00Z', $4::timestamptz, ${values})`,
+      [issuerId, sourceIdForAccession(K25), index(K25), observed],
+    );
+    await read("statement_role, unread_debt_lines, off_face_debt_lines", "'role', '{}', '{}'", "2026-12-10T10:00:00Z");
+    assert.equal(await retryDue(issuerId, "2026-12-10T15:59:00.000Z"), false, "not within six hours of the last read");
+    assert.equal(await retryDue(issuerId, "2026-12-10T16:00:00.000Z"), true);
+    await read("statement_role, unread_debt_lines, off_face_debt_lines, finance_lease_lines", "'role', '{}', '{}', '{}'", "2026-12-10T16:00:00Z");
+    assert.equal(await retryDue(issuerId, "2026-12-20T00:00:00.000Z"), false);
+    const unparsed = await issuer(8);
+    await pool.query(
+      `insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, failure, reported_at, observed_at)
+       values ($1::uuid, '2025-12-31', $2::uuid, $3, repeat('a', 64), 'its index presents no single balance sheet', '2026-02-24T00:00:00Z', '2026-12-10T10:00:00Z')`,
+      [unparsed, sourceIdForAccession(K25), index(K25)],
+    );
+    assert.equal(await retryDue(unparsed, "2026-12-20T00:00:00.000Z"), false);
   });
 
   await t.test("when the newest 10-K fails to store, the newest stored 10-K's own and comparative columns are read after the store", async () => {

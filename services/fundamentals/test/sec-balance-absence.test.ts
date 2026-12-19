@@ -574,14 +574,14 @@ const unreadOf = (filing: CutFiling, options: Readonly<{ cik?: number; metaLinks
 };
 const surveyedSides = (ticker: string) => Object.entries(unreadOf(SURVEYED[ticker]!)).flatMap(([side, lines]) => lines.length > 0 ? [side] : []);
 
-test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borrowings, finance leases and bank lines still prove nothing", () => {
+test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borrowings and bank lines still prove nothing", () => {
   for (const ticker of ["HD", "MRK", "TXN", "TJX", "NKE", "DOCU"]) assert.deepEqual(surveyedSides(ticker), [], `${ticker}: every line is listed or mapped`);
   assert.deepEqual(surveyedSides("ABBV"), ["cash"], "ABBV: long-term investments, and prepaid expenses and other, an unclassified catch-all");
   assert.deepEqual(surveyedSides("CRM"), ["cash"], "CRM: 7.591B of strategic investments; its payables line holds a finance lease, no borrowing");
   assert.deepEqual(surveyedSides("AMAT"), ["cash"], "AMAT: long-term investments");
   assert.deepEqual(surveyedSides("TGT"), ["cash"], "TGT: a cash and short-term investments subtotal");
   assert.deepEqual(surveyedSides("DHR"), ["cash"], "DHR: its cash line includes restricted cash");
-  assert.deepEqual(surveyedSides("WMT"), ["cash", "debt"], "WMT: finance lease liabilities on lines of their own");
+  assert.deepEqual(surveyedSides("WMT"), [], "WMT: finance lease liabilities on lines of their own, debt it states (#949)");
   assert.deepEqual(surveyedSides("ORCL"), ["cash", "debt"], "ORCL: NotesPayableCurrent");
   assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: LongTermDebt, RestrictedCashCurrent, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
   assert.deepEqual(surveyedSides("ADBE"), ["cash", "debt"], "ADBE: LongTermDebt");
@@ -605,10 +605,14 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
     assert.ok(mapped.has(concept), concept);
     assert.deepEqual(lone(concept, "credit"), ["debt"], concept);
   }
+  // So does a finance lease, which is debt (#949); a capital lease obligation is the same liability before ASC 842.
+  for (const concept of ["FinanceLeaseLiabilityCurrent", "FinanceLeaseLiabilityNoncurrent", "FinanceLeaseLiability", "CapitalLeaseObligationsCurrent", "CapitalLeaseObligationsNoncurrent", "CapitalLeaseObligations"]) {
+    assert.ok(mapped.has(concept), concept);
+    assert.deepEqual(lone(concept, "credit"), ["debt"], concept);
+  }
   // Pin unclassified "other assets" catch-alls by name so moving either into HOLDS_NO_COMPONENT fails this test.
   for (const concept of ["PrepaidExpenseAndOtherAssets", "OtherAssets"]) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   const leftOut: ReadonlyArray<readonly [string, "debit" | "credit"]> = [
-    ["FinanceLeaseLiabilityCurrent", "credit"], ["FinanceLeaseLiabilityNoncurrent", "credit"],
     ["NotesAndLoansReceivableNetCurrent", "debit"], ["NotesAndLoansReceivableNetNoncurrent", "debit"],
     ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperation", "credit"], ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent", "credit"],
     ["LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationNoncurrent", "credit"], ["LongTermDebt", "credit"], ["NotesPayable", "credit"],
@@ -661,7 +665,7 @@ test("the debt side of each surveyed balance sheet names the lines total debt wo
   assert.deepEqual(surveyedDebtLines("ORCL"), ["NotesPayableCurrent"], "ORCL: its 7.199B of current notes; its 122.342B of noncurrent notes and loans read (#887)");
   assert.deepEqual(surveyedDebtLines("ADBE"), ["LongTermDebt"]);
   assert.deepEqual(surveyedDebtLines("QCOM"), ["LongTermDebt", "OtherLiabilities"], "QCOM: its restricted cash adds into its current assets");
-  assert.deepEqual(surveyedDebtLines("WMT"), ["FinanceLeaseLiabilityCurrent", "FinanceLeaseLiabilityNoncurrent"]);
+  assert.deepEqual(surveyedDebtLines("WMT"), [], "WMT: its finance leases are debt it states on lines of their own (#949)");
   assert.ok(surveyedDebtLines("JPM").length > 0, "a bank's deposits and company lines");
   const ko = secBalanceSheetFace(REVIEWED.KO)!;
   assert.deepEqual([...unreadBalanceLines(ko, { cik: CIK_876.KO, lines: new Set([...TOTALS, ...STORED_876.KO]), stated: new Set() }).debt].sort(),
@@ -714,7 +718,7 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   const failed = await record({ fail: new Error("sec_edgar: HTTP 503") });
   assert.deepEqual(failed.queries[0], [
     "11111111-1111-4111-8111-111111111111", "2026-06-30", sourceIdForAccession(K26), index, null, null, null,
-    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null,
+    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null, null,
   ], "a failed fetch is a failure, never a balance sheet with nothing unread");
   const twoBalanceSheets = structuredClone(METALINKS.MSFT) as { instance: Record<string, { report: Record<string, { role: string }>; tag: Record<string, { presentation: string[] }> }> };
   const [instance] = Object.values(twoBalanceSheets.instance);
