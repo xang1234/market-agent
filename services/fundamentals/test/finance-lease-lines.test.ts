@@ -16,12 +16,12 @@ const factsOf = (filing: Filing, stated: Readonly<Record<string, Value | Readonl
   cik: filing.cik, entityName: "",
   facts: { "us-gaap": Object.fromEntries(Object.entries(stated).map(([concept, values]) => [concept, {
     label: concept, description: "",
-    units: { USD: [values].flat().map((value) => ({ end: filing.date, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed: "2026-02-20", ...(typeof value === "number" ? { val: value } : value as object) })) },
+    units: { USD: [values].flat().map((value) => ({ end: filing.date, accn: filing.accn, fy: 2025, fp: "FY", form: "10-K", filed: "2026-11-20", ...(typeof value === "number" ? { val: value } : value as object) })) },
   }])) },
 }) as unknown as SecCompanyFacts;
 const linesOf = (filing: Filing, stated: Parameters<typeof factsOf>[1], options: Readonly<{ cik?: number; face?: SecBalanceSheetFace }> = {}) =>
   financeLeaseLines(options.face ?? secBalanceSheetFace(filing.metaLinks)!, {
-    cik: options.cik ?? filing.cik, accessionNumber: filing.accn, balanceDate: filing.date, filed: "2026-02-20", facts: factsOf(filing, stated),
+    cik: options.cik ?? filing.cik, accessionNumber: filing.accn, balanceDate: filing.date, filed: "2026-11-20", facts: factsOf(filing, stated),
   });
 
 test("a finance lease on a balance sheet line of its own is in that line, its undivided figure in none (#949)", () => {
@@ -123,6 +123,29 @@ test("the next 10-K's comparative column knows a year's finance leases from that
   // A figure stays stated, in no line this 10-K's column presents it on.
   assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: 4_000_000 }), { finance_lease_current: null });
   assert.deepEqual(read({}, { FinanceLeaseLiabilityCurrent: { val: 4_000_000, end, form: "10-Q" } }), {}, "a 10-Q's figure is no 10-K's");
+});
+
+test("the latest 10-K to state a year's finance lease is the one that counts, and none filed before the date does (#949)", () => {
+  const brkr = BORROWERS.BRKR!;
+  const [end, own] = ["2024-12-31", { accn: "0001109354-25-000045", filed: "2025-03-03" }];
+  const at = (val: number, filing: object = {}) => ({ val, end, ...filing });
+  const read = (stated: Parameters<typeof factsOf>[1], onFace: ReadonlyArray<string> = []) =>
+    linesOf({ ...brkr, date: end }, stated, { face: { role: "r", concepts: new Map(onFace.map((concept) => [concept, "credit" as const])), assets: new Set(), dimensional: false } });
+  // New Fortress Energy's FY2021 10-K restates FY2020's 1.372M and 7.044M to zero.
+  assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: [at(1_372_000, own), at(0)], FinanceLeaseLiabilityNoncurrent: [at(7_044_000, own), at(0)] }), {});
+  assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: [at(0, own), at(1_372_000)] }), { finance_lease_current: null }, "and the other way round");
+  // Inotiv's FY2020 10-K presents its finance lease lines at zero for FY2019, whose own 10-K states 18K of capital leases: they hold none of it.
+  const inotiv = { CapitalLeaseObligationsCurrent: at(18_000, own), FinanceLeaseLiabilityCurrent: at(0) };
+  assert.deepEqual(read(inotiv, ["FinanceLeaseLiabilityCurrent"]), {});
+  // Portland General's FY2019 10-K states both for FY2018, the finance lease at zero and the capital lease at 2M.
+  const pge = { CapitalLeaseObligationsCurrent: at(2_000_000), FinanceLeaseLiabilityCurrent: at(0) };
+  assert.deepEqual(read(pge, ["FinanceLeaseLiabilityCurrent"]), { finance_lease_current: null });
+  assert.deepEqual(read(pge, ["FinanceLeaseLiabilityCurrent", "CapitalLeaseObligationsCurrent"]), { finance_lease_current: "CapitalLeaseObligationsCurrent" });
+  // Galaxy Gaming's FY2013 10-K dates a maturity 2019-12-31, years before that balance sheet.
+  assert.deepEqual(read({ CapitalLeaseObligationsNoncurrent: at(125_064, { accn: "0001109354-19-000261", filed: "2019-03-31" }) }), {});
+  // Two 10-Ks filed the same day both count, in either order.
+  const sameDay = [at(0), at(3_752_000, { accn: "0001109354-26-000046" })];
+  for (const order of [sameDay, [...sameDay].reverse()]) assert.deepEqual(read({ FinanceLeaseLiabilityPaymentsDue: order }), { finance_lease: null });
 });
 
 test("a balance statement reads a year's finance leases under either name, and leaves out one dated another day (#949)", () => {

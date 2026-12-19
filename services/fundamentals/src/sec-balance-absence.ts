@@ -706,31 +706,37 @@ function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, nu
 /**
  * The finance leases a company has at a balance date, at a figure other than
  * zero, each with the face line of this 10-K that holds it: its own line, or
- * the issuer's reviewed one (REVIEWED_LEASE_LINES). Which leases there are is
- * read from every 10-K filed by then, since a later one's comparative column
- * repeats only some of it: INTC's FY2025 10-K leaves out the 235M its FY2024
- * one states due. Payments still due and no liability above zero are a lease
- * with no figure, under the undivided key. So is principal paid in the year
- * where no 10-K states payments due or a liability (FCX, 37M). A liability at
- * zero says that lease is paid off (Aon FY2025), unless it is the noncurrent
- * part alone, which a lease in its last year does not have.
+ * the issuer's reviewed one (REVIEWED_LEASE_LINES). Each figure is the one the
+ * latest 10-K to state it gives, up to this one: a comparative column may
+ * restate a lease to zero, and leaves out much of what the year's own 10-K
+ * says (INTC's FY2025 10-K, the 235M its FY2024 one states due). Payments
+ * still due and no liability above zero are a lease with no figure, under the
+ * undivided key. So is principal paid in the year where no 10-K states
+ * payments due or a liability (FCX, 37M). A liability at zero says that lease
+ * is paid off (Aon FY2025), unless it is the noncurrent part alone, which a
+ * lease in its last year does not have.
  */
 export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBalanceSheetFiling, "cik" | "accessionNumber" | "balanceDate" | "filed" | "facts">): FinanceLeaseLines {
-  const stated = (concept: string) => (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? [])
-    .filter((value) => value.end === input.balanceDate && value.form.startsWith("10-K") && value.filed <= input.filed);
-  const statedHere = (concept: string) => stated(concept).some((value) => value.accn === input.accessionNumber);
+  const stated = (concepts: ReadonlyArray<string>) => {
+    // A 10-K filed before the date dates a maturity by it, not a balance.
+    const values = concepts.flatMap((concept) => (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? [])
+      .filter((value) => value.end === input.balanceDate && value.form.startsWith("10-K") && value.filed >= input.balanceDate && value.filed <= input.filed)
+      .map((value) => ({ concept, val: value.val, accn: value.accn, filed: value.filed })));
+    return values.filter((value) => values.every((other) => other.filed <= value.filed));
+  };
   const lines: Partial<Record<FinanceLeaseKey, string | null>> = {};
   for (const key of FINANCE_LEASE_KEYS) {
     const concepts = LEASE_CONCEPTS.get(key)!;
-    if (concepts.flatMap(stated).every((value) => value.val === 0)) continue;
+    const figures = stated(concepts).filter((value) => value.val !== 0);
+    if (figures.length === 0) continue;
     const reviewed = REVIEWED_LEASE_LINES.filter((line) => line.cik === input.cik && line.lease === key && line.since <= input.balanceDate).map(({ line }) => line);
-    lines[key] = concepts.find((concept) => face.concepts.has(concept) && statedHere(concept))
+    lines[key] = concepts.find((concept) => face.concepts.has(concept) && figures.some((value) => value.concept === concept && value.accn === input.accessionNumber))
       ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
   }
   if (Object.keys(lines).length > 0) return lines;
-  const due = stated("FinanceLeaseLiabilityPaymentsDue");
-  const paidOff = (["finance_lease", "finance_lease_current"] as const).some((key) => LEASE_CONCEPTS.get(key)!.some((concept) => stated(concept).length > 0));
-  const payments = due.length > 0 ? due : paidOff ? [] : stated("FinanceLeasePrincipalPayments");
+  const due = stated(["FinanceLeaseLiabilityPaymentsDue"]);
+  const paidOff = (["finance_lease", "finance_lease_current"] as const).some((key) => stated(LEASE_CONCEPTS.get(key)!).length > 0);
+  const payments = due.length > 0 ? due : paidOff ? [] : stated(["FinanceLeasePrincipalPayments"]);
   return payments.some((value) => value.val !== 0) ? { finance_lease: null } : lines;
 }
 
