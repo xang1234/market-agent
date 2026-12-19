@@ -18,7 +18,6 @@ import {
   balancesAt,
   balanceSum,
   displayValue,
-  faceUnreadText,
   provenAbsent,
   rational,
   type BalanceSum,
@@ -191,7 +190,7 @@ function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate
   }
   const cash = balanceSum(balances, "cash", rows, end, read.balance_presence, undefined, NONCURRENT_CASH);
   const debt: BalanceSumResult = debtRow
-    ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [] }
+    ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [], leases: [] }
     : balanceSum(balances, "debt", rows, end, read.balance_presence, read.balance_faces);
   if (cash.status !== "ok") return sumFailure("cash", end, cash);
   if (debt.status !== "ok") return sumFailure("total debt", end, debt);
@@ -203,8 +202,8 @@ function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate
 function sumFailure(side: string, end: IsoDate, sum: Exclude<BalanceSumResult, BalanceSum>): Why {
   if (sum.status === "missing") return fail("missing_input", `${side} at ${end} is not on file`);
   switch (sum.reason) {
-    case "face_unread":
-      return fail("absence_unverified", faceUnreadText(sum.face));
+    case "debt_withheld":
+      return fail("absence_unverified", sum.text);
     case "conflict":
       return fail("conflicting_evidence", `the ${side} lines at ${end} conflict or overlap, so they cannot be summed`);
     case "mixed_currency":

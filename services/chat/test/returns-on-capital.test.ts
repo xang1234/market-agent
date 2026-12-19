@@ -173,7 +173,7 @@ test("an opening balance sheet in another currency is not averaged with the clos
 
 const FACE: BalanceFaceRead = {
   period_end: "2025-12-31", source_id: stableUuid("returns-test:10-K"), evidence_ref: "https://www.sec.gov/Archives/edgar/data/1/000000000026000001/MetaLinks.json",
-  evidence_hash: "c".repeat(64), statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: ["NotesPayableCurrent"], off_face_debt_lines: [], failure: null,
+  evidence_hash: "c".repeat(64), statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: ["NotesPayableCurrent"], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
   reported_at: "2026-02-25T00:00:00.000Z", observed_at: "2026-02-26T00:00:00.000Z",
 };
 

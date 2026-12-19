@@ -1,0 +1,101 @@
+// The finance leases a balance date's total debt counts (#949): financial-core places each by where its filing puts it,
+// and this reads what the store holds of that, the leases stated and the 10-K balance sheet lines that hold them.
+import {
+  BALANCE_COMPONENTS,
+  FINANCE_LEASE_KEYS,
+  placeFinanceLeases,
+  type FinanceLeaseKey,
+  type FinanceLeaseLine,
+  type FinanceLeasePlacement,
+} from "../../financial-core/src/definitions.ts";
+import { rationalSign, type ExactRational } from "../../financial-core/src/rational.ts";
+import { US_GAAP_TO_METRIC_KEY } from "../../fundamentals/src/sec-edgar.ts";
+import { displayValue, rational, type BalanceComponentPresence, type BalanceFaceRead, type FactRow } from "./dossier.ts";
+
+const DEBT_KEYS: ReadonlySet<string> = new Set(BALANCE_COMPONENTS.filter(({ side }) => side === "debt").map(({ metric_key }) => metric_key));
+const LEASE_KEYS: ReadonlySet<string> = new Set(FINANCE_LEASE_KEYS);
+
+export type PlacedLease = Exclude<FinanceLeasePlacement, { placed: "unplaced" }>;
+
+export type FinanceLeases =
+  | Readonly<{ status: "ok"; leases: ReadonlyArray<PlacedLease> }>
+  | Readonly<{ status: "unverified"; reason: "missing" }>
+  | Readonly<{ status: "unverified"; reason: "debt_withheld"; text: string }>;
+
+export function financeLeasesAt(input: Readonly<{
+  end: string;
+  balances: ReadonlyMap<string, FactRow>;
+  /** Every stored row, at any date. */
+  rows: ReadonlyArray<FactRow>;
+  /** Each debt component stored at `end`. */
+  debt: ReadonlyMap<string, ExactRational>;
+  face: BalanceFaceRead | undefined;
+  faces: ReadonlyArray<BalanceFaceRead>;
+  presence: BalanceComponentPresence | undefined;
+}>): FinanceLeases {
+  const { end, balances, rows, face, faces, presence } = input;
+  const withheld = (why: string): FinanceLeases => ({ status: "unverified", reason: "debt_withheld", text: `total debt at ${end} is withheld: finance leases count as debt, and ${why}` });
+  const stored = rows.filter((row) => LEASE_KEYS.has(row.metric_key));
+  // A company whose 10-Ks were all read before leases were (migration 0096) may have one that nothing stored.
+  if (stored.length === 0 && faces.some((read) => read.failure === null) && faces.every((read) => read.finance_lease_lines === null)) {
+    return withheld("this company's 10-Ks were read before they did, so whether one states any is not known");
+  }
+
+  const stated = face?.finance_lease_lines ?? null;
+  const leases = new Map<FinanceLeaseKey, ExactRational | null>();
+  const unstated = new Set<FinanceLeaseKey>();
+  for (const key of FINANCE_LEASE_KEYS) {
+    const row = balances.get(key);
+    if (row !== undefined) {
+      const value = rational(row.value);
+      leases.set(key, value !== null && rationalSign(value) >= 0 ? value : null);
+    } else if (stated !== null) {
+      if (Object.hasOwn(stated, key)) leases.set(key, null);
+    } else {
+      // With no read of the date's balance sheet, a lease an earlier filing reported is unknown here, never zero, as a debt line is.
+      const explained = key === "finance_lease" ? balances.has("finance_lease_current") && balances.has("finance_lease_noncurrent") : balances.has("finance_lease");
+      const reported = presence?.[key];
+      const earlier = (reported?.earliest_end != null && reported.earliest_end <= end) || reported?.ineligible_ends.includes(end)
+        || stored.some((other) => other.metric_key === key && other.period_end !== null && other.period_end <= end);
+      if (!explained && earlier) {
+        leases.set(key, null);
+        unstated.add(key);
+      }
+    }
+  }
+
+  const placed = placeFinanceLeases(leases, input.debt, namedLines(stated));
+  const unplaced = placed.filter((lease) => lease.placed === "unplaced").map(({ metric_key }) => metric_key);
+  if (unplaced.length === 0) return { status: "ok", leases: placed.filter((lease) => lease.placed !== "unplaced") };
+  if (unplaced.every((key) => unstated.has(key))) return { status: "unverified", reason: "missing" };
+  const figures = unplaced.flatMap((key) => {
+    const value = leases.get(key);
+    const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
+    return value ? [`a ${term}finance lease liability of ${displayValue(value, "currency", balances.get(key)!.currency ?? undefined)}`] : [];
+  });
+  if (figures.length < unplaced.length) return withheld("the filing states finance leases but no liability figure for them, so the sum would leave them out");
+  const them = figures.length === 1 ? "it" : "them";
+  return withheld(`the filing states ${figures.join(" and ")} without naming a balance sheet line that holds ${them}, so a debt line may already hold ${them}`);
+}
+
+/** How total debt reads each finance lease, for its formula and notes. */
+export function financeLeaseText(lease: PlacedLease): string {
+  const name = lease.metric_key.replaceAll("_", " ");
+  if (lease.placed === "held") return `${name} not added, since ${lineName(lease.by)} already holds it`;
+  if (lease.line === null) return `${name} counted as debt at its own stated figure, since no debt line reported could hold it`;
+  if (lease.line.kind === "own") return `${name} counted as debt, from its own balance sheet line`;
+  return `${name} counted as debt at its own stated figure, which the filing puts in ${lineName(lease.line.line)}`;
+}
+
+// A metric key reads as words, a us-gaap concept with its prefix, and a company's line as filed.
+const lineName = (line: string) => (line.includes(":") ? line : /^[a-z]/u.test(line) ? line.replaceAll("_", " ") : `us-gaap:${line}`);
+
+function namedLines(stated: BalanceFaceRead["finance_lease_lines"]): ReadonlyMap<FinanceLeaseKey, FinanceLeaseLine> {
+  return new Map(FINANCE_LEASE_KEYS.flatMap((key) => {
+    const line = stated?.[key];
+    if (line == null) return [];
+    const metric = US_GAAP_TO_METRIC_KEY[line];
+    const kind = metric === undefined ? "other" : LEASE_KEYS.has(metric) ? "own" : DEBT_KEYS.has(metric) ? "debt" : "other";
+    return [[key, { line, kind }] as const];
+  }));
+}
