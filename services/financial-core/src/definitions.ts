@@ -374,7 +374,8 @@ export function placeFinanceLeases(
     if (terms.length === 0) return [{ metric_key: "finance_lease", placed: "unplaced" }];
     if (!apart && terms.every((term) => term.placed === "held")) return [{ metric_key: "finance_lease", placed: "held", by: [...new Set(terms.map(({ by }) => by))].join(" and ") }];
     if (!apart && whole !== null && terms.every((term) => term.placed === "counted")) return [{ metric_key: "finance_lease", placed: "counted", line: line ?? null }];
-    return [{ metric_key: "finance_lease", placed: "unplaced" }];
+    // With no undivided figure to name, the parts on file that kept it out are named.
+    return [...(whole === null ? terms.filter((term) => term.placed === "unplaced" && leases.has(term.metric_key)) : []), { metric_key: "finance_lease", placed: "unplaced" }];
   };
   const figures = parts.map((key) => leases.get(key)!);
   const sum = total(figures);

@@ -228,6 +228,9 @@ test("a finance lease an earlier 10-K reported and this one's facts leave out is
   // 3M's FY2024 10-K states its noncurrent lease and leaves out the current part its FY2022 one gives: the note names the figure stated.
   withheld("one part stated", read({ ...lines, finance_lease_noncurrent: "47000000" }, {}, prior),
     `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $47.00M, and what was read of it does not settle whether a debt line already holds it`);
+  // Its FY2022 10-K gives the undivided figure too, which FY2024's leaves out as well.
+  withheld("one part stated, after a year that gave all three", read({ ...lines, finance_lease_noncurrent: "47000000" }, {}, [...prior, point("finance_lease", "44000000", PRIOR)]),
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $47.00M, and what was read of it does not settle whether a debt line already holds it`);
   certifies("its balance sheet read, stating none", read(lines, faces(faceAt({})), prior), 38_166_000_000n, 10_727_000_000n);
   // The next 10-K's comparative column states a noncurrent lease the year's own 10-K put at an undivided zero.
   withheld("a lease the comparative column adds", read({ ...lines, finance_lease: "0" }, faces(faceAt({ finance_lease_noncurrent: null }))),
