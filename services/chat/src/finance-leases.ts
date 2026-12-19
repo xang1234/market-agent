@@ -67,13 +67,14 @@ export function financeLeasesAt(input: Readonly<{
   const placed = placeFinanceLeases(leases, input.debt, namedLines(stated));
   const unplaced = placed.filter((lease) => lease.placed === "unplaced").map(({ metric_key }) => metric_key);
   if (unplaced.length === 0) return { status: "ok", leases: placed.filter((lease) => lease.placed !== "unplaced") };
-  if (unplaced.every((key) => unstated.has(key))) return { status: "unverified", reason: "missing" };
-  const figures = unplaced.flatMap((key) => {
+  const stating = unplaced.filter((key) => !unstated.has(key));
+  if (stating.length === 0) return { status: "unverified", reason: "missing" };
+  const figures = stating.flatMap((key) => {
     const value = leases.get(key);
     const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
     return value ? [`a ${term}finance lease liability of ${displayValue(value, "currency", balances.get(key)!.currency ?? undefined)}`] : [];
   });
-  if (figures.length < unplaced.length) return withheld("the filing states finance leases but no liability figure for them, so the sum would leave them out");
+  if (figures.length === 0) return withheld("the filing states finance leases but no liability figure for them, so the sum would leave them out");
   const them = figures.length === 1 ? "it" : "them";
   return withheld(`the filing states ${figures.join(" and ")} without naming a balance sheet line that holds ${them}, so a debt line may already hold ${them}`);
 }

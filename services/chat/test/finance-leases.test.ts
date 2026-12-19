@@ -165,6 +165,9 @@ test("a finance lease an earlier 10-K reported and this one's facts leave out is
   const unread = read(lines, {}, prior);
   assert.deepEqual([unread.debt, unread.net_cash, unread.ev], [undefined, undefined, undefined]);
   assert.ok(unread.notes.some((note) => note.includes("a previously reported cash or debt balance component is missing")), unread.notes.join(" | "));
+  // 3M's FY2024 10-K states its noncurrent lease and leaves out the current part its FY2022 one gives: the note names the figure stated.
+  withheld("one part stated", read({ ...lines, finance_lease_noncurrent: "47000000" }, {}, prior),
+    `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a noncurrent finance lease liability of $47.00M without naming a balance sheet line that holds it, so a debt line may already hold it`);
   certifies("its balance sheet read, stating none", read(lines, faces(faceAt({})), prior), 38_166_000_000n, 10_727_000_000n);
   certifies("the undivided figure stands for both parts", read({ ...lines, finance_lease: "44000000" }, faces(faceAt({ finance_lease: "OtherLiabilitiesNoncurrent" })), prior), 38_210_000_000n, 10_727_000_000n);
   certifies("a debt and lease line holds them", read({ cash_and_equivalents: "10727000000", long_term_debt_and_lease_current: "3542000000", long_term_debt_and_lease_noncurrent: "34624000000" }, {}, prior), 38_166_000_000n, 10_727_000_000n);
