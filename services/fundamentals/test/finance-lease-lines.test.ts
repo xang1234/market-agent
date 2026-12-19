@@ -43,6 +43,11 @@ test("an issuer's reviewed 10-K names the line that holds its finance lease, whi
     { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" });
   assert.deepEqual(linesOf(LARGE_CAPS.COST!, { FinanceLeaseLiabilityCurrent: 94_000_000, FinanceLeaseLiabilityNoncurrent: 1_319_000_000 }),
     { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent" });
+  // The reviewed 10-K's prior column is the earliest date it speaks for: KDP's FY2013 to FY2017 10-Ks put their capital leases in debt and lease lines.
+  const at = (filing: Filing, date: string) => linesOf({ ...filing, date }, { FinanceLeaseLiabilityCurrent: 10_000_000 });
+  assert.deepEqual([at(LARGE_CAPS.COST!, "2025-08-31"), at(LARGE_CAPS.COST!, "2024-09-01")], [{ finance_lease_current: "OtherLiabilitiesCurrent" }, { finance_lease_current: null }]);
+  const kdp: Filing = { cik: 1418135, accn: "0001418135-26-000016", date: "2025-12-31", metaLinks: KDP };
+  assert.deepEqual([at(kdp, "2024-12-31"), at(kdp, "2017-12-31")], [{ finance_lease_current: "OtherLiabilitiesCurrent" }, { finance_lease_current: null }]);
   // A later 10-K whose balance sheet drops the line, and another issuer, name nothing.
   const crm = secBalanceSheetFace(SURVEYED.CRM!.metaLinks)!;
   const dropped = { ...crm, concepts: new Map([...crm.concepts].filter(([concept]) => concept !== "OtherLiabilitiesNoncurrent")) };
@@ -107,6 +112,8 @@ test("a balance statement reads a year's finance leases under either name, and l
   assert.deepEqual(read({ CapitalLeaseObligationsCurrent: 7_000_000, CapitalLeaseObligationsNoncurrent: 390_000_000 }).lines, { finance_lease_current: 7_000_000, finance_lease_noncurrent: 390_000_000 });
   assert.deepEqual(read({ CapitalLeaseObligations: 397_000_000, FinanceLeaseLiability: 410_000_000 }).lines, { finance_lease: 410_000_000 }, "the current name over the older one");
   // ASC 842's opening balance, stated in the year's 10-K for its adoption date.
+  // RCM Technologies' 10-Q for 2025-03-29 tags the same current lease two days later too: the figure for the balance date is read.
+  assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: [{ val: 706_000, end: "2018-09-04" }, 706_000] }).lines, { finance_lease_current: 706_000 });
   const adopted = read({ FinanceLeaseLiability: { val: 410_000_000, end: "2018-09-03" } });
   assert.deepEqual([adopted.lines, adopted.end], [{}, "2018-09-02"]);
 });

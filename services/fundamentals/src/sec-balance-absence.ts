@@ -307,8 +307,10 @@ const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string;
   { cik: 63908, name: "mcd:LongTermLeaseLiabilityNoncurrentNet", crdr: "credit" },
 ];
 // The balance sheet line one issuer's reviewed 10-K puts a finance lease in (#949), read while its balance sheet presents
-// that line; a lease split between two lines has one entry for each, and is read while both are presented. A 10-K states it as the value of FinanceLeaseLiability*StatementOfFinancialPositionExtensibleList, which is in
-// its inline XBRL alone: MetaLinks.json lists that fact without its value, and companyfacts leaves it out.
+// that line; a lease split between two lines has one entry for each, and is read while both are presented. A 10-K states it
+// as the value of FinanceLeaseLiability*StatementOfFinancialPositionExtensibleList, which is in its inline XBRL alone:
+// MetaLinks.json lists that fact without its value, and companyfacts leaves it out. Each is read from `since`, the earliest
+// balance date its reviewed 10-K presents: KDP's FY2013 to FY2017 10-Ks tag debt and lease lines that held its capital leases.
 // - AAPL FY2026 (0000320193-26-000026): its ExtensibleLists.
 // - CRM FY2026, SHW, GD and LIN FY2025: their ExtensibleLists, read for the 2026-12-09 survey (ADR 0006). LIN's names its current lease's line alone.
 // - BKNG, HCA and NEE FY2025 (#887): their lease and debt notes. HCA's 46.492B of debt counts 758M of finance leases.
@@ -317,30 +319,30 @@ const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string;
 //   and 62.304B in other long-term liabilities. Both parts and their total carry the one undivided concept.
 // - MCD FY2025: its lease note's table (REVIEWED_ISSUER_LINES). Its ExtensibleList names OperatingLeaseLiabilityNoncurrent, which its balance sheet does not present.
 // ponytail: grows by reviewed 10-K, as REVIEWED_ISSUER_LINES does; reading the ExtensibleList from each 10-K's own document would replace it.
-const REVIEWED_LEASE_LINES: ReadonlyArray<Readonly<{ cik: number; lease: FinanceLeaseKey; line: string }>> = [
-  { cik: 320193, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
-  { cik: 320193, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 1108524, lease: "finance_lease_current", line: "AccountsPayableAndOtherAccruedLiabilitiesCurrent" },
-  { cik: 1108524, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 89800, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
-  { cik: 89800, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 40533, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
-  { cik: 40533, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 1707925, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
-  { cik: 1075531, lease: "finance_lease_current", line: "AccruedLiabilitiesCurrent" },
-  { cik: 860730, lease: "finance_lease_current", line: "DebtCurrent" },
-  { cik: 860730, lease: "finance_lease_noncurrent", line: "LongTermDebtNoncurrent" },
-  { cik: 753308, lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 909832, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
-  { cik: 909832, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 1418135, lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
-  { cik: 1418135, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 1531152, lease: "finance_lease_current", line: "AccruedLiabilitiesAndOtherLiabilities" },
-  { cik: 1531152, lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 789019, lease: "finance_lease", line: "OtherLiabilitiesCurrent" },
-  { cik: 789019, lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
-  { cik: 63908, lease: "finance_lease_current", line: "mcd:CurrentLeaseLiabilityNet" },
-  { cik: 63908, lease: "finance_lease_noncurrent", line: "mcd:LongTermLeaseLiabilityNoncurrentNet" },
+const REVIEWED_LEASE_LINES: ReadonlyArray<Readonly<{ cik: number; since: string; lease: FinanceLeaseKey; line: string }>> = [
+  { cik: 320193, since: "2025-09-27", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 320193, since: "2025-09-27", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1108524, since: "2025-01-31", lease: "finance_lease_current", line: "AccountsPayableAndOtherAccruedLiabilitiesCurrent" },
+  { cik: 1108524, since: "2025-01-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 89800, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 89800, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 40533, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 40533, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1707925, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 1075531, since: "2024-12-31", lease: "finance_lease_current", line: "AccruedLiabilitiesCurrent" },
+  { cik: 860730, since: "2024-12-31", lease: "finance_lease_current", line: "DebtCurrent" },
+  { cik: 860730, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "LongTermDebtNoncurrent" },
+  { cik: 753308, since: "2024-12-31", lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 909832, since: "2025-08-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 909832, since: "2025-08-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1418135, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 1418135, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1531152, since: "2025-02-01", lease: "finance_lease_current", line: "AccruedLiabilitiesAndOtherLiabilities" },
+  { cik: 1531152, since: "2025-02-01", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 789019, since: "2025-06-30", lease: "finance_lease", line: "OtherLiabilitiesCurrent" },
+  { cik: 789019, since: "2025-06-30", lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 63908, since: "2024-12-31", lease: "finance_lease_current", line: "mcd:CurrentLeaseLiabilityNet" },
+  { cik: 63908, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "mcd:LongTermLeaseLiabilityNoncurrentNet" },
 ];
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const COMPONENT_OF_METRIC: ReadonlyMap<string, BalanceComponent> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component] as const));
@@ -717,7 +719,7 @@ export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBala
     const concepts = LEASE_CONCEPTS.get(key)!;
     const figures = concepts.flatMap(stated);
     if (figures.length === 0 ? !input.lines.has(key) : figures.every((value) => value.val === 0)) continue;
-    const reviewed = REVIEWED_LEASE_LINES.filter((line) => line.cik === input.cik && line.lease === key).map(({ line }) => line);
+    const reviewed = REVIEWED_LEASE_LINES.filter((line) => line.cik === input.cik && line.lease === key && line.since <= input.balanceDate).map(({ line }) => line);
     lines[key] = concepts.find((concept) => face.concepts.has(concept) && stated(concept).length > 0)
       ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
   }

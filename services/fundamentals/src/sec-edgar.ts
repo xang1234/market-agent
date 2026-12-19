@@ -499,7 +499,8 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
       const lineUnit = UNIT_TO_LINE_UNIT[unitCode];
       if (!lineUnit) continue;
 
-      const match = select(values, selection, unitCode);
+      // A filing can state a finance lease for a later day as well (RCM Technologies' 10-Q for 2025-03-29): the statement's own date is read.
+      const match = select(FINANCE_LEASES.has(metricKey) && resolvedPeriodEnd !== null ? values.filter((value) => value.end === resolvedPeriodEnd) : values, selection, unitCode);
       if (!match) continue;
       // Depreciation alone stands for D&A only where the filing charges no
       // amortization of intangibles for the period: MSFT and ORCL do, so their
@@ -1029,6 +1030,7 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
 
 const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "depreciation_and_amortization", "dividends_paid", "share_repurchases"]);
 const NEW_OPTIONAL_KEYS: ReadonlySet<string> = new Set(["depreciation_and_amortization", "interest_expense"]);
+const FINANCE_LEASES: ReadonlySet<string> = new Set(FINANCE_LEASE_KEYS);
 const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", ...NEW_OPTIONAL_KEYS, ...FINANCE_LEASE_KEYS]);
 export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "total_assets",

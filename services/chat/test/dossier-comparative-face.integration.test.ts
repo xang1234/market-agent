@@ -118,6 +118,6 @@ test("a 10-K's comparative column reads the year before from its filing on (#890
     await db.query(`insert into balance_sheet_face_reads (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, off_face_debt_lines, reported_at, observed_at) select * from before_leases`);
     const before = await dossierAt(WMT, "2026-03-20T18:00:00.000Z");
     assert.deepEqual(before.totalDebt, { "2026-01-31": null, "2025-01-31": null });
-    assert.ok(before.notes.some((note) => note.includes("this company's 10-Ks were read before they did, so whether one states any is not known")), before.notes.join(" | "));
+    assert.ok(before.notes.some((note) => note.includes("the 10-K for this date was read before they did, so whether it states any is not known")), before.notes.join(" | "));
   });
 });

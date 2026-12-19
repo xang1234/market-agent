@@ -36,7 +36,10 @@ export function financeLeasesAt(input: Readonly<{
   const { end, balances, rows, face, faces, presence } = input;
   const withheld = (why: string): FinanceLeases => ({ status: "unverified", reason: "debt_withheld", text: `total debt at ${end} is withheld: finance leases count as debt, and ${why}` });
   const stored = rows.filter((row) => LEASE_KEYS.has(row.metric_key));
-  // A company whose 10-Ks were all read before leases were (migration 0096) may have one that nothing stored.
+  // A 10-K read before leases were (migration 0096) may state one that nothing stored. A turn reads the newest again, not every year's.
+  if (face !== undefined && face.failure === null && face.finance_lease_lines === null && !FINANCE_LEASE_KEYS.some((key) => balances.has(key))) {
+    return withheld("the 10-K for this date was read before they did, so whether it states any is not known");
+  }
   if (stored.length === 0 && faces.some((read) => read.failure === null) && faces.every((read) => read.finance_lease_lines === null)) {
     return withheld("this company's 10-Ks were read before they did, so whether one states any is not known");
   }
@@ -49,22 +52,25 @@ export function financeLeasesAt(input: Readonly<{
     if (row !== undefined) {
       const value = rational(row.value);
       leases.set(key, value !== null && rationalSign(value) >= 0 ? value : null);
-    } else if (stated !== null) {
-      if (Object.hasOwn(stated, key)) leases.set(key, null);
     } else {
-      // With no read of the date's balance sheet, a lease an earlier filing reported is unknown here, never zero, as a debt line is.
       const explained = key === "finance_lease" ? balances.has("finance_lease_current") && balances.has("finance_lease_noncurrent") : balances.has("finance_lease");
       const reported = presence?.[key];
-      const earlier = (reported?.earliest_end != null && reported.earliest_end <= end) || reported?.ineligible_ends.includes(end)
-        || stored.some((other) => other.metric_key === key && other.period_end !== null && other.period_end <= end);
-      if (!explained && earlier) {
+      // A figure on file for the date that cannot be used, such as two filings' that differ, is unknown whatever a balance sheet states.
+      const disputed = reported?.ineligible_ends.includes(end) || stored.some((other) => other.metric_key === key && other.period_end === end);
+      // With no read of the date's balance sheet, a lease an earlier filing reported is unknown here, never zero, as a debt line is.
+      const earlier = stated === null && ((reported?.earliest_end != null && reported.earliest_end <= end)
+        || stored.some((other) => other.metric_key === key && other.period_end !== null && other.period_end <= end));
+      if (!explained && (disputed || earlier)) {
         leases.set(key, null);
         unstated.add(key);
-      }
+      } else if (stated !== null && Object.hasOwn(stated, key)) leases.set(key, null);
     }
   }
 
   const placed = placeFinanceLeases(leases, input.debt, namedLines(stated));
+  const money = (key: FinanceLeaseKey, value: ExactRational) => displayValue(value, "currency", balances.get(key)!.currency ?? undefined);
+  const apart = placed.find((lease) => lease.placed === "unplaced" && lease.parts !== undefined) as { parts: ExactRational } | undefined;
+  if (apart !== undefined) return withheld(`the finance lease parts the filing states come to ${money("finance_lease", apart.parts)} where its undivided figure is ${money("finance_lease", leases.get("finance_lease")!)}`);
   const unplaced = placed.filter((lease) => lease.placed === "unplaced").map(({ metric_key }) => metric_key);
   if (unplaced.length === 0) return { status: "ok", leases: placed.filter((lease) => lease.placed !== "unplaced") };
   const stating = unplaced.filter((key) => !unstated.has(key));
@@ -72,7 +78,7 @@ export function financeLeasesAt(input: Readonly<{
   const figures = stating.flatMap((key) => {
     const value = leases.get(key);
     const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
-    return value ? [`a ${term}finance lease liability of ${displayValue(value, "currency", balances.get(key)!.currency ?? undefined)}`] : [];
+    return value ? [`a ${term}finance lease liability of ${money(key, value)}`] : [];
   });
   if (figures.length === 0) return withheld("the filing states finance leases but no liability figure for them, so the sum would leave them out");
   const them = figures.length === 1 ? "it" : "them";
@@ -92,14 +98,13 @@ export function financeLeaseText(lease: PlacedLease): string {
 const lineName = (lines: string) => lines.split(" and ").map((line) => (line.includes(":") ? line : /^[a-z]/u.test(line) ? line.replaceAll("_", " ") : `us-gaap:${line}`)).join(" and ");
 
 function namedLines(stated: BalanceFaceRead["finance_lease_lines"]): ReadonlyMap<FinanceLeaseKey, FinanceLeaseLine> {
-  return new Map(FINANCE_LEASE_KEYS.flatMap((key) => {
+  return new Map(FINANCE_LEASE_KEYS.flatMap((key): Array<[FinanceLeaseKey, FinanceLeaseLine]> => {
     const line = stated?.[key];
     if (line == null) return [];
-    const kinds = new Set(line.split(" and ").map((each) => {
-      const metric = US_GAAP_TO_METRIC_KEY[each];
-      return metric === undefined ? "other" : LEASE_KEYS.has(metric) ? "own" : DEBT_KEYS.has(metric) ? "debt" : "other";
-    }));
+    const metrics = line.split(" and ").map((each) => US_GAAP_TO_METRIC_KEY[each] ?? each);
+    const debt = metrics.filter((metric) => DEBT_KEYS.has(metric));
     // Split between a debt line and another, how much of it the debt line holds is not stated.
-    return kinds.size === 1 ? [[key, { line, kind: [...kinds][0]! }] as const] : [];
+    if (debt.length > 0) return [[key, debt.length === metrics.length ? { line, kind: "debt", metric_keys: debt } : { line, kind: "split" }]];
+    return [[key, { line, kind: metrics.every((metric) => LEASE_KEYS.has(metric)) ? "own" : "other" }]];
   }));
 }
