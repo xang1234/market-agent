@@ -11,8 +11,9 @@
 //   DepreciationAndAmortization for the same year. A broader concept can never
 //   be smaller than a narrower one of the same filing and period, so a broad
 //   figure below a narrower one, past both figures' printed digits, is a part
-//   tagged as the whole and is left out. Within them it is rounding: Toll
-//   Brothers' 82,085,000 beside a note's 82,100,000 stands.
+//   tagged as the whole and is left out, kept aside as refuted so a repair can
+//   retire what was stored from it. Within them it is rounding: Toll Brothers'
+//   82,085,000 beside a note's 82,100,000 stands.
 
 import { parseFinancialDecimal, type ExactDecimal } from "../../financial-core/src/exact-decimal.ts";
 import { addRationals, compareRationals, multiplyRationals, rationalFromDecimal, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
@@ -46,7 +47,9 @@ export function correctSecTaggingErrors(facts: SecCompanyFacts): SecCompanyFacts
     const concept = usGaap[name];
     if (!concept?.units) return;
     const narrower = DA_FAMILY.slice(index + 1).flatMap((other) => usGaap[other]?.units?.USD ?? []);
-    corrected[name] = { ...concept, units: { ...concept.units, USD: (concept.units.USD ?? []).filter((value) => !narrower.some((part) => samePlace(part, value) && exceeds(part, value))) } };
+    const filed = concept.units.USD ?? [];
+    const refuted = filed.filter((value) => narrower.some((part) => samePlace(part, value) && exceeds(part, value)));
+    if (refuted.length > 0) corrected[name] = { ...concept, units: { ...concept.units, USD: filed.filter((value) => !refuted.includes(value)) }, refuted };
   });
   return { ...facts, facts: { ...facts.facts, "us-gaap": corrected } };
 }

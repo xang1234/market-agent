@@ -189,7 +189,9 @@ npm test         # contract + AAPL FY2024 income statement verification
   noncontrolling interest plus income tax expense equals the sum exactly and
   no filing states another total for the period; one that later does retires
   it (#914). Issuers ingested before #932 gain these on the next
-  `npm run backfill:sec-statements`.
+  `npm run backfill:sec-statements`, which also retires a D&A fact read from a
+  refuted figure, a quarter derived from one included, when its filing states no
+  replacement. A retired fact's restatements are retired with it.
   Net income is
   `NetIncomeLoss`, attributable to the parent. `ProfitLoss`, which adds
   noncontrolling interest, is `net_income_consolidated`, the denominator

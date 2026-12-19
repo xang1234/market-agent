@@ -13,7 +13,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { bootstrapDatabase, connectedPool, dockerAvailable, workspaceRoot } from "../../../db/test/docker-pg.ts";
-import type { SecCompanyFacts } from "../src/sec-edgar.ts";
+import type { SecCompanyFacts, SecConcept } from "../src/sec-edgar.ts";
 import { backfillSecCompanionStatements, createSecBackedStatementRepository } from "../src/sec-facts-repository.ts";
 import { secCompanyFetcher } from "./fakes.ts";
 
@@ -38,9 +38,9 @@ async function store(t: test.TestContext, name: string, facts: SecCompanyFacts, 
   await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, $2, $3)`, [ISSUER_ID, facts.entityName, String(facts.cik)]);
   const download = { facts };
   const options = { fetcher: secCompanyFetcher(() => download.facts, { completed_at: "2026-03-01T15:00:00.000Z" }), sourceId: SOURCE_ID, logger: { warn: () => {} } } as const;
-  for (const fiscal_year of years) {
-    await createSecBackedStatementRepository(db, options).find({ issuer_id: ISSUER_ID, family: "income", basis: "as_reported", fiscal_year, fiscal_period: "FY" });
-  }
+  const find = (fiscal_year: number, fiscal_period: "FY" | "Q1" | "Q2") =>
+    createSecBackedStatementRepository(db, options).find({ issuer_id: ISSUER_ID, family: "income", basis: "as_reported", fiscal_year, fiscal_period });
+  for (const fiscal_year of years) await find(fiscal_year, "FY");
   const rows = async () => (await db.query<Row>(
     `select m.metric_key, f.fiscal_year, f.method::text as method, f.value_num::text as value, f.scale::text as scale, f.quality_flags as flags,
             exists (select 1 from fact_financial_contexts c where c.fact_id = f.fact_id) as certified,
@@ -51,7 +51,7 @@ async function store(t: test.TestContext, name: string, facts: SecCompanyFacts, 
       order by m.metric_key, f.fiscal_year, f.method, f.value_num`,
     [ISSUER_ID, KEYS],
   )).rows;
-  return { db, rows, download, backfill: () => backfillSecCompanionStatements(db, { issuerId: ISSUER_ID, ...options }) };
+  return { db, find, rows, download, backfill: () => backfillSecCompanionStatements(db, { issuerId: ISSUER_ID, ...options }) };
 }
 
 const shown = (rows: ReadonlyArray<Row>) => rows.map(({ proof, token, scale_text, derivation: _, ...row }) => ({ ...row, proved: proof !== null && token === row.value && Number(scale_text) === Number(row.scale) }));
@@ -134,6 +134,58 @@ test("counts filed without their scale and refuted D&A lines store as their fili
     await backfill();
     assert.deepEqual(shown(await rows()).filter((row) => row.metric_key === "weighted_average_diluted_shares" && row.fiscal_year === 2025).map((row) => [row.value, row.scale, row.proved]), [["716.4", "1000000", true]]);
     assert.deepEqual(shown(await rows()).filter((row) => row.metric_key === "depreciation_and_amortization" && row.fiscal_year === 2025).map((row) => [row.value, row.flags, row.proved]), [["2199000000", [WITHOUT_DEPLETION], true]]);
+  });
+
+  await t.test("every D&A figure read from a refuted line is retired, whether or not its filing states a replacement", async (t) => {
+    // Main read only the broad line, so a download without the narrower ones stores what it stored.
+    const { DepreciationAndAmortization: addBack, Depreciation: _, ...broadOnly } = MCD.facts["us-gaap"]!;
+    // The FY2024 10-K restates FY2023's broad line past rounding, so a restated row rests on a refuted one too.
+    const broad = broadOnly.DepreciationDepletionAndAmortization!;
+    const restated = { ...broad, units: { USD: broad.units.USD!.map((value) => (value.end === "2023-12-31" && value.fy > 2023 ? { ...value, val: 400_000_000, val_token: "400000000" } : value)) } };
+    const gaap = { ...broadOnly, DepreciationDepletionAndAmortization: restated };
+    const main: SecCompanyFacts = { ...MCD, facts: { "us-gaap": gaap } };
+    // Depreciation refutes the broad line but is no add-back where the filing charges amortization of intangibles too.
+    const amortization = { ...addBack!, units: { USD: addBack!.units.USD!.map((value) => ({ ...value, val: 1_000_000, val_token: "1000000" })) } };
+    const gap: SecCompanyFacts = { ...MCD, facts: { "us-gaap": { ...gaap, Depreciation: addBack!, AmortizationOfIntangibleAssets: amortization } } };
+    const cases = [
+      ["fin-932-refuted-gap", gap, []],
+      ["fin-932-refuted-replaced", { ...MCD, facts: { "us-gaap": { ...MCD.facts["us-gaap"]!, DepreciationDepletionAndAmortization: restated } } }, [[2021, "1868100000"], [2022, "1870600000"], [2023, "1978200000"], [2024, "2097000000"], [2025, "2199000000"]]],
+    ] as const;
+    for (const [name, corrected, expected] of cases) {
+      const { rows, download, backfill } = await store(t, name, main, MCD_YEARS);
+      const da = async () => (await rows()).filter((row) => row.metric_key === "depreciation_and_amortization");
+      assert.deepEqual((await da()).filter((row) => row.method === "reported").map((row) => row.value), ["329700000", "370400000", "381700000", "447000000", "457000000"]);
+      assert.deepEqual((await da()).filter((row) => row.method === "restated").map((row) => [row.fiscal_year, row.value]), [[2023, "400000000"]]);
+      download.facts = corrected;
+      await backfill();
+      assert.deepEqual((await da()).map((row) => [row.fiscal_year, row.value]), expected, name);
+    }
+  });
+
+  await t.test("a quarter's D&A read from a refuted year to date is retired, and one no filing refutes stays", async (t) => {
+    const filing = (fp: "Q1" | "Q2", end: string, accn: string) => ({ fy: 2025, fp, form: "10-Q", filed: end === "2025-03-31" ? "2025-05-01" : "2025-08-01", accn, start: "2025-01-01", end });
+    const q1 = filing("Q1", "2025-03-31", "0000000932-25-000001"), q2 = filing("Q2", "2025-06-30", "0000000932-25-000002");
+    const usd = (...values: ReadonlyArray<readonly [ReturnType<typeof filing>, number]>): SecConcept => ({ label: "", description: "", units: { USD: values.map(([at, val]) => ({ ...at, val, val_token: String(val) })) } });
+    const quarter = { ...q2, start: "2025-04-01" };
+    const shared = {
+      Revenues: usd([q1, 1_000], [quarter, 1_100]),
+      NetCashProvidedByUsedInOperatingActivities: usd([q1, 500], [q2, 1_050]),
+      DepreciationDepletionAndAmortization: usd([q1, 100], [q2, 190]),
+    };
+    const company = (gaap: Record<string, SecConcept>): SecCompanyFacts => ({ cik: 932, entityName: "Quarter Corp", facts: { "us-gaap": gaap } });
+    // The second quarter's 10-Q states 600 of depreciation alone, and amortization beside it.
+    const refuted = company({ ...shared, Depreciation: usd([q2, 600]), AmortizationOfIntangibleAssets: usd([q2, 10]) });
+    const { db, find, download, backfill } = await store(t, "fin-932-refuted-quarter", company(shared), []);
+    for (const fiscal_period of ["Q1", "Q2"] as const) await find(2025, fiscal_period);
+    const da = async () => (await db.query<{ fiscal_period: string; value: string }>(
+      `select f.fiscal_period::text as fiscal_period, f.value_num::text as value from facts f join metrics m on m.metric_id = f.metric_id
+        where f.subject_id = $1 and m.metric_key = 'depreciation_and_amortization' and f.invalidated_at is null order by 1`,
+      [ISSUER_ID],
+    )).rows.map((row) => [row.fiscal_period, row.value]);
+    assert.deepEqual(await da(), [["Q1", "100"], ["Q2", "90"]]);
+    download.facts = refuted;
+    await backfill();
+    assert.deepEqual(await da(), [["Q1", "100"]]);
   });
 
   await t.test("every hydration order and value order stores identical rows, proofs included", async (t) => {

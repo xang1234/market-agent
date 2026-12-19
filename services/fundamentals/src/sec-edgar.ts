@@ -55,6 +55,8 @@ export type SecConcept = {
   label: string;
   description: string;
   units: Record<string, ReadonlyArray<SecConceptValue>>;
+  /** USD values left out of `units` because their own filing refutes them (correctSecTaggingErrors). */
+  refuted?: ReadonlyArray<SecConceptValue>;
 };
 
 export type SecCompanyFacts = {
@@ -1097,6 +1099,23 @@ function selectCashFlowConceptValue(
   if (days < 60 || days > 125) return undefined;
   const { val_token: _token, ...rest } = ytd;
   return { ...rest, val: ytd.val - prior.val, fp: input.fiscal_period, start, end: ytd.end, derived_from: { minuend: ytd, subtrahends: [prior] } };
+}
+
+/**
+ * A period's cash flow figures as read before correctSecTaggingErrors, where
+ * they rest on a value it refutes: the value itself, or a quarter's difference
+ * of two year-to-date values when either is refuted. A figure stored before the
+ * correction is one of these.
+ */
+export function refutedCashFlowValues(facts: SecCompanyFacts, input: Omit<SecStatementValueSelection, "fiscal_window">): SecConceptValue[] {
+  const selection = { ...input, fiscal_window: secFiscalYearWindow(facts, input.fiscal_year) };
+  return Object.values(facts.facts["us-gaap"] ?? {}).flatMap(({ units, refuted }) => {
+    if (!refuted?.length) return [];
+    const read = selectCashFlowConceptValue([...(units.USD ?? []), ...refuted], selection, "USD");
+    if (!read) return [];
+    const filed = read.derived_from ? [read.derived_from.minuend, ...read.derived_from.subtrahends] : [read];
+    return filed.some((value) => refuted.includes(value)) ? [read] : [];
+  });
 }
 
 const PREVIOUS_QUARTER = { Q2: "Q1", Q3: "Q2", Q4: "Q3" } as const;

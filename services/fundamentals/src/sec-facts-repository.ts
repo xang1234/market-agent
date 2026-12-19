@@ -23,6 +23,7 @@ import {
   secFiscalYearWindow,
   secTokenLocator,
   secTokenProofHash,
+  refutedCashFlowValues,
   selectSecConceptValue,
   sourceIdForAccession,
   type ExtractStatementInput,
@@ -891,11 +892,12 @@ function mapSecStatement(registry: MetricRegistry, statement: NormalizedStatemen
 // contradicts, their ids by metric_key: a metric the statement has, with another value,
 // dates or inference basis; or one of its family the statement lacks, dated for
 // another period (the old selector's comparative, with nothing to replace it),
-// inferred, or an unproven net income that is the download's ProfitLoss for
-// its period (#342: ingestion once stored ProfitLoss as net income, with no
-// proof, and no longer yields it where the filer reports a noncontrolling
-// interest). A value is compared with its token as a precision
-// proof compares them, since one stored from a JS number may round it.
+// inferred, read from a D&A value its own filing refutes (#932), or an unproven
+// net income that is the download's ProfitLoss for its period (#342: ingestion
+// once stored ProfitLoss as net income, with no proof, and no longer yields it
+// where the filer reports a noncontrolling interest). A value is compared with
+// its token as a precision proof compares them, since one stored from a JS
+// number may round it.
 async function staleStatementFacts(
   db: FundamentalsQueryExecutor,
   issuerId: UUID,
@@ -937,6 +939,16 @@ async function staleStatementFacts(
   const isProfitLoss = (row: (typeof rows)[number]) => profitLoss.some((value) =>
     (value.start ?? null) === row.period_start && value.end === row.period_end
     && checkTokenAgainstStoredValue(value.val_token ?? String(value.val), row.stored_value).status === "match");
+  const refuted = statement.family === "cashflow"
+    ? refutedCashFlowValues(facts, {
+        fiscal_year: statement.fiscal_year,
+        fiscal_period: statement.fiscal_period,
+        accession_number: statementAccession(facts, statement.fiscal_year, statement.fiscal_period) ?? undefined,
+      })
+    : [];
+  const isRefuted = (row: (typeof rows)[number]) => row.metric_key === "depreciation_and_amortization" && refuted.some((value) =>
+    (value.start ?? null) === row.period_start && value.end === row.period_end
+    && checkTokenAgainstStoredValue(value.val_token ?? String(value.val), row.stored_value).status === "match");
   // A metric can have rows from several filings: every contradicted one goes.
   const stale = new Map<string, string[]>();
   for (const row of rows) {
@@ -949,7 +961,7 @@ async function staleStatementFacts(
       ? checkTokenAgainstStoredValue(exact, row.stored_value).status !== "match"
       : (row.stored_value === null ? null : Number(row.stored_value)) !== line?.value_num);
     const otherBasis = !isDeepStrictEqual(claimOf(row.inference), claimOf(inferences.get(row.metric_key)));
-    const unreproduced = line === undefined && (row.inference !== null || (row.metric_key === "net_income" && !row.proven && isProfitLoss(row)));
+    const unreproduced = line === undefined && (row.inference !== null || isRefuted(row) || (row.metric_key === "net_income" && !row.proven && isProfitLoss(row)));
     const contradicted = otherDates || (line !== undefined && (otherValue || otherBasis)) || unreproduced;
     if (contradicted) stale.set(row.metric_key, [...(stale.get(row.metric_key) ?? []), row.fact_id]);
   }
@@ -1728,8 +1740,10 @@ export async function retireGoldenFacts(db: FundamentalsQueryExecutor, issuerId:
   );
 }
 
-// Invalidates the facts and every active fact of the issuer derived from one
-// (analyze's quality_flags input_fact_ids), at any depth.
+// Invalidates the facts and every active fact of the issuer that rests on one,
+// at any depth: derived from it (analyze's quality_flags input_fact_ids), or its
+// restatement, which as_restated would otherwise read over the replacement (#932).
+// The restatement walk stores again those that restate the replacement.
 async function invalidateWithDependents(db: FundamentalsQueryExecutor, issuerId: UUID, factIds: ReadonlyArray<string>): Promise<void> {
   await db.query(
     `with recursive refuted(fact_id) as (
@@ -1738,7 +1752,8 @@ async function invalidateWithDependents(db: FundamentalsQueryExecutor, issuerId:
        select d.fact_id
          from refuted r
          join facts d on d.subject_kind = 'issuer' and d.subject_id = $1 and d.invalidated_at is null
-                     and d.quality_flags @> jsonb_build_array(jsonb_build_object('input_fact_ids', jsonb_build_array(r.fact_id::text)))
+                     and (d.quality_flags @> jsonb_build_array(jsonb_build_object('input_fact_ids', jsonb_build_array(r.fact_id::text)))
+                       or (d.method = 'restated' and d.supersedes = r.fact_id))
      )
      update facts f set invalidated_at = now(), updated_at = now()
        from refuted r
