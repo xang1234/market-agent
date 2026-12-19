@@ -3,6 +3,9 @@
 
 import type { ConceptScopeV1, FactInferenceV1, FinancialUnit, MetricKey, VersionTag } from "./contracts.ts";
 import type { ShareBasis } from "./evidence-vocabulary.ts";
+import { addRationals, compareRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "./rational.ts";
+
+const ZERO = rationalFromDecimal({ coefficient: 0n, scale: 0 })!;
 
 /**
  * flow: duration value, additive across contiguous quarters (revenue); the
@@ -116,6 +119,10 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("long_term_debt_and_lease_current", "Long-term debt and lease obligation (current)", "balance", "currency"),
     metric("long_term_debt_and_lease_noncurrent", "Long-term debt and lease obligation (noncurrent)", "balance", "currency"),
     metric("debt_current", "Debt (current)", "balance", "currency"),
+    // Debt by owner policy (#949), placed by placeFinanceLeases. Each is the us-gaap finance lease liability, or before 2019 the capital lease obligation.
+    metric("finance_lease_current", "Finance lease liability (current)", "balance", "currency"),
+    metric("finance_lease_noncurrent", "Finance lease liability (noncurrent)", "balance", "currency"),
+    metric("finance_lease", "Finance lease liability", "balance", "currency"),
     metric("remaining_performance_obligations", "Remaining performance obligations", "balance", "currency"),
     metric("total_assets", "Total assets", "balance", "currency"),
     metric("total_liabilities", "Total liabilities", "balance", "currency"),
@@ -137,7 +144,9 @@ export type BalanceSide = "cash" | "debt";
  * the keys it may hold or sit beside (`mayHold`: one stated at its positive
  * figure on one date is counted in it, and at another figure or zero each is a
  * line of its own, #884). Operating leases, equity investments, restricted cash,
- * pensions and finance-arm receivables are not components.
+ * pensions and finance-arm receivables are not components. Finance leases are
+ * debt but not components: whether a debt line already holds one is the
+ * filing's to say (placeFinanceLeases, #949).
  */
 export type BalanceComponent = Readonly<{
   metric_key: MetricKey;
@@ -278,6 +287,123 @@ export function selectBalanceComponents<T extends Readonly<{ component: BalanceC
   // Two lines that each hold one part would count it twice.
   if (reported.some((part) => selected.filter((total) => contains(total, part)).length > 1)) return { ok: false, reason: "overlapping" };
   return { ok: true, selected };
+}
+
+export const FINANCE_LEASE_KEYS = ["finance_lease_current", "finance_lease_noncurrent", "finance_lease"] as const;
+export type FinanceLeaseKey = (typeof FINANCE_LEASE_KEYS)[number];
+
+/** The balance sheet line a filing puts a finance lease in, or two: debt lines, with the component each is stored as, one of its own, another liability, or a debt line and another together (`split`). */
+export type FinanceLeaseLine =
+  | Readonly<{ line: string; kind: "debt"; metric_keys: ReadonlyArray<MetricKey> }>
+  | Readonly<{ line: string; kind: "own" | "other" | "split" }>;
+
+/**
+ * Whether total debt adds a lease (`counted`), already holds it in a debt line (`held`), or cannot tell (`unplaced`); `line` is what
+ * says so, null when no reported debt line could hold it, and `parts` the sum of the parts where the undivided figure disagrees with it.
+ */
+export type FinanceLeasePlacement =
+  | Readonly<{ metric_key: FinanceLeaseKey; placed: "counted"; line: FinanceLeaseLine | null }>
+  | Readonly<{ metric_key: FinanceLeaseKey; placed: "held"; by: string }>
+  | Readonly<{ metric_key: FinanceLeaseKey; placed: "unplaced"; parts?: ExactRational }>;
+
+/**
+ * Finance leases count as debt and operating leases do not (owner, 2026-12-19,
+ * #949, ADR 0006): each lease a filing states for a balance date is counted
+ * once, by where the filing puts it. `leases` holds each stated figure, null
+ * for one the filing has without a usable figure; `debt` each debt component
+ * stated for the date; `named` the line the filing names for a lease.
+ *
+ * A lease is read as its current and noncurrent terms: the parts stated, or one
+ * part and the rest of the undivided figure. Each term is placed on its own:
+ *
+ * 1. A named line decides: a debt line on file, above zero and as large as the
+ *    lease holds it, any other line does not, and one shared between the two
+ *    cannot tell. The line of an undivided figure is that of a part with none.
+ * 2. A debt and lease line holds its term's lease by its definition, on the same
+ *    terms, and beside a noncurrent one so does current debt ("current maturity
+ *    of long-term debt and capital lease obligations"): MU's 10-K names both.
+ * 3. Where no debt line of its term is as large as the lease, none holds it.
+ * 4. Otherwise nothing says. us-gaap defines long-term debt without leases, yet
+ *    HCA's holds 758M of them, and equal figures cannot tell IBM, whose line
+ *    holds its leases, from LIN, whose does not.
+ *
+ * Parts that do not come to the undivided figure leave neither to take: Cencora's
+ * FY2019 10-K states 320.518M noncurrent beside an undivided zero. The rest of an
+ * undivided figure has no row of its own, so it counts only with its part.
+ */
+export function placeFinanceLeases(
+  leases: ReadonlyMap<FinanceLeaseKey, ExactRational | null>,
+  debt: ReadonlyMap<MetricKey, ExactRational>,
+  named: ReadonlyMap<FinanceLeaseKey, FinanceLeaseLine>,
+): FinanceLeasePlacement[] {
+  const noncurrent = debt.has("long_term_debt_and_lease_noncurrent") ? ["long_term_debt_and_lease_noncurrent"] : [];
+  const current = debt.has("long_term_debt_and_lease_current") ? ["long_term_debt_and_lease_current"] : noncurrent.length > 0 && debt.has("debt_current") ? ["debt_current"] : [];
+  const place = (metric_key: FinanceLeaseKey, lease: ExactRational | null, line: FinanceLeaseLine | undefined): FinanceLeasePlacement[] => {
+    if (lease !== null && rationalSign(lease) === 0) return [];
+    const heldBy = (by: string, keys: ReadonlyArray<MetricKey>): FinanceLeasePlacement[] => {
+      const lines = keys.map((key) => debt.get(key) ?? ZERO);
+      const together = total(lines);
+      const holds = lines.every((value) => rationalSign(value) > 0) && together !== null && (lease === null || compareRationals(together, lease) >= 0);
+      return [holds ? { metric_key, placed: "held", by } : { metric_key, placed: "unplaced" }];
+    };
+    if (line?.kind === "debt") return heldBy(line.line, line.metric_keys);
+    if (line !== undefined) return [lease === null || line.kind === "split" ? { metric_key, placed: "unplaced" } : { metric_key, placed: "counted", line }];
+    const undivided = metric_key === "finance_lease";
+    const holders = undivided ? [...current, ...noncurrent] : metric_key === "finance_lease_current" ? current : noncurrent;
+    if (holders.length === (undivided ? 2 : 1)) return heldBy(holders.join(" and "), holders);
+    // An undivided lease has a part in each term, so any debt line may hold one of them.
+    const mayHold = [...debt].some(([key, value]) => rationalSign(value) > 0
+      && (undivided || lease === null || (key.endsWith("_noncurrent") === (metric_key === "finance_lease_noncurrent") && compareRationals(value, lease) >= 0)));
+    return [lease === null || mayHold ? { metric_key, placed: "unplaced" } : { metric_key, placed: "counted", line: null }];
+  };
+
+  const whole = leases.get("finance_lease");
+  const parts = LEASE_TERMS.filter((key) => leases.has(key));
+  const line = named.get("finance_lease");
+  const placePart = (key: FinanceLeaseKey, lease: ExactRational | null) => place(key, lease, named.get(key) ?? line);
+  const placeParts = () => parts.flatMap((key) => placePart(key, leases.get(key)!));
+  if (whole === undefined) return placeParts();
+  if (parts.length === 0) return place("finance_lease", whole, line);
+
+  // The undivided figure where both terms are in debt lines or both are in none: the rest of it has no row to count apart.
+  const asOne = (figure: (key: FinanceLeaseKey) => ExactRational | null): FinanceLeasePlacement[] => {
+    const terms = LEASE_TERMS.flatMap((key) => placePart(key, figure(key)));
+    // Two lines of their own are two leases, the undivided concept on one of them.
+    const apart = line?.kind === "own" && parts.some((key) => named.get(key)?.kind === "own");
+    // Two parts at zero place nothing beside an undivided figure that cannot be used.
+    if (terms.length === 0) return [{ metric_key: "finance_lease", placed: "unplaced" }];
+    if (!apart && terms.every((term) => term.placed === "held")) return [{ metric_key: "finance_lease", placed: "held", by: [...new Set(terms.map(({ by }) => by))].join(" and ") }];
+    if (!apart && whole !== null && terms.every((term) => term.placed === "counted")) return [{ metric_key: "finance_lease", placed: "counted", line: line ?? null }];
+    // With no undivided figure to name, the parts on file that kept it out are named.
+    return [...(whole === null ? terms.filter((term) => term.placed === "unplaced" && leases.has(term.metric_key)) : []), { metric_key: "finance_lease", placed: "unplaced" }];
+  };
+  const figures = parts.map((key) => leases.get(key)!);
+  const sum = total(figures);
+  const rest = whole === null || sum === null ? null : subtractRationals(whole, sum);
+  if (whole === null || sum === null || rest === null) {
+    const above = whole !== null && figures.some((figure) => figure && compareRationals(figure, whole) > 0);
+    return above ? [{ metric_key: "finance_lease", placed: "unplaced" }] : asOne((key) => leases.get(key) ?? null);
+  }
+  // One part short of the undivided figure leaves a rest; a part is above it, or two parts differ from it, by rounding alone.
+  if (parts.length === 1 && rationalSign(rest) > 0) return asOne((key) => leases.get(key) ?? rest);
+  if (!roundsToZero(rest, [...figures, whole])) return [{ metric_key: "finance_lease", placed: "unplaced", parts: sum }];
+  return line !== undefined && !parts.some((key) => named.has(key)) ? place("finance_lease", whole, line) : placeParts();
+}
+
+const LEASE_TERMS = ["finance_lease_current", "finance_lease_noncurrent"] as const;
+
+function total(values: ReadonlyArray<ExactRational | null>): ExactRational | null {
+  return values.reduce<ExactRational | null>((sum, value) => sum && value && addRationals(sum, value), ZERO);
+}
+
+/**
+ * Whether what is left between figures is their rounding: at most half a unit of the last digit each is printed to.
+ * companyfacts keeps no printed decimals, so a unit is read from trailing zeros and is a million at most.
+ */
+function roundsToZero(left: ExactRational, figures: ReadonlyArray<ExactRational>): boolean {
+  const halves = total(figures.map((value) => (rationalSign(value) === 0 ? ZERO : rationalFromDecimal({ coefficient: 5n, scale: Math.max(-6, value.numerator.scale) + 1 }))));
+  const size = rationalSign(left) < 0 ? subtractRationals(ZERO, left) : left;
+  return halves !== null && size !== null && compareRationals(size, halves) <= 0;
 }
 
 export function resolveMetricDefinition(metricKey: MetricKey): MetricDefinition | null {

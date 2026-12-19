@@ -9,7 +9,7 @@
 import type { GuidanceRecord } from "../../evidence/src/guidance-record.ts";
 import { HISTORY_QUARTERS, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import type { ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS, explainsAbsence, figureLabel, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, figureLabel, FINANCE_LEASE_KEYS, selectBalanceComponents, type BalanceComponent, type MetricValueKind } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
 import { classifyDuration, dayNumber, endsQuartersApart, endsStepsApart } from "../../financial-core/src/periods.ts";
 import { freshnessAt, localDateOf } from "../../financial-core/src/public-time.ts";
@@ -38,6 +38,7 @@ import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.t
 import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { earningsReactions, earningsReactionsMarkdown, marginHistory, marginHistoryMarkdown, type EarningsReactions, type MarginHistory, type ReactionInputs } from "./lookback.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
+import { financeLeasesAt, financeLeaseText, type PlacedLease } from "./finance-leases.ts";
 import { floorMath, floorMathLines, type DailyClose, type FloorMath } from "./floor-math.ts";
 import { returnsOnCapital, returnsOnCapitalMarkdown, type ReturnsOnCapital } from "./returns-on-capital.ts";
 import { financialBridges, financialBridgesMarkdown, type FinancialBridges } from "./financial-bridges.ts";
@@ -206,8 +207,9 @@ export type BalanceComponentPresence = Readonly<Record<string, Readonly<{
 
 // A 10-K's balance sheet read on its own balance date for lines that may hold debt (#886): the lines
 // nothing reads (none when its debt side reads in full), or why it was not read, with the index read.
-// The debt lines the 10-K states on no line of it that no presented line accounts for (#890), null
-// on a read stored before they were recorded.
+// The debt lines the 10-K states on no line of it that no presented line accounts for (#890), and the
+// line that holds each finance lease the 10-K states, null where nothing names it (#949): each null as a
+// whole on a read stored before it was recorded.
 export type BalanceFaceRead = Readonly<{
   period_end: IsoDate;
   source_id: string;
@@ -216,6 +218,7 @@ export type BalanceFaceRead = Readonly<{
   statement_role: string | null;
   unread_debt_lines: ReadonlyArray<string> | null;
   off_face_debt_lines: ReadonlyArray<string> | null;
+  finance_lease_lines: Readonly<Record<string, string | null>> | null;
   failure: string | null;
   reported_at: string;
   observed_at: string;
@@ -870,11 +873,11 @@ function periodRow(
     const cashSum = balanceSum(balances, "cash", allRows, period.end, balancePresence);
     const debtRow = balances.get("total_debt");
     const debtSum: BalanceSumResult = debtRow
-      ? { status: "ok", value: value(debtRow)!, rows: [debtRow], absent: [] }
+      ? { status: "ok", value: value(debtRow)!, rows: [debtRow], absent: [], leases: [] }
       : balanceSum(balances, "debt", allRows, period.end, balancePresence, balanceFaces);
     const cash = cashSum.status === "ok" ? cashSum : null;
     const debt = debtSum.status === "ok" ? debtSum : null;
-    // One line read alone is its fact; a sum, or a line beside another proven absent, is a derivation naming the proof.
+    // One line read alone is its fact; a sum, or a line beside another proven absent or a finance lease, is a derivation naming the proof.
     // A debt-free balance sheet's zero total debt has no line: it is in the cash lines' currency.
     const sum = (label: string, total: BalanceSum, formula: string) => {
       const proven = provenAbsent(formula, [total]);
@@ -887,7 +890,7 @@ function periodRow(
         : sum("Cash and investments", cash, "sum of cash, equivalents and investment balances");
     }
     if (debt && (debt.rows.length === 0 || sameCurrencies(debt.rows))) {
-      values.total_debt = debt.rows.length === 1 && debt.absent.length === 0
+      values.total_debt = debt.rows.length === 1 && debt.absent.length === 0 && debt.leases.length === 0
         ? book.fact(debt.rows[0]!, company, "Total debt")
         : sum("Total debt", debt, "sum of debt balances");
     }
@@ -905,12 +908,14 @@ function periodRow(
 
 // A component a sum treats as absent because a 10-K's balance sheet proves it is (#807).
 type ProvenAbsent = BalanceLineAbsence & Readonly<{ metric_key: string }>;
-export type BalanceSum = Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[]; absent: ReadonlyArray<ProvenAbsent> }>;
+// `rows` are the facts summed; `leases` each finance lease the filing states, counted among them or already inside one (#949).
+export type BalanceSum = Readonly<{ status: "ok"; value: ExactRational; rows: FactRow[]; absent: ReadonlyArray<ProvenAbsent>; leases: ReadonlyArray<PlacedLease> }>;
 
 export type BalanceSumResult =
   | BalanceSum
   | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" | "missing" }>
-  | Readonly<{ status: "unverified"; reason: "face_unread"; face: BalanceFaceRead }>
+  // Total debt alone: why the 10-K's balance sheet does not support the sum (#886, #890, #949).
+  | Readonly<{ status: "unverified"; reason: "debt_withheld"; text: string }>
   | Readonly<{ status: "missing" }>;
 
 export function balanceSum(
@@ -924,11 +929,12 @@ export function balanceSum(
 ): BalanceSumResult {
   if (balancePresence?.status === "read_failed") return { status: "unverified", reason: "missing" };
   // Total debt sums the lines the store maps, so a face line nothing reads may hold debt it leaves out (#886).
+  const faces = balanceFaces?.status === "ok" ? balanceFaces.data : [];
+  const face = newestFaceRead(faces, end);
   if (side === "debt") {
     if (balanceFaces?.status === "read_failed") return { status: "unverified", reason: "missing" };
-    const face = balanceFaces?.status === "ok" ? newestFaceRead(balanceFaces.data, end) : undefined;
     if (face !== undefined && (face.failure !== null || (face.unread_debt_lines?.length ?? 0) > 0 || (face.off_face_debt_lines?.length ?? 0) > 0)) {
-      return { status: "unverified", reason: "face_unread", face };
+      return { status: "unverified", reason: "debt_withheld", text: faceUnreadText(face) };
     }
   }
   const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side && !excluded.has(component.metric_key));
@@ -938,7 +944,8 @@ export function balanceSum(
       const row = balances.get(component.metric_key)!;
       return { component, row, value: rational(row.value) };
     });
-  if (new Set(reported.map(({ row }) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
+  const leaseRows = side === "debt" ? FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []) : [];
+  if (new Set([...reported.map(({ row }) => row), ...leaseRows].map((row) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
   const selection = selectBalanceComponents(
     reported,
     (parts, total) => {
@@ -978,9 +985,13 @@ export function balanceSum(
     );
     if (reportedEarlier) return { status: "unverified", reason: "missing" };
   }
-  const rows = [...present.values()];
+  const placed = side === "debt"
+    ? financeLeasesAt({ end, balances, rows: allRows, face, faces, presence, debt: new Map(reported.flatMap(({ component, value }) => (value === null ? [] : [[component.metric_key, value] as const]))) })
+    : { status: "ok" as const, leases: [] };
+  if (placed.status !== "ok") return placed;
+  const rows = [...present.values(), ...placed.leases.flatMap((lease) => (lease.placed === "counted" ? [balances.get(lease.metric_key)!] : []))];
   const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
-  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent };
+  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent, leases: placed.leases };
 }
 
 /**
@@ -1002,7 +1013,7 @@ function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): Ba
  * Why total debt at a balance date is withheld: the face lines nothing reads (#886), the debt lines the 10-K
  * states on no face line that a presented line may hold (#890), or why the face was not read.
  */
-export function faceUnreadText(face: BalanceFaceRead): string {
+function faceUnreadText(face: BalanceFaceRead): string {
   const filing = `the 10-K filed ${face.reported_at.slice(0, 10)}`;
   const index = face.evidence_hash === null ? face.evidence_ref : `${face.evidence_ref} (sha256 ${face.evidence_hash})`;
   if (face.failure !== null) return `total debt at ${face.period_end} is withheld: the balance sheet of ${filing} was not read for lines that may hold debt, since ${face.failure}, per ${index}`;
@@ -1020,7 +1031,8 @@ export function faceUnreadText(face: BalanceFaceRead): string {
 /**
  * A derivation over balance sums, naming each line a sum read as absent: the
  * 10-K whose balance sheet proves it (#807), the statement role read, and the
- * renderer index with its hash. The 10-K is a source of the derivation.
+ * renderer index with its hash. The 10-K is a source of the derivation. Each
+ * finance lease is named too, counted or already held (#949).
  */
 export function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): { formula: string; sources: string[]; notes: string[] } {
   const absent = sums.flatMap((sum) => sum.absent);
@@ -1028,8 +1040,12 @@ export function provenAbsent(formula: string, sums: ReadonlyArray<BalanceSum>): 
   const named = sums.flatMap((sum) => {
     // Only the debt side can have no line (balanceSum): one proof names the debt-free balance sheet once, not each component.
     const proofs = new Set(sum.absent.map((line) => `${line.period_end} ${filing(line)}`));
-    if (sum.rows.length === 0 && proofs.size === 1) return [`total debt proven zero at ${sum.absent[0]!.period_end}: no debt line on ${filing(sum.absent[0]!)}`];
-    return sum.absent.map((line) => `${line.metric_key.replaceAll("_", " ")} proven absent at ${line.period_end}: no line for it on ${filing(line)}`);
+    const leases = sum.leases.map(financeLeaseText);
+    const counted = sum.leases.filter((lease) => lease.placed === "counted").length;
+    if (sum.rows.length === counted && proofs.size === 1) {
+      return [`total debt${counted > 0 ? " other than finance leases" : ""} proven zero at ${sum.absent[0]!.period_end}: no debt line on ${filing(sum.absent[0]!)}`, ...leases];
+    }
+    return [...sum.absent.map((line) => `${line.metric_key.replaceAll("_", " ")} proven absent at ${line.period_end}: no line for it on ${filing(line)}`), ...leases];
   });
   return {
     formula: [formula, ...named].join("; "),
@@ -1160,8 +1176,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   // The price, and any 10-K whose balance sheet proves a dropped line absent: what EV and the reverse DCF rest on beside their facts.
   let evSources: ReadonlyArray<string> = priceSource;
   let netCash: ExactRational | null = null;
-  // A face line nothing reads that may hold debt withholds total debt, and with it net cash, EV and the reverse DCF (#886).
-  let debtFace: BalanceFaceRead | null = null;
+  // Why the 10-K's balance sheet withholds total debt, and with it net cash, EV and the reverse DCF (#886, #949).
+  let debtWithheld: string | null = null;
   const ocf = facts?.get("operating_cash_flow");
   const capex = facts?.get("capex");
   const fcfScopes = conceptScopesOf([ocf, capex]);
@@ -1177,13 +1193,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     const cashSum: BalanceSumResult = latest ? balanceSum(balances, "cash", rows, latest.end, read.balance_presence) : { status: "missing" };
     const debtRow = balances.get("total_debt");
     const debtSum: BalanceSumResult = debtRow
-      ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [] }
+      ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [], leases: [] }
       : latest
         ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence, read.balance_faces)
         : { status: "missing" };
     cash = cashSum.status === "ok" ? cashSum : null;
     debt = debtSum.status === "ok" ? debtSum : null;
-    if (debtSum.status === "unverified" && debtSum.reason === "face_unread") debtFace = debtSum.face;
+    if (debtSum.status === "unverified" && debtSum.reason === "debt_withheld") debtWithheld = debtSum.text;
     balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
     const balanceCurrencyOk = cash !== null && debt !== null && sameCurrency(balanceRows, priceCurrency);
     netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
@@ -1224,8 +1240,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       }
     } else if (cash && debt) {
       notes.push(`Enterprise value is not shown: price is in ${priceCurrency} while balance-sheet figures are in another currency.`);
-    } else if (debtFace !== null) {
-      notes.push(`Enterprise value is not shown: ${faceUnreadText(debtFace)}.`);
+    } else if (debtWithheld !== null) {
+      notes.push(`Enterprise value is not shown: ${debtWithheld}.`);
     } else if (cashSum.status === "unverified" || debtSum.status === "unverified") {
       const reasons = [cashSum, debtSum].flatMap((sum) => (sum.status === "unverified" ? [sum.reason] : []));
       if (reasons.includes("mixed_currency")) {
@@ -1296,8 +1312,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
       return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes } };
     }
-    if (debtFace !== null) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${faceUnreadText(debtFace)}.`), flags, notes } };
+    if (debtWithheld !== null) {
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${debtWithheld}.`), flags, notes } };
     }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
     return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes } };

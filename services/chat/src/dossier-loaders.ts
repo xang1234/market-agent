@@ -13,7 +13,7 @@ import { loadLatestFilingClaims, loadMultiPeriodClaimEvidence } from "../../evid
 import { loadNonGaapHistory, type NonGaapHistory } from "../../evidence/src/non-gaap-history.ts";
 import { sourceDisclosure } from "../../evidence/src/source-disclosure.ts";
 import { CONCEPT_SCOPE_KINDS, isConceptScopeKind, qualityFlagPath, type ConceptScopeV1 } from "../../financial-core/src/contracts.ts";
-import { BALANCE_COMPONENTS, resolveMetricDefinition } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, FINANCE_LEASE_KEYS, resolveMetricDefinition } from "../../financial-core/src/definitions.ts";
 import { derivationIssue } from "../../financial-core/src/derivation.ts";
 import { conservativeAvailability, localDateOf, publicAtCutoff, type PublicationTiming } from "../../financial-core/src/public-time.ts";
 import { compareRationals } from "../../financial-core/src/rational.ts";
@@ -71,7 +71,7 @@ export const DOSSIER_METRICS = [
   "stock_based_compensation", "stock_based_compensation_expense", "eps_diluted", "weighted_average_diluted_shares", "shares_outstanding",
   "income_tax_expense", "pretax_income", "pretax_income_before_equity_method", "total_equity", "dividends_paid", "share_repurchases",
   "interest_expense", "depreciation_and_amortization",
-  ...BALANCE_COMPONENTS.map((component) => component.metric_key), "total_debt",
+  ...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS, "total_debt",
 ];
 
 const TEN_K_PREDICATES = ["business.description", "business.products", "business.customers", "business.competition", "risk.factor"];
@@ -411,7 +411,7 @@ const PRECISION_ELIGIBLE_SQL = `prec.precision_attestation_id is not null
 // One fact per metric and period: authoritative first, then the latest known, then by id.
 const FACT_PRIORITY = `case f.verification_status when 'authoritative' then 0 when 'corroborated' then 1 else 2 end, f.as_of desc, f.observed_at desc, f.fact_id`;
 
-const OPTIONAL_BALANCE_METRICS = BALANCE_COMPONENTS.filter((component) => !component.required).map((component) => component.metric_key);
+const OPTIONAL_BALANCE_METRICS = [...BALANCE_COMPONENTS.filter((component) => !component.required).map((component) => component.metric_key), ...FINANCE_LEASE_KEYS];
 
 function earliestPublicAvailability(
   proofs: ReadonlyArray<PublicationTiming>,
@@ -575,7 +575,7 @@ function factRow({
 export async function loadBalanceFaceReads(db: QueryExecutor, read: IssuerRead): Promise<BalanceFaceRead[]> {
   const { rows } = await db.query<Omit<BalanceFaceRead, "reported_at" | "observed_at"> & { reported_at: Date; observed_at: Date }>(
     `select r.period_end::text as period_end, r.source_id::text as source_id, r.evidence_ref, r.evidence_hash,
-            r.statement_role, r.unread_debt_lines, r.off_face_debt_lines, r.failure, r.reported_at, r.observed_at
+            r.statement_role, r.unread_debt_lines, r.off_face_debt_lines, r.finance_lease_lines, r.failure, r.reported_at, r.observed_at
        from balance_sheet_face_reads r
        join sources s on s.source_id = r.source_id
       where r.issuer_id = any(issuer_family_ids($1::uuid))

@@ -9,7 +9,7 @@
 // or a line the 10-K leaves empty on its balance date, has no line for any
 // other component on that side.
 
-import { BALANCE_COMPONENTS, explainsAbsence, includesComponent, type BalanceComponent } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, FINANCE_LEASE_KEYS, includesComponent, type BalanceComponent, type FinanceLeaseKey } from "../../financial-core/src/definitions.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecFetchResult, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
@@ -127,7 +127,8 @@ export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: strin
 //   (LiabilitiesNoncurrent, AssetsNoncurrent); and in every newly read filing the
 //   off-face debt totals the 10-K states match its debt lines to within 0.4%. CRM's
 //   AccountsPayableAndOtherAccruedLiabilitiesCurrent holds its 275M current finance
-//   lease, folded as SHW, GD, VRTX and LIN fold theirs into OtherLiabilities*.
+//   lease, folded as SHW, GD, VRTX and LIN fold theirs into OtherLiabilities*: total
+//   debt counts each from the lease's own figure (REVIEWED_LEASE_LINES, #949).
 //   OtherLiabilities (unclassified) is left out: AXP's holds 4.054B of bank overdrafts.
 // - The FY2025 10-Ks of AMT (0001053507-26-000035), BKNG, ETN (0001551182-26-000007), HCA,
 //   LLY, MDLZ (0001628280-26-005345), NEE, UBER, UPS and WM (0001104659-26-012049) (#887):
@@ -195,9 +196,9 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
 // (e.g. a contra-liability debt discount has crdr="debit"), unless the
 // statement's own calculation adds it into Assets (SecBalanceSheetFace.assets). Unclassified
 // "other assets" lines are here, never in HOLDS_NO_COMPONENT: DE's OtherAssets
-// holds equity-method investments and restricted cash. Finance leases, finance-arm
-// receivables, a disposal group's liabilities, unmapped borrowings and insurance,
-// bank or customer-fund lines stay unlisted (ADR 0006).
+// holds equity-method investments and restricted cash. Finance-arm receivables, a
+// disposal group's liabilities, unmapped borrowings and insurance, bank or
+// customer-fund lines stay unlisted (ADR 0006).
 export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
   // Cash and restricted cash.
   "CashCashEquivalentsAndShortTermInvestments", "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents",
@@ -272,6 +273,10 @@ export const CASH_SIDE_ONLY_UNMAPPED: ReadonlySet<string> = new Set([
 //     owed for licensed and produced content. Senior notes 14.463B.
 //   - UPS (0001628280-26-008432): accrued group welfare and retirement plan contributions,
 //     1.389B, owed to its defined contribution and multiemployer plans. Debt 24.127B.
+// - MCD FY2025 10-K (0000063908-26-000035, #949): its two lease lines hold operating
+//   and finance leases together: 694M current is 671M operating and 23M finance,
+//   14.147B long-term is 11.817B and 2.329B (its lease note's table). Neither is mapped
+//   whole. Its finance leases count from their own us-gaap figures (REVIEWED_LEASE_LINES).
 //   UBER (0001543151-26-000015) is not reviewed: its accrued and other current liabilities sum
 //   LongTermDebtCurrent (1.150B at 2024, 0 at 2025) and a 138M finance lease, and its
 //   insurance reserves (12.463B) are its captive's reserves for platform auto liability.
@@ -298,6 +303,46 @@ const REVIEWED_ISSUER_LINES: ReadonlyArray<Readonly<{ cik: number; name: string;
   { cik: 1065280, name: "nflx:ContentLiabilitiesCurrent", crdr: "credit" },
   { cik: 1065280, name: "nflx:ContentLiabilitiesNoncurrent", crdr: "credit" },
   { cik: 1090727, name: "ups:AccruedGroupWelfareAndRetirementPlanContributions", crdr: "credit" },
+  { cik: 63908, name: "mcd:CurrentLeaseLiabilityNet", crdr: "credit" },
+  { cik: 63908, name: "mcd:LongTermLeaseLiabilityNoncurrentNet", crdr: "credit" },
+];
+// The balance sheet line one issuer's reviewed 10-K puts a finance lease in (#949), read while its balance sheet presents
+// that line; a lease split between two lines has one entry for each, and is read while both are presented. A 10-K states it
+// as the value of FinanceLeaseLiability*StatementOfFinancialPositionExtensibleList, which is in its inline XBRL alone:
+// MetaLinks.json lists that fact without its value, and companyfacts leaves it out. Each is read from `since`, the earliest
+// balance date its reviewed 10-K presents: KDP's FY2013 to FY2017 10-Ks tag debt and lease lines that held its capital leases.
+// - AAPL FY2026 (0000320193-26-000026): its ExtensibleLists.
+// - CRM FY2026, SHW, GD and LIN FY2025: their ExtensibleLists, read for the 2026-12-09 survey (ADR 0006). LIN's names its current lease's line alone.
+// - BKNG, HCA and NEE FY2025 (#887): their lease and debt notes. HCA's 46.492B of debt counts 758M of finance leases.
+// - COST FY2026 (0000909832-26-000093), KDP FY2025 (0001418135-26-000016) and BJ FY2025 (0001531152-26-000007): their ExtensibleLists, which name the same lines for both years shown.
+// - MSFT FY2026 (0001193125-26-323660): its lease note has no ExtensibleList, and its table puts 4.290B in other current liabilities
+//   and 62.304B in other long-term liabilities. Both parts and their total carry the one undivided concept.
+// - MCD FY2025: its lease note's table (REVIEWED_ISSUER_LINES). Its ExtensibleList names OperatingLeaseLiabilityNoncurrent, which its balance sheet does not present.
+// ponytail: grows by reviewed 10-K, as REVIEWED_ISSUER_LINES does; reading the ExtensibleList from each 10-K's own document would replace it.
+const REVIEWED_LEASE_LINES: ReadonlyArray<Readonly<{ cik: number; since: string; lease: FinanceLeaseKey; line: string }>> = [
+  { cik: 320193, since: "2025-09-27", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 320193, since: "2025-09-27", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1108524, since: "2025-01-31", lease: "finance_lease_current", line: "AccountsPayableAndOtherAccruedLiabilitiesCurrent" },
+  { cik: 1108524, since: "2025-01-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 89800, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 89800, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 40533, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 40533, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1707925, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 1075531, since: "2024-12-31", lease: "finance_lease_current", line: "AccruedLiabilitiesCurrent" },
+  { cik: 860730, since: "2024-12-31", lease: "finance_lease_current", line: "DebtCurrent" },
+  { cik: 860730, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "LongTermDebtNoncurrent" },
+  { cik: 753308, since: "2024-12-31", lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 909832, since: "2025-08-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 909832, since: "2025-08-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1418135, since: "2024-12-31", lease: "finance_lease_current", line: "OtherLiabilitiesCurrent" },
+  { cik: 1418135, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 1531152, since: "2025-02-01", lease: "finance_lease_current", line: "AccruedLiabilitiesAndOtherLiabilities" },
+  { cik: 1531152, since: "2025-02-01", lease: "finance_lease_noncurrent", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 789019, since: "2025-06-30", lease: "finance_lease", line: "OtherLiabilitiesCurrent" },
+  { cik: 789019, since: "2025-06-30", lease: "finance_lease", line: "OtherLiabilitiesNoncurrent" },
+  { cik: 63908, since: "2024-12-31", lease: "finance_lease_current", line: "mcd:CurrentLeaseLiabilityNet" },
+  { cik: 63908, since: "2024-12-31", lease: "finance_lease_noncurrent", line: "mcd:LongTermLeaseLiabilityNoncurrentNet" },
 ];
 const METRIC_OF_CONCEPT: ReadonlyMap<string, string> = new Map(Object.entries(US_GAAP_TO_METRIC_KEY));
 const COMPONENT_OF_METRIC: ReadonlyMap<string, BalanceComponent> = new Map(BALANCE_COMPONENTS.map((component) => [component.metric_key, component] as const));
@@ -307,6 +352,9 @@ const CONCEPT_OF_METRIC: ReadonlyMap<string, string> = new Map(
     .filter(([, metricKey]) => SIDE_OF_METRIC.has(metricKey))
     .map(([concept, metricKey]) => [metricKey, concept] as const),
 );
+
+const LEASE_CONCEPTS: ReadonlyMap<string, ReadonlyArray<string>> = new Map(FINANCE_LEASE_KEYS.map((key) =>
+  [key, Object.entries(US_GAAP_TO_METRIC_KEY).filter(([, metricKey]) => metricKey === key).map(([concept]) => concept)] as const));
 
 const OPTIONAL_COMPONENTS = BALANCE_COMPONENTS.filter((component) => !component.required);
 const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
@@ -322,7 +370,9 @@ const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
  * A us-gaap line whose cell for the balance date the 10-K leaves empty holds
  * nothing: on a statement with no axis, member, or table every us-gaap cell is
  * a fact companyfacts holds, so MNST's long-term debt, stated for the prior
- * year alone, is no unread line. A read part on a line of its own beside a
+ * year alone, is no unread line. A finance lease on a line of its own is debt
+ * (#949), so one the stored statement lacks leaves the debt side unread. A
+ * read part on a line of its own beside a
  * read total that includes it is unread (#900): each line adds into the
  * statement's total, so counting the part inside the total would drop it.
  */
@@ -342,6 +392,8 @@ export function unreadBalanceLines(
     if (side !== undefined) {
       if (!statement.lines.has(metric!)) unread[side].push(concept);
       else read.push([concept, COMPONENT_OF_METRIC.get(metric!)!]);
+    } else if (metric !== undefined && LEASE_CONCEPTS.has(metric)) {
+      if (!statement.lines.has(metric)) unread.debt.push(concept);
     } else if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
       unread.cash.push(concept);
       if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept)) unread.debt.push(concept);
@@ -602,9 +654,13 @@ export type SecBalanceFaceRead = Readonly<{
   statement_role: string | null;
   unread_debt_lines: ReadonlyArray<string> | null;
   off_face_debt_lines: ReadonlyArray<string> | null;
+  finance_lease_lines: FinanceLeaseLines | null;
   failure: string | null;
   observed_at: string;
 }>;
+
+/** Each finance lease a 10-K states for a balance date, by metric key, with the balance sheet line that holds it, or two joined by " and ": null where nothing on file names one, and {} when it states none (#949). */
+export type FinanceLeaseLines = Readonly<Partial<Record<FinanceLeaseKey, string | null>>>;
 
 const DEBT_COMPONENTS: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === "debt");
 
@@ -648,6 +704,37 @@ function statedDebtFigures(input: SecBalanceSheetFiling): ReadonlyMap<string, nu
 }
 
 /**
+ * The finance leases a company has at a balance date, at a figure other than
+ * zero, each with the face line of this 10-K that holds it: its own line, or
+ * the issuer's reviewed one (REVIEWED_LEASE_LINES). Which leases there are is
+ * read from every 10-K filed by then, since a later one's comparative column
+ * repeats only some of it: INTC's FY2025 10-K leaves out the 235M its FY2024
+ * one states due. Payments still due and no liability above zero are a lease
+ * with no figure, under the undivided key. So is principal paid in the year
+ * where no 10-K states payments due or a liability (FCX, 37M). A liability at
+ * zero says that lease is paid off (Aon FY2025), unless it is the noncurrent
+ * part alone, which a lease in its last year does not have.
+ */
+export function financeLeaseLines(face: SecBalanceSheetFace, input: Pick<SecBalanceSheetFiling, "cik" | "accessionNumber" | "balanceDate" | "filed" | "facts">): FinanceLeaseLines {
+  const stated = (concept: string) => (input.facts.facts["us-gaap"]?.[concept]?.units.USD ?? [])
+    .filter((value) => value.end === input.balanceDate && value.form.startsWith("10-K") && value.filed <= input.filed);
+  const statedHere = (concept: string) => stated(concept).some((value) => value.accn === input.accessionNumber);
+  const lines: Partial<Record<FinanceLeaseKey, string | null>> = {};
+  for (const key of FINANCE_LEASE_KEYS) {
+    const concepts = LEASE_CONCEPTS.get(key)!;
+    if (concepts.flatMap(stated).every((value) => value.val === 0)) continue;
+    const reviewed = REVIEWED_LEASE_LINES.filter((line) => line.cik === input.cik && line.lease === key && line.since <= input.balanceDate).map(({ line }) => line);
+    lines[key] = concepts.find((concept) => face.concepts.has(concept) && statedHere(concept))
+      ?? (reviewed.length > 0 && reviewed.every((line) => face.concepts.has(line)) ? reviewed.join(" and ") : null);
+  }
+  if (Object.keys(lines).length > 0) return lines;
+  const due = stated("FinanceLeaseLiabilityPaymentsDue");
+  const paidOff = (["finance_lease", "finance_lease_current"] as const).some((key) => LEASE_CONCEPTS.get(key)!.some((concept) => stated(concept).length > 0));
+  const payments = due.length > 0 ? due : paidOff ? [] : stated("FinanceLeasePrincipalPayments");
+  return payments.some((value) => value.val !== 0) ? { finance_lease: null } : lines;
+}
+
+/**
  * A 10-K's balance sheet at an earlier date it presents a column for, against
  * the statement the store holds for that date (#890), or null for any other
  * date. A balance sheet column states us-gaap Assets and
@@ -680,7 +767,8 @@ export function secComparativeBalanceSheet(
  * hold debt the sum leaves out, and the dossier withholds total debt while the
  * newest read names one or a failure. From the same index it records the debt
  * lines the store holds that no line stated for the date presents or accounts
- * for (offFaceDebtLines, #890), which the sum may count twice. A
+ * for (offFaceDebtLines, #890), which the sum may count twice, and the line
+ * that holds each finance lease the 10-K states (financeLeaseLines, #949). A
  * failed fetch is a failure, dated when it was tried, never a balance sheet
  * with nothing unread. Only the fetch's failure is caught: a fault reading a
  * fetched index throws.
@@ -695,12 +783,12 @@ export async function readSecBalanceFace(
     fetched = await fetcher(url);
   } catch (error) {
     const failure = `its index could not be fetched (${error instanceof Error ? error.message : String(error)})`;
-    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure, observed_at: input.attemptedAt };
+    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, failure, observed_at: input.attemptedAt };
   }
   const read = { evidence_ref: fetched.url, evidence_hash: fetched.body_sha256, observed_at: fetched.completed_at };
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) {
-    return { ...read, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
+    return { ...read, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
   }
   const stated = secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate);
   const { debt } = unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated });
@@ -710,6 +798,7 @@ export async function readSecBalanceFace(
     unread_debt_lines: [...debt].sort((left, right) => left.localeCompare(right)),
     // A line presents a stored component only where the 10-K states it for the date, on a face with an axis too.
     off_face_debt_lines: offFaceDebtLines({ ...face, concepts: new Map([...face.concepts].filter(([concept]) => stated.has(concept))) }, statedDebtFigures(input)),
+    finance_lease_lines: financeLeaseLines(face, input),
     failure: null,
   };
 }
@@ -722,8 +811,8 @@ export async function storeSecBalanceFaceRead(
 ): Promise<void> {
   await db.query(
     `insert into balance_sheet_face_reads
-       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines)
-     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[])
+       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines, finance_lease_lines)
+     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[], $12::jsonb)
      on conflict do nothing`,
     [
       filing.issuerId,
@@ -738,6 +827,7 @@ export async function storeSecBalanceFaceRead(
       `${filing.filed}T00:00:00.000Z`,
       read.observed_at,
       read.off_face_debt_lines,
+      read.finance_lease_lines === null ? null : JSON.stringify(read.finance_lease_lines),
     ],
   );
 }
@@ -757,9 +847,11 @@ const SEC_FACE_RETRY_HOURS = 6;
 
 /**
  * Whether an issuer's newest 10-K balance sheet on file was only tried, its
- * index never fetched, and last tried SEC_FACE_RETRY_HOURS or more before
+ * index never fetched, or read before finance leases were, and last tried SEC_FACE_RETRY_HOURS or more before
  * `at` (#886): an SEC outage while it was read. A turn fetches its filings
- * again then; a read the index answered, even one it could not parse, is final.
+ * again then; a read the index answered, even one it could not parse, is final,
+ * unless it was stored before finance leases were read (migration 0096, #949):
+ * total debt is withheld on it, so a turn fetches that 10-K once more.
  * Only the newest balance date counts: an earlier one's failure, such as a
  * pre-2019 10-K's index that SEC never rendered (HTTP 404), is never retried.
  * `issuer` and `at` are SQL expressions (a uuid, a timestamptz).
@@ -782,7 +874,7 @@ export function secFaceRetryDueSql(issuer: string, at: string): string {
        and r.period_end = newest.period_end
        and r.source_id = newest.source_id
      group by newest.period_end, newest.source_id
-    having bool_and(r.evidence_hash is null)
+    having bool_and(r.evidence_hash is null or (r.failure is null and r.finance_lease_lines is null))
        and max(r.observed_at) <= ${at} - interval '${SEC_FACE_RETRY_HOURS} hours')`;
 }
 
