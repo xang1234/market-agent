@@ -321,8 +321,14 @@ export type CompanyValuation =
     sensitivity: Readonly<{ growth_rates: ReadonlyArray<string>; exit_multiples: ReadonlyArray<string>; cells: ReadonlyArray<ReadonlyArray<Cell>> }>;
     // What the model ran on, so the result can be run again.
     inputs: ValuationInputsText;
+    // Certified inputs, or an end of the approximate range when total debt is withheld (spec 2026-12-21).
+    basis: ValuationBasis;
+    // On approximate runs: what the net cash is, so the answer says it.
+    approximate_note?: string;
   }>
   | (Declined & Readonly<{ query: string; company?: string; issuer_id?: string }>);
+
+export type ValuationBasis = "certified" | "approximate_conservative" | "approximate_optimistic";
 
 export type ValuationToolResult =
   | Readonly<{ tool: typeof VALUATION_TOOL; status: "ok"; as_of: string; companies: ReadonlyArray<CompanyValuation> }>
@@ -358,7 +364,7 @@ export function computeValuation(dossier: TurnDossier, request: ValuationRequest
   if (exits.length === 0 || exits.length > MAX_POINTS || exits.some((value) => value === null || rationalSign(value) <= 0)) return invalid(`exit_multiples must be 1 to ${MAX_POINTS} numbers above 0`);
   if (growths.length === 0 || growths.length > MAX_POINTS || growths.some((value) => value === null || compareRationals(value, exact("-1")!) <= 0)) return invalid(`growth_rates must be 1 to ${MAX_POINTS} decimals above -1`);
   const settings = { requiredReturn, shareChange, exits: exits as ExactRational[], growths: growths as ExactRational[] };
-  return { tool: VALUATION_TOOL, status: "ok", as_of: dossier.as_of, companies: request.tickers_or_issuers.map((query) => companyValuation(dossier, query, settings)) };
+  return { tool: VALUATION_TOOL, status: "ok", as_of: dossier.as_of, companies: request.tickers_or_issuers.flatMap((query) => companyValuation(dossier, query, settings)) };
 }
 
 function decimalArgument(value: unknown): ExactRational | null {
@@ -366,22 +372,43 @@ function decimalArgument(value: unknown): ExactRational | null {
   return typeof value === "string" ? exact(value.trim()) : null;
 }
 
-function companyValuation(
-  dossier: TurnDossier,
-  query: string,
-  settings: Readonly<{ requiredReturn: ExactRational; shareChange: ExactRational; exits: ReadonlyArray<ExactRational>; growths: ReadonlyArray<ExactRational> }>,
-): CompanyValuation {
+type Settings = Readonly<{ requiredReturn: ExactRational; shareChange: ExactRational; exits: ReadonlyArray<ExactRational>; growths: ReadonlyArray<ExactRational> }>;
+
+// The company's run on its certified inputs, or, when those are withheld, one run per end of its approximate range,
+// the conservative end first (an open one declines in its place).
+function companyValuation(dossier: TurnDossier, query: string, settings: Settings): CompanyValuation[] {
+  const run = (text: ValuationInputsText | null, basis: ValuationBasis, note?: string): CompanyValuation => runValuation(dossier, query, settings, text, basis, note);
+  const company = companyNamed(dossier, query);
+  const data = company?.valuation.status === "ok" ? company.valuation.data : null;
+  const approximate = data?.inputs === null ? data.approximate : undefined;
+  if (approximate === undefined) return [run(data?.inputs ?? null, "certified")];
+  const open = approximate.reverse_dcf.conservative;
+  const why = approximate.debt
+    ? "certified total debt is withheld, so every debt line whose placement the filing does not prove is"
+    : "a cash component reported before is missing on this date, so the cash components present are";
+  const conservative = approximate.inputs.conservative
+    ? run(approximate.inputs.conservative, "approximate_conservative", `On approximate net cash, ${approximate.end_labels.conservative.replace(" at", " counted at")}: ${why} ${approximate.debt ? "counted in full" : "all that count"}. Not certified; judge on this end.`)
+    : { query, company: company!.company, issuer_id: company!.issuer_id, status: "declined" as const, reason_code: open.kind === "declined" ? open.reason_code : "missing_inputs", text: open.kind === "declined" ? open.text : "The approximate inputs are not on file." };
+  if (!approximate.inputs.optimistic) return [conservative];
+  const optimisticNote = `On approximate net cash, ${approximate.end_labels.optimistic.replace(" at", " counted at")}: ${why} left out. Not certified.${conservative.status === "ok" ? "" : " The end to judge on is open, so this is not the answer."}`;
+  return [conservative, run(approximate.inputs.optimistic, "approximate_optimistic", optimisticNote)];
+}
+
+function companyNamed(dossier: TurnDossier, query: string) {
   const wanted = query.trim().toLowerCase();
-  const company = dossier.companies.find((entry) => {
+  return dossier.companies.find((entry) => {
     const profile = entry.profile.status === "ok" ? entry.profile.data : null;
     return [entry.company, entry.issuer_id, profile?.ticker, profile?.legal_name].some((name) => name?.toLowerCase() === wanted);
   });
+}
+
+function runValuation(dossier: TurnDossier, query: string, settings: Settings, text: ValuationInputsText | null, basis: ValuationBasis, note?: string): CompanyValuation {
+  const company = companyNamed(dossier, query);
   if (company === undefined) return { query, status: "declined", reason_code: "not_in_dossier", text: `${query} is not one of the companies this turn read.` };
   const named = { query, company: company.company, issuer_id: company.issuer_id };
   if (company.valuation.status !== "ok") {
     return { ...named, status: "declined", reason_code: company.valuation.status === "read_failed" ? "read_failed" : "missing_inputs", text: company.valuation.status === "read_failed" ? company.valuation.reason : "No price or filed figures are on file." };
   }
-  const text = company.valuation.data.inputs;
   const inputs = text && modelInputs(text, settings.requiredReturn);
   if (!text || !inputs) {
     const reason = company.valuation.data.reverse_dcf;
@@ -447,6 +474,8 @@ function companyValuation(
       cells,
     },
     inputs: text,
+    basis,
+    ...(note === undefined ? {} : { approximate_note: note }),
   };
 }
 

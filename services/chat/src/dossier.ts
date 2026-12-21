@@ -46,6 +46,7 @@ import { reinvestmentProfile, reinvestmentProfileMarkdown, type ReinvestmentProf
 import { changeGrid, changeGridMarkdown, type ChangeGrid } from "./change-grid.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
+import { cashRange, debtRange, type CashRange, type DebtRange, type RangeLine } from "./debt-range.ts";
 
 type IsoDate = string;
 
@@ -351,6 +352,25 @@ export type ValuationData = Readonly<{
   flags: ReadonlyArray<MultipleFlag>;
   // What was declined and why ("Share-based multiples are not shown: ...").
   notes: ReadonlyArray<string>;
+  // Net cash, EV and the reverse DCF at both ends of the debt and cash ranges when the certified sums are withheld
+  // (spec 2026-12-21). Conservative: debt at its widest and cash at its floor. Never certified, never a fact ref.
+  approximate?: ApproximateValuation;
+}>;
+
+type Ends<T> = Readonly<{ conservative: T; optimistic: T }>;
+export type ApproximateValuation = Readonly<{
+  // null on the side that sums as certified.
+  debt: DebtRange | null;
+  cash: CashRange | null;
+  // Entry ids, null where an end is open or its currencies differ.
+  net_cash: Ends<string | null>;
+  ev: Ends<string | null>;
+  ev_to_fcf: Ends<string | null>;
+  inputs: Ends<ValuationInputsText | null>;
+  reverse_dcf: Readonly<{ conservative: ReverseDcfSection; optimistic: ReverseDcfSection | null }>;
+  provenance: DerivedProvenance;
+  // What each end is, by the side that is ranged: "debt at its widest", or "cash at its floor" when only cash is.
+  end_labels: Ends<string>;
 }>;
 
 export type ReverseDcfSection =
@@ -937,6 +957,40 @@ export function balanceSum(
       return { status: "unverified", reason: "debt_withheld", text: faceUnreadText(face) };
     }
   }
+  const leaseRows = side === "debt" ? FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []) : [];
+  const components = componentSum(balances, side, allRows, end, balancePresence?.status === "ok" ? balancePresence.data : undefined, leaseRows, excluded);
+  if (components.status === "unverified" && components.reason === "missing") return { status: "unverified", reason: "missing" };
+  if (components.status !== "ok") return components;
+  const { present, absent, reported } = components;
+  const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
+  const placed = side === "debt"
+    ? financeLeasesAt({ end, balances, rows: allRows, face, faces, presence, debt: reported })
+    : { status: "ok" as const, leases: [] };
+  if (placed.status !== "ok") return placed;
+  const rows = [...present.values(), ...placed.leases.flatMap((lease) => (lease.placed === "counted" ? [balances.get(lease.metric_key)!] : []))];
+  const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
+  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent, leases: placed.leases };
+}
+
+// The components of one balance side on a date, before any face read or finance lease: the overlap rules,
+// and each optional component absent only where a 10-K proves it. A component reported before and missing
+// now is `missing`, with the components present and the keys missing, so a range can stand on them.
+export type ComponentSum =
+  | Readonly<{ status: "ok"; value: ExactRational; present: ReadonlyMap<string, FactRow>; absent: ReadonlyArray<ProvenAbsent>; reported: ReadonlyMap<string, ExactRational> }>
+  | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" }>
+  | Readonly<{ status: "unverified"; reason: "missing"; present: ReadonlyMap<string, FactRow>; missing: ReadonlyArray<string> }>
+  | Readonly<{ status: "missing" }>;
+
+export function componentSum(
+  balances: ReadonlyMap<string, FactRow>,
+  side: "cash" | "debt",
+  allRows: ReadonlyArray<FactRow>,
+  end: IsoDate,
+  presence: BalanceComponentPresence | undefined,
+  // Rows whose currency must match the components' too: the finance leases a debt sum may count.
+  currencyRows: ReadonlyArray<FactRow> = [],
+  excluded: ReadonlySet<string> = new Set(),
+): ComponentSum {
   const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side && !excluded.has(component.metric_key));
   const reported = sideComponents
     .filter((component) => balances.has(component.metric_key))
@@ -944,8 +998,7 @@ export function balanceSum(
       const row = balances.get(component.metric_key)!;
       return { component, row, value: rational(row.value) };
     });
-  const leaseRows = side === "debt" ? FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []) : [];
-  if (new Set([...reported.map(({ row }) => row), ...leaseRows].map((row) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
+  if (new Set([...reported.map(({ row }) => row), ...currencyRows].map((row) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
   const selection = selectBalanceComponents(
     reported,
     (parts, total) => {
@@ -956,7 +1009,6 @@ export function balanceSum(
   );
   if (!selection.ok) return { status: "unverified", reason: "conflict" };
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
-  const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
   const proofOf = (component: BalanceComponent) => [...(presence?.[component.metric_key]?.absences ?? [])]
     .filter((absence) => absence.period_end === end)
     .sort((a, b) => b.reported_at.localeCompare(a.reported_at) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
@@ -964,34 +1016,32 @@ export function balanceSum(
   // A side with no line is zero only when a 10-K proves each of its components absent on the date: a debt-free balance sheet (#876).
   if (present.size === 0 && !sideComponents.every((component) => proofOf(component) !== undefined)) return { status: "missing" };
   const absent: ProvenAbsent[] = [];
+  const missing: string[] = [];
   for (const component of sideComponents) {
     if (component.required || balances.has(component.metric_key)) continue;
     if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
-    if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
+    if (record?.ineligible_ends.includes(end)) {
+      missing.push(component.metric_key);
+      continue;
+    }
     const proof = proofOf(component);
     if (proof) {
       absent.push({ ...proof, metric_key: component.metric_key });
       continue;
     }
-    if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
-      return { status: "unverified", reason: "missing" };
-    }
-    const reportedEarlier = allRows.some(
+    const reportedEarlier = (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) || allRows.some(
       (row) => row.metric_key === component.metric_key
         && (row.period_kind === "point" || row.period_kind === "fiscal_y")
         && row.period_end !== null
         && row.period_end <= end,
     );
-    if (reportedEarlier) return { status: "unverified", reason: "missing" };
+    if (reportedEarlier) missing.push(component.metric_key);
   }
-  const placed = side === "debt"
-    ? financeLeasesAt({ end, balances, rows: allRows, face, faces, presence, debt: new Map(reported.flatMap(({ component, value }) => (value === null ? [] : [[component.metric_key, value] as const]))) })
-    : { status: "ok" as const, leases: [] };
-  if (placed.status !== "ok") return placed;
-  const rows = [...present.values(), ...placed.leases.flatMap((lease) => (lease.placed === "counted" ? [balances.get(lease.metric_key)!] : []))];
-  const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
-  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent, leases: placed.leases };
+  if (missing.length > 0) return { status: "unverified", reason: "missing", present, missing };
+  const total = [...present.values()].reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
+  if (total === null) return { status: "missing" };
+  return { status: "ok", value: total, present, absent, reported: new Map(reported.flatMap(({ component, value }) => (value === null ? [] : [[component.metric_key, value] as const]))) };
 }
 
 /**
@@ -1000,7 +1050,7 @@ export function balanceSum(
  * and of those the newest, so a later reading of the same index (a line
  * reviewed since, or a parser that now rejects it) supersedes an earlier one.
  */
-function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): BalanceFaceRead | undefined {
+export function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): BalanceFaceRead | undefined {
   return faces
     .filter((face) => face.period_end === end)
     .sort((a, b) => b.reported_at.localeCompare(a.reported_at)
@@ -1178,6 +1228,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   let netCash: ExactRational | null = null;
   // Why the 10-K's balance sheet withholds total debt, and with it net cash, EV and the reverse DCF (#886, #949).
   let debtWithheld: string | null = null;
+  let approximate: ApproximateValuation | undefined;
   const ocf = facts?.get("operating_cash_flow");
   const capex = facts?.get("capex");
   const fcfScopes = conceptScopesOf([ocf, capex]);
@@ -1201,6 +1252,23 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     debt = debtSum.status === "ok" ? debtSum : null;
     if (debtSum.status === "unverified" && debtSum.reason === "debt_withheld") debtWithheld = debtSum.text;
     balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
+    // A presence read that failed may hold the proof that settles cash: missing then asserts nothing, and no range stands on it.
+    const cashMissing = cashSum.status === "unverified" && cashSum.reason === "missing" && read.balance_presence?.status !== "read_failed";
+    if (latest && (debtWithheld !== null || cashMissing)) {
+      const presence = read.balance_presence?.status === "ok" ? read.balance_presence.data : undefined;
+      const range = { end: latest.end, balances, rows, presence };
+      const debtR = debtWithheld !== null ? debtRange({ ...range, faces: read.balance_faces?.status === "ok" ? read.balance_faces.data : [] }) : null;
+      const cashR = cashMissing ? cashRange(range) : null;
+      const debtEnds = debtR ?? (debt && { low: debt.value, high: debt.value, rows: debt.rows });
+      const cashEnds = cashR ?? (cash && { low: cash.value, high: cash.value, rows: cash.rows });
+      if ((debtR || cashR) && debtEnds && cashEnds) {
+        approximate = approximateValuation({
+          debt: debtR, cash: cashR, debtEnds, cashEnds, end: latest, marketCap, shareRow, shares, priceValue, priceCurrency, price, zone, asOf,
+          ocf, capex, revenue, fcfLabel: fcfScopes.length > 0 ? `EV / ${latest.label} ${figureLabel("free_cash_flow", fcfScopes)}` : `EV / ${latest.label} FCF`,
+          sources: debtR ? [...priceSource, debtR.face.source_id] : priceSource, years, company, book,
+        });
+      }
+    }
     const balanceCurrencyOk = cash !== null && debt !== null && sameCurrency(balanceRows, priceCurrency);
     netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
     if (balanceCurrencyOk && netCash !== null) {
@@ -1310,13 +1378,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     : null;
   if (inputs === null) {
     if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes, ...(approximate && { approximate }) } };
     }
     if (debtWithheld !== null) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${debtWithheld}.`), flags, notes } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${debtWithheld}.`), flags, notes, ...(approximate && { approximate }) } };
     }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
-    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes } };
+    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes, ...(approximate && { approximate }) } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
   return {
@@ -1331,6 +1399,108 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       notes,
     },
   };
+}
+
+type RangeEnds = Readonly<{ low: ExactRational | null; high: ExactRational | null; rows: ReadonlyArray<FactRow> }>;
+
+// Each end of the ranges priced as the certified valuation is, every entry labelled approximate.
+function approximateValuation(input: Readonly<{
+  debt: DebtRange | null; cash: CashRange | null; debtEnds: RangeEnds; cashEnds: RangeEnds; end: Period; marketCap: ExactRational;
+  shareRow: FactRow; shares: ExactRational; priceValue: ExactRational; priceCurrency: string; price: Readonly<{ trade_date: IsoDate; frozen?: boolean }>;
+  zone: string; asOf: string; ocf: FactRow | undefined; capex: FactRow | undefined; revenue: FactRow | undefined; fcfLabel: string;
+  sources: ReadonlyArray<string>; years: ReadonlyArray<Period>; company: Company; book: Book;
+}>): ApproximateValuation {
+  const { debt, cash, debtEnds, cashEnds, end, shareRow, priceCurrency, ocf, capex, revenue, sources, company, book } = input;
+  const rows = [...new Set([...cashEnds.rows, ...debtEnds.rows])];
+  const filingCurrency = rows[0]?.currency?.trim().toUpperCase() ?? "";
+  const inCurrency = (operands: ReadonlyArray<FactRow>, currency: string) =>
+    currency !== "" && operands.every((row) => row.currency !== null && row.currency.trim().toUpperCase() === currency);
+  const period = `at the ${input.price.trade_date} price`;
+  const fcf = ocf && capex ? sub(rational(ocf.value), rational(capex.value)) : null;
+  const operands = [shareRow, ...(ocf && capex ? [ocf, capex] : []), ...rows];
+  const endLabels = debt ? { conservative: "debt at its widest", optimistic: "debt at its narrowest" } : { conservative: "cash at its floor", optimistic: "cash at its ceiling" };
+  const at = (side: "conservative" | "optimistic") => {
+    const word = endLabels[side];
+    const suffix = `, approximate (${word})`;
+    const [cashEnd, debtEnd] = side === "conservative" ? [cashEnds.low, debtEnds.high] : [cashEnds.high, debtEnds.low];
+    const formula = !debt
+      ? `${word === "cash at its floor" ? "cash at its floor: the components present" : "cash at its ceiling"} − certified total debt`
+      : side === "conservative"
+        ? "cash at its floor − debt at its widest: every debt line whose placement the filing does not prove counted in full"
+        : "cash at its ceiling − debt at its narrowest: every debt line whose placement the filing does not prove left out";
+    const net = inCurrency(rows, filingCurrency) ? sub(cashEnd, debtEnd) : null;
+    const netId = net && book.derived({ company, label: `Net cash${suffix}`, period: `${end.label} (ended ${end.end})`, period_end: end.end, value: net, unit: "currency", currency: filingCurrency, formula, primary: null, operands: rows, sources });
+    const priced = net !== null && inCurrency(rows, priceCurrency);
+    const ev = priced ? sub(input.marketCap, net) : null;
+    const plain = (label: string, value: ExactRational, unit: DossierUnit, f: string, more: ReadonlyArray<FactRow>) =>
+      book.derived({ company, label: `${label}${suffix}`, period, value, unit, currency: priceCurrency, formula: f, primary: null, operands: [shareRow, ...rows, ...more], sources });
+    const evId = ev && plain("Enterprise value", ev, "currency", "market cap − approximate net cash", []);
+    const evFcfId = ev && fcf && rationalSign(fcf) > 0 && inCurrency([ocf!, capex!], priceCurrency)
+      ? plain(input.fcfLabel, div(ev, fcf)!, "multiple", "approximate enterprise value / free cash flow", [ocf!, capex!])
+      : null;
+    const reportingCurrency = ocf?.currency?.trim().toUpperCase() ?? "";
+    const inputs: ValuationInputsText | null = net !== null && fcf && revenue && inCurrency([ocf!, capex!, revenue, ...rows], reportingCurrency)
+      ? {
+        call_date: localDateOf(Date.parse(input.asOf), input.zone), listing_timezone: input.zone, free_cash_flow: decimalText(fcf), fcf_period_end: end.end,
+        revenue: revenue.value, shares: decimalText(input.shares), net_cash: decimalText(net), price: decimalText(input.priceValue), price_date: input.price.trade_date,
+        currency: priceCurrency, reporting_currency: reportingCurrency, frozen: input.price.frozen === true,
+      }
+      : null;
+    const open = [
+      ...(debtEnd === null ? (debt?.lines ?? []).filter((line) => line.amount === null).map((line) => line.concept) : []),
+      ...(cashEnd === null ? cash?.missing ?? [] : []),
+    ];
+    const labelled: Book = { ...book, derived: (entry) => book.derived({ ...entry, label: `${entry.label}${suffix}` }) };
+    const reverse = inputs
+      ? reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), input.years, company, labelled, operands, sources)
+      : open.length > 0
+        ? declined("approximate_open", `The approximate reverse DCF (${word}) is not computed: ${open.join(", ")} have no stored amount on ${end.end}.`)
+        : cashEnd !== null && debtEnd !== null && fcf && revenue
+          ? declined("incompatible_currency", "The approximate reverse DCF is not computed: filing operands are in different currencies.")
+          : declined("missing_input", "The approximate reverse DCF is not computed: free cash flow, revenue or approximate net cash is not on file.");
+    return { net: netId, ev: evId, evFcf: evFcfId, inputs, reverse };
+  };
+  const [low, high] = [at("conservative"), at("optimistic")];
+  return {
+    debt, cash,
+    net_cash: { conservative: low.net, optimistic: high.net },
+    ev: { conservative: low.ev, optimistic: high.ev },
+    ev_to_fcf: { conservative: low.evFcf, optimistic: high.evFcf },
+    inputs: { conservative: low.inputs, optimistic: high.inputs },
+    reverse_dcf: { conservative: low.reverse, optimistic: high.reverse },
+    provenance: derivedProvenance(revenue ? [...operands, revenue] : operands, sources),
+    end_labels: endLabels,
+  };
+}
+
+const RANGE_WHY: Readonly<Record<RangeLine["why"], string>> = {
+  off_face: "stated off the balance sheet, so a presented line may already hold it",
+  unread_face: "presented on the balance sheet and read by no stored line",
+  lease_placement: "a finance lease the filing does not place inside or outside the stored debt lines",
+  lease_disagreement: "finance lease figures that disagree",
+  lease_unread: "a finance lease, read before lease lines were recorded",
+  missing_component: "reported before and missing on this date",
+};
+
+// The dossier's "Approximate valuation" block: what differs between the ends, then each end priced.
+function approximateLines(approximate: ApproximateValuation, named: (id: string) => string): string[] {
+  const out = ["- Approximate valuation (the certified figures are withheld above; these bound them from stored lines, and are not certified):"];
+  const money = (value: ExactRational | null, row: FactRow | undefined) => (value === null ? "no stored amount" : displayValue(value, "currency", row?.currency ?? "USD"));
+  for (const line of approximate.debt?.lines ?? []) {
+    out.push(`  - Debt line ${line.concept}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; counted at the widest end only.`);
+  }
+  if (approximate.cash) {
+    out.push(`  - Cash: floor ${money(approximate.cash.low, approximate.cash.rows[0])} from the lines present; ceiling open, since ${approximate.cash.missing.join(", ")} ${RANGE_WHY.missing_component}.`);
+  }
+  for (const pair of [approximate.net_cash, approximate.ev, approximate.ev_to_fcf]) {
+    for (const id of [pair.conservative, pair.optimistic]) if (id) out.push(`  - ${named(id)}`);
+  }
+  for (const [word, section] of [[approximate.end_labels.conservative, approximate.reverse_dcf.conservative], [approximate.end_labels.optimistic, approximate.reverse_dcf.optimistic]] as const) {
+    if (section === null) continue;
+    if (section.kind === "value") out.push(`  - ${named(section.todays_multiple)}`, `  - ${named(section.required_growth)}`);
+    else out.push(`  - Reverse DCF (${word}): ${section.text}`);
+  }
+  return out;
 }
 
 function declined(reason_code: string, text: string): ReverseDcfSection {
@@ -1918,6 +2088,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       } else out.push(`- Reverse DCF: ${v.reverse_dcf.text}`);
       out.push(...flagLines(v.flags, named));
       for (const note of v.notes) out.push(`- ${note}`);
+      if (v.approximate) out.push(...approximateLines(v.approximate, named));
     }
     if (company.floor_math.status === "ok") out.push("", ...floorMathLines(company.floor_math.data, tagged));
     if (company.segments.status === "ok") {

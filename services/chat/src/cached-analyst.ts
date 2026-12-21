@@ -399,6 +399,7 @@ const INSTRUCTIONS = [
   "- On an investment, valuation or comparison question, lead with a clear **Verdict / Trade-off** in the first lines. On a comparison, say what has to be true to choose one company over the other: \"Choose A over B if you believe X; choose B if you believe Y.\" State your conviction and why.",
   "- A pure factual lookup (specific figures, dates or filing disclosures, with no buy/pass decision, valuation stance or comparison asked) gets a direct answer with cited figures: no **Verdict / Trade-off** and no bull or bear case.",
   "- When missing inputs (withheld debt, FCF at or below zero, no share count) leave a multiple or the reverse DCF uncomputed, abstain from a valuation call: name each missing input, never estimate the multiple or treat net income as FCF, and state the decision rule, what would make you buy and what would make you pass, once they arrive.",
+  "- When only an approximate valuation is on file, use it, call it approximate, and judge on the end with debt counted at its widest. If that end is not computed, say the valuation is incomplete and name the open line, rather than reading the narrower end as the answer.",
   "- On every investment, valuation or comparison answer, cite at least one active warning on file: a dossier flag or warning (implied perpetual growth above the 4% long-run cap, a multiple flag, a fiscal-calendar mismatch), a 10-K risk claim, or a guidance miss.",
   "- **What the price implies**: ground valuation in the reverse DCF, the FCF growth today's price requires, set against the base rate of five-year FCF growth at that revenue scale, and in EV/FCF, EV/EBIT and P/E. Call compute_valuation whenever the question asks for custom exit multiples, a hurdle rate, scenario sensitivities, or a Call on one or more stocks.",
   "- **Business & earnings quality**, whenever on file: FCF conversion, SBC as a share of FCF, GAAP versus non-GAAP add-backs, segment concentration, the guidance beat/miss record, net cash or debt, Form 4 insider buys and sells, 13F holders, and 8-K events.",
@@ -456,7 +457,7 @@ const numbers = (description: string) => ({ type: "array", items: { type: "numbe
 export const TOOLS: ReadonlyArray<LlmTool> = [
   {
     name: VALUATION_TOOL,
-    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, the perpetual growth each exit implies, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%.",
+    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, the perpetual growth each exit implies, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%. When total debt is withheld it runs each end of the approximate range, debt at its widest first; each run says its basis and approximate_note.",
     parameters: {
       type: "object",
       properties: {
@@ -547,13 +548,18 @@ const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entr
 export function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult, { status: "ok" }>): { dossier: TurnDossier; result: JsonObject } {
   const walk = (tag: (entry: Unnumbered<DerivedEntry>) => string) => result.companies.map((company) => {
     const held = companyIn(dossier, company.issuer_id);
-    const provenance = held?.valuation.status === "ok" ? held.valuation.data.provenance : undefined;
-    if (company.status !== "ok" || provenance === undefined) return company;
-    const baseRateProvenance = held?.valuation.status === "ok" ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
+    if (company.status !== "ok" || held?.valuation.status !== "ok") return company;
+    // An approximate run's figures rest on the approximate inputs, and say which end they are (spec 2026-12-21).
+    const certified = company.basis === "certified";
+    const provenance = certified ? held.valuation.data.provenance : held.valuation.data.approximate?.provenance;
+    if (provenance === undefined) return company;
+    const baseRateProvenance = certified ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
+    const ends = held.valuation.data.approximate?.end_labels;
+    const suffix = certified || !ends ? "" : `, approximate (${company.basis === "approximate_conservative" ? ends.conservative : ends.optimistic})`;
     const period = `at the ${company.price_date} price`;
     const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
     const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
-      kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
+      kind: "derived", company: company.company, issuer_id: company.issuer_id, label: `${label}${suffix}`, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
     });
     const scenario = (row: Scenario | DeclinedScenario, exit: string) => {

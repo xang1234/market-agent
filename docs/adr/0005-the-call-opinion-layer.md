@@ -43,6 +43,7 @@ The **fact layer** is facts, stored price observations, certified arithmetic and
 | Owner policy | Required return, margin of safety, bear-loss limit | The owner, in settings |
 | Agent assumption | Exit multiple 22x, basis "25th percentile of its own 10-year range" | The agent, with a stated basis |
 | Deterministic result | Required growth 7.4% a year | Verified arithmetic over the rows above |
+| Approximate result (bounded) | Net cash 15.1B to 17.4B, debt at its widest and narrowest | Exact arithmetic over stated lines whose placement the store can't prove |
 
 An agent assumption always carries its basis: anchored (a cited range it falls inside) or judgment. A judgment assumption is shown as one.
 

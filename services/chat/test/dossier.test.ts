@@ -5,7 +5,8 @@ import { buildTurnDossier, decimalText, extendTurnDossier, rational, renderDossi
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { divideRationals } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import { baseRateTableAsOf } from "../src/valuation-tool.ts";
+import { resolveDossierCitations } from "../src/citation-resolver.ts";
+import { baseRateTableAsOf, computeValuation } from "../src/valuation-tool.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
@@ -1417,6 +1418,86 @@ test("total debt is withheld while the 10-K states a debt line on no line of its
   debtCertified("a later read that names none", ok([faceAt({ off_face_debt_lines: ["CommercialPaper"] }), faceAt({ observed_at: "2026-03-05T00:00:00.000Z" })]));
 });
 
+// The approximate valuation beside a withheld total debt (spec 2026-12-21): its debt and cash ranges, priced at both ends.
+const approximateOf = (dossier: TurnDossier) => {
+  const valuation = dossier.companies[0]!.valuation;
+  assert.equal(valuation.status, "ok");
+  return valuation.data.approximate;
+};
+
+test("a withheld debt side shows approximate net cash, EV and reverse DCF at both ends, labelled approximate (#spec 2026-12-21)", () => {
+  const faces = ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]);
+  debtWithheld("the certified fields stay withheld", faces);
+  const dossier = faceDossier(faces);
+  const approximate = approximateOf(dossier)!;
+  assert.ok(approximate, "an approximate valuation is shown");
+  const conservative = derived(dossier, approximate.net_cash.conservative!);
+  const optimistic = derived(dossier, approximate.net_cash.optimistic!);
+  assert.deepEqual([conservative.numeric_value, optimistic.numeric_value], ["15139000000", "17387000000"]);
+  for (const id of [approximate.net_cash.conservative, approximate.net_cash.optimistic, approximate.ev.conservative, approximate.ev.optimistic, approximate.ev_to_fcf.conservative, approximate.ev_to_fcf.optimistic]) {
+    assert.match(derived(dossier, id!).label, /approximate/u);
+  }
+  assert.equal(conservative.label, "Net cash, approximate (debt at its widest)");
+  assert.equal(optimistic.label, "Net cash, approximate (debt at its narrowest)");
+  assert.equal(approximate.reverse_dcf.conservative.kind, "value");
+  assert.equal(approximate.reverse_dcf.optimistic?.kind, "value");
+  assert.equal(approximate.inputs.conservative?.net_cash, "15139000000");
+  const markdown = renderDossierMarkdown(dossier);
+  assert.ok(markdown.includes("Approximate valuation"), markdown);
+  assert.ok(markdown.includes("  - Debt line us-gaap:LongTermDebtCurrent: $2.25B, stated off the balance sheet, so a presented line may already hold it; counted at the widest end only."), markdown);
+});
+
+test("an open high end declines the conservative reverse DCF and names the open line", () => {
+  const dossier = faceDossier(ok([faceAt({ unread_debt_lines: ["NotesPayableCurrent"] })]));
+  const approximate = approximateOf(dossier)!;
+  assert.equal(approximate.net_cash.conservative, null);
+  assert.equal(approximate.reverse_dcf.conservative.kind, "declined");
+  assert.equal(approximate.reverse_dcf.conservative.reason_code, "approximate_open");
+  assert.ok(approximate.reverse_dcf.conservative.text.includes("us-gaap:NotesPayableCurrent"), approximate.reverse_dcf.conservative.text);
+  assert.ok(approximate.reverse_dcf.conservative.text.includes("no stored amount"), approximate.reverse_dcf.conservative.text);
+  assert.ok(renderDossierMarkdown(dossier).includes("  - Debt line us-gaap:NotesPayableCurrent: no stored amount, presented on the balance sheet and read by no stored line; counted at the widest end only."));
+  assert.equal(derived(dossier, approximate.net_cash.optimistic!).numeric_value, SHAPES.COST.net_cash, "the optimistic end is the stored lines alone");
+});
+
+test("a certified valuation has no approximate field", () => {
+  for (const faces of [undefined, ok([faceAt()]), ok([faceAt({ period_end: "2025-01-26", off_face_debt_lines: ["CommercialPaper"] })])]) {
+    assert.equal(approximateOf(faceDossier(faces)), undefined);
+  }
+});
+
+test("a price in another currency gives no approximate EV or reverse DCF", () => {
+  // COST's filings in CAD beside a USD price: net cash is a CAD figure, and nothing prices it.
+  const cad = COST_FACE_ROWS.map((row) => (row.currency === null ? row : { ...row, currency: "CAD" }));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(cad, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]) })] });
+  const approximate = approximateOf(dossier)!;
+  assert.deepEqual([approximate.ev.conservative, approximate.ev.optimistic, approximate.ev_to_fcf.conservative, approximate.ev_to_fcf.optimistic], [null, null, null, null]);
+  assert.equal(approximate.reverse_dcf.conservative.kind, "declined");
+  assert.notEqual(approximate.reverse_dcf.optimistic?.kind, "value");
+});
+
+test("a missing cash component with certified debt labels the range by cash, never by debt", () => {
+  const rows = [...COST_FACE_ROWS.filter((row) => !(row.metric_key === "short_term_investments" && row.period_end === FY)), fact("short_term_investments", "point", "2025-01-26", "900000000", { fiscal_year: 2025, fiscal_period: "FY" })];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt()]) })] });
+  const approximate = approximateOf(dossier)!;
+  assert.ok(approximate && approximate.debt === null && approximate.cash !== null);
+  const conservative = derived(dossier, approximate.net_cash.conservative!);
+  assert.deepEqual([conservative.label, conservative.numeric_value], ["Net cash, approximate (cash at its floor)", "14045000000"]);
+  const labels = [...dossier.entries.values()].flatMap((value) => (value.kind === "derived" && value.label.includes("approximate") ? [`${value.label} ${value.formula}`] : []));
+  assert.ok(labels.length > 0 && labels.every((label) => !/debt at its|debt line/u.test(label)), labels.join("\n"));
+  const run = computeValuation(dossier, { tickers_or_issuers: [dossier.companies[0]!.company] });
+  assert.ok(run.status === "ok" && run.companies[0]!.status === "ok");
+  assert.match(run.companies[0]!.approximate_note!, /cash counted at its floor/u);
+  assert.doesNotMatch(run.companies[0]!.approximate_note!, /debt/u);
+});
+
+test("approximate figures are never fact refs", () => {
+  const dossier = faceDossier(ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]));
+  const id = approximateOf(dossier)!.net_cash.conservative!;
+  const resolved = resolveDossierCitations(`Net cash is about $15.1B [${id}].`, dossier);
+  assert.ok(!resolved.segments.some((segment) => segment.type === "ref"), JSON.stringify(resolved.segments));
+  assert.ok(resolved.segments.some((segment) => segment.type === "text" && segment.text.includes("15.1")), JSON.stringify(resolved.segments));
+});
+
 test("short-term borrowings at the figure of current debt and leases that hold current maturities at another figure are conflicting evidence, though the face read names no off-face line (#895)", () => {
   // COST's FY2026 balance sheet with short-term borrowings beside its 2.248B of current maturities, and a note stating the
   // borrowings' figure as current debt and leases: the face read accounts for that note by the borrowings' figure (#890).
@@ -1660,4 +1741,23 @@ test("two companies with EV / revenue compare it side by side and spread it, tho
   const markdown = renderDossierMarkdown(dossier);
   assert.match(markdown, /\n\| EV\/Revenue \| 21\.52x \[D\d+\] \| 10\.68x \[D\d+\] \|\n/u);
   assert.match(markdown, /\n- EV\/Revenue spread \(ACME minus PEER\): 10\.84x \[D\d+\]/u);
+});
+
+test("a failed balance presence read builds no approximate cash range", () => {
+  // A stored total debt certifies the debt side without the presence read; cash still needs it.
+  const rows = [
+    ...COST_FACE_ROWS.filter((row) => !(row.metric_key === "short_term_investments" && row.period_end === FY)),
+    fact("short_term_investments", "point", "2025-01-26", "900000000", { fiscal_year: 2025, fiscal_period: "FY" }),
+    fact("total_debt", "point", FY, "6162000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+  ];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: { status: "read_failed", reason: "SQLSTATE 42P01" }, balance_faces: ok([faceAt()]) })] });
+  assert.equal(approximateOf(dossier), undefined);
+});
+
+test("cash and ranged debt in different currencies decline the approximate reverse DCF for currency, not a missing input", () => {
+  const rows = COST_FACE_ROWS.map((row) => (row.metric_key.startsWith("long_term_debt") ? { ...row, currency: "CAD" } : row));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]) })] });
+  const approximate = approximateOf(dossier)!;
+  assert.equal(approximate.reverse_dcf.conservative.kind, "declined");
+  assert.equal(approximate.reverse_dcf.conservative.reason_code, "incompatible_currency");
 });

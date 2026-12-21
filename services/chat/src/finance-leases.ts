@@ -23,7 +23,7 @@ export type FinanceLeases =
   | Readonly<{ status: "unverified"; reason: "missing" }>
   | Readonly<{ status: "unverified"; reason: "debt_withheld"; text: string }>;
 
-export function financeLeasesAt(input: Readonly<{
+type LeaseInput = Readonly<{
   end: string;
   balances: ReadonlyMap<string, FactRow>;
   /** Every stored row, at any date. */
@@ -33,17 +33,51 @@ export function financeLeasesAt(input: Readonly<{
   face: BalanceFaceRead | undefined;
   faces: ReadonlyArray<BalanceFaceRead>;
   presence: BalanceComponentPresence | undefined;
-}>): FinanceLeases {
-  const { end, balances, rows, face, faces, presence } = input;
+}>;
+
+/**
+ * Each lease term as the filing places it (`placed`), the figure read for each (`leases`, null where none is usable), the
+ * terms nothing states on the date (`unstated`), and why a read made before leases were recorded can't say whether any is stated.
+ */
+export type LeasesRead = Readonly<{
+  placed: ReadonlyArray<FinanceLeasePlacement>;
+  leases: ReadonlyMap<FinanceLeaseKey, ExactRational | null>;
+  unstated: ReadonlySet<FinanceLeaseKey>;
+  unread: string | null;
+}>;
+
+export function financeLeasesAt(input: LeaseInput): FinanceLeases {
+  const { end, balances } = input;
   const withheld = (why: string): FinanceLeases => ({ status: "unverified", reason: "debt_withheld", text: `total debt at ${end} is withheld: finance leases count as debt, and ${why}` });
+  const { placed, leases, unstated, unread } = readFinanceLeases(input);
+  if (unread !== null) return withheld(unread);
+  const money = (key: FinanceLeaseKey, value: ExactRational) => displayValue(value, "currency", balances.get(key)!.currency ?? undefined);
+  const apart = placed.find((lease) => lease.placed === "unplaced" && lease.parts !== undefined) as { parts: ExactRational } | undefined;
+  if (apart !== undefined) return withheld(`the finance lease parts the filing states come to ${money("finance_lease", apart.parts)} where its undivided figure is ${money("finance_lease", leases.get("finance_lease")!)}`);
+  const unplaced = placed.filter((lease) => lease.placed === "unplaced").map(({ metric_key }) => metric_key);
+  if (unplaced.length === 0) return { status: "ok", leases: placed.filter((lease) => lease.placed !== "unplaced") };
+  // A part nothing states leaves the undivided figure unplaced for that reason alone.
+  const stating = unplaced.filter((key) => !unstated.has(key) && !(key === "finance_lease" && unstated.size > 0));
+  if (stating.length === 0) return { status: "unverified", reason: "missing" };
+  const figures = stating.flatMap((key) => {
+    const value = leases.get(key);
+    const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
+    return value && rationalSign(value) > 0 ? [`a ${term}finance lease liability of ${money(key, value)}`] : [];
+  });
+  if (figures.length === 0) return withheld("the filing states finance leases with no usable liability figure on file for them, so the sum would leave them out");
+  const them = figures.length === 1 ? "it" : "them";
+  return withheld(`the filing states ${figures.join(" and ")}, and what was read of it does not settle whether a debt line already holds ${them}`);
+}
+
+export function readFinanceLeases(input: LeaseInput): LeasesRead {
+  const { end, balances, rows, face, faces, presence } = input;
   const stored = rows.filter((row) => LEASE_KEYS.has(row.metric_key));
   // A 10-K read before leases were (migration 0096) may state one that nothing stored. A turn reads the newest again, not every year's.
-  if (face !== undefined && face.failure === null && face.finance_lease_lines === null && !FINANCE_LEASE_KEYS.some((key) => balances.has(key))) {
-    return withheld("the 10-K for this date was read before they did, so whether it states any is not known");
-  }
-  if (stored.length === 0 && faces.some((read) => read.failure === null) && faces.every((read) => read.finance_lease_lines === null)) {
-    return withheld("this company's 10-Ks were read before they did, so whether one states any is not known");
-  }
+  const unread = face !== undefined && face.failure === null && face.finance_lease_lines === null && !FINANCE_LEASE_KEYS.some((key) => balances.has(key))
+    ? "the 10-K for this date was read before they did, so whether it states any is not known"
+    : stored.length === 0 && faces.some((read) => read.failure === null) && faces.every((read) => read.finance_lease_lines === null)
+      ? "this company's 10-Ks were read before they did, so whether one states any is not known"
+      : null;
 
   const stated = face?.finance_lease_lines ?? null;
   const leases = new Map<FinanceLeaseKey, ExactRational | null>();
@@ -74,23 +108,7 @@ export function financeLeasesAt(input: Readonly<{
     }
   }
 
-  const placed = placeFinanceLeases(leases, input.debt, namedLines(stated));
-  const money = (key: FinanceLeaseKey, value: ExactRational) => displayValue(value, "currency", balances.get(key)!.currency ?? undefined);
-  const apart = placed.find((lease) => lease.placed === "unplaced" && lease.parts !== undefined) as { parts: ExactRational } | undefined;
-  if (apart !== undefined) return withheld(`the finance lease parts the filing states come to ${money("finance_lease", apart.parts)} where its undivided figure is ${money("finance_lease", leases.get("finance_lease")!)}`);
-  const unplaced = placed.filter((lease) => lease.placed === "unplaced").map(({ metric_key }) => metric_key);
-  if (unplaced.length === 0) return { status: "ok", leases: placed.filter((lease) => lease.placed !== "unplaced") };
-  // A part nothing states leaves the undivided figure unplaced for that reason alone.
-  const stating = unplaced.filter((key) => !unstated.has(key) && !(key === "finance_lease" && unstated.size > 0));
-  if (stating.length === 0) return { status: "unverified", reason: "missing" };
-  const figures = stating.flatMap((key) => {
-    const value = leases.get(key);
-    const term = key === "finance_lease" ? "" : key === "finance_lease_current" ? "current " : "noncurrent ";
-    return value && rationalSign(value) > 0 ? [`a ${term}finance lease liability of ${money(key, value)}`] : [];
-  });
-  if (figures.length === 0) return withheld("the filing states finance leases with no usable liability figure on file for them, so the sum would leave them out");
-  const them = figures.length === 1 ? "it" : "them";
-  return withheld(`the filing states ${figures.join(" and ")}, and what was read of it does not settle whether a debt line already holds ${them}`);
+  return { placed: placeFinanceLeases(leases, input.debt, namedLines(stated)), leases, unstated, unread };
 }
 
 /** How total debt reads each finance lease, for its formula and notes. */
