@@ -242,3 +242,40 @@ test("disagreeing leases a debt and lease line may hold add nothing at the low e
     at("finance_lease", "2900000000"), at("finance_lease_current", "288000000"), at("finance_lease_noncurrent", "2675000000"));
   assert.deepEqual(ends(range([faceAt({ finance_lease_lines: { finance_lease: null, finance_lease_current: null, finance_lease_noncurrent: null } })], [], rows)), ["41000000000", "43963000000"]);
 });
+
+// Gemini's review of 9b575e0db.
+test("a lease with no usable figure that a debt and lease line holds adds nothing and opens nothing (LRCX, OC)", () => {
+  const rows = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"), at("short_term_borrowings", "200000000"));
+  const result = range([faceAt({ off_face_debt_lines: ["ShortTermBorrowings"], finance_lease_lines: { finance_lease: null } })], [], rows);
+  assert.deepEqual(ends(result), ["5500000000", "5700000000"]);
+  assert.deepEqual(result!.lines.map(({ concept }) => concept), ["us-gaap:ShortTermBorrowings"]);
+  const disputed = withCash(at("long_term_debt_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease_current", "50000000"),
+    at("finance_lease_noncurrent", "200000000"), { ...at("finance_lease_noncurrent", "210000000"), fact_id: stableUuid("debt-range-test:held") });
+  const held = range([faceAt({ finance_lease_lines: { finance_lease_current: null, finance_lease_noncurrent: null } })], [], disputed);
+  assert.deepEqual(ends(held), ["5500000000", "5550000000"]);
+  assert.deepEqual(held!.lines.map(({ concept }) => concept), ["finance_lease_current"]);
+});
+
+test("a stored unplaced lease is still named while another leaves the high end open (MMM)", () => {
+  const rows = [...COST, at("finance_lease_noncurrent", "300000000")];
+  const result = range([faceAt({ finance_lease_lines: { finance_lease_current: null, finance_lease_noncurrent: null } })], [], rows);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+  assert.deepEqual(result!.lines.map(({ concept, amount }) => [concept, amount === null ? null : decimalText(amount)]), [["finance_lease_current", null], ["finance_lease_noncurrent", "300000000"]]);
+});
+
+test("an unread lease line with no row is named once", () => {
+  const result = range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityNoncurrent"], finance_lease_lines: { finance_lease_noncurrent: "FinanceLeaseLiabilityNoncurrent" } })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+  assert.equal(result!.lines.length, 1);
+});
+
+test("an undivided lease and a part on two lines of their own both count at the high end", () => {
+  const leases = [at("finance_lease_current", "111000000"), at("finance_lease", "250000000")];
+  const result = range([faceAt({ finance_lease_lines: { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: "FinanceLeaseLiability" } })], leases);
+  assert.equal(ends(result)[1], "6523000000");
+});
+
+test("a stored lease the face presents on its own line counts at the high end though a debt and lease line could hold it", () => {
+  const rows = withCash(at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease_noncurrent", "300000000"));
+  assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityNoncurrent"], finance_lease_lines: null })], [], rows)), ["5000000000", "5300000000"]);
+});

@@ -83,10 +83,14 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   // A presented line nothing reads may hold debt. One the sum takes is counted already. One stored but left out, as a
   // part its total holds, is presented beside that total on the face (#900), so it counts at the high end. One not
   // stored has no amount, and leaves the high end open. Leases are placed below.
+  // A lease the face presents on its own line, which no debt line can hold.
+  const presented = new Set<string>();
   for (const concept of face.unread_debt_lines) {
     const key = concept.includes(":") ? undefined : US_GAAP_TO_METRIC_KEY[concept];
+    const lease = key !== undefined && (FINANCE_LEASE_KEYS as ReadonlyArray<string>).includes(key);
+    if (lease) presented.add(key!);
     // A lease line stored is placed below; one not stored has no figure, as any other line.
-    if (key !== undefined && (highRows.has(key) || ((FINANCE_LEASE_KEYS as ReadonlyArray<string>).includes(key) && balances.has(key)))) continue;
+    if (key !== undefined && (highRows.has(key) || (lease && balances.has(key)))) continue;
     const row = key === undefined ? undefined : balances.get(key);
     if (row === undefined) open = true;
     else highAdd.push(row);
@@ -103,13 +107,19 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   }));
   const read = readFinanceLeases({ end, balances, rows, face, faces, presence, debt });
   const placement = face.finance_lease_lines === null ? "lease_unread" : "lease_placement";
-  const unknown = FINANCE_LEASE_KEYS.filter((key) => read.unstated.has(key) || (read.leases.has(key) && read.leases.get(key) === null));
-  for (const key of unknown) lines.push({ concept: key, amount: null, counted_at: "high", why: read.unstated.has(key) ? "missing_component" : placement });
+  // A debt line that holds a lease holds it whatever its figure; an undivided lease held is held in both terms.
+  const held = new Set(read.placed.flatMap((lease) => (lease.placed !== "held" ? [] : lease.metric_key === "finance_lease" ? FINANCE_LEASE_KEYS : [lease.metric_key])));
+  const unknown = FINANCE_LEASE_KEYS.filter((key) => !held.has(key) && (read.unstated.has(key) || (read.leases.has(key) && read.leases.get(key) === null)));
+  // An unread line already names a lease the face presents with no row.
+  for (const key of unknown) if (!(presented.has(key) && !balances.has(key))) lines.push({ concept: key, amount: null, counted_at: "high", why: read.unstated.has(key) ? "missing_component" : placement });
   if (unknown.length > 0) open = true;
+  // Two lines of their own, an undivided lease and a part, may each be a lease: the high end counts both.
+  const named = face.finance_lease_lines ?? {};
+  const apart = named.finance_lease != null && (["finance_lease_current", "finance_lease_noncurrent"] as const).some((key) => named[key] != null && named[key] !== named.finance_lease);
   let leaseLow = ZERO;
   let leaseHigh = ZERO;
   for (const lease of read.placed) {
-    if (lease.placed === "held") continue;
+    if (lease.placed === "held" && !presented.has(lease.metric_key)) continue;
     const value = read.leases.get(lease.metric_key) ?? null;
     if (lease.placed === "counted") {
       leaseLow = addRationals(leaseLow, value!)!;
@@ -117,17 +127,20 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
       if (balances.has(lease.metric_key)) used.add(balances.get(lease.metric_key)!);
       continue;
     }
-    if (unknown.length > 0) continue;
+    // One with no figure is named above, and leaves the high end open.
+    if (value === null) continue;
     // The figures stated for this lease: itself, and for an undivided one each part and the parts together.
-    const parts = lease.metric_key === "finance_lease" ? (["finance_lease_current", "finance_lease_noncurrent"] as const).filter((key) => read.leases.has(key)) : [];
+    const parts = lease.metric_key === "finance_lease" ? (["finance_lease_current", "finance_lease_noncurrent"] as const).filter((key) => (read.leases.get(key) ?? null) !== null) : [];
     const candidates: Array<Readonly<{ keys: ReadonlyArray<FinanceLeaseKey>; value: ExactRational }>> = [
       { keys: [lease.metric_key], value: value! },
       ...parts.map((key) => ({ keys: [key], value: read.leases.get(key)! })),
       ...(parts.length === 2 ? [{ keys: parts, value: addRationals(read.leases.get(parts[0]!)!, read.leases.get(parts[1]!)!)! }] : []),
     ];
-    const widest = candidates.reduce((max, each) => (compareRationals(each.value, max.value) > 0 ? each : max));
+    const widest = apart && parts.length > 0
+      ? { keys: [lease.metric_key, ...parts], value: sum(candidates.slice(0, 1 + parts.length).map((each) => each.value)) }
+      : candidates.reduce((max, each) => (compareRationals(each.value, max.value) > 0 ? each : max));
     leaseHigh = addRationals(leaseHigh, widest.value)!;
-    lines.push({ concept: widest.keys.join("+"), amount: widest.value, counted_at: "high", why: lease.parts !== undefined ? "lease_disagreement" : placement });
+    lines.push({ concept: widest.keys.join("+"), amount: widest.value, counted_at: "high", why: lease.placed === "unplaced" && lease.parts !== undefined ? "lease_disagreement" : placement });
     for (const key of widest.keys) used.add(balances.get(key)!);
   }
 

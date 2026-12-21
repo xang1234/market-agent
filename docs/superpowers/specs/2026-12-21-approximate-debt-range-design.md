@@ -71,6 +71,9 @@ type DebtRange = Readonly<{
   - **Held** by a debt line: at neither end.
   - **Unplaced:** the high end only, at the largest figure stated for it: for an undivided lease, itself, either part, or the parts together. Parts that disagree with the undivided figure beyond their rounding are unplaced too (Caesars: 13.096B noncurrent beside 147M), since a debt and lease line may hold either (HD), so the low end takes none of them. Parts within rounding are placed term by term (Brookdale FY2024).
   - **No usable figure, or nothing stated on the date** (disputed, ineligible, reported before and not now, or a lease line the face presents with no stored row): the high end is `null`.
+  - **Held, with no usable figure:** a debt line that holds a lease holds it whatever its figure, so it opens nothing (Lam Research, Owens Corning).
+  - **Presented on a line of its own** among the unread lines: no debt line holds it, so it counts at the high end even where a debt and lease line could.
+  - **An undivided lease and a part on two lines of their own:** each may be a lease, so the high end counts both.
   - **A face read made before leases were recorded (pre-0096):** the stored rows are placed as above. With no lease row stored and none disputed on the date, the lease side adds nothing.
 - **A debt component reported earlier that is missing on this date:** the low end is the components present, and the high end is `null`. This mirrors the cash rule below.
 - **A face read that failed (`face.failure`), or one whose unread or off-face line list is null (read before migration 0094):** no range. The base can't be shown to be a lower bound when the face wasn't read, so `debtRange` returns nothing and the strict decline stands.
