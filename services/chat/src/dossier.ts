@@ -937,6 +937,40 @@ export function balanceSum(
       return { status: "unverified", reason: "debt_withheld", text: faceUnreadText(face) };
     }
   }
+  const leaseRows = side === "debt" ? FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []) : [];
+  const components = componentSum(balances, side, allRows, end, balancePresence?.status === "ok" ? balancePresence.data : undefined, leaseRows, excluded);
+  if (components.status === "unverified" && components.reason === "missing") return { status: "unverified", reason: "missing" };
+  if (components.status !== "ok") return components;
+  const { present, absent, reported } = components;
+  const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
+  const placed = side === "debt"
+    ? financeLeasesAt({ end, balances, rows: allRows, face, faces, presence, debt: reported })
+    : { status: "ok" as const, leases: [] };
+  if (placed.status !== "ok") return placed;
+  const rows = [...present.values(), ...placed.leases.flatMap((lease) => (lease.placed === "counted" ? [balances.get(lease.metric_key)!] : []))];
+  const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
+  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent, leases: placed.leases };
+}
+
+// The components of one balance side on a date, before any face read or finance lease: the overlap rules,
+// and each optional component absent only where a 10-K proves it. A component reported before and missing
+// now is `missing`, with the components present and the keys missing, so a range can stand on them.
+export type ComponentSum =
+  | Readonly<{ status: "ok"; value: ExactRational; present: ReadonlyMap<string, FactRow>; absent: ReadonlyArray<ProvenAbsent>; reported: ReadonlyMap<string, ExactRational> }>
+  | Readonly<{ status: "unverified"; reason: "conflict" | "mixed_currency" }>
+  | Readonly<{ status: "unverified"; reason: "missing"; present: ReadonlyMap<string, FactRow>; missing: ReadonlyArray<string> }>
+  | Readonly<{ status: "missing" }>;
+
+export function componentSum(
+  balances: ReadonlyMap<string, FactRow>,
+  side: "cash" | "debt",
+  allRows: ReadonlyArray<FactRow>,
+  end: IsoDate,
+  presence: BalanceComponentPresence | undefined,
+  // Rows whose currency must match the components' too: the finance leases a debt sum may count.
+  currencyRows: ReadonlyArray<FactRow> = [],
+  excluded: ReadonlySet<string> = new Set(),
+): ComponentSum {
   const sideComponents: ReadonlyArray<BalanceComponent> = BALANCE_COMPONENTS.filter((component) => component.side === side && !excluded.has(component.metric_key));
   const reported = sideComponents
     .filter((component) => balances.has(component.metric_key))
@@ -944,8 +978,7 @@ export function balanceSum(
       const row = balances.get(component.metric_key)!;
       return { component, row, value: rational(row.value) };
     });
-  const leaseRows = side === "debt" ? FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []) : [];
-  if (new Set([...reported.map(({ row }) => row), ...leaseRows].map((row) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
+  if (new Set([...reported.map(({ row }) => row), ...currencyRows].map((row) => row.currency?.trim().toUpperCase() ?? "")).size > 1) return { status: "unverified", reason: "mixed_currency" };
   const selection = selectBalanceComponents(
     reported,
     (parts, total) => {
@@ -956,7 +989,6 @@ export function balanceSum(
   );
   if (!selection.ok) return { status: "unverified", reason: "conflict" };
   const present = new Map(selection.selected.map(({ component, row }) => [component.metric_key, row]));
-  const presence = balancePresence?.status === "ok" ? balancePresence.data : undefined;
   const proofOf = (component: BalanceComponent) => [...(presence?.[component.metric_key]?.absences ?? [])]
     .filter((absence) => absence.period_end === end)
     .sort((a, b) => b.reported_at.localeCompare(a.reported_at) || b.observed_at.localeCompare(a.observed_at) || a.source_id.localeCompare(b.source_id))[0];
@@ -964,34 +996,32 @@ export function balanceSum(
   // A side with no line is zero only when a 10-K proves each of its components absent on the date: a debt-free balance sheet (#876).
   if (present.size === 0 && !sideComponents.every((component) => proofOf(component) !== undefined)) return { status: "missing" };
   const absent: ProvenAbsent[] = [];
+  const missing: string[] = [];
   for (const component of sideComponents) {
     if (component.required || balances.has(component.metric_key)) continue;
     if (sideComponents.some((other) => balances.has(other.metric_key) && explainsAbsence(other, component))) continue;
     const record = presence?.[component.metric_key];
-    if (record?.ineligible_ends.includes(end)) return { status: "unverified", reason: "missing" };
+    if (record?.ineligible_ends.includes(end)) {
+      missing.push(component.metric_key);
+      continue;
+    }
     const proof = proofOf(component);
     if (proof) {
       absent.push({ ...proof, metric_key: component.metric_key });
       continue;
     }
-    if (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) {
-      return { status: "unverified", reason: "missing" };
-    }
-    const reportedEarlier = allRows.some(
+    const reportedEarlier = (record?.earliest_end !== null && record?.earliest_end !== undefined && record.earliest_end <= end) || allRows.some(
       (row) => row.metric_key === component.metric_key
         && (row.period_kind === "point" || row.period_kind === "fiscal_y")
         && row.period_end !== null
         && row.period_end <= end,
     );
-    if (reportedEarlier) return { status: "unverified", reason: "missing" };
+    if (reportedEarlier) missing.push(component.metric_key);
   }
-  const placed = side === "debt"
-    ? financeLeasesAt({ end, balances, rows: allRows, face, faces, presence, debt: new Map(reported.flatMap(({ component, value }) => (value === null ? [] : [[component.metric_key, value] as const]))) })
-    : { status: "ok" as const, leases: [] };
-  if (placed.status !== "ok") return placed;
-  const rows = [...present.values(), ...placed.leases.flatMap((lease) => (lease.placed === "counted" ? [balances.get(lease.metric_key)!] : []))];
-  const total = rows.reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
-  return total === null ? { status: "missing" } : { status: "ok", value: total, rows, absent, leases: placed.leases };
+  if (missing.length > 0) return { status: "unverified", reason: "missing", present, missing };
+  const total = [...present.values()].reduce<ExactRational | null>((sum, row) => add(sum, rational(row.value)), rational("0"));
+  if (total === null) return { status: "missing" };
+  return { status: "ok", value: total, present, absent, reported: new Map(reported.flatMap(({ component, value }) => (value === null ? [] : [[component.metric_key, value] as const]))) };
 }
 
 /**
@@ -1000,7 +1030,7 @@ export function balanceSum(
  * and of those the newest, so a later reading of the same index (a line
  * reviewed since, or a parser that now rejects it) supersedes an earlier one.
  */
-function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): BalanceFaceRead | undefined {
+export function newestFaceRead(faces: ReadonlyArray<BalanceFaceRead>, end: IsoDate): BalanceFaceRead | undefined {
   return faces
     .filter((face) => face.period_end === end)
     .sort((a, b) => b.reported_at.localeCompare(a.reported_at)
