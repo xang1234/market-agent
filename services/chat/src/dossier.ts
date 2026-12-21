@@ -1252,7 +1252,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     debt = debtSum.status === "ok" ? debtSum : null;
     if (debtSum.status === "unverified" && debtSum.reason === "debt_withheld") debtWithheld = debtSum.text;
     balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
-    const cashMissing = cashSum.status === "unverified" && cashSum.reason === "missing";
+    // A presence read that failed may hold the proof that settles cash: missing then asserts nothing, and no range stands on it.
+    const cashMissing = cashSum.status === "unverified" && cashSum.reason === "missing" && read.balance_presence?.status !== "read_failed";
     if (latest && (debtWithheld !== null || cashMissing)) {
       const presence = read.balance_presence?.status === "ok" ? read.balance_presence.data : undefined;
       const range = { end: latest.end, balances, rows, presence };
@@ -1454,7 +1455,7 @@ function approximateValuation(input: Readonly<{
       ? reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), input.years, company, labelled, operands, sources)
       : open.length > 0
         ? declined("approximate_open", `The approximate reverse DCF (${word}) is not computed: ${open.join(", ")} have no stored amount on ${end.end}.`)
-        : net !== null && fcf && revenue
+        : cashEnd !== null && debtEnd !== null && fcf && revenue
           ? declined("incompatible_currency", "The approximate reverse DCF is not computed: filing operands are in different currencies.")
           : declined("missing_input", "The approximate reverse DCF is not computed: free cash flow, revenue or approximate net cash is not on file.");
     return { net: netId, ev: evId, evFcf: evFcfId, inputs, reverse };

@@ -1742,3 +1742,22 @@ test("two companies with EV / revenue compare it side by side and spread it, tho
   assert.match(markdown, /\n\| EV\/Revenue \| 21\.52x \[D\d+\] \| 10\.68x \[D\d+\] \|\n/u);
   assert.match(markdown, /\n- EV\/Revenue spread \(ACME minus PEER\): 10\.84x \[D\d+\]/u);
 });
+
+test("a failed balance presence read builds no approximate cash range", () => {
+  // A stored total debt certifies the debt side without the presence read; cash still needs it.
+  const rows = [
+    ...COST_FACE_ROWS.filter((row) => !(row.metric_key === "short_term_investments" && row.period_end === FY)),
+    fact("short_term_investments", "point", "2025-01-26", "900000000", { fiscal_year: 2025, fiscal_period: "FY" }),
+    fact("total_debt", "point", FY, "6162000000", { fiscal_year: 2026, fiscal_period: "FY" }),
+  ];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: { status: "read_failed", reason: "SQLSTATE 42P01" }, balance_faces: ok([faceAt()]) })] });
+  assert.equal(approximateOf(dossier), undefined);
+});
+
+test("cash and ranged debt in different currencies decline the approximate reverse DCF for currency, not a missing input", () => {
+  const rows = COST_FACE_ROWS.map((row) => (row.metric_key.startsWith("long_term_debt") ? { ...row, currency: "CAD" } : row));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]) })] });
+  const approximate = approximateOf(dossier)!;
+  assert.equal(approximate.reverse_dcf.conservative.kind, "declined");
+  assert.equal(approximate.reverse_dcf.conservative.reason_code, "incompatible_currency");
+});

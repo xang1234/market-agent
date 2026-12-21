@@ -63,18 +63,18 @@ type DebtRange = Readonly<{
 - **Base:** the debt components `balanceSum` would sum, with the face check skipped and the overlap rules (`selectBalanceComponents`) kept. Off-face lines are among them, because `offFaceDebtLines` returns only components the statement already holds.
 - **Off-face lines** (`off_face_debt_lines`, #890): a presented line may already hold one, so the base may count it twice.
   - The high end is the base.
-  - The low end is the base minus each off-face row the base actually summed.
-  - An off-face row that `selectBalanceComponents` already dropped in favour of a total subtracts nothing.
+  - The low end is the same sum with the off-face components excluded (`componentSum`'s `excluded`), so a presented line an off-face total held counts there in its place. ADI's note states 1.681B of `DebtCurrent` over its face commercial paper and current debt: the low end keeps those two lines, not zero for them (Gemini review of #955).
   - Their amounts are stored (ADI `short_term_borrowings`, ORCL `debt_current`, VSXY `long_term_debt_noncurrent`).
-- **Unread face lines** (`unread_debt_lines`, #886): the low end leaves them out, and the high end adds each one's full amount, even a line that is only partly debt. DELL's and DLTR's `LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent` is the example. An unread line whose row the base already sums (a read part beside its total, #900, or a mapped component) adds nothing, so no amount counts twice. Stage 2 stores the amounts of the rest.
-- **Finance leases** (`financeLeasesAt`, #949). `debtRange` places leases itself, since `balanceSum` returns at the face check before it reaches them. Each lease withholding reason gets its own treatment:
-  - **Placement unsettled:** the low end leaves the lease out, and the high end counts it.
-  - **Parts disagree with the undivided figure:** the low end takes the smaller figure, and the high end takes the larger.
-  - **A lease stated with no usable figure:** the high end is `null`.
-  - **A face read made before leases were recorded (pre-0096):** the high end adds every stored `finance_lease*` row on the date, using the undivided figure when one is stored and the parts otherwise. The low end adds none. With no lease row stored, the lease side adds nothing.
-  - **`financeLeasesAt` returns `unverified / missing`:** the high end is `null`.
+- **Unread face lines** (`unread_debt_lines`, #886): the low end leaves them out, and the high end adds each one's full amount, even a line that is only partly debt. DELL's and DLTR's `LiabilitiesOfDisposalGroupIncludingDiscontinuedOperationCurrent` is the example. An unread line whose row the base sums itself adds nothing. A read part the base drops for its total is presented beside that total, and each adds into total liabilities (#900), so the high end adds it and the low end counts it inside the total. Stage 2 stores the amounts of the rest.
+- **Finance leases** (#949). `debtRange` reads each lease term as the certified sum places it (`readFinanceLeases`, `placeFinanceLeases`), against every debt component stored on the date, so a missing component never makes a lease look unheld. Each term on its own:
+  - **Counted** (its line proves it apart from debt): at both ends.
+  - **Held** by a debt line: at neither end.
+  - **Unplaced:** the high end only. An undivided figure a stated part exceeds counts at the larger figure (Caesars: 13.096B noncurrent beside 147M).
+  - **Parts disagree with the undivided figure** beyond their rounding: the low end takes the smaller figure, and the high end the larger. Parts within rounding are placed term by term (Brookdale FY2024).
+  - **No usable figure, or nothing stated on the date** (disputed, ineligible, or reported before and not now): the high end is `null`.
+  - **A face read made before leases were recorded (pre-0096):** the stored rows are placed as above. With no lease row stored and none disputed on the date, the lease side adds nothing.
 - **A debt component reported earlier that is missing on this date:** the low end is the components present, and the high end is `null`. This mirrors the cash rule below.
-- **A face read that failed (`face.failure`), or one whose line lists are null:** no range. The base can't be shown to be a lower bound when the face wasn't read, so `debtRange` returns nothing and the strict decline stands.
+- **A face read that failed (`face.failure`), or one whose unread or off-face line list is null (read before migration 0094):** no range. The base can't be shown to be a lower bound when the face wasn't read, so `debtRange` returns nothing and the strict decline stands.
 - **A line whose amount isn't on file** makes the high end `null`. The low end stays, labelled "at least".
 
 ### Net cash and the reverse DCF at both ends
