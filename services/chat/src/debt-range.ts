@@ -3,7 +3,7 @@
 // placement the store can't prove, the high end counts each in full. An end that needs an amount not on
 // file is null, never zero and never estimated. Never certified, never a fact ref.
 
-import { BALANCE_COMPONENTS, FINANCE_LEASE_KEYS } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, FINANCE_LEASE_KEYS, type FinanceLeaseKey } from "../../financial-core/src/definitions.ts";
 import { addRationals, compareRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { US_GAAP_TO_METRIC_KEY } from "../../fundamentals/src/sec-edgar.ts";
 import { balanceSum, componentSum, newestFaceRead, rational, type BalanceComponentPresence, type BalanceFaceRead, type FactRow } from "./dossier.ts";
@@ -16,8 +16,7 @@ export type RangeLine = Readonly<{
   concept: string;
   // null: no stored amount on the date.
   amount: ExactRational | null;
-  // "low_and_high" only for the smaller of disagreeing lease figures.
-  counted_at: "high" | "low_and_high";
+  counted_at: "high";
   why: "off_face" | "unread_face" | "lease_placement" | "lease_disagreement" | "lease_unread" | "missing_component";
 }>;
 
@@ -64,7 +63,8 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   const high = componentSum(balances, "debt", rows, end, presence, leaseRows);
   const low = componentSum(balances, "debt", rows, end, presence, leaseRows, offFace);
   const present = (sum: typeof high) => (sum.status === "ok" || (sum.status === "unverified" && sum.reason === "missing") ? sum.present : null);
-  const [highRows, lowRows] = [present(high), present(low)];
+  // Every stored line off the face leaves nothing presented to count at the low end.
+  const [highRows, lowRows] = [present(high), low.status === "missing" ? new Map<string, FactRow>() : present(low)];
   if (highRows === null || lowRows === null) return null;
   const lines: RangeLine[] = [];
   let open = false;
@@ -85,61 +85,50 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   // stored has no amount, and leaves the high end open. Leases are placed below.
   for (const concept of face.unread_debt_lines) {
     const key = concept.includes(":") ? undefined : US_GAAP_TO_METRIC_KEY[concept];
-    if (key !== undefined && ((FINANCE_LEASE_KEYS as ReadonlyArray<string>).includes(key) || highRows.has(key))) continue;
+    // A lease line stored is placed below; one not stored has no figure, as any other line.
+    if (key !== undefined && (highRows.has(key) || ((FINANCE_LEASE_KEYS as ReadonlyArray<string>).includes(key) && balances.has(key)))) continue;
     const row = key === undefined ? undefined : balances.get(key);
     if (row === undefined) open = true;
     else highAdd.push(row);
     lines.push({ concept: qualified(concept), amount: valueOf(row), counted_at: "high", why: "unread_face" });
   }
 
-  // Finance leases, debt by owner policy (#949), each term as the certified sum places it: counted at both ends, held by a
-  // debt line at neither, and one whose placement nothing proves at the high end only, at the larger of its figures.
+  // Finance leases, debt by owner policy (#949), each term as the certified sum places it. A lease with no usable figure
+  // leaves the high end open. One proven counted is at both ends, one a debt line holds at neither, and any other at the
+  // high end only, at the largest figure stated for it: an undivided lease and its parts may disagree (Caesars: 13.096B
+  // noncurrent beside 147M), and which a debt line already holds is not known, so the low end takes none of them.
   const debt = new Map(DEBT_KEYS.flatMap((key) => {
     const value = valueOf(balances.get(key));
     return value === null ? [] : [[key, value] as const];
   }));
   const read = readFinanceLeases({ end, balances, rows, face, faces, presence, debt });
-  const why = face.finance_lease_lines === null ? "lease_unread" : "lease_placement";
+  const placement = face.finance_lease_lines === null ? "lease_unread" : "lease_placement";
+  const unknown = FINANCE_LEASE_KEYS.filter((key) => read.unstated.has(key) || (read.leases.has(key) && read.leases.get(key) === null));
+  for (const key of unknown) lines.push({ concept: key, amount: null, counted_at: "high", why: read.unstated.has(key) ? "missing_component" : placement });
+  if (unknown.length > 0) open = true;
   let leaseLow = ZERO;
   let leaseHigh = ZERO;
   for (const lease of read.placed) {
-    const row = balances.get(lease.metric_key);
-    const value = read.leases.get(lease.metric_key) ?? null;
     if (lease.placed === "held") continue;
+    const value = read.leases.get(lease.metric_key) ?? null;
     if (lease.placed === "counted") {
-      // An undivided figure counted with its parts is the whole lease.
       leaseLow = addRationals(leaseLow, value!)!;
       leaseHigh = addRationals(leaseHigh, value!)!;
-      if (row !== undefined) used.add(row);
+      if (balances.has(lease.metric_key)) used.add(balances.get(lease.metric_key)!);
       continue;
     }
-    if (read.unstated.has(lease.metric_key)) {
-      open = true;
-      lines.push({ concept: lease.metric_key, amount: null, counted_at: "high", why: "missing_component" });
-    } else if (lease.parts !== undefined) {
-      // Disagreeing figures: the smaller at both ends, the larger at the high end.
-      const undividedSmaller = compareRationals(value!, lease.parts) < 0;
-      const parts = (["finance_lease_current", "finance_lease_noncurrent"] as const).filter((key) => balances.has(key)).join("+");
-      leaseLow = addRationals(leaseLow, undividedSmaller ? value! : lease.parts)!;
-      leaseHigh = addRationals(leaseHigh, undividedSmaller ? lease.parts : value!)!;
-      lines.push(
-        { concept: "finance_lease", amount: value, counted_at: undividedSmaller ? "low_and_high" : "high", why: "lease_disagreement" },
-        { concept: parts, amount: lease.parts, counted_at: undividedSmaller ? "high" : "low_and_high", why: "lease_disagreement" },
-      );
-      for (const key of FINANCE_LEASE_KEYS) if (balances.has(key)) used.add(balances.get(key)!);
-    } else {
-      // An undivided figure a stated part exceeds is bounded by the part (Caesars: 13.096B noncurrent beside 147M).
-      const widest = lease.metric_key !== "finance_lease" || value === null
-        ? value
-        : (["finance_lease_current", "finance_lease_noncurrent"] as const).reduce((max, key) => {
-          const part = read.leases.get(key);
-          return part && compareRationals(part, max) > 0 ? part : max;
-        }, value);
-      if (widest === null) open = true;
-      else leaseHigh = addRationals(leaseHigh, widest)!;
-      lines.push({ concept: lease.metric_key, amount: widest, counted_at: "high", why });
-      if (row !== undefined) used.add(row);
-    }
+    if (unknown.length > 0) continue;
+    // The figures stated for this lease: itself, and for an undivided one each part and the parts together.
+    const parts = lease.metric_key === "finance_lease" ? (["finance_lease_current", "finance_lease_noncurrent"] as const).filter((key) => read.leases.has(key)) : [];
+    const candidates: Array<Readonly<{ keys: ReadonlyArray<FinanceLeaseKey>; value: ExactRational }>> = [
+      { keys: [lease.metric_key], value: value! },
+      ...parts.map((key) => ({ keys: [key], value: read.leases.get(key)! })),
+      ...(parts.length === 2 ? [{ keys: parts, value: addRationals(read.leases.get(parts[0]!)!, read.leases.get(parts[1]!)!)! }] : []),
+    ];
+    const widest = candidates.reduce((max, each) => (compareRationals(each.value, max.value) > 0 ? each : max));
+    leaseHigh = addRationals(leaseHigh, widest.value)!;
+    lines.push({ concept: widest.keys.join("+"), amount: widest.value, counted_at: "high", why: lease.parts !== undefined ? "lease_disagreement" : placement });
+    for (const key of widest.keys) used.add(balances.get(key)!);
   }
 
   const lowValue = addRationals(sum([...lowRows.values()].map((row) => valueOf(row)!)), leaseLow)!;

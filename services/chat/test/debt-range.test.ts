@@ -70,10 +70,10 @@ test("a finance lease whose placement is unsettled counts at the high end only",
   assert.deepEqual(result!.lines.map(({ concept, why }) => ({ concept, why })), [{ concept: "finance_lease", why: "lease_placement" }]);
 });
 
-test("disagreeing lease figures take the smaller at the low end and the larger at the high end", () => {
+test("disagreeing lease figures count at the high end only, at the larger figure", () => {
   const leases = [at("finance_lease", "300000000"), at("finance_lease_current", "100000000"), at("finance_lease_noncurrent", "150000000")];
   const result = range([faceAt({ finance_lease_lines: { finance_lease: null, finance_lease_current: null, finance_lease_noncurrent: null } })], leases);
-  assert.deepEqual(ends(result), ["6412000000", "6462000000"]);
+  assert.deepEqual(ends(result), ["6162000000", "6462000000"]);
   assert.ok(result!.lines.every((line) => line.why === "lease_disagreement"));
 });
 
@@ -163,11 +163,8 @@ test("an unread part presented beside its total counts at the high end (#900)", 
 test("one lease part above the undivided figure is the larger figure at the high end (Caesars)", () => {
   const leases = [at("finance_lease", "147000000"), at("finance_lease_noncurrent", "13096000000")];
   const result = range([faceAt({ finance_lease_lines: { finance_lease: null, finance_lease_noncurrent: null } })], leases);
-  assert.deepEqual(ends(result), ["6309000000", "19258000000"]);
-  assert.deepEqual(result!.lines.map(({ concept, counted_at }) => ({ concept, counted_at })), [
-    { concept: "finance_lease", counted_at: "low_and_high" },
-    { concept: "finance_lease_noncurrent", counted_at: "high" },
-  ]);
+  assert.deepEqual(ends(result), ["6162000000", "19258000000"]);
+  assert.deepEqual(result!.lines.map(({ concept, why }) => ({ concept, why })), [{ concept: "finance_lease_noncurrent", why: "lease_disagreement" }]);
 });
 
 test("a lease a debt line holds adds nothing while its other term is unplaced", () => {
@@ -208,4 +205,40 @@ test("a read made before off-face lines were recorded gives no range", () => {
 test("a zero lease beside an unplaced one keeps the high end closed", () => {
   const leases = [at("finance_lease_current", "0"), at("finance_lease_noncurrent", "300000000")];
   assert.deepEqual(ends(range([faceAt({ finance_lease_lines: { finance_lease_noncurrent: null } })], leases)), ["6162000000", "6462000000"]);
+});
+
+// Gemini's review of 24f2a9f70.
+test("an unread lease line with no stored row leaves the high end open", () => {
+  for (const finance_lease_lines of [null, {}]) {
+    const result = range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityCurrent", "FinanceLeaseLiabilityNoncurrent"], finance_lease_lines })]);
+    assert.deepEqual(ends(result), ["6162000000", null]);
+    assert.ok(result!.lines.some((line) => line.concept === "us-gaap:FinanceLeaseLiabilityNoncurrent" && line.amount === null));
+  }
+});
+
+test("a lease part with no usable figure beside an undivided one leaves the high end open", () => {
+  assert.deepEqual(ends(range([faceAt({ finance_lease_lines: { finance_lease_noncurrent: null } })], [at("finance_lease", "0")])), ["6162000000", null]);
+  const conflicting = [...COST, at("finance_lease", "100000000"), at("finance_lease_noncurrent", "320518000"), { ...at("finance_lease_noncurrent", "321000000"), fact_id: stableUuid("debt-range-test:noncurrent") }];
+  assert.deepEqual(ends(range([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })], [], conflicting)), ["3914000000", null]);
+});
+
+test("every stored debt line off the face leaves a low end of what else is counted", () => {
+  const unmapped = [at("cash_and_equivalents", "1000000000"), at("short_term_borrowings", "500000000")];
+  assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["LongTermDebt"], off_face_debt_lines: ["ShortTermBorrowings"] })], [], unmapped)), ["0", null]);
+  const leased = [at("cash_and_equivalents", "1000000000"), at("short_term_borrowings", "100000000"), at("finance_lease", "2000000000")];
+  assert.deepEqual(ends(range([faceAt({ off_face_debt_lines: ["ShortTermBorrowings"], finance_lease_lines: { finance_lease: "FinanceLeaseLiability" } })], [], leased)), ["2000000000", "2100000000"]);
+});
+
+test("a lease part larger than the undivided figure is the row and line the high end counts", () => {
+  const leases = [at("finance_lease", "100000000"), at("finance_lease_noncurrent", "100400000")];
+  const result = range([faceAt({ finance_lease_lines: { finance_lease: "LongTermDebtNoncurrent and OtherLiabilitiesNoncurrent" } })], leases);
+  assert.deepEqual(ends(result), ["6162000000", "6262400000"]);
+  assert.deepEqual(result!.lines.map(({ concept }) => concept), ["finance_lease_noncurrent"]);
+  assert.ok(result!.rows.some((row) => row.metric_key === "finance_lease_noncurrent"));
+});
+
+test("disagreeing leases a debt and lease line may hold add nothing at the low end (HD)", () => {
+  const rows = withCash(at("long_term_debt_and_lease_current", "1000000000"), at("long_term_debt_and_lease_noncurrent", "40000000000"),
+    at("finance_lease", "2900000000"), at("finance_lease_current", "288000000"), at("finance_lease_noncurrent", "2675000000"));
+  assert.deepEqual(ends(range([faceAt({ finance_lease_lines: { finance_lease: null, finance_lease_current: null, finance_lease_noncurrent: null } })], [], rows)), ["41000000000", "43963000000"]);
 });

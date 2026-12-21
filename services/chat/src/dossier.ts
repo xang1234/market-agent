@@ -1487,7 +1487,7 @@ function approximateLines(approximate: ApproximateValuation, named: (id: string)
   const out = ["- Approximate valuation (the certified figures are withheld above; these bound them from stored lines, and are not certified):"];
   const money = (value: ExactRational | null, row: FactRow | undefined) => (value === null ? "no stored amount" : displayValue(value, "currency", row?.currency ?? "USD"));
   for (const line of approximate.debt?.lines ?? []) {
-    out.push(`  - Debt line ${line.concept}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; counted ${line.counted_at === "high" ? "at the widest end only" : "at both ends"}.`);
+    out.push(`  - Debt line ${line.concept}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; counted at the widest end only.`);
   }
   if (approximate.cash) {
     out.push(`  - Cash: floor ${money(approximate.cash.low, approximate.cash.rows[0])} from the lines present; ceiling open, since ${approximate.cash.missing.join(", ")} ${RANGE_WHY.missing_component}.`);

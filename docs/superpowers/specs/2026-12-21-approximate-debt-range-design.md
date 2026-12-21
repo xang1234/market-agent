@@ -54,7 +54,7 @@ type DebtRange = Readonly<{
   low: ExactRational | null;   // null: an end can't be summed
   high: ExactRational | null;
   // Every line that differs between the ends, with its amount (null when not on file) and the end it is counted at.
-  lines: ReadonlyArray<Readonly<{ concept: string; amount: ExactRational | null; counted_at: "high" | "both"; why: "off_face" | "unread_face" | "lease_placement" }>>;
+  lines: ReadonlyArray<Readonly<{ concept: string; amount: ExactRational | null; counted_at: "high"; why: "off_face" | "unread_face" | "lease_placement" }>>;
   rows: ReadonlyArray<FactRow>; // facts summed at either end, for provenance
   face: BalanceFaceRead;        // the read that withheld the strict sum
 }>;
@@ -69,9 +69,8 @@ type DebtRange = Readonly<{
 - **Finance leases** (#949). `debtRange` reads each lease term as the certified sum places it (`readFinanceLeases`, `placeFinanceLeases`), against every debt component stored on the date, so a missing component never makes a lease look unheld. Each term on its own:
   - **Counted** (its line proves it apart from debt): at both ends.
   - **Held** by a debt line: at neither end.
-  - **Unplaced:** the high end only. An undivided figure a stated part exceeds counts at the larger figure (Caesars: 13.096B noncurrent beside 147M).
-  - **Parts disagree with the undivided figure** beyond their rounding: the low end takes the smaller figure, and the high end the larger. Parts within rounding are placed term by term (Brookdale FY2024).
-  - **No usable figure, or nothing stated on the date** (disputed, ineligible, or reported before and not now): the high end is `null`.
+  - **Unplaced:** the high end only, at the largest figure stated for it: for an undivided lease, itself, either part, or the parts together. Parts that disagree with the undivided figure beyond their rounding are unplaced too (Caesars: 13.096B noncurrent beside 147M), since a debt and lease line may hold either (HD), so the low end takes none of them. Parts within rounding are placed term by term (Brookdale FY2024).
+  - **No usable figure, or nothing stated on the date** (disputed, ineligible, reported before and not now, or a lease line the face presents with no stored row): the high end is `null`.
   - **A face read made before leases were recorded (pre-0096):** the stored rows are placed as above. With no lease row stored and none disputed on the date, the lease side adds nothing.
 - **A debt component reported earlier that is missing on this date:** the low end is the components present, and the high end is `null`. This mirrors the cash rule below.
 - **A face read that failed (`face.failure`), or one whose unread or off-face line list is null (read before migration 0094):** no range. The base can't be shown to be a lower bound when the face wasn't read, so `debtRange` returns nothing and the strict decline stands.
