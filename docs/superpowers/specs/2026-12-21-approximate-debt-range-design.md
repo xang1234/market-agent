@@ -108,26 +108,29 @@ approximate?: Readonly<{
 
 ### Expected coverage (spike set)
 
-| Stage | Valuation shown for | Count |
+Counted on the conservative end, the end a pitch is judged on:
+
+| Stage | Conservative valuation for | Count |
 |---|---|---|
-| Today | CRWD, NKE, S | 3 of 13 |
-| Stage 1 (stored facts) | + ADI, ORCL, VSXY, JBL, HPQ (conservative end only) | 8 of 13 |
-| Stage 2 (face amounts) | + DELL, DLTR | 10 of 13 |
-| Still open | CPRT and LEN (extension lines; LEN also has no share count), SNPS (no filings) | |
+| Today | CRWD, NKE, S (certified) | 3 of 13 |
+| Stage 1 (stored facts) | + ADI (off-face `short_term_borrowings`), JBL (finance leases), HPQ (cash floor) | 6 of 13 |
+| Stage 2 (face amounts) | + DELL, DLTR (disposal-group liabilities), ORCL (`NotesPayableCurrent`) | 9 of 13 |
+| Optimistic end only | VSXY: its unread `vsco:` line is a company extension with no companyfacts amount, so its high end stays open | |
+| Still open | CPRT, LEN (extension lines; LEN has no share count), SNPS (no filings) | |
 
 ## Verification
 
 - **Unit tests** for `debtRange`, one per reason (off-face, unread face, lease placement, amount missing, cash missing). Inputs are fed in every order and must give the same result (arrival-order bug class). Each test fails on current main.
 - **Real filings:** run `debt-e2e` on ADI, ORCL, VSXY, JBL, HPQ, DELL and DLTR, with both ends printed next to the strict outcome. The strict outcome must not change.
-- **Spike rerun:** the 13-name rerun (`pitch.sh`, two turns) on a data-mode stack. Success is a valuation, approximate or certified, for at least 10 of 13, with no answer calling an approximate figure verified.
+- **Spike rerun:** the 13-name rerun (`pitch.sh`, two turns) on a data-mode stack. Success is a conservative valuation, approximate or certified, for at least 6 of 13 after Stage 1 and 9 of 13 after Stage 2, with no answer calling an approximate figure verified.
 - **Before the PR:** full suites for chat, fundamentals and financial-core, plus each consumer suite.
 
 ## Delivery
 
 Two PRs, each gated on its own spike rerun:
 
-1. **Stage 1:** `debtRange`, the cash range, the dossier block, `compute_valuation`, the prompt line, and the ADR 0006 amendment. There's no migration. The gate is a valuation for at least 8 of the 13 spike names.
-2. **Stage 2:** migration 0097, the face-amount read, and `debtRange` reading `debt_line_amounts`. The gate is at least 10 of 13. 0097 can merge to main, since the 0096 file is already there, but the operator DB takes it only after the #952 backfill is approved.
+1. **Stage 1:** `debtRange`, the cash range, the dossier block, `compute_valuation`, the prompt line, and the ADR 0006 amendment. There's no migration. The gate is a conservative valuation for at least 6 of the 13 spike names.
+2. **Stage 2:** migration 0097, the face-amount read, and `debtRange` reading `debt_line_amounts`. The gate is at least 9 of 13. 0097 can merge to main, since the 0096 file is already there, but the operator DB takes it only after the #952 backfill is approved.
 
 ## Calls settled after the builder check (not owner decisions)
 
