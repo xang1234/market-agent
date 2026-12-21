@@ -97,10 +97,15 @@ for (const ticker of tickers) {
   const [newestEnd] = ends(faces);
   const face = (newestEnd === undefined ? undefined : readFor(faces, newestEnd)) as Record<string, unknown> | undefined;
   const lines = (key: string) => (face?.[key] === undefined ? "n/a" : ((face[key] as string[] | null) ?? []).join(","));
+  // The approximate net cash and reverse DCF at debt's widest / narrowest (spec 2026-12-21); "—" on a ref without them.
+  const approximate = (range: { net_cash: Record<string, string | null>; reverse_dcf: Record<string, { kind: string; reason_code?: string } | null> } | undefined) => range === undefined
+    ? "approx=—"
+    : `approx=${amount(entry(range.net_cash.conservative ?? undefined))}/${amount(entry(range.net_cash.optimistic ?? undefined))} rdcf=${["conservative", "optimistic"].map((end) => (range.reverse_dcf[end]?.kind === "value" ? "value" : range.reverse_dcf[end]?.reason_code ?? "—")).join("/")}`;
   console.log([
     ticker, outcome.status, `indexes=${indexes.length}`,
     ...years.flatMap((year: { period_end: string; values: Record<string, string | undefined> }) => [year.period_end, amount(entry(year.values.total_debt)), amount(entry(year.values.net_cash))]),
     amount(entry(valuation?.values.enterprise_value)), valuation === null ? "—" : valuation.reverse_dcf.kind === "value" ? "value" : valuation.reverse_dcf.reason_code,
+    approximate(valuation?.approximate),
     face === undefined ? "no face read" : `unread=[${lines("unread_debt_lines")}] off_face=[${lines("off_face_debt_lines")}]${face.failure ? " failure" : ""}`,
     `reads=${verdicts(faces)}`,
   ].join("\t"));
