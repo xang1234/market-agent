@@ -279,3 +279,27 @@ test("a stored lease the face presents on its own line counts at the high end th
   const rows = withCash(at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease_noncurrent", "300000000"));
   assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityNoncurrent"], finance_lease_lines: null })], [], rows)), ["5000000000", "5300000000"]);
 });
+
+// Gemini's review of f092e9ebc: a lease the face presents counts at the high end whichever key the placement names.
+test("an undivided lease the face presents counts at the high end though its parts are placed in debt and lease lines", () => {
+  const rows = withCash(at("long_term_debt_and_lease_current", "1000000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"),
+    at("finance_lease_current", "100000000"), at("finance_lease_noncurrent", "300000000"), at("finance_lease", "400000000"));
+  assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: null })], [], rows)), ["6000000000", "6400000000"]);
+});
+
+test("a lease part the face presents counts at the high end though the undivided figure is held (BA)", () => {
+  const rows = withCash(at("debt_current", "8461000000"), at("long_term_debt_and_lease_noncurrent", "45637000000"), at("finance_lease_current", "111000000"), at("finance_lease", "250000000"));
+  const [low, high] = ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityCurrent"], finance_lease_lines: null })], [], rows));
+  assert.equal(low, "54098000000");
+  assert.ok(high !== null && BigInt(high) >= 54209000000n, String(high));
+});
+
+test("two lease lines the face presents on a read made before leases were recorded both count at the high end", () => {
+  const leases = [at("finance_lease_current", "111000000"), at("finance_lease", "250000000")];
+  assert.equal(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityCurrent", "FinanceLeaseLiability"], finance_lease_lines: null })], leases))[1], "6523000000");
+});
+
+test("a lease the face presents with an unusable stored figure leaves the high end open", () => {
+  const rows = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease", "0"));
+  assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: { finance_lease: null } })], [], rows)), ["5500000000", null]);
+});
