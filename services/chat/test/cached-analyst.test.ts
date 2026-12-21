@@ -160,6 +160,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       [/On an investment, valuation or comparison question, lead with a clear \*\*Verdict \/ Trade-off\*\*/u, "the buy-side verdict stays for investment questions"],
       [/A pure factual lookup .*gets a direct answer with cited figures: no \*\*Verdict \/ Trade-off\*\* and no bull or bear case\./u, "a factual lookup skips the forced verdict"],
       [/leave a multiple or the reverse DCF uncomputed, abstain from a valuation call: name each missing input, never estimate the multiple or treat net income as FCF/u, "missing valuation inputs abstain"],
+      [/^- When only an approximate valuation is on file, use it, call it approximate, and judge on the end with debt counted at its widest\. If that end is not computed, say the valuation is incomplete and name the open line, rather than reading the narrower end as the answer\.$/mu, "an approximate valuation is judged on its conservative end and called approximate"],
       [/cite at least one active warning on file: .*implied perpetual growth above the 4% long-run cap.*a 10-K risk claim, or a guidance miss\./u, "an active warning, risk or miss is cited"],
     ] as const) assert.match(instructions, rule, why);
     assert.deepEqual(request!.messages.map((message) => message.role), ["system", "user"]);

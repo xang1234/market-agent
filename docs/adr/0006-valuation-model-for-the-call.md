@@ -237,3 +237,14 @@ A Call sets required growth at today's multiple against a base rate, a `determin
 Approved on 2026-11-10: the model and its conventions, `net_cash.v1` and `total_debt.v1`, the staleness limits, the solver domain, rule 0, and excluding filers with no reported debt line from v1.
 
 Decided on 2026-12-19: finance leases count as debt and operating leases do not (#949).
+
+## Approximate net cash (owner, 2026-12-21)
+
+When `total_debt.v1` is withheld because the 10-K's balance sheet can't prove where a line sits (#886, #890, #949), or a cash component reported before is missing, net cash is shown as a range instead of not at all. Spec: `docs/superpowers/specs/2026-12-21-approximate-debt-range-design.md`.
+
+- **Low end of debt:** the stored debt components, less every component the 10-K states off the face (a presented line may already hold it), plus finance leases only where their placement is proven.
+- **High end of debt:** the stored components, plus every unread face line at its stored amount, plus every finance lease whose placement is unproven. Where the undivided lease figure and the sum of its parts disagree, the low end takes the smaller and the high end the larger.
+- **Cash:** the floor is the components present. The ceiling is open while a component reported before is missing.
+- **An unknown end stays open.** A line with no stored amount leaves its end uncomputed. It is never zero and never estimated, and a face that was not read gives no range.
+- **Conservative end:** cash at its floor less debt at its widest. A Call is judged on this end. When it is open, the valuation is incomplete, and the narrower end is not read as the answer.
+- **Never certified.** Every figure is labelled "approximate (debt at its widest)" or "(debt at its narrowest)", carries the lines it counted and the face read in its provenance, and is never cited as a fact. `compute_valuation` runs on the conservative end first and marks each run with its `basis`.
