@@ -6,7 +6,7 @@ import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { divideRationals } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { resolveDossierCitations } from "../src/citation-resolver.ts";
-import { baseRateTableAsOf } from "../src/valuation-tool.ts";
+import { baseRateTableAsOf, computeValuation } from "../src/valuation-tool.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
@@ -1473,6 +1473,21 @@ test("a price in another currency gives no approximate EV or reverse DCF", () =>
   assert.deepEqual([approximate.ev.conservative, approximate.ev.optimistic, approximate.ev_to_fcf.conservative, approximate.ev_to_fcf.optimistic], [null, null, null, null]);
   assert.equal(approximate.reverse_dcf.conservative.kind, "declined");
   assert.notEqual(approximate.reverse_dcf.optimistic?.kind, "value");
+});
+
+test("a missing cash component with certified debt labels the range by cash, never by debt", () => {
+  const rows = [...COST_FACE_ROWS.filter((row) => !(row.metric_key === "short_term_investments" && row.period_end === FY)), fact("short_term_investments", "point", "2025-01-26", "900000000", { fiscal_year: 2025, fiscal_period: "FY" })];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt()]) })] });
+  const approximate = approximateOf(dossier)!;
+  assert.ok(approximate && approximate.debt === null && approximate.cash !== null);
+  const conservative = derived(dossier, approximate.net_cash.conservative!);
+  assert.deepEqual([conservative.label, conservative.numeric_value], ["Net cash, approximate (cash at its floor)", "14045000000"]);
+  const labels = [...dossier.entries.values()].flatMap((value) => (value.kind === "derived" && value.label.includes("approximate") ? [`${value.label} ${value.formula}`] : []));
+  assert.ok(labels.length > 0 && labels.every((label) => !/debt at its|debt line/u.test(label)), labels.join("\n"));
+  const run = computeValuation(dossier, { tickers_or_issuers: [dossier.companies[0]!.company] });
+  assert.ok(run.status === "ok" && run.companies[0]!.status === "ok");
+  assert.match(run.companies[0]!.approximate_note!, /cash counted at its floor/u);
+  assert.doesNotMatch(run.companies[0]!.approximate_note!, /debt/u);
 });
 
 test("approximate figures are never fact refs", () => {

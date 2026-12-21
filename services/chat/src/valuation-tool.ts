@@ -377,16 +377,21 @@ type Settings = Readonly<{ requiredReturn: ExactRational; shareChange: ExactRati
 // The company's run on its certified inputs, or, when those are withheld, one run per end of its approximate range,
 // the conservative end first (an open one declines in its place).
 function companyValuation(dossier: TurnDossier, query: string, settings: Settings): CompanyValuation[] {
-  const run = (text: ValuationInputsText | null, basis: ValuationBasis): CompanyValuation => runValuation(dossier, query, settings, text, basis);
+  const run = (text: ValuationInputsText | null, basis: ValuationBasis, note?: string): CompanyValuation => runValuation(dossier, query, settings, text, basis, note);
   const company = companyNamed(dossier, query);
   const data = company?.valuation.status === "ok" ? company.valuation.data : null;
   const approximate = data?.inputs === null ? data.approximate : undefined;
   if (approximate === undefined) return [run(data?.inputs ?? null, "certified")];
   const open = approximate.reverse_dcf.conservative;
+  const why = approximate.debt
+    ? "certified total debt is withheld, so every debt line whose placement the filing does not prove is"
+    : "a cash component reported before is missing on this date, so the cash components present are";
   const conservative = approximate.inputs.conservative
-    ? run(approximate.inputs.conservative, "approximate_conservative")
+    ? run(approximate.inputs.conservative, "approximate_conservative", `On approximate net cash, ${approximate.end_labels.conservative.replace(" at", " counted at")}: ${why} ${approximate.debt ? "counted in full" : "all that count"}. Not certified; judge on this end.`)
     : { query, company: company!.company, issuer_id: company!.issuer_id, status: "declined" as const, reason_code: open.kind === "declined" ? open.reason_code : "missing_inputs", text: open.kind === "declined" ? open.text : "The approximate inputs are not on file." };
-  return approximate.inputs.optimistic ? [conservative, run(approximate.inputs.optimistic, "approximate_optimistic")] : [conservative];
+  if (!approximate.inputs.optimistic) return [conservative];
+  const optimisticNote = `On approximate net cash, ${approximate.end_labels.optimistic.replace(" at", " counted at")}: ${why} left out. Not certified.${conservative.status === "ok" ? "" : " The end to judge on is open, so this is not the answer."}`;
+  return [conservative, run(approximate.inputs.optimistic, "approximate_optimistic", optimisticNote)];
 }
 
 function companyNamed(dossier: TurnDossier, query: string) {
@@ -397,7 +402,7 @@ function companyNamed(dossier: TurnDossier, query: string) {
   });
 }
 
-function runValuation(dossier: TurnDossier, query: string, settings: Settings, text: ValuationInputsText | null, basis: ValuationBasis): CompanyValuation {
+function runValuation(dossier: TurnDossier, query: string, settings: Settings, text: ValuationInputsText | null, basis: ValuationBasis, note?: string): CompanyValuation {
   const company = companyNamed(dossier, query);
   if (company === undefined) return { query, status: "declined", reason_code: "not_in_dossier", text: `${query} is not one of the companies this turn read.` };
   const named = { query, company: company.company, issuer_id: company.issuer_id };
@@ -470,14 +475,9 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
     },
     inputs: text,
     basis,
-    ...(basis === "certified" ? {} : { approximate_note: APPROXIMATE_NOTE[basis] }),
+    ...(note === undefined ? {} : { approximate_note: note }),
   };
 }
-
-const APPROXIMATE_NOTE = {
-  approximate_conservative: "On approximate net cash, debt counted at its widest: certified total debt is withheld, so every debt line whose placement the filing does not prove is counted in full. Not certified; judge on this end.",
-  approximate_optimistic: "On approximate net cash, debt counted at its narrowest: certified total debt is withheld, so every debt line whose placement the filing does not prove is left out. Not certified.",
-} as const;
 
 const exactText = (value: ExactRational) => canonicalDecimalString(roundRational(value, 10));
 

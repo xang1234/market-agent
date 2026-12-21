@@ -78,19 +78,14 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
     lines.push({ concept: qualified(concept), amount: valueOf(row), counted_at: "high", why: "off_face" });
   }
 
-  // A presented line nothing reads may hold debt: in full at the high end, unless the base already sums it.
-  let highMore = ZERO;
+  // A presented line nothing reads may hold debt. Every mapped line is a debt component, so one stored on the date is
+  // in the base already, summed itself or held by the total summed in its place: it adds nothing, and no amount counts
+  // twice. One not stored has no amount, and leaves the high end open.
   for (const concept of face.unread_debt_lines) {
     const key = concept.includes(":") ? undefined : US_GAAP_TO_METRIC_KEY[concept];
-    if (key !== undefined && summed.has(key)) continue;
-    const row = key === undefined ? undefined : balances.get(key);
-    const amount = valueOf(row);
-    if (amount === null) open = true;
-    else {
-      highMore = addRationals(highMore, amount)!;
-      used.push(row!);
-    }
-    lines.push({ concept: qualified(concept), amount, counted_at: "high", why: "unread_face" });
+    if (key !== undefined && balances.has(key)) continue;
+    open = true;
+    lines.push({ concept: qualified(concept), amount: null, counted_at: "high", why: "unread_face" });
   }
 
   // Finance leases, debt by owner policy (#949): placed as the certified sum places them where it can.
@@ -102,7 +97,9 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
     leaseLow = leaseHigh = sum(counted.map((row) => valueOf(row)!));
     used.push(...counted);
   } else if (leases.status === "unverified" && leases.reason === "missing") {
+    // A lease reported before, disputed or ineligible on the date: no figure to count, and named so the open end says why.
     open = true;
+    lines.push({ concept: "finance_lease", amount: null, counted_at: "high", why: "missing_component" });
   } else {
     const stored = new Map(FINANCE_LEASE_KEYS.flatMap((key) => {
       const value = valueOf(balances.get(key));
@@ -135,7 +132,7 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   }
 
   const low = addRationals(subtractRationals(baseValue, lowLess)!, leaseLow)!;
-  const high = open ? null : addRationals(addRationals(baseValue, highMore)!, leaseHigh)!;
+  const high = open ? null : addRationals(baseValue, leaseHigh)!;
   return { low, high, lines: lines.sort(byConcept), rows: [...new Set(used)], face };
 }
 

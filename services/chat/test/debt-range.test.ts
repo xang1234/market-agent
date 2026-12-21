@@ -123,3 +123,16 @@ test("cash with a component reported earlier and missing now has a floor and an 
   assert.deepEqual(result.missing, ["short_term_investments"]);
   assert.equal(cashRange({ end: FY, balances: balancesAt(COST, FY), rows: COST, presence: {} }), null, "cash that sums gives no range");
 });
+
+test("an unread part whose total the base sums adds nothing, so no amount counts twice", () => {
+  // Current debt and leases (2.5B) holds the 2.248B of current maturities the balance sheet presents unread (#900's shape).
+  const rows = [...COST, at("long_term_debt_and_lease_current", "2500000000")];
+  assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["LongTermDebtCurrent"] })], [], rows)), ["6414000000", "6414000000"]);
+});
+
+test("a finance lease disputed or ineligible on the date leaves the high end open and names it", () => {
+  const presence = { finance_lease: { ineligible_ends: [FY], earliest_end: "2024-01-01", absences: [] } } as unknown as Parameters<typeof debtRange>[0]["presence"];
+  const result = debtRange({ end: FY, balances: balancesAt(COST, FY), rows: COST, presence, faces: [faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })] });
+  assert.deepEqual(ends(result), ["3914000000", null]);
+  assert.ok(result!.lines.some((line) => line.concept === "finance_lease" && line.amount === null), result!.lines.map((line) => line.concept).join(", "));
+});

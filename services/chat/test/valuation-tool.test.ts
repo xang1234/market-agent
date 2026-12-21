@@ -460,6 +460,7 @@ test("an open conservative end declines with the open lines named, even when the
   assert.equal(conservative.reason_code, "approximate_open");
   assert.match(conservative.text, /us-gaap:NotesPayableCurrent/u);
   assert.equal(optimistic?.status === "ok" && optimistic.basis, "approximate_optimistic");
+  assert.match(optimistic?.status === "ok" ? optimistic.approximate_note! : "", /The end to judge on is open, so this is not the answer\./u);
 });
 
 test("certified inputs are unchanged and say basis certified", () => {

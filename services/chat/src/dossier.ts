@@ -369,6 +369,8 @@ export type ApproximateValuation = Readonly<{
   inputs: Ends<ValuationInputsText | null>;
   reverse_dcf: Readonly<{ conservative: ReverseDcfSection; optimistic: ReverseDcfSection | null }>;
   provenance: DerivedProvenance;
+  // What each end is, by the side that is ranged: "debt at its widest", or "cash at its floor" when only cash is.
+  end_labels: Ends<string>;
 }>;
 
 export type ReverseDcfSection =
@@ -1415,13 +1417,16 @@ function approximateValuation(input: Readonly<{
   const period = `at the ${input.price.trade_date} price`;
   const fcf = ocf && capex ? sub(rational(ocf.value), rational(capex.value)) : null;
   const operands = [shareRow, ...(ocf && capex ? [ocf, capex] : []), ...rows];
+  const endLabels = debt ? { conservative: "debt at its widest", optimistic: "debt at its narrowest" } : { conservative: "cash at its floor", optimistic: "cash at its ceiling" };
   const at = (side: "conservative" | "optimistic") => {
-    const word = side === "conservative" ? "widest" : "narrowest";
-    const suffix = `, approximate (debt at its ${word})`;
+    const word = endLabels[side];
+    const suffix = `, approximate (${word})`;
     const [cashEnd, debtEnd] = side === "conservative" ? [cashEnds.low, debtEnds.high] : [cashEnds.high, debtEnds.low];
-    const formula = side === "conservative"
-      ? "cash at its floor − debt at its widest: every debt line whose placement the filing does not prove counted in full"
-      : "cash at its ceiling − debt at its narrowest: every debt line whose placement the filing does not prove left out";
+    const formula = !debt
+      ? `${word === "cash at its floor" ? "cash at its floor: the components present" : "cash at its ceiling"} − certified total debt`
+      : side === "conservative"
+        ? "cash at its floor − debt at its widest: every debt line whose placement the filing does not prove counted in full"
+        : "cash at its ceiling − debt at its narrowest: every debt line whose placement the filing does not prove left out";
     const net = inCurrency(rows, filingCurrency) ? sub(cashEnd, debtEnd) : null;
     const netId = net && book.derived({ company, label: `Net cash${suffix}`, period: `${end.label} (ended ${end.end})`, period_end: end.end, value: net, unit: "currency", currency: filingCurrency, formula, primary: null, operands: rows, sources });
     const priced = net !== null && inCurrency(rows, priceCurrency);
@@ -1448,7 +1453,7 @@ function approximateValuation(input: Readonly<{
     const reverse = inputs
       ? reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), input.years, company, labelled, operands, sources)
       : open.length > 0
-        ? declined("approximate_open", `The approximate reverse DCF at its ${word} debt is not computed: ${open.join(", ")} have no stored amount on ${end.end}.`)
+        ? declined("approximate_open", `The approximate reverse DCF (${word}) is not computed: ${open.join(", ")} have no stored amount on ${end.end}.`)
         : net !== null && fcf && revenue
           ? declined("incompatible_currency", "The approximate reverse DCF is not computed: filing operands are in different currencies.")
           : declined("missing_input", "The approximate reverse DCF is not computed: free cash flow, revenue or approximate net cash is not on file.");
@@ -1463,6 +1468,7 @@ function approximateValuation(input: Readonly<{
     inputs: { conservative: low.inputs, optimistic: high.inputs },
     reverse_dcf: { conservative: low.reverse, optimistic: high.reverse },
     provenance: derivedProvenance(revenue ? [...operands, revenue] : operands, sources),
+    end_labels: endLabels,
   };
 }
 
@@ -1488,10 +1494,10 @@ function approximateLines(approximate: ApproximateValuation, named: (id: string)
   for (const pair of [approximate.net_cash, approximate.ev, approximate.ev_to_fcf]) {
     for (const id of [pair.conservative, pair.optimistic]) if (id) out.push(`  - ${named(id)}`);
   }
-  for (const [word, section] of [["widest", approximate.reverse_dcf.conservative], ["narrowest", approximate.reverse_dcf.optimistic]] as const) {
+  for (const [word, section] of [[approximate.end_labels.conservative, approximate.reverse_dcf.conservative], [approximate.end_labels.optimistic, approximate.reverse_dcf.optimistic]] as const) {
     if (section === null) continue;
     if (section.kind === "value") out.push(`  - ${named(section.todays_multiple)}`, `  - ${named(section.required_growth)}`);
-    else out.push(`  - Reverse DCF at its ${word} debt: ${section.text}`);
+    else out.push(`  - Reverse DCF (${word}): ${section.text}`);
   }
   return out;
 }

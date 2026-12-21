@@ -554,7 +554,8 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
     const provenance = certified ? held.valuation.data.provenance : held.valuation.data.approximate?.provenance;
     if (provenance === undefined) return company;
     const baseRateProvenance = certified ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
-    const suffix = certified ? "" : `, approximate (debt at its ${company.basis === "approximate_conservative" ? "widest" : "narrowest"})`;
+    const ends = held.valuation.data.approximate?.end_labels;
+    const suffix = certified || !ends ? "" : `, approximate (${company.basis === "approximate_conservative" ? ends.conservative : ends.optimistic})`;
     const period = `at the ${company.price_date} price`;
     const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
     const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
