@@ -547,13 +547,17 @@ const labelOf = (entry: CompanyDossier) => (entry.profile.status === "ok" ? entr
 export function tagValuation(dossier: TurnDossier, result: Extract<ValuationToolResult, { status: "ok" }>): { dossier: TurnDossier; result: JsonObject } {
   const walk = (tag: (entry: Unnumbered<DerivedEntry>) => string) => result.companies.map((company) => {
     const held = companyIn(dossier, company.issuer_id);
-    const provenance = held?.valuation.status === "ok" ? held.valuation.data.provenance : undefined;
-    if (company.status !== "ok" || provenance === undefined) return company;
-    const baseRateProvenance = held?.valuation.status === "ok" ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
+    if (company.status !== "ok" || held?.valuation.status !== "ok") return company;
+    // An approximate run's figures rest on the approximate inputs, and say which end they are (spec 2026-12-21).
+    const certified = company.basis === "certified";
+    const provenance = certified ? held.valuation.data.provenance : held.valuation.data.approximate?.provenance;
+    if (provenance === undefined) return company;
+    const baseRateProvenance = certified ? held.valuation.data.base_rate_provenance ?? provenance : provenance;
+    const suffix = certified ? "" : `, approximate (debt at its ${company.basis === "approximate_conservative" ? "widest" : "narrowest"})`;
     const period = `at the ${company.price_date} price`;
     const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
     const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
-      kind: "derived", company: company.company, issuer_id: company.issuer_id, label, period: entryPeriod, value_text, numeric_value, unit,
+      kind: "derived", company: company.company, issuer_id: company.issuer_id, label: `${label}${suffix}`, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
     });
     const scenario = (row: Scenario | DeclinedScenario, exit: string) => {

@@ -418,3 +418,55 @@ test("a declined five-year solve still reports, hashes, and tags the exit's term
   const hairToday = (hairRun.companies[0] as Extract<typeof acme, { status: "ok" }>).at_todays_multiple;
   assert.match(hairToday.terminal_growth_flag ?? "", /implies 4\.00% perpetual FCF growth, above the 4% long-run growth cap before rounding\./u);
 });
+
+// ACME's FY2026 with 2B of current debt its 10-K states off the balance sheet, or an unread borrowing line: total debt is
+// withheld, and the dossier bounds it (spec 2026-12-21). Debt 8B to 10B, so net cash 30B at the widest and 32B at the narrowest.
+const faceRead = (lines: Readonly<{ off_face_debt_lines?: string[]; unread_debt_lines?: string[] }>) => ok([{
+  period_end: "2026-01-25", source_id: stableUuid("valuation-test:10-K"), evidence_ref: "https://www.sec.gov/Archives/edgar/data/1/0001/MetaLinks.json", evidence_hash: "c".repeat(64),
+  statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...lines,
+}]);
+const withheldDossier = (faces: ReturnType<typeof faceRead>) => buildTurnDossier({ as_of: AS_OF, companies: [companyRead(
+  [...ROWS, fact("long_term_debt_current", "point", "2026-01-25", "2000000000", { fiscal_year: 2026, fiscal_period: "FY" })],
+  { price: PRICE, splits: SPLITS, balance_presence: ok({}), balance_faces: faces },
+)] });
+
+test("with certified inputs withheld, compute_valuation runs on the conservative end and says so", () => {
+  const dossier = withheldDossier(faceRead({ off_face_debt_lines: ["LongTermDebtCurrent"] }));
+  const result = computeValuation(dossier, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
+  assert.equal(result.status, "ok");
+  const [conservative, optimistic] = result.companies;
+  assert.ok(conservative?.status === "ok" && optimistic?.status === "ok", JSON.stringify(result.companies));
+  assert.deepEqual([conservative.basis, optimistic.basis], ["approximate_conservative", "approximate_optimistic"]);
+  assert.deepEqual([conservative.inputs.net_cash, optimistic.inputs.net_cash], ["30000000000", "32000000000"]);
+  assert.match(conservative.approximate_note!, /approximate/u);
+  assert.match(conservative.approximate_note!, /debt counted at its widest/u);
+  assert.match(optimistic.approximate_note!, /debt counted at its narrowest/u);
+  const tagged = tagValuation(dossier, result);
+  const growthTag = (company: number) => ((tagged.result.companies as JsonObject[])[company]!.at_todays_multiple as JsonObject).required_growth_tag as string;
+  const label = (id: string) => (tagged.dossier.entries.get(id) as DerivedEntry).label;
+  assert.match(label(growthTag(0)), /approximate \(debt at its widest\)/u);
+  assert.match(label(growthTag(1)), /approximate \(debt at its narrowest\)/u);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.approximate);
+  assert.deepEqual((tagged.dossier.entries.get(growthTag(0)) as DerivedEntry).operand_fact_ids, valuation.data.approximate.provenance.operand_fact_ids, "the tags rest on the approximate inputs' facts");
+});
+
+test("an open conservative end declines with the open lines named, even when the optimistic end exists", () => {
+  const result = computeValuation(withheldDossier(faceRead({ unread_debt_lines: ["NotesPayableCurrent"] })), { tickers_or_issuers: ["ACME"] });
+  assert.equal(result.status, "ok");
+  const [conservative, optimistic] = result.companies;
+  assert.ok(conservative?.status === "declined");
+  assert.equal(conservative.reason_code, "approximate_open");
+  assert.match(conservative.text, /us-gaap:NotesPayableCurrent/u);
+  assert.equal(optimistic?.status === "ok" && optimistic.basis, "approximate_optimistic");
+});
+
+test("certified inputs are unchanged and say basis certified", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME", "BURN"] });
+  assert.equal(result.status, "ok");
+  assert.equal(result.companies.length, 2, "one entry per company asked");
+  assert.ok(result.companies.every((company) => company.status !== "ok" || (company.basis === "certified" && company.approximate_note === undefined)));
+  const read = computeValuation(withheldDossier(faceRead({})), { tickers_or_issuers: ["ACME"] });
+  assert.ok(read.status === "ok" && read.companies.length === 1 && read.companies[0]!.status === "ok" && read.companies[0]!.basis === "certified", "a face that reads in full certifies");
+});
