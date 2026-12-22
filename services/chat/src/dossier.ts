@@ -369,7 +369,7 @@ export type ApproximateValuation = Readonly<{
   inputs: Ends<ValuationInputsText | null>;
   reverse_dcf: Readonly<{ conservative: ReverseDcfSection; optimistic: ReverseDcfSection | null }>;
   provenance: DerivedProvenance;
-  // What each end is, by the side that is ranged: "debt at its widest", or "cash at its floor" when only cash is.
+  // What each end is, by the side that is ranged: "debt at its widest", "cash at its floor" when only cash is, and both, joined by "and", when both are.
   end_labels: Ends<string>;
 }>;
 
@@ -1265,7 +1265,9 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
         approximate = approximateValuation({
           debt: debtR, cash: cashR, debtEnds, cashEnds, end: latest, marketCap, shareRow, shares, priceValue, priceCurrency, price, zone, asOf,
           ocf, capex, revenue, fcfLabel: fcfScopes.length > 0 ? `EV / ${latest.label} ${figureLabel("free_cash_flow", fcfScopes)}` : `EV / ${latest.label} FCF`,
-          sources: debtR ? [...priceSource, debtR.face.source_id] : priceSource, years, company, book,
+          // The side left certified may stand on a 10-K's absence proof, a source as the certified valuation's is.
+          sources: [...new Set([...priceSource, ...(debtR ? [debtR.face.source_id] : []), ...provenAbsent("", [...(debtR ? [] : [debt!]), ...(cashR ? [] : [cash!])]).sources])],
+          years, company, book,
         });
       }
     }
@@ -1418,16 +1420,17 @@ function approximateValuation(input: Readonly<{
   const period = `at the ${input.price.trade_date} price`;
   const fcf = ocf && capex ? sub(rational(ocf.value), rational(capex.value)) : null;
   const operands = [shareRow, ...(ocf && capex ? [ocf, capex] : []), ...rows];
-  const endLabels = debt ? { conservative: "debt at its widest", optimistic: "debt at its narrowest" } : { conservative: "cash at its floor", optimistic: "cash at its ceiling" };
+  const ends = (cashWord: string, debtWord: string) => [cash && `cash at its ${cashWord}`, debt && `debt at its ${debtWord}`].filter(Boolean).join(" and ");
+  const endLabels = { conservative: ends("floor", "widest"), optimistic: ends("ceiling", "narrowest") };
   const at = (side: "conservative" | "optimistic") => {
     const word = endLabels[side];
     const suffix = `, approximate (${word})`;
     const [cashEnd, debtEnd] = side === "conservative" ? [cashEnds.low, debtEnds.high] : [cashEnds.high, debtEnds.low];
     const formula = !debt
-      ? `${word === "cash at its floor" ? "cash at its floor: the components present" : "cash at its ceiling"} − certified total debt`
+      ? `${side === "conservative" ? "cash at its floor: the components present" : "cash at its ceiling"} − certified total debt`
       : side === "conservative"
-        ? "cash at its floor − debt at its widest: every debt line whose placement the filing does not prove counted in full"
-        : "cash at its ceiling − debt at its narrowest: every debt line whose placement the filing does not prove left out";
+        ? `${cash ? "cash at its floor" : "certified cash and investments"} − debt at its widest: every debt line whose placement the filing does not prove counted in full`
+        : `${cash ? "cash at its ceiling" : "certified cash and investments"} − debt at its narrowest: every debt line whose placement the filing does not prove left out`;
     const net = inCurrency(rows, filingCurrency) ? sub(cashEnd, debtEnd) : null;
     const netId = net && book.derived({ company, label: `Net cash${suffix}`, period: `${end.label} (ended ${end.end})`, period_end: end.end, value: net, unit: "currency", currency: filingCurrency, formula, primary: null, operands: rows, sources });
     const priced = net !== null && inCurrency(rows, priceCurrency);

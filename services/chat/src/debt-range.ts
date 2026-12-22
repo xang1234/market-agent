@@ -55,6 +55,8 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   const face = newestFaceRead(faces, end);
   // A face not read can't show the base is a lower bound: no range, the certified decline stands.
   if (face === undefined || face.failure !== null || face.unread_debt_lines === null || face.off_face_debt_lines === null) return null;
+  // A negative debt line counted at one end and not the other would put the low end above the high: no bound stands on it.
+  if (DEBT_KEYS.some((key) => { const value = valueOf(balances.get(key)); return value !== null && rationalSign(value) < 0; })) return null;
 
   const leaseRows = FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []);
   const offFace = new Set(face.off_face_debt_lines.flatMap((concept) => US_GAAP_TO_METRIC_KEY[concept] ?? []));
@@ -119,9 +121,9 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   let leaseHigh = leaseLow;
   const settled = presented.size === 0 && read.placed.every((lease) => lease.placed !== "unplaced");
   if (!settled) {
-    // A debt line holds what its placement says it holds, but never a lease the face presents on its own line.
-    const held = new Set(read.placed.flatMap((lease) => (lease.placed !== "held" ? [] : lease.metric_key === "finance_lease" ? FINANCE_LEASE_KEYS : [lease.metric_key])));
-    for (const key of presented) held.delete(key);
+    // A debt line holds what its placement says it holds, but nothing once the face presents a lease on its own line:
+    // that lease is a part or the whole of every other, so no placement of a related key settles it (Gemini review of #959).
+    const held = new Set(presented.size > 0 ? [] : read.placed.flatMap((lease) => (lease.placed !== "held" ? [] : lease.metric_key === "finance_lease" ? FINANCE_LEASE_KEYS : [lease.metric_key])));
     const open_ = (key: FinanceLeaseKey) => !held.has(key) && (read.unstated.has(key) || (read.leases.has(key) && figure(key) === null));
     for (const key of FINANCE_LEASE_KEYS) {
       if (!open_(key)) continue;

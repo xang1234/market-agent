@@ -383,14 +383,17 @@ function companyValuation(dossier: TurnDossier, query: string, settings: Setting
   const approximate = data?.inputs === null ? data.approximate : undefined;
   if (approximate === undefined) return [run(data?.inputs ?? null, "certified")];
   const open = approximate.reverse_dcf.conservative;
-  const why = approximate.debt
-    ? "certified total debt is withheld, so every debt line whose placement the filing does not prove is"
-    : "a cash component reported before is missing on this date, so the cash components present are";
+  const debtWhy = "certified total debt is withheld, so every debt line whose placement the filing does not prove is";
+  const conservativeWhy = [
+    approximate.cash && "a cash component reported before is missing on this date, so the cash components present are all that count",
+    approximate.debt && `${debtWhy} counted in full`,
+  ].filter(Boolean).join("; and ");
   const conservative = approximate.inputs.conservative
-    ? run(approximate.inputs.conservative, "approximate_conservative", `On approximate net cash, ${approximate.end_labels.conservative.replace(" at", " counted at")}: ${why} ${approximate.debt ? "counted in full" : "all that count"}. Not certified; judge on this end.`)
+    ? run(approximate.inputs.conservative, "approximate_conservative", `On approximate net cash, ${approximate.end_labels.conservative.replaceAll(" at", " counted at")}: ${conservativeWhy}. Not certified; judge on this end.`)
     : { query, company: company!.company, issuer_id: company!.issuer_id, status: "declined" as const, reason_code: open.kind === "declined" ? open.reason_code : "missing_inputs", text: open.kind === "declined" ? open.text : "The approximate inputs are not on file." };
   if (!approximate.inputs.optimistic) return [conservative];
-  const optimisticNote = `On approximate net cash, ${approximate.end_labels.optimistic.replace(" at", " counted at")}: ${why} left out. Not certified.${conservative.status === "ok" ? "" : " The end to judge on is open, so this is not the answer."}`;
+  // A cash range has no ceiling, so only a debt range has an optimistic run.
+  const optimisticNote = `On approximate net cash, ${approximate.end_labels.optimistic.replaceAll(" at", " counted at")}: ${debtWhy} left out. Not certified.${conservative.status === "ok" ? "" : " The end to judge on is open, so this is not the answer."}`;
   return [conservative, run(approximate.inputs.optimistic, "approximate_optimistic", optimisticNote)];
 }
 

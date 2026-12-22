@@ -1439,6 +1439,9 @@ test("a withheld debt side shows approximate net cash, EV and reverse DCF at bot
   }
   assert.equal(conservative.label, "Net cash, approximate (debt at its widest)");
   assert.equal(optimistic.label, "Net cash, approximate (debt at its narrowest)");
+  // Cash is certified here, so the formula names no cash end (#956).
+  assert.match(conservative.formula, /^certified cash and investments − debt at its widest: /u);
+  assert.match(optimistic.formula, /^certified cash and investments − debt at its narrowest: /u);
   assert.equal(approximate.reverse_dcf.conservative.kind, "value");
   assert.equal(approximate.reverse_dcf.optimistic?.kind, "value");
   assert.equal(approximate.inputs.conservative?.net_cash, "15139000000");
@@ -1488,6 +1491,36 @@ test("a missing cash component with certified debt labels the range by cash, nev
   assert.ok(run.status === "ok" && run.companies[0]!.status === "ok");
   assert.match(run.companies[0]!.approximate_note!, /cash counted at its floor/u);
   assert.doesNotMatch(run.companies[0]!.approximate_note!, /debt/u);
+});
+
+test("an approximate range beside a certified side that stands on an absence proof names the proof as a source (#956)", () => {
+  // A debt-free balance sheet proven so by its 10-K, and a short-term investments line reported a year earlier and missing now.
+  const debtComponents = BALANCE_COMPONENTS.filter((component) => component.side === "debt").map((component) => component.metric_key);
+  const dossier = shapeRead(
+    { lines: { cash_and_equivalents: "25354000" }, dropped: { short_term_investments: [["2025-01-26", "5000000"]] }, debt: "0", net_cash: "25354000" },
+    Object.fromEntries(debtComponents.map((metric) => [metric, [FY]])),
+  );
+  const approximate = approximateOf(dossier)!;
+  assert.ok(approximate && approximate.debt === null && approximate.cash !== null);
+  assert.ok(approximate.provenance.source_ids.includes(INDEX_SOURCE), JSON.stringify(approximate.provenance.source_ids));
+  for (const id of [approximate.net_cash.conservative, approximate.ev.conservative]) assert.ok(derived(dossier, id!).source_ids.includes(INDEX_SOURCE), id!);
+});
+
+test("a range on both cash and debt names both in its labels and its note (#956)", () => {
+  const rows = [...COST_FACE_ROWS.filter((row) => !(row.metric_key === "short_term_investments" && row.period_end === FY)), fact("short_term_investments", "point", "2025-01-26", "900000000", { fiscal_year: 2025, fiscal_period: "FY" })];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(rows, { price: PRICE, splits: SPLITS_NONE, balance_presence: ok({}), balance_faces: ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]) })] });
+  const approximate = approximateOf(dossier)!;
+  assert.ok(approximate && approximate.debt !== null && approximate.cash !== null);
+  assert.deepEqual(approximate.end_labels, { conservative: "cash at its floor and debt at its widest", optimistic: "cash at its ceiling and debt at its narrowest" });
+  assert.equal(derived(dossier, approximate.net_cash.conservative!).label, "Net cash, approximate (cash at its floor and debt at its widest)");
+  const open = approximate.reverse_dcf.optimistic;
+  assert.ok(open?.kind === "declined" && open.text.startsWith("The approximate reverse DCF (cash at its ceiling and debt at its narrowest) is not computed"), JSON.stringify(open));
+  const run = computeValuation(dossier, { tickers_or_issuers: [dossier.companies[0]!.company] });
+  assert.ok(run.status === "ok" && run.companies[0]!.status === "ok");
+  const note = run.companies[0]!.approximate_note!;
+  assert.match(note, /cash counted at its floor and debt counted at its widest/u);
+  assert.match(note, /cash components present are all that count/u);
+  assert.match(note, /counted in full/u);
 });
 
 test("approximate figures are never fact refs", () => {

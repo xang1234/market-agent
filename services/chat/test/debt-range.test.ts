@@ -42,6 +42,13 @@ test("an off-face line the base sums is left out of the low end only", () => {
   assert.equal(decimalText(result!.lines[0]!.amount!), "2248000000");
 });
 
+test("a negative debt line gives no range, since leaving it out would raise the low end above the high (#956)", () => {
+  assert.equal(range([faceAt({ off_face_debt_lines: ["CommercialPaper"] })], [at("commercial_paper", "-100000000")]), null);
+  // Inside an off-face total, and a part presented beside its total (#900).
+  assert.equal(range([faceAt({ off_face_debt_lines: ["DebtCurrent", "CommercialPaper"] })], [], [at("cash_and_equivalents", "1"), at("debt_current", "100000000"), at("commercial_paper", "-50000000"), at("short_term_borrowings", "120000000")]), null);
+  assert.equal(range([faceAt({ unread_debt_lines: ["ConvertibleLongTermNotesPayable"] })], [], [at("cash_and_equivalents", "1"), at("long_term_debt_noncurrent", "100000000"), at("convertible_notes_noncurrent", "-20000000")]), null);
+});
+
 test("an unread line that maps to a debt component not stored on the date leaves the high end open", () => {
   // Every mapped debt concept is a base component, so in Stage 1 an unread line's amount is either already summed or not on file.
   const result = range([faceAt({ unread_debt_lines: ["CommercialPaper"] })]);
@@ -302,4 +309,15 @@ test("two lease lines the face presents on a read made before leases were record
 test("a lease the face presents with an unusable stored figure leaves the high end open", () => {
   const rows = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease", "0"));
   assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: { finance_lease: null } })], [], rows)), ["5500000000", null]);
+});
+
+// Gemini's review of #959: a lease the face presents is not held by any placement, whichever key that placement names.
+test("a lease the face presents leaves the high end open when a related lease figure is disputed", () => {
+  const disputed = (metric: string, value: string) => ({ ...at(metric, value), fact_id: stableUuid(`debt-range-test:${metric}:${value}`) });
+  const perTerm = withCash(at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease_current", "100000000"),
+    disputed("finance_lease_noncurrent", "100000000"), disputed("finance_lease_noncurrent", "900000000"), at("finance_lease", "100000000"));
+  assert.equal(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: null })], [], perTerm))[1], null);
+  const zeroParts = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"),
+    at("finance_lease_current", "0"), at("finance_lease_noncurrent", "0"), disputed("finance_lease", "200000000"), disputed("finance_lease", "800000000"));
+  assert.equal(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityCurrent"], finance_lease_lines: null })], [], zeroParts))[1], null);
 });

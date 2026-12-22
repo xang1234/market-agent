@@ -142,13 +142,14 @@ test("lease parts and an undivided figure that disagree withhold total debt; a p
     faces(faceAt({ finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null }))), 3_502_000_000n, 900_000_000n);
 });
 
-test("one lease part beside a larger undivided figure stands only where both are in the same place (#949)", () => {
+test("one lease part beside a larger undivided figure stands only where each term is placed (#949, #956)", () => {
   const cash_and_equivalents = "900000000";
   const BA = { cash_and_equivalents, debt_current: "8461000000", long_term_debt_and_lease_noncurrent: "45637000000", finance_lease_current: "111000000", finance_lease: "250000000" };
   certifies("Boeing FY2025, both in its debt and lease lines", read(BA, faces(faceAt({ finance_lease_current: null, finance_lease: null }))), 54_098_000_000n, 900_000_000n);
   const unplaced = (why: string, lines: BalanceFaceRead["finance_lease_lines"]) => withheld(why, read(BA, faces(faceAt(lines))),
     `total debt at ${FY} is withheld: finance leases count as debt, and the filing states a finance lease liability of $250.00M, and what was read of it does not settle whether a debt line already holds it`);
-  unplaced("the current part on a line of its own, the rest in the debt and lease line", { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: null });
+  // The current part counts from its own line and the debt and lease line holds the rest: 54.098B and 111M.
+  certifies("the current part on a line of its own, the rest in the debt and lease line", read(BA, faces(faceAt({ finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: null }))), 54_209_000_000n, 900_000_000n);
   withheld("an undivided figure with no amount, its current part on a line of its own", read({ ...BA, finance_lease: "-1" }, faces(faceAt({ finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: null }))),
     `total debt at ${FY} is withheld: finance leases count as debt, and the filing states finance leases with no usable liability figure on file for them, so the sum would leave them out`);
   unplaced("two lease lines, the undivided concept on the noncurrent one", { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease: "FinanceLeaseLiability" });
