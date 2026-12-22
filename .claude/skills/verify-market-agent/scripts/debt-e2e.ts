@@ -18,7 +18,7 @@ const { Client, Pool } = createRequire(`${checkout}/services/fundamentals/packag
 const { backfillSecCompanionStatements, hydrateSecIssuerLatestYears } = await import(`${checkout}/services/fundamentals/src/sec-facts-repository.ts`);
 const { createSecCompanyFactsHttpFetcher, withSecFairAccess } = await import(`${checkout}/services/fundamentals/src/sec-edgar-http.ts`);
 const { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerFacts } = await import(`${checkout}/services/chat/src/dossier-loaders.ts`);
-const { buildTurnDossier } = await import(`${checkout}/services/chat/src/dossier.ts`);
+const { balanceSum, balancesAt, buildTurnDossier } = await import(`${checkout}/services/chat/src/dossier.ts`);
 const { companyRead, ok } = await import(`${checkout}/services/chat/test/dossier-fixtures.ts`);
 
 const userAgent = process.env.SEC_EDGAR_USER_AGENT?.trim();
@@ -87,8 +87,10 @@ for (const ticker of tickers) {
     : await hydrateSecIssuerLatestYears(db, { ...common, reads: new Map([["revenue", Number(window)]]), quarters: 4 });
   const read = { issuer_id: issuerId, as_of: asOf, user_id: null };
   const faces = await loadBalanceFaceReads(db, read);
-  const dossier = buildTurnDossier({ as_of: asOf, companies: [companyRead(await loadIssuerFacts(db, read), {
-    issuer_id: issuerId, company: ticker, price, splits, balance_presence: ok(await loadBalanceComponentPresence(db, read)), balance_faces: ok(faces),
+  const issuerFacts = await loadIssuerFacts(db, read);
+  const presence = await loadBalanceComponentPresence(db, read);
+  const dossier = buildTurnDossier({ as_of: asOf, companies: [companyRead(issuerFacts, {
+    issuer_id: issuerId, company: ticker, price, splits, balance_presence: ok(presence), balance_faces: ok(faces),
   })] });
   const company = dossier.companies[0]!;
   const entry = (key: string | undefined) => (key === undefined ? null : (dossier.entries.get(key) as { numeric_value?: string } | undefined)?.numeric_value ?? null);
@@ -101,8 +103,21 @@ for (const ticker of tickers) {
   const approximate = (range: { net_cash: Record<string, string | null>; reverse_dcf: Record<string, { kind: string; reason_code?: string } | null> } | undefined) => range === undefined
     ? "approx=—"
     : `approx=${amount(entry(range.net_cash.conservative ?? undefined))}/${amount(entry(range.net_cash.optimistic ?? undefined))} rdcf=${["conservative", "optimistic"].map((end) => (range.reverse_dcf[end]?.kind === "value" ? "value" : range.reverse_dcf[end]?.reason_code ?? "—")).join("/")}`;
+  // Why the newest year's total debt is or is not certified, as balanceSum decides it: a survey's reason column.
+  const newest = years.map((year: { period_end: string }) => year.period_end).sort().at(-1);
+  const debtStatus = (() => {
+    if (newest === undefined) return "no_year";
+    const rows = issuerFacts;
+    const balances = balancesAt(rows, newest);
+    if (balances.has("total_debt")) return "stated";
+    const result = balanceSum(balances, "debt", rows, newest, ok(presence), ok(faces));
+    if (result.status !== "unverified") return result.status === "ok" ? "ok" : "no_debt_lines";
+    if (result.reason !== "debt_withheld") return `unverified:${result.reason}`;
+    return `withheld:${[/finance leases count as debt/u.test(result.text) && "lease", /was not read/u.test(result.text) && "face_failure",
+      /presents /u.test(result.text) && "unread", / on no line of its balance sheet/u.test(result.text) && "off_face"].filter(Boolean).join("+")}`;
+  })();
   console.log([
-    ticker, outcome.status, `indexes=${indexes.length}`,
+    ticker, outcome.status, `debt=${debtStatus}`, `indexes=${indexes.length}`,
     ...years.flatMap((year: { period_end: string; values: Record<string, string | undefined> }) => [year.period_end, amount(entry(year.values.total_debt)), amount(entry(year.values.net_cash))]),
     amount(entry(valuation?.values.enterprise_value)), valuation === null ? "—" : valuation.reverse_dcf.kind === "value" ? "value" : valuation.reverse_dcf.reason_code,
     approximate(valuation?.approximate),
