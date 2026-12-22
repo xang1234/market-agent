@@ -369,7 +369,7 @@ export type ApproximateValuation = Readonly<{
   inputs: Ends<ValuationInputsText | null>;
   reverse_dcf: Readonly<{ conservative: ReverseDcfSection; optimistic: ReverseDcfSection | null }>;
   provenance: DerivedProvenance;
-  // What each end is, by the side that is ranged: "debt at its widest", or "cash at its floor" when only cash is.
+  // What each end is, by the side that is ranged: "debt at its widest", "cash at its floor" when only cash is, and both, joined by "and", when both are.
   end_labels: Ends<string>;
 }>;
 

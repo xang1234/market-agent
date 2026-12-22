@@ -121,9 +121,9 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   let leaseHigh = leaseLow;
   const settled = presented.size === 0 && read.placed.every((lease) => lease.placed !== "unplaced");
   if (!settled) {
-    // A debt line holds what its placement says it holds, but never a lease the face presents on its own line.
-    const held = new Set(read.placed.flatMap((lease) => (lease.placed !== "held" ? [] : lease.metric_key === "finance_lease" ? FINANCE_LEASE_KEYS : [lease.metric_key])));
-    for (const key of presented) held.delete(key);
+    // A debt line holds what its placement says it holds, but nothing once the face presents a lease on its own line:
+    // that lease is a part or the whole of every other, so no placement of a related key settles it (Gemini review of #959).
+    const held = new Set(presented.size > 0 ? [] : read.placed.flatMap((lease) => (lease.placed !== "held" ? [] : lease.metric_key === "finance_lease" ? FINANCE_LEASE_KEYS : [lease.metric_key])));
     const open_ = (key: FinanceLeaseKey) => !held.has(key) && (read.unstated.has(key) || (read.leases.has(key) && figure(key) === null));
     for (const key of FINANCE_LEASE_KEYS) {
       if (!open_(key)) continue;

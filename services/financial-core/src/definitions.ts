@@ -393,7 +393,7 @@ export function placeFinanceLeases(
       ...(whole === null ? terms.filter((term) => term.placed === "unplaced" && leases.has(term.metric_key)) : []),
       { metric_key: "finance_lease", placed: "unplaced" },
     ];
-    // Two parts at zero place nothing beside an undivided figure that cannot be used.
+    // A lease that places no term certifies nothing.
     if (apart || terms.length === 0 || terms.some((term) => term.placed === "unplaced")) return unplaced;
     // Every reading below certifies, so each holds: a part on file with no usable figure is held, by definition, never
     // counted at a figure derived for it; and the lines that hold terms are, together, as large as the lease they hold.

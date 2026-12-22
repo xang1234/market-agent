@@ -310,3 +310,14 @@ test("a lease the face presents with an unusable stored figure leaves the high e
   const rows = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease", "0"));
   assert.deepEqual(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: { finance_lease: null } })], [], rows)), ["5500000000", null]);
 });
+
+// Gemini's review of #959: a lease the face presents is not held by any placement, whichever key that placement names.
+test("a lease the face presents leaves the high end open when a related lease figure is disputed", () => {
+  const disputed = (metric: string, value: string) => ({ ...at(metric, value), fact_id: stableUuid(`debt-range-test:${metric}:${value}`) });
+  const perTerm = withCash(at("long_term_debt_and_lease_noncurrent", "5000000000"), at("finance_lease_current", "100000000"),
+    disputed("finance_lease_noncurrent", "100000000"), disputed("finance_lease_noncurrent", "900000000"), at("finance_lease", "100000000"));
+  assert.equal(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: null })], [], perTerm))[1], null);
+  const zeroParts = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"),
+    at("finance_lease_current", "0"), at("finance_lease_noncurrent", "0"), disputed("finance_lease", "200000000"), disputed("finance_lease", "800000000"));
+  assert.equal(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityCurrent"], finance_lease_lines: null })], [], zeroParts))[1], null);
+});
