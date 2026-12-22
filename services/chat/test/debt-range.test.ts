@@ -42,6 +42,13 @@ test("an off-face line the base sums is left out of the low end only", () => {
   assert.equal(decimalText(result!.lines[0]!.amount!), "2248000000");
 });
 
+test("a negative debt line gives no range, since leaving it out would raise the low end above the high (#956)", () => {
+  assert.equal(range([faceAt({ off_face_debt_lines: ["CommercialPaper"] })], [at("commercial_paper", "-100000000")]), null);
+  // Inside an off-face total, and a part presented beside its total (#900).
+  assert.equal(range([faceAt({ off_face_debt_lines: ["DebtCurrent", "CommercialPaper"] })], [], [at("cash_and_equivalents", "1"), at("debt_current", "100000000"), at("commercial_paper", "-50000000"), at("short_term_borrowings", "120000000")]), null);
+  assert.equal(range([faceAt({ unread_debt_lines: ["ConvertibleLongTermNotesPayable"] })], [], [at("cash_and_equivalents", "1"), at("long_term_debt_noncurrent", "100000000"), at("convertible_notes_noncurrent", "-20000000")]), null);
+});
+
 test("an unread line that maps to a debt component not stored on the date leaves the high end open", () => {
   // Every mapped debt concept is a base component, so in Stage 1 an unread line's amount is either already summed or not on file.
   const result = range([faceAt({ unread_debt_lines: ["CommercialPaper"] })]);

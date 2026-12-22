@@ -47,11 +47,14 @@ function wrong(input: Case, placed: ReadonlyArray<FinanceLeasePlacement>): strin
   if (whole != null && parts.every((part) => part != null) && Math.abs(parts[0]! + parts[1]! - whole) > 1.5) return "parts and an undivided figure that disagree";
   if (whole != null && parts.some((part) => part != null && part > whole + 1)) return "a part above the undivided figure";
   // Each term's amount, the rest of an undivided figure where only one part is stated.
-  const rest = (part: Figure, other: Figure): Figure => (part !== undefined ? part : whole != null && other != null ? whole - other : undefined);
+  // A part with no usable figure is what the other leaves of a known undivided figure; nothing left says only it is unknown.
+  const rest = (part: Figure, other: Figure): Figure => (part != null ? part : whole != null && other != null && (part === undefined || whole > other) ? whole - other : part);
   const terms = { [CURRENT]: rest(current, noncurrent), [NONCURRENT]: rest(noncurrent, current) };
   if (stated.every((key) => figures[key] !== null)) {
     const amount = whole ?? (current ?? 0) + (noncurrent ?? 0);
-    if (Math.abs(placed.reduce((sum, lease) => sum + figures[lease.metric_key]!, 0) - amount) > 1.5) return "leases that do not come to the amount stated";
+    // A term placed with no row of its own is the rest of the undivided figure.
+    const figure = (key: FinanceLeaseKey) => figures[key] ?? (key === WHOLE ? undefined : terms[key]);
+    if (Math.abs(placed.reduce((sum, lease) => sum + figure(lease.metric_key)!, 0) - amount) > 1.5) return "leases that do not come to the amount stated";
   }
   const holders = { [CURRENT]: debt.long_term_debt_and_lease_current ?? debt.debt_current ?? 0, [NONCURRENT]: debt.long_term_debt_and_lease_noncurrent ?? 0 };
   for (const lease of placed) {
@@ -73,8 +76,9 @@ function wrong(input: Case, placed: ReadonlyArray<FinanceLeasePlacement>): strin
       if (lease.placed === "held" && kind === undefined && (holders[term] <= 0 || (value != null && holders[term] < value))) return `${term} is left out, and its debt and lease line cannot hold it`;
     }
   }
-  if (kinds[WHOLE] === "own" && whole !== undefined && counted.some((lease) => lease.metric_key === WHOLE)
-    && [CURRENT, NONCURRENT].some((key) => kinds[key] === "own" && figures[key] !== undefined && figures[key] !== 0)) return "two lines of their own, one counted";
+  const subtotal = [current, noncurrent].every((part, i) => part != null && part > 0 && kinds[[CURRENT, NONCURRENT][i]!] === "own");
+  if (kinds[WHOLE] === "own" && whole !== undefined && whole !== 0 && !subtotal
+    && [CURRENT, NONCURRENT].some((key) => kinds[key] === "own" && figures[key] !== undefined && figures[key] !== 0)) return "two lines of their own, read as one lease";
   return null;
 }
 
@@ -125,4 +129,96 @@ test("a lease is withheld only for cause (#949)", () => {
   for (const [current, noncurrent, whole] of [[2_303_000, 12_002_000, 14_093_000], [300_000, 5_700_000, 5_800_000], [100_000_000, 200_000_000, 400_000_000]] as const) {
     assert.deepEqual(reads({ [CURRENT]: current, [NONCURRENT]: noncurrent, [WHOLE]: whole }, {}, other), [`${WHOLE} unplaced`], `${whole}`);
   }
+});
+
+const NONE = { [CURRENT]: undefined, [NONCURRENT]: undefined, [WHOLE]: undefined };
+const reads = (figures: Partial<Case["figures"]>, debt: Case["debt"], kinds: Partial<Case["kinds"]> = {}) =>
+  place({ figures: { ...NONE, ...figures } as Case["figures"], debt, kinds: { ...NONE, ...kinds } as Case["kinds"] }).map(({ metric_key, placed }) => `${metric_key} ${placed}`);
+
+test("an undivided lease larger than the lines that hold its terms together is unplaced, a part with no figure beside it (#957)", () => {
+  assert.deepEqual(reads({ [NONCURRENT]: null, [WHOLE]: 250_000_000 }, { long_term_debt_and_lease_current: 50_000_000, long_term_debt_and_lease_noncurrent: 74_700_000 }), [`${WHOLE} unplaced`]);
+});
+
+test("an undivided lease with no usable figure may have a share in a term its part puts at zero (#957)", () => {
+  assert.deepEqual(reads({ [CURRENT]: 0, [NONCURRENT]: 200_000_000, [WHOLE]: null }, { long_term_debt_current: 9_000_000, long_term_debt_and_lease_noncurrent: 5_000_000_000 }), [`${CURRENT} unplaced`, `${WHOLE} unplaced`]);
+});
+
+test("two lines of their own at one figure are not read as one lease (#957)", () => {
+  assert.deepEqual(reads({ [CURRENT]: 111_000_000, [WHOLE]: 111_000_000 }, {}, { [CURRENT]: "own", [WHOLE]: "own" }), [`${WHOLE} unplaced`]);
+});
+
+test("one named debt line that holds each term alone but not the lease leaves it unplaced (#957)", () => {
+  assert.deepEqual(reads({ [CURRENT]: 150_000_000, [WHOLE]: 250_000_000 }, { debt_current: 50_000_000, long_term_debt_noncurrent: 150_000_000 }, { [WHOLE]: "debt" }), [`${WHOLE} unplaced`]);
+});
+
+test("a part counted from its own line beside the rest held is placed term by term (#956)", () => {
+  assert.deepEqual(reads({ [CURRENT]: 1001, [WHOLE]: 3003 }, { long_term_debt_and_lease_noncurrent: 9009 }, { [CURRENT]: "own" }), [`${CURRENT} counted`, `${NONCURRENT} held`]);
+});
+
+test("a part with no usable figure beside a known undivided figure is the rest, and its line must hold that (#957)", () => {
+  // A disputed noncurrent part: the 139M left of 250M is more than the 50M line that would hold it.
+  assert.deepEqual(reads({ [CURRENT]: 111_000_000, [NONCURRENT]: null, [WHOLE]: 250_000_000 }, { long_term_debt_and_lease_noncurrent: 50_000_000 }, { [CURRENT]: "own" }), [`${WHOLE} unplaced`]);
+  // Cadiz FY2018 with its current part disputed: the 420K left is more than the 59K current line.
+  assert.deepEqual(reads({ [CURRENT]: null, [NONCURRENT]: 14_411_000, [WHOLE]: 14_831_000 }, { long_term_debt_and_lease_current: 59_000, long_term_debt_and_lease_noncurrent: 150_657_000 }), [`${WHOLE} unplaced`]);
+});
+
+test("a debt line inside another holding line adds nothing to what they hold together (#957)", () => {
+  // LongTermDebtNoncurrent is part of the 200M debt and lease line, so the two hold 200M, not 350M, of a 250M lease.
+  const placed = placeFinanceLeases(
+    new Map([[NONCURRENT, money(150_000_000)], [WHOLE, money(250_000_000)]]),
+    new Map([["long_term_debt_and_lease_noncurrent", money(200_000_000)], ["long_term_debt_noncurrent", money(150_000_000)]]),
+    new Map<FinanceLeaseKey, FinanceLeaseLine>([
+      [NONCURRENT, { line: "LongTermDebtNoncurrent", kind: "debt", metric_keys: ["long_term_debt_noncurrent"] }],
+      [WHOLE, { line: "LongTermDebtAndCapitalLeaseObligations", kind: "debt", metric_keys: ["long_term_debt_and_lease_noncurrent"] }],
+    ]),
+  );
+  assert.deepEqual(placed.map(({ metric_key, placed }) => `${metric_key} ${placed}`), [`${WHOLE} unplaced`]);
+});
+
+test("two parts one named debt line holds must fit it together (#957)", () => {
+  const line: FinanceLeaseLine = { line: "LongTermDebtNoncurrent", kind: "debt", metric_keys: ["long_term_debt_noncurrent"] };
+  const placed = placeFinanceLeases(
+    new Map([[CURRENT, money(150_000_000)], [NONCURRENT, money(100_000_000)]]),
+    new Map([["long_term_debt_noncurrent", money(200_000_000)]]),
+    new Map<FinanceLeaseKey, FinanceLeaseLine>([[CURRENT, line], [NONCURRENT, line]]),
+  );
+  assert.ok(placed.some((lease) => lease.placed === "unplaced"), JSON.stringify(placed));
+});
+
+test("both parts on lines of their own that come to the undivided figure count as its parts", () => {
+  const own = { [CURRENT]: "own", [NONCURRENT]: "own", [WHOLE]: "own" } as const;
+  assert.deepEqual(reads({ [CURRENT]: 1001, [NONCURRENT]: 1001, [WHOLE]: 2002 }, {}, own), [`${CURRENT} counted`, `${NONCURRENT} counted`]);
+});
+
+test("a part with no usable figure is never left out because the other part already comes to the undivided figure (#957)", () => {
+  // A disputed current lease in another liability line, beside a noncurrent part at the whole undivided figure.
+  assert.deepEqual(reads({ [CURRENT]: null, [NONCURRENT]: 100_000_000, [WHOLE]: 100_000_000 }, { long_term_debt_and_lease_noncurrent: 5_000_000_000 }, { [CURRENT]: "other" }).at(-1), `${WHOLE} unplaced`);
+});
+
+test("an undivided figure on a line of its own beside one part on its own line is withheld whatever the other part (#957)", () => {
+  assert.deepEqual(reads({ [CURRENT]: 111_000_000, [NONCURRENT]: 0, [WHOLE]: 111_000_000 }, { long_term_debt_noncurrent: 1_000_000_000 }, { [CURRENT]: "own", [WHOLE]: "own" }), [`${WHOLE} unplaced`]);
+  assert.deepEqual(reads({ [CURRENT]: 111_000_000, [NONCURRENT]: 139_000_000, [WHOLE]: 250_000_000 }, { debt_current: 1, long_term_debt_noncurrent: 1_000_000_000 }, { [CURRENT]: "own", [NONCURRENT]: "debt", [WHOLE]: "own" }), [`${WHOLE} unplaced`]);
+});
+
+test("two known parts held beside an undivided figure that cannot be used must fit their lines together (#957)", () => {
+  const line: FinanceLeaseLine = { line: "LongTermDebtNoncurrent", kind: "debt", metric_keys: ["long_term_debt_noncurrent"] };
+  const placed = placeFinanceLeases(
+    new Map([[CURRENT, money(150_000_000)], [NONCURRENT, money(100_000_000)], [WHOLE, null]]),
+    new Map([["long_term_debt_noncurrent", money(200_000_000)]]),
+    new Map<FinanceLeaseKey, FinanceLeaseLine>([[CURRENT, line], [NONCURRENT, line]]),
+  );
+  assert.ok(placed.some((lease) => lease.placed === "unplaced"), JSON.stringify(placed));
+});
+
+test("one named line of two debt concepts, one inside the other, holds only the outer one's figure (#957)", () => {
+  const placed = placeFinanceLeases(
+    new Map([[WHOLE, money(250_000_000)]]),
+    new Map([["long_term_debt_and_lease_noncurrent", money(200_000_000)], ["long_term_debt_noncurrent", money(150_000_000)]]),
+    new Map<FinanceLeaseKey, FinanceLeaseLine>([[WHOLE, { line: "LongTermDebtAndCapitalLeaseObligations and LongTermDebtNoncurrent", kind: "debt", metric_keys: ["long_term_debt_and_lease_noncurrent", "long_term_debt_noncurrent"] }]]),
+  );
+  assert.deepEqual(placed.map(({ placed }) => placed), ["unplaced"]);
+});
+
+test("a part stated at zero stays zero beside a disputed other part (#957)", () => {
+  assert.deepEqual(reads({ [CURRENT]: 0, [NONCURRENT]: null, [WHOLE]: 250_000_000 }, { long_term_debt_and_lease_noncurrent: 500_000_000 }), [`${WHOLE} held`]);
 });

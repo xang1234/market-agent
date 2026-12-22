@@ -55,6 +55,8 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   const face = newestFaceRead(faces, end);
   // A face not read can't show the base is a lower bound: no range, the certified decline stands.
   if (face === undefined || face.failure !== null || face.unread_debt_lines === null || face.off_face_debt_lines === null) return null;
+  // A negative debt line counted at one end and not the other would put the low end above the high: no bound stands on it.
+  if (DEBT_KEYS.some((key) => { const value = valueOf(balances.get(key)); return value !== null && rationalSign(value) < 0; })) return null;
 
   const leaseRows = FINANCE_LEASE_KEYS.flatMap((key) => balances.get(key) ?? []);
   const offFace = new Set(face.off_face_debt_lines.flatMap((concept) => US_GAAP_TO_METRIC_KEY[concept] ?? []));
