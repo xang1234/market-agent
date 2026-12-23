@@ -582,9 +582,10 @@ test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borro
   assert.deepEqual(surveyedSides("TGT"), ["cash"], "TGT: a cash and short-term investments subtotal");
   assert.deepEqual(surveyedSides("DHR"), ["cash"], "DHR: its cash line includes restricted cash");
   assert.deepEqual(surveyedSides("WMT"), [], "WMT: finance lease liabilities on lines of their own, debt it states (#949)");
-  assert.deepEqual(surveyedSides("ORCL"), ["cash", "debt"], "ORCL: NotesPayableCurrent");
-  assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: LongTermDebt, RestrictedCashCurrent, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
-  assert.deepEqual(surveyedSides("ADBE"), ["cash", "debt"], "ADBE: LongTermDebt");
+  // A borrowing adds into Liabilities, so it holds no cash (#965).
+  assert.deepEqual(surveyedSides("ORCL"), ["debt"], "ORCL: NotesPayableCurrent");
+  assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: RestrictedCashCurrent; LongTermDebt, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
+  assert.deepEqual(surveyedSides("ADBE"), ["debt"], "ADBE: LongTermDebt");
   assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: deposits, trading lines and company lines");
 });
 
@@ -593,7 +594,7 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
   for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mapped.has(concept), concept);
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.ok(!mapped.has(concept), concept);
   const lone = (concept: string, crdr: "debit" | "credit") =>
-    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
+    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), outsideAssets: new Set(), lseChildren: new Map(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   // A cash component the stored statement lacks leaves the cash side alone unread.
   for (const concept of ["DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent"]) {
@@ -755,10 +756,11 @@ test("PLTR's customer deposits and ABT's long-term liabilities line read for the
     ["isrg:IntangibleAndOtherAssets"], "without its calculation ISRG's line may be any line");
 
   const pltrDeposits = ["pltr:CustomerDepositCurrent", "pltr:CustomerDepositNoncurrent"];
-  assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { cik: REVIEWED_887.ABT.cik }), { cash: pltrDeposits, debt: pltrDeposits }, "PLTR's lines on another CIK");
+  // Each adds into PLTR's liabilities, so it holds no cash on any CIK (#965).
+  assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { cik: REVIEWED_887.ABT.cik }), { cash: [], debt: pltrDeposits }, "PLTR's lines on another CIK");
   assert.deepEqual(unreadOf(REVIEWED_887.ABT, { cik: REVIEWED_887.PLTR.cik }).debt, ["abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities"], "ABT's line on another CIK");
   const flipped = withLine(REVIEWED_887.PLTR.metaLinks, "pltr_CustomerDepositCurrent", { ...tagOf(REVIEWED_887.PLTR, "pltr_CustomerDepositCurrent"), crdr: "debit" });
-  assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { metaLinks: flipped }), { cash: ["pltr:CustomerDepositCurrent"], debt: ["pltr:CustomerDepositCurrent"] }, "a reviewed line with another balance");
+  assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { metaLinks: flipped }), { cash: [], debt: ["pltr:CustomerDepositCurrent"] }, "a reviewed line with another balance");
   const abtLine = "abt_PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities";
   const abtFlipped = withLine(REVIEWED_887.ABT.metaLinks, abtLine, { ...tagOf(REVIEWED_887.ABT, abtLine), crdr: "debit" });
   assert.deepEqual(unreadOf(REVIEWED_887.ABT, { metaLinks: abtFlipped }).debt, ["abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities"]);
@@ -800,7 +802,7 @@ test("each #887 10-K proves what its read sides allow: PLTR and ISRG debt-free, 
   assert.deepEqual(await record("ISRG", earlier.ISRG), [DEBT_COMPONENTS], "ISRG's debt side reads by the asset rule; its cash side stays unread");
   assert.deepEqual(await record("ABT", earlier.ABT), [["short_term_borrowings"]], "its cash side stays unread: long-term investments");
   assert.deepEqual(await record("PM", earlier.PM), [["commercial_paper"]]);
-  assert.deepEqual(await record("PLTR", earlier.PLTR, REVIEWED_887.ABT.cik), []);
+  assert.deepEqual(await record("PLTR", earlier.PLTR, REVIEWED_887.ABT.cik), [["marketable_securities"]], "its deposits, liabilities, hold no cash on any CIK (#965); they still withhold debt");
   assert.deepEqual(await record("ABT", earlier.ABT, REVIEWED_887.PLTR.cik), []);
 });
 
@@ -829,7 +831,8 @@ test("16 of the 17 #887 balance sheets read their debt side; UBER's accrued liab
     MO: ["Investments", "mo:InventoryRawMaterialsPlantMaterialNetofReserves", "mo:OtherInventoryRawMaterialsNetofReserves"],
     NEE: ["DecommissioningFundInvestments", "DerivativeAssetsCurrent", "DerivativeAssetsNoncurrent", "EquityMethodInvestments", "PublicUtilitiesPropertyPlantAndEquipmentNet", "RegulatoryAssetsCurrent", "RegulatoryAssetsNoncurrent"],
     NFLX: ["nflx:ContentAssetsNetNoncurrent"], UPS: [], WM: ["InvestmentsInAffiliatesSubsidiariesAssociatesAndJointVentures", "RestrictedCashAndInvestmentsNoncurrent", "Supplies"],
-    UBER: ["EquityMethodInvestments", "RestrictedCashAndCashEquivalentsAtCarryingValue", "RestrictedCashAndCashEquivalentsNoncurrent", "RestrictedInvestments", ...UBER_UNREAD, "uber:MarketableAndNonMarketableInvestments"],
+    // UBER's accrued liabilities and insurance reserves add into its liabilities, so they hold no cash (#965).
+    UBER: ["EquityMethodInvestments", "RestrictedCashAndCashEquivalentsAtCarryingValue", "RestrictedCashAndCashEquivalentsNoncurrent", "RestrictedInvestments", "uber:MarketableAndNonMarketableInvestments"],
   };
   assert.equal(Object.keys(LIABILITIES_887).length, 17);
   for (const [ticker, filing] of Object.entries(LIABILITIES_887)) {
@@ -864,7 +867,7 @@ test("the newly read #887 sides prove what their 10-Ks dropped: NEE's 2019 short
   assert.deepEqual(await recordCut(IBM!, "2026-02-24", earlier.IBM), [["commercial_paper"]]);
   assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS), [["marketable_securities_current"]], "its cash side reads too: 2025's 3M are equity securities");
   assert.deepEqual(await recordCut(NEE!, "2026-02-13", earlier.NEE, UPS!.cik), []);
-  assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS, NEE!.cik), []);
+  assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS, NEE!.cik), [["marketable_securities_current"]], "UPS's reviewed line adds into its liabilities, so it holds no cash on any CIK (#965)");
 });
 
 // Unread debt bound (spec 2026-12-22, part 1): a line the face's calculation puts inside Assets or equity, at any weight, is no debt.
@@ -890,6 +893,47 @@ test("an extension line under Liabilities stays unread debt", () => {
     nsuri: "http://acme.example/2026", localname: "FloorPlanPayable", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesCurrent", weight: 1 } },
   });
   assert.ok(unreadDebtOf(face).includes("acme:FloorPlanPayable"));
+});
+
+// The cash side's mirror (#965): a line the face's calculation puts inside liabilities or equity, at any weight, holds no cash.
+const unreadCashOf = (face: SecBalanceSheetFace) => unreadBalanceLines(face, { cik: 789019, lines: new Set(), stated: new Set() }).cash;
+
+test("a liability or equity line is not unread cash, at any weight (#965)", () => {
+  // GRMN's product warranty accrual, under current liabilities.
+  const warranty = msftWith("us-gaap_ProductWarrantyAccrualClassifiedCurrent", {
+    localname: "ProductWarrantyAccrualClassifiedCurrent", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesCurrent", weight: 1 } },
+  });
+  assert.ok(!unreadCashOf(warranty).includes("ProductWarrantyAccrualClassifiedCurrent"));
+  // An AOCI loss is a debit, subtracted from equity.
+  const aoci = msftWith("acme_AccumulatedTranslationAdjustment", {
+    nsuri: "http://acme.example/2026", localname: "AccumulatedTranslationAdjustment", crdr: "debit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_StockholdersEquity", weight: -1 } },
+  });
+  assert.ok(!unreadCashOf(aoci).includes("acme:AccumulatedTranslationAdjustment"));
+  // A debt discount subtracts from long-term debt: no cash, still unread debt.
+  const discount = msftWith("us-gaap_DebtInstrumentUnamortizedDiscount", {
+    localname: "DebtInstrumentUnamortizedDiscount", crdr: "debit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LongTermDebtNoncurrent", weight: -1 } },
+  });
+  assert.ok(!unreadCashOf(discount).includes("DebtInstrumentUnamortizedDiscount"));
+  assert.ok(unreadDebtOf(discount).includes("DebtInstrumentUnamortizedDiscount"));
+  // A line straight under L&SE, beside Liabilities and equity.
+  const mezzanine = msftWith("acme_RedeemableUnits", {
+    nsuri: "http://acme.example/2026", localname: "RedeemableUnits", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesAndStockholdersEquity", weight: 1 } },
+  });
+  assert.ok(!unreadCashOf(mezzanine).includes("acme:RedeemableUnits"));
+});
+
+test("a line with no calculation path, or one under Assets, stays unread cash (#965)", () => {
+  for (const crdr of ["debit", "credit"] as const) {
+    const lone = msftWith("acme_FundsHeld", { nsuri: "http://acme.example/2026", localname: "FundsHeld", crdr });
+    assert.ok(unreadCashOf(lone).includes("acme:FundsHeld"), crdr);
+    assert.ok(unreadDebtOf(lone).includes("acme:FundsHeld"), crdr);
+  }
+  const investments = msftWith("acme_Investments", {
+    nsuri: "http://acme.example/2026", localname: "Investments", crdr: "debit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_AssetsCurrent", weight: 1 } },
+  });
+  assert.ok(investments.assets.has("acme:Investments"));
+  assert.ok(unreadCashOf(investments).includes("acme:Investments"));
+  assert.ok(!unreadDebtOf(investments).includes("acme:Investments"));
 });
 
 test("lseChildren lists the direct calculation children of LiabilitiesAndStockholdersEquity", () => {

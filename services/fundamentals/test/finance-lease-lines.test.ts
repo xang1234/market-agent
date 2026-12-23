@@ -28,7 +28,7 @@ test("a finance lease on a balance sheet line of its own is in that line, its un
   const wmt = { FinanceLeaseLiabilityCurrent: 856_000_000, FinanceLeaseLiabilityNoncurrent: 5_905_000_000, FinanceLeaseLiability: 6_761_000_000 };
   assert.deepEqual(linesOf(SURVEYED.WMT!, wmt), { finance_lease_current: "FinanceLeaseLiabilityCurrent", finance_lease_noncurrent: "FinanceLeaseLiabilityNoncurrent", finance_lease: null });
   // The line is the concept the balance sheet presents: a capital lease obligation on an older 10-K's.
-  const older: SecBalanceSheetFace = { role: "r", concepts: new Map([["CapitalLeaseObligationsNoncurrent", "credit"]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false };
+  const older: SecBalanceSheetFace = { role: "r", concepts: new Map([["CapitalLeaseObligationsNoncurrent", "credit"]]), assets: new Set(), outsideLiabilities: new Set(), outsideAssets: new Set(), lseChildren: new Map(), dimensional: false };
   assert.deepEqual(linesOf(SURVEYED.WMT!, { CapitalLeaseObligationsNoncurrent: 6_000_000_000 }, { face: older }), { finance_lease_noncurrent: "CapitalLeaseObligationsNoncurrent" });
 });
 
@@ -68,7 +68,7 @@ test("KDP's and BJ's 10-Ks put their finance leases in liabilities that are no d
   const kdp: Filing = { cik: 1418135, accn: "0001418135-26-000016", date: "2025-12-31", metaLinks: KDP };
   assert.deepEqual(linesOf(kdp, { FinanceLeaseLiabilityCurrent: 179_000_000, FinanceLeaseLiabilityNoncurrent: 745_000_000, FinanceLeaseLiability: 924_000_000 }),
     { finance_lease_current: "OtherLiabilitiesCurrent", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null });
-  const face: SecBalanceSheetFace = { role: "r", concepts: new Map([["AccruedLiabilitiesAndOtherLiabilities", "credit"], ["OtherLiabilitiesNoncurrent", "credit"]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false };
+  const face: SecBalanceSheetFace = { role: "r", concepts: new Map([["AccruedLiabilitiesAndOtherLiabilities", "credit"], ["OtherLiabilitiesNoncurrent", "credit"]]), assets: new Set(), outsideLiabilities: new Set(), outsideAssets: new Set(), lseChildren: new Map(), dimensional: false };
   const bj: Filing = { cik: 1531152, accn: "0001531152-26-000007", date: "2026-01-31", metaLinks: null };
   assert.deepEqual(linesOf(bj, { FinanceLeaseLiabilityCurrent: 12_291_000, FinanceLeaseLiabilityNoncurrent: 37_748_000, FinanceLeaseLiability: 50_039_000 }, { face }),
     { finance_lease_current: "AccruedLiabilitiesAndOtherLiabilities", finance_lease_noncurrent: "OtherLiabilitiesNoncurrent", finance_lease: null });
@@ -76,7 +76,7 @@ test("KDP's and BJ's 10-Ks put their finance leases in liabilities that are no d
 
 test("McDonald's two lease lines read as lines that hold no debt, and its finance leases are in them (#949)", () => {
   const concepts = new Map<string, "debit" | "credit">([["LongTermDebtNoncurrent", "credit"], ["mcd:CurrentLeaseLiabilityNet", "credit"], ["mcd:LongTermLeaseLiabilityNoncurrentNet", "credit"], ["mcd:AccruedExpensesAndOtherCurrentLiabilities", "credit"]]);
-  const face: SecBalanceSheetFace = { role: "r", concepts, assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false };
+  const face: SecBalanceSheetFace = { role: "r", concepts, assets: new Set(), outsideLiabilities: new Set(), outsideAssets: new Set(), lseChildren: new Map(), dimensional: false };
   const mcd: Filing = { cik: 63908, accn: "0000063908-26-000035", date: "2025-12-31", metaLinks: null };
   assert.deepEqual(linesOf(mcd, { FinanceLeaseLiabilityCurrent: 23_000_000, FinanceLeaseLiabilityNoncurrent: 2_329_000_000, FinanceLeaseLiability: 2_352_000_000 }, { face }),
     { finance_lease_current: "mcd:CurrentLeaseLiabilityNet", finance_lease_noncurrent: "mcd:LongTermLeaseLiabilityNoncurrentNet", finance_lease: null });
@@ -130,7 +130,7 @@ test("the latest 10-K to state a year's finance lease is the one that counts, an
   const [end, own] = ["2024-12-31", { accn: "0001109354-25-000045", filed: "2025-03-03" }];
   const at = (val: number, filing: object = {}) => ({ val, end, ...filing });
   const read = (stated: Parameters<typeof factsOf>[1], onFace: ReadonlyArray<string> = []) =>
-    linesOf({ ...brkr, date: end }, stated, { face: { role: "r", concepts: new Map(onFace.map((concept) => [concept, "credit" as const])), assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false } });
+    linesOf({ ...brkr, date: end }, stated, { face: { role: "r", concepts: new Map(onFace.map((concept) => [concept, "credit" as const])), assets: new Set(), outsideLiabilities: new Set(), outsideAssets: new Set(), lseChildren: new Map(), dimensional: false } });
   // New Fortress Energy's FY2021 10-K restates FY2020's 1.372M and 7.044M to zero.
   assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: [at(1_372_000, own), at(0)], FinanceLeaseLiabilityNoncurrent: [at(7_044_000, own), at(0)] }), {});
   assert.deepEqual(read({ FinanceLeaseLiabilityCurrent: [at(0, own), at(1_372_000)] }), { finance_lease_current: null }, "and the other way round");
