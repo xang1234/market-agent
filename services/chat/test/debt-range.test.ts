@@ -338,7 +338,12 @@ test("an unread extension line is capped by the liabilities ceiling", () => {
   assert.deepEqual(ends(result), ["6162000000", "9000000000"]);
   assert.equal(highBasis(result), "liabilities_ceiling");
   const ceiling = result!.lines.find((line) => line.why === "liabilities_ceiling");
-  assert.deepEqual(ceiling && { concept: ceiling.concept, amount: decimalText(ceiling.amount!) }, { concept: "us-gaap:LiabilitiesAndStockholdersEquity", amount: "9000000000" });
+  assert.deepEqual(ceiling && { concept: ceiling.concept, amount: decimalText(ceiling.amount!), subtracted: ceiling.subtracted },
+    { concept: "us-gaap:LiabilitiesAndStockholdersEquity", amount: "9000000000", subtracted: ["StockholdersEquity"] });
+  // The line names every equity total the read subtracted (#966).
+  const two = range([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: { value: "9000000000", subtracted: ["MinorityInterest", "StockholdersEquity"] } })]);
+  assert.deepEqual(two!.lines.find((line) => line.why === "liabilities_ceiling")?.subtracted, ["MinorityInterest", "StockholdersEquity"]);
+  assert.ok(result!.lines.every((line) => line.why === "liabilities_ceiling" || line.subtracted === undefined), "no other line subtracts anything");
 });
 
 test("the high end is the smaller of the line sum and the ceiling", () => {
