@@ -1435,7 +1435,7 @@ function approximateValuation(input: Readonly<{
     const formula = !debt
       ? `${side === "conservative" ? "cash at its floor: the components present" : "cash at its ceiling"} − certified total debt`
       : side === "conservative"
-        ? `${cash ? "cash at its floor" : "certified cash and investments"} − debt at its widest: every debt line whose placement the filing does not prove counted in full`
+        ? `${cash ? "cash at its floor" : "certified cash and investments"} − debt at its widest: ${loose ? "at most total liabilities, the balance sheet less its equity, which bound every debt line" : "every debt line whose placement the filing does not prove counted in full"}`
         : `${cash ? "cash at its ceiling" : "certified cash and investments"} − debt at its narrowest: every debt line whose placement the filing does not prove left out`;
     const net = inCurrency(rows, filingCurrency) ? sub(cashEnd, debtEnd) : null;
     const netId = net && book.derived({ company, label: `Net cash${suffix}`, period: `${end.label} (ended ${end.end})`, period_end: end.end, value: net, unit: "currency", currency: filingCurrency, formula, primary: null, operands: rows, sources });
@@ -1496,6 +1496,7 @@ const RANGE_WHY: Readonly<Record<RangeLine["why"], string>> = {
 // The dossier's "Approximate valuation" block: what differs between the ends, then each end priced.
 function approximateLines(approximate: ApproximateValuation, named: (id: string) => string): string[] {
   const out = ["- Approximate valuation (the certified figures are withheld above; these bound them from stored lines, and are not certified):"];
+  if (approximate.loose) out.push("  - The widest end is loose: only total liabilities bound its debt, so it decides nothing. The Call is undecided at the conservative end, never PASS on it.");
   const money = (value: ExactRational | null, row: FactRow | undefined) => (value === null ? "no stored amount" : displayValue(value, "currency", row?.currency ?? "USD"));
   for (const line of approximate.debt?.lines ?? []) {
     out.push(`  - Debt line ${line.concept}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; counted at the widest end only.`);

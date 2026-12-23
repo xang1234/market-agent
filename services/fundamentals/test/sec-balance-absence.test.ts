@@ -593,7 +593,7 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
   for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mapped.has(concept), concept);
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.ok(!mapped.has(concept), concept);
   const lone = (concept: string, crdr: "debit" | "credit") =>
-    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: [], dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
+    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   // A cash component the stored statement lacks leaves the cash side alone unread.
   for (const concept of ["DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent"]) {
@@ -893,7 +893,7 @@ test("an extension line under Liabilities stays unread debt", () => {
 });
 
 test("lseChildren lists the direct calculation children of LiabilitiesAndStockholdersEquity", () => {
-  assert.deepEqual(secBalanceSheetFace(METALINKS.MSFT)!.lseChildren, ["CommitmentsAndContingencies", "Liabilities", "StockholdersEquity"]);
+  assert.deepEqual([...secBalanceSheetFace(METALINKS.MSFT)!.lseChildren], [["CommitmentsAndContingencies", 1], ["Liabilities", 1], ["StockholdersEquity", 1]]);
 });
 
 // Unread debt bound (spec 2026-12-22, parts 2 and 3): amounts the 10-K states, and the liabilities ceiling.
@@ -923,7 +923,7 @@ test("liabilitiesCeiling subtracts the equity totals that add into L&SE, a negat
 });
 
 test("liabilitiesCeiling counts a us-gaap child the 10-K leaves empty as nothing", () => {
-  assert.ok(lseFace().lseChildren.includes("CommitmentsAndContingencies"));
+  assert.ok(lseFace().lseChildren.has("CommitmentsAndContingencies"));
   assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(msftTotals), K25.accn, D25)?.value, "1200");
 });
 
@@ -934,7 +934,7 @@ test("liabilitiesCeiling is null with a negative child it does not subtract", ()
 
 test("liabilitiesCeiling is null with a company-extension child", () => {
   const face = lseFace({ amzn_LeaseLiabilityNoncurrent: { nsuri: "http://amazon.com/20251231", localname: "LeaseLiabilityNoncurrent" } });
-  assert.ok(face.lseChildren.includes("amzn:LeaseLiabilityNoncurrent"));
+  assert.ok(face.lseChildren.has("amzn:LeaseLiabilityNoncurrent"));
   assert.equal(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25), null);
 });
 
@@ -949,4 +949,36 @@ test("unreadDebtAmounts takes the stated amount of each us-gaap unread line, and
   const facts = multiFactsOf({ OtherLiabilitiesNoncurrent: [at("42")], OtherLiabilitiesCurrent: [at("7", { ...K25, accn: "0000000001-26-000099" })] });
   assert.deepEqual(unreadDebtAmounts(facts, K25.accn, D25, ["acme:FloorPlanPayable", "OtherLiabilitiesNoncurrent", "OtherLiabilitiesCurrent"]),
     [{ concept: "OtherLiabilitiesNoncurrent", value: "42" }]);
+});
+
+// Final review of the unread debt bound: the ceiling stands only on children that add, with their weights, exactly into L&SE.
+test("an equity total presented on its own line is not unread debt (ET's partners' capital)", () => {
+  const face = lseFace({ "us-gaap_PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest": { localname: "PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest" } });
+  assert.ok(!unreadDebtOf(face).includes("PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest"));
+});
+
+test("liabilitiesCeiling is null with a child that subtracts into L&SE (CSL's treasury stock at weight -1)", () => {
+  const face = lseFace({ "us-gaap_TreasuryStockCommonValue": { localname: "TreasuryStockCommonValue", crdr: "debit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesAndStockholdersEquity", weight: -1 } } } });
+  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("400")], TreasuryStockCommonValue: [at("200")] });
+  assert.equal(liabilitiesCeiling(face, facts, K25.accn, D25), null);
+});
+
+test("on a face with an axis, an unstated child holds nothing only where the stated ones add up to L&SE", () => {
+  const face = lseFace({
+    "us-gaap_TemporaryEquityCarryingAmountAttributableToParent": { localname: "TemporaryEquityCarryingAmountAttributableToParent" },
+    "us-gaap_StatementClassOfStockAxis": { localname: "StatementClassOfStockAxis", xbrltype: "stringItemType", crdr: undefined, calculation: undefined },
+  });
+  assert.equal(face.dimensional, true);
+  // A temporary equity cell of -100 companyfacts lacks: the stated lines add up to 1100, not 1000.
+  const hidden = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  assert.equal(liabilitiesCeiling(face, multiFactsOf(hidden), K25.accn, D25), null);
+  assert.deepEqual(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25)?.value, "1200", "they add up, so it holds nothing");
+});
+
+test("liabilitiesCeiling is null when the children don't add up to L&SE: one missing, or equity counted twice", () => {
+  const missing = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(missing), K25.accn, D25), null, "NEE's redeemable NCI calculated elsewhere");
+  const twice = lseFace({ "us-gaap_StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest": { localname: "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest" } });
+  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("600")], StockholdersEquity: [at("350")], StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [at("400")] });
+  assert.equal(liabilitiesCeiling(twice, facts, K25.accn, D25), null);
 });

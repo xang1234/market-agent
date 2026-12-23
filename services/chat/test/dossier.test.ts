@@ -1470,7 +1470,10 @@ test("a conservative end the liabilities ceiling closes is labelled loose, and t
   assert.equal(derived(dossier, approximate.net_cash.conservative!).label, `Net cash, approximate (${approximate.end_labels.conservative})`);
   const markdown = renderDossierMarkdown(dossier);
   assert.match(markdown, /  - Debt line us-gaap:LiabilitiesAndStockholdersEquity: \$9[.0]*B, at most total liabilities: the balance sheet less its equity, an upper bound and not debt; counted at the widest end only\./u);
+  assert.ok(markdown.includes("  - The widest end is loose: only total liabilities bound its debt, so it decides nothing. The Call is undecided at the conservative end, never PASS on it."), markdown);
+  assert.ok(!derived(dossier, approximate.net_cash.conservative!).formula.includes("counted in full"), "the ceiling, not the lines, bounds it");
   assert.equal(approximateOf(faceDossier(ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })])))!.loose, false);
+  assert.ok(!renderDossierMarkdown(faceDossier(ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]))).includes("is loose"));
 });
 
 test("a certified valuation has no approximate field", () => {

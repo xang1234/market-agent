@@ -362,11 +362,31 @@ test("a ceiling below the low end leaves the high end open", () => {
   const result = range([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: CEILING("5000000000") })]);
   assert.deepEqual(ends(result), ["6162000000", null]);
   assert.equal(highBasis(result), null);
-  assert.ok(result!.lines.some((line) => line.why === "liabilities_ceiling" && line.amount !== null), "the ceiling that could not stand is named");
+  assert.ok(!result!.lines.some((line) => line.why === "liabilities_ceiling"), "a ceiling that can't stand is counted at no end, so no line names it");
 });
 
 test("a read stored before 0097 (no amounts, no ceiling) gives the range it gave before", () => {
   const result = range([faceAt({ unread_debt_lines: ["NotesPayableCurrent", "orcl:NotesPayable"] })]);
   assert.deepEqual(ends(result), ["6162000000", null]);
   assert.equal(highBasis(result), null);
+});
+
+// Final review of the unread debt bound.
+test("a negative stated amount for an unread line leaves the high end open", () => {
+  const result = range([faceAt({ unread_debt_lines: ["OtherLiabilities"], unread_debt_amounts: [{ concept: "OtherLiabilities", value: "-300000000" }] })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+});
+
+test("a mapped line the store doesn't hold stays open, whatever amount the 10-K states (a disputed or lease line)", () => {
+  const result = range([faceAt({ unread_debt_lines: ["CommercialPaper"], unread_debt_amounts: [{ concept: "CommercialPaper", value: "42" }] })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+  const leases = [at("finance_lease_current", "100000000"), at("finance_lease_noncurrent", "200000000")];
+  const leased = range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], unread_debt_amounts: [{ concept: "FinanceLeaseLiability", value: "300000000" }], finance_lease_lines: { finance_lease: "FinanceLeaseLiability" } })], leases);
+  assert.notEqual(ends(leased)[1], "6762000000", "the lease is never counted twice");
+});
+
+test("the 10-K's USD amounts and ceiling bound only USD lines", () => {
+  const cad = COST.map((row) => ({ ...row, currency: "CAD" }));
+  const result = range([faceAt({ unread_debt_lines: ["NotesPayableCurrent"], unread_debt_amounts: [{ concept: "NotesPayableCurrent", value: "42" }], liabilities_ceiling: CEILING("9000000000") })], [], cad);
+  assert.deepEqual(ends(result), ["6162000000", null]);
 });

@@ -11,7 +11,7 @@
 
 import { BALANCE_COMPONENTS, explainsAbsence, FINANCE_LEASE_KEYS, includesComponent, type BalanceComponent, type FinanceLeaseKey } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
-import { rationalFromDecimal, rationalSign, rationalToValue, subtractRationals } from "../../financial-core/src/rational.ts";
+import { addRationals, compareRationals, rationalFromDecimal, rationalSign, rationalToValue, subtractRationals } from "../../financial-core/src/rational.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecFetchResult, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
@@ -24,8 +24,8 @@ export type SecBalanceSheetFace = Readonly<{
   assets: ReadonlySet<string>;
   /** Lines the statement's calculation adds, at any weight, into us-gaap Assets or an equity total: inside assets or equity, so no debt (spec 2026-12-22). */
   outsideLiabilities: ReadonlySet<string>;
-  /** The presented lines the calculation adds straight into LiabilitiesAndStockholdersEquity, named as in concepts, sorted. */
-  lseChildren: ReadonlyArray<string>;
+  /** The presented lines the calculation adds straight into LiabilitiesAndStockholdersEquity, named as in concepts, sorted, each with its weight. */
+  lseChildren: ReadonlyMap<string, number>;
   /** Whether the statement presents an axis, member, or table, so a line may hold a dimensional fact companyfacts lacks. */
   dimensional: boolean;
 }>;
@@ -99,18 +99,20 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
     }
     return false;
   };
-  const parentOf = (id: string) => {
+  const stepOf = (id: string) => {
     const calculation = byId.get(id)?.calculation;
     const step = isRecord(calculation) && Object.hasOwn(calculation, role) ? calculation[role] : undefined;
-    return isRecord(step) && typeof step.parentTag === "string" ? step.parentTag : undefined;
+    return isRecord(step) && typeof step.parentTag === "string" ? { parent: step.parentTag, weight: step.weight } : undefined;
   };
+  const parentOf = (id: string) => stepOf(id)?.parent;
   const isUsGaapLine = (id: string | undefined, ...names: ReadonlyArray<string>) => {
     const tag = id === undefined ? undefined : byId.get(id);
     return tag !== undefined && usGaap(tag) && names.includes(tag.localname as string);
   };
   // Any weight: a contra-asset subtracts into Assets, treasury stock into equity, and either is still inside that total.
   const outside = (start: string) => {
-    for (let id = parentOf(start), seen = new Set<string>([start]); id !== undefined && !seen.has(id); id = parentOf(id)) {
+    // The line itself too: an equity total presented on its own line is equity.
+    for (let id: string | undefined = start, seen = new Set<string>(); id !== undefined && !seen.has(id); id = parentOf(id)) {
       seen.add(id);
       if (isUsGaapLine(id, "Assets", ...EQUITY_TOTALS)) return true;
     }
@@ -120,8 +122,8 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
     role,
     concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
     outsideLiabilities: new Set(lines.filter(([id]) => outside(id)).map(name)),
-    lseChildren: onRole.filter(([id, tag]) => typeof tag.localname === "string" && isUsGaapLine(parentOf(id), "LiabilitiesAndStockholdersEquity"))
-      .map(name).sort((left, right) => left.localeCompare(right)),
+    lseChildren: new Map(onRole.filter(([id, tag]) => typeof tag.localname === "string" && isUsGaapLine(parentOf(id), "LiabilitiesAndStockholdersEquity"))
+      .map((line) => [name(line), Number(stepOf(line[0])!.weight)] as const).sort(([left], [right]) => left.localeCompare(right))),
     assets: new Set(lines.filter(([id, tag]) => tag.crdr === "debit" && addsIntoAssets(id)).map(name)),
     dimensional: onRole.some(([, tag]) => tag.xbrltype === "domainItemType" || (typeof tag.localname === "string" && (tag.localname.endsWith("Axis") || tag.localname.endsWith("Table")))),
   };
@@ -166,32 +168,36 @@ export type LiabilitiesCeiling = Readonly<{ value: string; subtracted: ReadonlyA
  * At most what the balance sheet holds outside equity (spec 2026-12-22, part 3):
  * LiabilitiesAndStockholdersEquity less the equity totals its calculation adds
  * straight into it, each stated for the date. Every debt line and finance lease
- * is a liability, so total debt can't exceed it. It stands only when every other
- * line adding into the total is a us-gaap line the 10-K states at zero or more,
- * or leaves empty: a negative one left in would put it below the liabilities, and
- * a company line's sign is unknown. Null otherwise.
+ * is a liability, so total debt can't exceed it. It stands only when the lines
+ * adding into the total are all us-gaap, each at weight 1, and add up to it
+ * exactly: MetaLinks keeps one parent per line, so a line calculated elsewhere
+ * would be missing (NEE's redeemable NCI), and a line whose cell companyfacts
+ * lacks (a face with an axis) would hold what the stated ones leave over. Each
+ * line left in must be stated at zero or more, or left empty, which the exact
+ * sum proves holds nothing: a negative one would put the ceiling below the
+ * liabilities, and a company line's sign is unknown. Null otherwise.
  */
 export function liabilitiesCeiling(face: SecBalanceSheetFace, facts: SecCompanyFacts, accessionNumber: string, date: string): LiabilitiesCeiling | null {
   const value = (concept: string) => {
     const token = secStatedValue(facts, concept, accessionNumber, date);
     return token === null ? null : exact(token);
   };
-  const subtracted = face.lseChildren.filter((concept) => EQUITY_TOTALS.has(concept));
-  const others = face.lseChildren.filter((concept) => !EQUITY_TOTALS.has(concept));
-  const nonNegative = (concept: string) => {
-    if (concept.includes(":")) return false;
-    if (statedPoints(facts, concept, accessionNumber, date).length === 0) return true;
-    const amount = value(concept);
-    return amount !== null && rationalSign(amount) >= 0;
-  };
-  let ceiling = value("LiabilitiesAndStockholdersEquity");
-  if (ceiling === null || subtracted.length === 0 || !others.every(nonNegative)) return null;
-  for (const concept of subtracted) {
-    const amount = value(concept);
-    ceiling = amount === null ? null : subtractRationals(ceiling!, amount);
-    if (ceiling === null) return null;
+  const total = value("LiabilitiesAndStockholdersEquity");
+  const children = [...face.lseChildren];
+  const subtracted = children.flatMap(([concept]) => (EQUITY_TOTALS.has(concept) ? [concept] : []));
+  if (total === null || subtracted.length === 0 || children.some(([concept, weight]) => concept.includes(":") || weight !== 1)) return null;
+  let sum = exact("0")!;
+  let equity = exact("0")!;
+  for (const [concept] of children) {
+    const empty = statedPoints(facts, concept, accessionNumber, date).length === 0;
+    if (empty && EQUITY_TOTALS.has(concept)) return null;
+    const amount = empty ? exact("0") : value(concept);
+    if (amount === null || (!EQUITY_TOTALS.has(concept) && rationalSign(amount) < 0)) return null;
+    sum = addRationals(sum, amount)!;
+    if (EQUITY_TOTALS.has(concept)) equity = addRationals(equity, amount)!;
   }
-  const represented = rationalToValue(ceiling);
+  if (compareRationals(sum, total) !== 0) return null;
+  const represented = rationalToValue(subtractRationals(total, equity)!);
   return represented?.exact ? { value: canonicalDecimalString(represented.value), subtracted } : null;
 }
 
