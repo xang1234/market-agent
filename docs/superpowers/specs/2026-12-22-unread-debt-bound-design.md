@@ -42,9 +42,9 @@ This replaces the weight-+1 debit walk in `secBalanceSheetFace`. It is structura
 
 ### 2. Amounts for unread us-gaap lines
 
-The face read already knows that an unread us-gaap line is stated for the date. That is the `statement.stated` check, and the amount is in companyfacts. The read stores each one: `unread_debt_amounts` keeps concept, value and accession for the 10-K's own fact, the line not otherwise stored.
+The face read already knows that an unread us-gaap line is stated for the date. That is the `statement.stated` check, and the amount is in companyfacts. The read stores each one: `unread_debt_amounts` keeps the concept and the value of the 10-K's own fact, one exact token for the date. A face with an axis stores none: a cell companyfacts lacks may make the line hold more than the stated amount.
 
-`debtRange` then counts that amount at the high end instead of leaving the end open.
+`debtRange` then counts that amount at the high end instead of leaving the end open, but only for an unmapped line (a mapped line the store lacks is disputed, or a lease placed below), at zero or more (a negative amount would lower the end), and in USD (the face read takes USD amounts only).
 
 **Effect:** the high end closes with a tight bound for **115** companies, those whose unread lines are all us-gaap. There, the median sum of unread amounts is 17% of the part-3 ceiling.
 
@@ -61,6 +61,8 @@ The ceiling stands only when **every** other direct child of L&SE is one of:
 - a us-gaap line stated with a value ≥ 0, or
 - a us-gaap line the 10-K leaves empty, such as `CommitmentsAndContingencies`.
 
+Every child, the equity totals included, must add at weight 1: a child at −1, such as CSL's treasury stock, is refused. And the children must add up to L&SE within their printed rounding: half a unit of each figure's last digit, the unit read from the exact token's trailing zeros, a million at most. MetaLinks keeps one parent per line, so a child calculated elsewhere (NEE's redeemable NCI) is missing, and the sum shows it. A 10-K rounds each line on its own, so the children may miss L&SE by a unit (TMO, BMY, BDX, YUM, BR, CCL and ZBH, #966). The ceiling is then the larger of L&SE less equity and the sum of the other children, never below the liabilities the 10-K prints.
+
 A child the ceiling doesn't subtract and can't check, such as a company-extension child (AMZN `amzn:LeaseLiabilityNoncurrent`, MCD, CHTR: 13 companies), leaves the end open. A negative child the ceiling doesn't subtract, such as a deficit presented straight under L&SE, would put the ceiling below true liabilities. That would close an end on a wrong value, which ADR 0006 forbids.
 
 This needs no `Liabilities` total, so the 133 "L&SE direct" lines are covered. It holds whatever the leases, the off-face lines or the unread lines are: every debt line and finance lease is a liability, and liabilities and mezzanine are exactly what is left.
@@ -69,11 +71,11 @@ This needs no `Liabilities` total, so the 133 "L&SE direct" lines are covered. I
 
 ### How the high end is chosen
 
-**high = min(part-2 sum if every line is known, ceiling)**. Each candidate is a valid upper bound, so the smaller one is too. `RangeLine` gains `why: "liabilities_ceiling"`, which names the concepts subtracted. The inspector and chat text say "at most total liabilities", never "debt".
+**high = min(part-2 sum if every line is known, ceiling)**. Each candidate is a valid upper bound, so the smaller one is too. `RangeLine` gains `why: "liabilities_ceiling"`, with `subtracted` naming the equity totals taken from L&SE. When it caps the high end, every other line is marked `counted_at: "under_ceiling"`: the ceiling bounds it in its place, and it is not counted. The inspector and chat text say "at most total liabilities", never "debt".
 
 ### Storage
 
-Parts 1 to 3 are computed in the face read (fundamentals), which holds the MetaLinks and the companyfacts. They are stored on the face read row: `unread_debt_amounts jsonb` and `liabilities_ceiling jsonb` (value, the subtracted concepts, accession).
+Parts 1 to 3 are computed in the face read (fundamentals), which holds the MetaLinks and the companyfacts. They are stored on the face read row: `unread_debt_amounts jsonb` (concept and value per line) and `liabilities_ceiling jsonb` (value and the subtracted concepts). The face read row names the 10-K already.
 
 This needs migration **0097**. It lands behind 0096, which waits on an approved SEC backfill (#952). Rows read before 0097 hold null, which is today's behavior: the end stays open.
 
