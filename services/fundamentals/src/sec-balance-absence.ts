@@ -20,6 +20,10 @@ export type SecBalanceSheetFace = Readonly<{
   concepts: ReadonlyMap<string, "debit" | "credit">;
   /** Debit lines the statement's calculation adds, at weight 1 each step, into us-gaap Assets: assets, which hold no borrowing (#886). */
   assets: ReadonlySet<string>;
+  /** Lines the statement's calculation adds, at any weight, into us-gaap Assets or an equity total: inside assets or equity, so no debt (spec 2026-12-22). */
+  outsideLiabilities: ReadonlySet<string>;
+  /** us-gaap names of the lines the calculation adds straight into LiabilitiesAndStockholdersEquity, sorted. */
+  lseChildren: ReadonlyArray<string>;
   /** Whether the statement presents an axis, member, or table, so a line may hold a dimensional fact companyfacts lacks. */
   dimensional: boolean;
 }>;
@@ -39,6 +43,13 @@ const US_GAAP_NAMESPACE = /^http:\/\/fasb\.org\/us-gaap\/\d{4}(?:-\d{2}-\d{2})?$
 export function secMetaLinksUrl(cik: number, accessionNumber: string): string {
   return `https://www.sec.gov/Archives/edgar/data/${cik}/${accessionNumber.replaceAll("-", "")}/MetaLinks.json`;
 }
+
+/** The us-gaap equity totals: a line adding into one is equity, never debt (spec 2026-12-22). */
+export const EQUITY_TOTALS: ReadonlySet<string> = new Set([
+  "StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "MinorityInterest",
+  "PartnersCapital", "PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest",
+  "MembersEquity", "MembersEquityIncludingPortionAttributableToNoncontrollingInterest",
+]);
 
 /**
  * The monetary lines a filing's balance sheet presents, each with its balance:
@@ -86,9 +97,29 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
     }
     return false;
   };
+  const parentOf = (id: string) => {
+    const calculation = byId.get(id)?.calculation;
+    const step = isRecord(calculation) && Object.hasOwn(calculation, role) ? calculation[role] : undefined;
+    return isRecord(step) && typeof step.parentTag === "string" ? step.parentTag : undefined;
+  };
+  const isUsGaapLine = (id: string | undefined, ...names: ReadonlyArray<string>) => {
+    const tag = id === undefined ? undefined : byId.get(id);
+    return tag !== undefined && usGaap(tag) && names.includes(tag.localname as string);
+  };
+  // Any weight: a contra-asset subtracts into Assets, treasury stock into equity, and either is still inside that total.
+  const outside = (start: string) => {
+    for (let id = parentOf(start), seen = new Set<string>([start]); id !== undefined && !seen.has(id); id = parentOf(id)) {
+      seen.add(id);
+      if (isUsGaapLine(id, "Assets", ...EQUITY_TOTALS)) return true;
+    }
+    return false;
+  };
   return {
     role,
     concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
+    outsideLiabilities: new Set(lines.filter(([id]) => outside(id)).map(name)),
+    lseChildren: tags.filter(([id, tag]) => usGaap(tag) && isUsGaapLine(parentOf(id), "LiabilitiesAndStockholdersEquity"))
+      .map(([, tag]) => tag.localname as string).sort((left, right) => left.localeCompare(right)),
     assets: new Set(lines.filter(([id, tag]) => tag.crdr === "debit" && addsIntoAssets(id)).map(name)),
     dimensional: onRole.some(([, tag]) => tag.xbrltype === "domainItemType" || (typeof tag.localname === "string" && (tag.localname.endsWith("Axis") || tag.localname.endsWith("Table")))),
   };
@@ -396,7 +427,7 @@ export function unreadBalanceLines(
       if (!statement.lines.has(metric)) unread.debt.push(concept);
     } else if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
       unread.cash.push(concept);
-      if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept)) unread.debt.push(concept);
+      if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept) && !face.outsideLiabilities.has(concept)) unread.debt.push(concept);
     }
   }
   for (const [concept, part] of read) {

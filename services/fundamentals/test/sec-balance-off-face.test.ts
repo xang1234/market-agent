@@ -55,7 +55,7 @@ test("only a nonzero figure under a related concept, the same to the unit, makes
   const { DebtCurrent: _, ...emr } = FILINGS.EMR!.debt;
   assert.deepEqual(offFaceOf("EMR", emr), ["CommercialPaper", "LongTermDebtCurrent"]);
   // A line the definitions exclude beside a presented one is conflicting evidence in the sum, not an off-face line.
-  const convertible: SecBalanceSheetFace = { role: "r", concepts: new Map([["ConvertibleDebtCurrent", "credit"]]), assets: new Set(), dimensional: false };
+  const convertible: SecBalanceSheetFace = { role: "r", concepts: new Map([["ConvertibleDebtCurrent", "credit"]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: [], dimensional: false };
   assert.deepEqual(offFaceDebtLines(convertible, figuresOf({ ConvertibleDebtCurrent: 4, LongTermDebtCurrent: 4 })), []);
   assert.deepEqual(offFaceDebtLines(convertible, figuresOf({ ConvertibleDebtCurrent: 4, CashAndCashEquivalentsAtCarryingValue: 9 })), [], "a cash line is never a debt line");
 });
@@ -82,7 +82,7 @@ test("notes and loans, and convertible notes, due after a year read on the face,
 
 test("a part presented on its own line beside a total that includes it leaves its side unread (#900)", () => {
   const read = (concepts: ReadonlyArray<string>, side: "cash" | "debt" = "debt") => {
-    const face: SecBalanceSheetFace = { role: "r", concepts: new Map(concepts.map((concept) => [concept, side === "debt" ? "credit" : "debit"])), assets: new Set(), dimensional: false };
+    const face: SecBalanceSheetFace = { role: "r", concepts: new Map(concepts.map((concept) => [concept, side === "debt" ? "credit" : "debit"])), assets: new Set(), outsideLiabilities: new Set(), lseChildren: [], dimensional: false };
     return [...unreadBalanceLines(face, { cik: 1, lines: new Set(concepts.map((concept) => US_GAAP_TO_METRIC_KEY[concept]!)), stated: new Set(["Assets", ...concepts]) })[side]];
   };
   // Grown Rogue, VolitionRx, ZICIX and Nexera present convertible notes on a line of their own beside noncurrent or convertible debt:

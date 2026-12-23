@@ -593,7 +593,7 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
   for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mapped.has(concept), concept);
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.ok(!mapped.has(concept), concept);
   const lone = (concept: string, crdr: "debit" | "credit") =>
-    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
+    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: [], dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   // A cash component the stored statement lacks leaves the cash side alone unread.
   for (const concept of ["DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent"]) {
@@ -863,4 +863,33 @@ test("the newly read #887 sides prove what their 10-Ks dropped: NEE's 2019 short
   assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS), [["marketable_securities_current"]], "its cash side reads too: 2025's 3M are equity securities");
   assert.deepEqual(await recordCut(NEE!, "2026-02-13", earlier.NEE, UPS!.cik), []);
   assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS, NEE!.cik), []);
+});
+
+// Unread debt bound (spec 2026-12-22, part 1): a line the face's calculation puts inside Assets or equity, at any weight, is no debt.
+const msftWith = (id: string, tag: Record<string, unknown>) => secBalanceSheetFace(withLine(METALINKS.MSFT, id, tag))!;
+const unreadDebtOf = (face: SecBalanceSheetFace) => unreadBalanceLines(face, { cik: 789019, lines: new Set(), stated: new Set() }).debt;
+
+test("a contra-asset at weight -1 under Assets is not unread debt", () => {
+  const face = msftWith("us-gaap_FinancingReceivableAllowanceForCreditLossExcludingAccruedInterest", {
+    localname: "FinancingReceivableAllowanceForCreditLossExcludingAccruedInterest", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_AssetsCurrent", weight: -1 } },
+  });
+  assert.ok(!unreadDebtOf(face).includes("FinancingReceivableAllowanceForCreditLossExcludingAccruedInterest"));
+});
+
+test("an equity line under StockholdersEquity is not unread debt", () => {
+  const face = msftWith("acme_CommonStockHeldInTrust", {
+    nsuri: "http://acme.example/2026", localname: "CommonStockHeldInTrust", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_StockholdersEquity", weight: -1 } },
+  });
+  assert.ok(!unreadDebtOf(face).includes("acme:CommonStockHeldInTrust"));
+});
+
+test("an extension line under Liabilities stays unread debt", () => {
+  const face = msftWith("acme_FloorPlanPayable", {
+    nsuri: "http://acme.example/2026", localname: "FloorPlanPayable", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesCurrent", weight: 1 } },
+  });
+  assert.ok(unreadDebtOf(face).includes("acme:FloorPlanPayable"));
+});
+
+test("lseChildren lists the direct calculation children of LiabilitiesAndStockholdersEquity", () => {
+  assert.deepEqual(secBalanceSheetFace(METALINKS.MSFT)!.lseChildren, ["CommitmentsAndContingencies", "Liabilities", "StockholdersEquity"]);
 });
