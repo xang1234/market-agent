@@ -130,15 +130,18 @@ function losslessConcept(concept: unknown): unknown {
   if (!isRecord(concept)) return concept;
   const { units, ...rest } = concept;
   rejectStrayNumbers(rest, "companyfacts concept");
-  return { ...rest, units: mapRecord(units, (values) => (Array.isArray(values) ? values.map(losslessConceptValue) : values)) };
+  return { ...rest, units: mapRecord(units, (values) => (Array.isArray(values) ? values.flatMap(losslessConceptValue) : values)) };
 }
 
-function losslessConceptValue(entry: unknown): unknown {
-  if (!isRecord(entry)) return entry;
+// SEC serves fy 0 on some points of old 8-Ks and 10-Qs (#961). Such a point names no fiscal year, so it is dropped
+// rather than failing the issuer; a token that is not an integer is still a schema change, and rejected.
+function losslessConceptValue(entry: unknown): unknown[] {
+  if (!isRecord(entry)) return [entry];
   const { val, fy, ...rest } = entry;
   rejectStrayNumbers(rest, "companyfacts value");
+  if (isSourceNumber(fy) && /^-?\d+$/u.test(fy.token) && (Number(fy.token) < 1900 || Number(fy.token) > 2200)) return [];
   const year = isSourceNumber(fy) ? boundedInteger(fy, "fy", { min: 1900, max: 2200 }) : fy;
-  return isSourceNumber(val) ? { ...rest, fy: year, val: Number(val.token), val_token: val.token } : { ...rest, fy: year, val };
+  return [isSourceNumber(val) ? { ...rest, fy: year, val: Number(val.token), val_token: val.token } : { ...rest, fy: year, val }];
 }
 
 function rejectStrayNumbers(fields: Record<string, unknown>, label: string): void {

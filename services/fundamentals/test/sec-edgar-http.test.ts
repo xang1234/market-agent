@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { isSourceNumber } from "../src/lossless-financial-json.ts";
 import { createSecCompanyFactsHttpFetcher, withSecResponseCache } from "../src/sec-edgar-http.ts";
-import type { SecFetchResult } from "../src/sec-edgar.ts";
+import { fetchCompanyFacts, type SecFetchResult } from "../src/sec-edgar.ts";
 
 test("a stalled SEC request is aborted after timeoutMs", async () => {
   // Holds the event loop open as a real socket would; AbortSignal.timeout's timer does not.
@@ -73,4 +73,15 @@ test("the response cache coalesces concurrent fetches, answers repeats within it
   assert.equal(calls.at(-1), "/g");
   await cached("/f");
   assert.deepEqual(calls.slice(-2), ["/f", "/g"], "/e was swept on expiry so /f stayed cached");
+});
+
+// #961: SEC serves fy 0 on some points from old 8-Ks and 10-Qs (ECL, LHX, MCHP, BAX), which failed the whole issuer.
+test("a companyfacts point with a fiscal year out of range is dropped, and the issuer's other points kept", async () => {
+  const point = (fy: number, end: string) => `{"end":"${end}","val":5,"accn":"0000031462-20-000001","fy":${fy},"fp":"FY","form":"8-K","filed":"2020-09-25"}`;
+  const fetcher = createSecCompanyFactsHttpFetcher({
+    userAgent: "test test@example.test",
+    fetchImpl: async () => new Response(`{"cik":31462,"entityName":"Example","facts":{"us-gaap":{"AccountsPayableCurrent":{"label":"","description":"","units":{"USD":[${point(0, "2020-06-30")},${point(2024, "2024-12-31")}]}}}}}`),
+  });
+  const { facts } = await fetchCompanyFacts(fetcher, 31462);
+  assert.deepEqual(facts.facts["us-gaap"]!.AccountsPayableCurrent!.units.USD!.map((value) => [value.end, value.fy]), [["2024-12-31", 2024]]);
 });
