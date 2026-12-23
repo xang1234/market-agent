@@ -33,10 +33,12 @@ test("0097 unread debt amounts and liabilities ceiling", { timeout: 300_000 }, a
     // A read stored before 0097 never looked.
     await db.query(read("2026-12-23T01:00:00Z", lines, `${HASH}, ${ROLE}, array[]::text[], null, null`));
     await db.query(read("2026-12-23T02:00:00Z", "failure, unread_debt_amounts, liabilities_ceiling", `'its index could not be fetched (sec_edgar: HTTP 503)', null, null`));
-    for (const [column, value] of [["unread_debt_amounts", "[]"], ["liabilities_ceiling", '{"value": "1"}']] as const) {
+    // Well-formed values, so only `failure is null` rejects them.
+    for (const [column, value] of [["unread_debt_amounts", "[]"], ["liabilities_ceiling", '{"value": "1", "subtracted": ["StockholdersEquity"]}']] as const) {
       await expectRejected(db, read("2026-12-23T03:00:00Z", `failure, ${column}`, `'its index could not be fetched (sec_edgar: HTTP 503)', '${value}'`), /balance_sheet_face_reads_debt_bound_check/);
     }
-    for (const [amounts, ceiling] of [["{}", "null"], ["null", "[]"], ["null", '"1200"']]) {
+    // A missing key reads as null, which a check passes unless it is ruled out.
+    for (const [amounts, ceiling] of [["{}", "null"], ["null", "[]"], ["null", '"1200"'], ["null", '{"value": "1"}'], ["null", '{"subtracted": ["StockholdersEquity"]}']]) {
       await expectRejected(db, read("2026-12-23T04:00:00Z", lines, `${HASH}, ${ROLE}, array[]::text[], ${amounts === "null" ? "null" : `'${amounts}'`}, ${ceiling === "null" ? "null" : `'${ceiling}'`}`),
         /balance_sheet_face_reads_debt_bound_check/);
     }
