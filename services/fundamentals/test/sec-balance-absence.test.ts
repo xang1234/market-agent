@@ -1014,16 +1014,31 @@ test("on a face with an axis, an unstated child holds nothing only where the sta
     "us-gaap_StatementClassOfStockAxis": { localname: "StatementClassOfStockAxis", xbrltype: "stringItemType", crdr: undefined, calculation: undefined },
   });
   assert.equal(face.dimensional, true);
-  // A temporary equity cell of -100 companyfacts lacks: the stated lines add up to 1100, not 1000.
-  const hidden = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  // A temporary equity cell of -100M companyfacts lacks: the stated lines add up to 1,100M, not 1,000M.
+  // In millions, as a 10-K prints them: round tokens like "1000" would read as a printed unit of a thousand.
+  const hidden = { LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("800000000")], StockholdersEquity: [at("300000000")] };
   assert.equal(liabilitiesCeiling(face, multiFactsOf(hidden), K25.accn, D25), null);
   assert.deepEqual(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25)?.value, "1200", "they add up, so it holds nothing");
 });
 
 test("liabilitiesCeiling is null when the children don't add up to L&SE: one missing, or equity counted twice", () => {
-  const missing = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  const missing = { LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("800000000")], StockholdersEquity: [at("300000000")] };
   assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(missing), K25.accn, D25), null, "NEE's redeemable NCI calculated elsewhere");
   const twice = lseFace({ "us-gaap_StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest": { localname: "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest" } });
-  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("600")], StockholdersEquity: [at("350")], StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [at("400")] });
+  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("600000000")], StockholdersEquity: [at("350000000")], StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [at("400000000")] });
   assert.equal(liabilitiesCeiling(twice, facts, K25.accn, D25), null);
+});
+
+// #966 item 7: TMO, BMY, BDX, YUM, BR, CCL and ZBH print L&SE one unit off the lines that add into it.
+test("liabilitiesCeiling lets the lines miss L&SE by their printed rounding, and takes the larger reading, so it is never below the liabilities", () => {
+  // In millions: liabilities of 1,201 and equity of -200 add up one unit above L&SE of 1,000.
+  const over = { LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("1201000000")], StockholdersEquity: [at("-200000000")] };
+  assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(over), K25.accn, D25), { value: "1201000000", subtracted: ["StockholdersEquity"] }, "the liabilities as printed, above L&SE less equity");
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf({ ...over, Liabilities: [at("1199000000")] }), K25.accn, D25)?.value, "1200000000", "L&SE less equity, above the liabilities printed");
+  // Two units is past three lines' rounding, half a unit each: a line is missing.
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf({ ...over, Liabilities: [at("1202000000")] }), K25.accn, D25), null);
+  // In thousands, the unit is a thousand.
+  const thousands = { LiabilitiesAndStockholdersEquity: [at("1000001000")], Liabilities: [at("1200003000")], StockholdersEquity: [at("-200003000")] };
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(thousands), K25.accn, D25)?.value, "1200004000");
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf({ ...thousands, Liabilities: [at("1200006000")] }), K25.accn, D25), null);
 });
