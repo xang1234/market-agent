@@ -700,6 +700,8 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
     "11111111-1111-4111-8111-111111111111", "2026-06-30", sourceIdForAccession(K26), index, MSFT_ROLE, [], null, "2026-07-29T00:00:00.000Z", "2026-12-09T10:00:00.000Z",
   ], "MSFT's debt side reads in full");
   assert.match(String(hash), /^[0-9a-f]{64}$/u);
+  // Nothing unread, so no amounts; the ceiling is 758.376B of liabilities and equity less 442.387B of equity, MSFT's stated liabilities.
+  assert.deepEqual(read.queries[0]!.slice(12), ["[]", JSON.stringify({ value: "315989000000", subtracted: ["StockholdersEquity"] })]);
 
   const stating = structuredClone(MSFT_FACTS);
   stating.facts["us-gaap"]!.SecuredDebt = { label: "", description: "", units: { USD: [{ end: "2026-06-30", val: 1, accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }] } } as never;
@@ -718,7 +720,7 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   const failed = await record({ fail: new Error("sec_edgar: HTTP 503") });
   assert.deepEqual(failed.queries[0], [
     "11111111-1111-4111-8111-111111111111", "2026-06-30", sourceIdForAccession(K26), index, null, null, null,
-    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null, null,
+    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null, null, null, null,
   ], "a failed fetch is a failure, never a balance sheet with nothing unread");
   const twoBalanceSheets = structuredClone(METALINKS.MSFT) as { instance: Record<string, { report: Record<string, { role: string }>; tag: Record<string, { presentation: string[] }> }> };
   const [instance] = Object.values(twoBalanceSheets.instance);

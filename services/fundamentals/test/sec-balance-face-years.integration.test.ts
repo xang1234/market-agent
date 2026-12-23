@@ -199,6 +199,12 @@ test("a 10-K's comparative column is read from its own index and committed with 
       return { unread_debt_lines: read.unread_debt_lines, off_face_debt_lines: read.off_face_debt_lines };
     };
     assert.deepEqual(await hydrateGehc(9, GEHC_METALINKS), { unread_debt_lines: [], off_face_debt_lines: [] }, "the equity line is no debt");
+    // The read stores its ceiling: 32.454B of liabilities and equity less 7.145B of equity, the 25.144B of liabilities and 165M of
+    // redeemable noncontrolling interest (spec 2026-12-22); with nothing unread, no amounts.
+    const stored = await pool.query(
+      `select r.unread_debt_amounts, r.liabilities_ceiling from balance_sheet_face_reads r join issuers i on i.issuer_id = r.issuer_id
+        where i.cik = '1932393' and r.period_end = '2023-12-31' and r.source_id = $1 order by r.observed_at desc limit 1`, [sourceIdForAccession(GEHC_K24)]);
+    assert.deepEqual(stored.rows[0], { unread_debt_amounts: [], liabilities_ceiling: { value: "25309000000", subtracted: ["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"] } });
     const k23 = structuredClone(GEHC_METALINKS["0001932393-24-000013"]) as { instance: Record<string, { tag: Record<string, Record<string, unknown>> }> };
     delete Object.values(k23.instance)[0]!.tag.gehc_NetParentInvestment!.calculation;
     const unplaced = { ...GEHC_METALINKS, "0001932393-24-000013": k23 };

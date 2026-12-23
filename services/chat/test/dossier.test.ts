@@ -1341,7 +1341,7 @@ test("reported EPS growth and its consensus gap need both years' diluted EPS on 
 
 // A 10-K's balance sheet read for lines that may hold debt on its own date (#886), by default COST's FY2026 one, which reads in full.
 const faceAt = (overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
-  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, unread_debt_amounts: null, liabilities_ceiling: null, failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
 });
 

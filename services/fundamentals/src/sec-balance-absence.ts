@@ -917,8 +917,8 @@ export async function storeSecBalanceFaceRead(
 ): Promise<void> {
   await db.query(
     `insert into balance_sheet_face_reads
-       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines, finance_lease_lines)
-     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[], $12::jsonb)
+       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines, finance_lease_lines, unread_debt_amounts, liabilities_ceiling)
+     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[], $12::jsonb, $13::jsonb, $14::jsonb)
      on conflict do nothing`,
     [
       filing.issuerId,
@@ -934,6 +934,8 @@ export async function storeSecBalanceFaceRead(
       read.observed_at,
       read.off_face_debt_lines,
       read.finance_lease_lines === null ? null : JSON.stringify(read.finance_lease_lines),
+      read.unread_debt_amounts === null ? null : JSON.stringify(read.unread_debt_amounts),
+      read.liabilities_ceiling === null ? null : JSON.stringify(read.liabilities_ceiling),
     ],
   );
 }

@@ -220,6 +220,9 @@ export type BalanceFaceRead = Readonly<{
   unread_debt_lines: ReadonlyArray<string> | null;
   off_face_debt_lines: ReadonlyArray<string> | null;
   finance_lease_lines: Readonly<Record<string, string | null>> | null;
+  // The amount the 10-K states for each unread us-gaap line, and at most the liabilities (spec 2026-12-22); null before 0097.
+  unread_debt_amounts: ReadonlyArray<Readonly<{ concept: string; value: string }>> | null;
+  liabilities_ceiling: Readonly<{ value: string; subtracted: ReadonlyArray<string> }> | null;
   failure: string | null;
   reported_at: string;
   observed_at: string;

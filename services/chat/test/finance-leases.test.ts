@@ -16,7 +16,7 @@ const MARKET_CAP = 4335120000000n; // 178.40 × 24.3B shares
 // The 10-K's balance sheet read in full, with the line that holds each finance lease the 10-K states (null: none named).
 const faceAt = (finance_lease_lines: BalanceFaceRead["finance_lease_lines"], overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
   period_end: FY, source_id: stableUuid("finance-leases:10-K"), evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: "http://acme.example/role/BalanceSheet",
-  unread_debt_lines: [], off_face_debt_lines: [], failure: null, finance_lease_lines, reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
+  unread_debt_lines: [], off_face_debt_lines: [], failure: null, finance_lease_lines, unread_debt_amounts: null, liabilities_ceiling: null, reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
 });
 const point = (metric: string, value: string, end = FY) => fact(metric, "point", end, value, { fiscal_year: Number(end.slice(0, 4)), fiscal_period: "FY" });
 

@@ -1404,7 +1404,17 @@ create table balance_sheet_face_reads (
   -- The balance sheet line that holds each finance lease the 10-K states for the date, by metric key, null where
   -- nothing names it; empty when it states none (#949, migration 0096). Null on a failure, and on a read stored before 0096.
   finance_lease_lines jsonb,
-  constraint balance_sheet_face_reads_finance_lease_check check (finance_lease_lines is null or (failure is null and jsonb_typeof(finance_lease_lines) = 'object'))
+  constraint balance_sheet_face_reads_finance_lease_check check (finance_lease_lines is null or (failure is null and jsonb_typeof(finance_lease_lines) = 'object')),
+  -- The amount the 10-K states for each unread us-gaap line, and at most the liabilities: LiabilitiesAndStockholdersEquity
+  -- less the equity totals that add into it, null where it doesn't stand (spec 2026-12-22, migration 0097). Both null on a
+  -- failure, and on a read stored before 0097.
+  unread_debt_amounts jsonb,
+  liabilities_ceiling jsonb,
+  constraint balance_sheet_face_reads_debt_bound_check check (
+    (unread_debt_amounts is null or (failure is null and jsonb_typeof(unread_debt_amounts) = 'array'))
+    and (liabilities_ceiling is null or (failure is null and jsonb_typeof(liabilities_ceiling) = 'object'
+      and jsonb_typeof(liabilities_ceiling -> 'value') = 'string' and jsonb_typeof(liabilities_ceiling -> 'subtracted') = 'array'))
+  )
 );
 create trigger balance_sheet_face_reads_append_only
 before update on balance_sheet_face_reads

@@ -423,7 +423,7 @@ test("a declined five-year solve still reports, hashes, and tags the exit's term
 // withheld, and the dossier bounds it (spec 2026-12-21). Debt 8B to 10B, so net cash 30B at the widest and 32B at the narrowest.
 const faceRead = (lines: Readonly<{ off_face_debt_lines?: string[]; unread_debt_lines?: string[] }>) => ok([{
   period_end: "2026-01-25", source_id: stableUuid("valuation-test:10-K"), evidence_ref: "https://www.sec.gov/Archives/edgar/data/1/0001/MetaLinks.json", evidence_hash: "c".repeat(64),
-  statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, unread_debt_amounts: null, liabilities_ceiling: null, failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...lines,
 }]);
 const withheldDossier = (faces: ReturnType<typeof faceRead>) => buildTurnDossier({ as_of: AS_OF, companies: [companyRead(

@@ -20,7 +20,7 @@ const COST: ReadonlyArray<FactRow> = [
 ];
 const faceAt = (overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
   period_end: FY, source_id: stableUuid("debt-range-test:index"), evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE,
-  unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, unread_debt_amounts: null, liabilities_ceiling: null, failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
 });
 
