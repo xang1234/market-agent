@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
-import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
+import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, readSecBalanceFace, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -949,6 +949,51 @@ test("unreadDebtAmounts takes the stated amount of each us-gaap unread line, and
   const facts = multiFactsOf({ OtherLiabilitiesNoncurrent: [at("42")], OtherLiabilitiesCurrent: [at("7", { ...K25, accn: "0000000001-26-000099" })] });
   assert.deepEqual(unreadDebtAmounts(facts, K25.accn, D25, ["acme:FloorPlanPayable", "OtherLiabilitiesNoncurrent", "OtherLiabilitiesCurrent"]),
     [{ concept: "OtherLiabilitiesNoncurrent", value: "42" }]);
+});
+
+// Each concept's points, and the concepts, in another arrival order (#966): reversed, or odd places before even.
+type Arrival = <T>(values: ReadonlyArray<T>) => T[];
+const ARRIVALS: ReadonlyArray<Arrival> = [
+  (values) => [...values].reverse(),
+  (values) => [...values.filter((_, at) => at % 2 === 1), ...values.filter((_, at) => at % 2 === 0)],
+];
+const arriving = (facts: SecCompanyFacts, order: Arrival): SecCompanyFacts => ({
+  ...facts,
+  facts: Object.fromEntries(Object.entries(facts.facts).map(([taxonomy, concepts]) => [taxonomy, Object.fromEntries(order(Object.entries(concepts!)).map(([concept, fact]) =>
+    [concept, { ...fact, units: Object.fromEntries(Object.entries(fact.units).map(([unit, values]) => [unit, order(values)])) }]))])),
+});
+const LATER_10K = { ...K25, accn: "0000000001-27-000010", fy: 2026, filed: "2027-02-20" };
+
+test("unreadDebtAmounts is the same in every arrival order of the points and the lines (#966)", () => {
+  const facts = multiFactsOf({
+    OtherLiabilitiesNoncurrent: [at("42"), at("43", LATER_10K), at("42")],
+    // The 10-K states two amounts for the date: none stands.
+    OtherLiabilitiesCurrent: [at("7"), at("8")],
+    SecuredDebt: [at("5", LATER_10K), at("3")],
+  });
+  const unread = ["acme:FloorPlanPayable", "OtherLiabilitiesNoncurrent", "OtherLiabilitiesCurrent", "SecuredDebt"];
+  const expected = [{ concept: "OtherLiabilitiesNoncurrent", value: "42" }, { concept: "SecuredDebt", value: "3" }];
+  assert.deepEqual(unreadDebtAmounts(facts, K25.accn, D25, unread), expected);
+  for (const order of ARRIVALS) assert.deepEqual(unreadDebtAmounts(arriving(facts, order), K25.accn, D25, order(unread)), expected);
+});
+
+test("readSecBalanceFace reads the same in every arrival order of the companyfacts points (#966)", async () => {
+  // MSFT's FY2026 10-K, with two unread lines it states: one beside a later filing's amount, one twice and differently.
+  const filing = { accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" };
+  const point = (val_token: string, by = filing) => ({ ...by, end: "2026-06-30", val: Number(val_token), val_token });
+  const facts = structuredClone(MSFT_FACTS);
+  facts.facts["us-gaap"]!.SecuredDebt = { label: "", description: "", units: { USD: [point("5", { ...filing, accn: "0001193125-27-000001", fy: 2027, filed: "2027-07-29" }), point("3")] } };
+  facts.facts["us-gaap"]!.NotesPayableCurrent = { label: "", description: "", units: { USD: [point("7"), point("8")] } };
+  const metaLinks = withLine(withLine(METALINKS.MSFT, "us-gaap_SecuredDebt", { localname: "SecuredDebt", crdr: "credit" }), "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" });
+  const read = (facts: SecCompanyFacts) => readSecBalanceFace(async (path) => secFetched(metaLinks, { url: path, completed_at: "2026-12-09T10:00:00.000Z" }), {
+    issuerId: "11111111-1111-4111-8111-111111111111", cik: 789019, accessionNumber: K26, sourceId: sourceIdForAccession(K26), balanceDate: "2026-06-30", filed: "2026-07-29",
+    lines: new Set(["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent"]),
+    facts, attemptedAt: "2026-12-09T09:59:00.000Z", logger: { warn: () => {} },
+  });
+  const first = await read(facts);
+  assert.deepEqual([first.failure, first.unread_debt_lines, first.off_face_debt_lines, first.unread_debt_amounts, first.liabilities_ceiling],
+    [null, ["NotesPayableCurrent", "SecuredDebt"], [], [{ concept: "SecuredDebt", value: "3" }], { value: "315989000000", subtracted: ["StockholdersEquity"] }]);
+  for (const order of ARRIVALS) assert.deepEqual(await read(arriving(facts, order)), first);
 });
 
 // Final review of the unread debt bound: the ceiling stands only on children that add, with their weights, exactly into L&SE.
