@@ -374,6 +374,8 @@ export type ApproximateValuation = Readonly<{
   provenance: DerivedProvenance;
   // What each end is, by the side that is ranged: "debt at its widest", "cash at its floor" when only cash is, and both, joined by "and", when both are.
   end_labels: Ends<string>;
+  // The liabilities ceiling, not the lines, closes debt's widest end (spec 2026-12-22): shown, but it decides nothing.
+  loose: boolean;
 }>;
 
 export type ReverseDcfSection =
@@ -1424,7 +1426,8 @@ function approximateValuation(input: Readonly<{
   const fcf = ocf && capex ? sub(rational(ocf.value), rational(capex.value)) : null;
   const operands = [shareRow, ...(ocf && capex ? [ocf, capex] : []), ...rows];
   const ends = (cashWord: string, debtWord: string) => [cash && `cash at its ${cashWord}`, debt && `debt at its ${debtWord}`].filter(Boolean).join(" and ");
-  const endLabels = { conservative: ends("floor", "widest"), optimistic: ends("ceiling", "narrowest") };
+  const loose = debt?.high_basis === "liabilities_ceiling";
+  const endLabels = { conservative: `${ends("floor", "widest")}${loose ? ", conservative end loose (at most total liabilities)" : ""}`, optimistic: ends("ceiling", "narrowest") };
   const at = (side: "conservative" | "optimistic") => {
     const word = endLabels[side];
     const suffix = `, approximate (${word})`;
@@ -1476,6 +1479,7 @@ function approximateValuation(input: Readonly<{
     reverse_dcf: { conservative: low.reverse, optimistic: high.reverse },
     provenance: derivedProvenance(revenue ? [...operands, revenue] : operands, sources),
     end_labels: endLabels,
+    loose,
   };
 }
 

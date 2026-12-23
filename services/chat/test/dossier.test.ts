@@ -1462,6 +1462,17 @@ test("an open high end declines the conservative reverse DCF and names the open 
   assert.equal(derived(dossier, approximate.net_cash.optimistic!).numeric_value, SHAPES.COST.net_cash, "the optimistic end is the stored lines alone");
 });
 
+test("a conservative end the liabilities ceiling closes is labelled loose, and the ceiling is named as no debt", () => {
+  const dossier = faceDossier(ok([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: { value: "9000000000", subtracted: ["StockholdersEquity"] } })]));
+  const approximate = approximateOf(dossier)!;
+  assert.equal(approximate.loose, true);
+  assert.ok(approximate.end_labels.conservative.endsWith("conservative end loose (at most total liabilities)"), approximate.end_labels.conservative);
+  assert.equal(derived(dossier, approximate.net_cash.conservative!).label, `Net cash, approximate (${approximate.end_labels.conservative})`);
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /  - Debt line us-gaap:LiabilitiesAndStockholdersEquity: \$9[.0]*B, at most total liabilities: the balance sheet less its equity, an upper bound and not debt; counted at the widest end only\./u);
+  assert.equal(approximateOf(faceDossier(ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })])))!.loose, false);
+});
+
 test("a certified valuation has no approximate field", () => {
   for (const faces of [undefined, ok([faceAt()]), ok([faceAt({ period_end: "2025-01-26", off_face_debt_lines: ["CommercialPaper"] })])]) {
     assert.equal(approximateOf(faceDossier(faces)), undefined);
