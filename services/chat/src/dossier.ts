@@ -1486,6 +1486,7 @@ const RANGE_WHY: Readonly<Record<RangeLine["why"], string>> = {
   lease_disagreement: "finance lease figures that disagree",
   lease_unread: "a finance lease, read before lease lines were recorded",
   missing_component: "reported before and missing on this date",
+  liabilities_ceiling: "at most total liabilities: the balance sheet less its equity, an upper bound and not debt",
 };
 
 // The dossier's "Approximate valuation" block: what differs between the ends, then each end priced.
