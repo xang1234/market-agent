@@ -344,6 +344,9 @@ test("an unread extension line is capped by the liabilities ceiling", () => {
   const two = range([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: { value: "9000000000", subtracted: ["MinorityInterest", "StockholdersEquity"] } })]);
   assert.deepEqual(two!.lines.find((line) => line.why === "liabilities_ceiling")?.subtracted, ["MinorityInterest", "StockholdersEquity"]);
   assert.ok(result!.lines.every((line) => line.why === "liabilities_ceiling" || line.subtracted === undefined), "no other line subtracts anything");
+  // The ceiling is counted at the widest end in place of every line below it, which it bounds (#966).
+  assert.deepEqual(result!.lines.map(({ concept, counted_at }) => ({ concept, counted_at })),
+    [{ concept: "orcl:NotesPayable", counted_at: "under_ceiling" }, { concept: "us-gaap:LiabilitiesAndStockholdersEquity", counted_at: "high" }]);
 });
 
 test("the high end is the smaller of the line sum and the ceiling", () => {
@@ -353,6 +356,8 @@ test("the high end is the smaller of the line sum and the ceiling", () => {
   const summed = range([face("8000000000")]);
   assert.deepEqual([ends(summed)[1], highBasis(summed)], ["7162000000", "lines"]);
   assert.ok(!summed!.lines.some((line) => line.why === "liabilities_ceiling"), "a ceiling not taken is not a line");
+  assert.ok(summed!.lines.every((line) => line.counted_at === "high"), "the lines it leaves are counted at the widest end");
+  assert.ok(capped!.lines.every((line) => line.counted_at === (line.why === "liabilities_ceiling" ? "high" : "under_ceiling")));
 });
 
 test("an open lease is capped by the ceiling too", () => {

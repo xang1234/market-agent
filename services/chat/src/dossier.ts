@@ -1496,11 +1496,12 @@ const RANGE_WHY: Readonly<Record<RangeLine["why"], string>> = {
 // The dossier's "Approximate valuation" block: what differs between the ends, then each end priced.
 function approximateLines(approximate: ApproximateValuation, named: (id: string) => string): string[] {
   const out = ["- Approximate valuation (the certified figures are withheld above; these bound them from stored lines, and are not certified):"];
-  if (approximate.loose) out.push("  - The widest end is loose: only total liabilities bound its debt, so it decides nothing. The Call is undecided at the conservative end, never PASS on it.");
+  if (approximate.loose) out.push("  - The widest end is loose: only total liabilities bound its debt, so it decides nothing. The Call is undecided: never PASS on the conservative end, and the narrower end is not the answer.");
   const money = (value: ExactRational | null, row: FactRow | undefined) => (value === null ? "no stored amount" : displayValue(value, "currency", row?.currency ?? "USD"));
   for (const line of approximate.debt?.lines ?? []) {
     const less = line.subtracted === undefined ? "" : ` less ${line.subtracted.join(" and ")}`;
-    out.push(`  - Debt line ${line.concept}${less}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; counted at the widest end only.`);
+    const counted = line.counted_at === "high" ? "counted at the widest end only" : "bounded at the widest end by the liabilities ceiling, not counted";
+    out.push(`  - Debt line ${line.concept}${less}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; ${counted}.`);
   }
   if (approximate.cash) {
     out.push(`  - Cash: floor ${money(approximate.cash.low, approximate.cash.rows[0])} from the lines present; ceiling open, since ${approximate.cash.missing.join(", ")} ${RANGE_WHY.missing_component}.`);
