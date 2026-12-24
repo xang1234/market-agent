@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
-import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
+import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, readSecBalanceFace, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -982,7 +982,7 @@ test("secStatedValue returns null when two points for the date disagree", () => 
 
 test("liabilitiesCeiling subtracts the equity totals that add into L&SE, a negative one too", () => {
   assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(msftTotals), K25.accn, D25), { value: "1200", subtracted: ["StockholdersEquity"] });
-  // The same in every arrival order of the points.
+  // The same in the original and reversed arrival orders of the points.
   const later = { ...K25, accn: "0000000001-27-000010", filed: "2027-02-20" };
   const points = { LiabilitiesAndStockholdersEquity: [at("1000"), at("990", later)], StockholdersEquity: [at("-200"), at("-210", later)], Liabilities: [at("1200")] };
   const reversed = Object.fromEntries(Object.entries(points).map(([concept, values]) => [concept, [...values].reverse()]));
@@ -1019,6 +1019,51 @@ test("unreadDebtAmounts takes the stated amount of each us-gaap unread line, and
     [{ concept: "OtherLiabilitiesNoncurrent", value: "42" }]);
 });
 
+// Each concept's points, and the concepts, in another arrival order (#966): reversed, or odd places before even.
+type Arrival = <T>(values: ReadonlyArray<T>) => T[];
+const ARRIVALS: ReadonlyArray<Arrival> = [
+  (values) => [...values].reverse(),
+  (values) => [...values.filter((_, at) => at % 2 === 1), ...values.filter((_, at) => at % 2 === 0)],
+];
+const arriving = (facts: SecCompanyFacts, order: Arrival): SecCompanyFacts => ({
+  ...facts,
+  facts: Object.fromEntries(Object.entries(facts.facts).map(([taxonomy, concepts]) => [taxonomy, Object.fromEntries(order(Object.entries(concepts!)).map(([concept, fact]) =>
+    [concept, { ...fact, units: Object.fromEntries(Object.entries(fact.units).map(([unit, values]) => [unit, order(values)])) }]))])),
+});
+const LATER_10K = { ...K25, accn: "0000000001-27-000010", fy: 2026, filed: "2027-02-20" };
+
+test("unreadDebtAmounts is the same in the original, reversed and interleaved arrival orders of the points and the lines (#966)", () => {
+  const facts = multiFactsOf({
+    OtherLiabilitiesNoncurrent: [at("42"), at("43", LATER_10K), at("42")],
+    // The 10-K states two amounts for the date: none stands.
+    OtherLiabilitiesCurrent: [at("7"), at("8")],
+    SecuredDebt: [at("5", LATER_10K), at("3")],
+  });
+  const unread = ["acme:FloorPlanPayable", "OtherLiabilitiesNoncurrent", "OtherLiabilitiesCurrent", "SecuredDebt"];
+  const expected = [{ concept: "OtherLiabilitiesNoncurrent", value: "42" }, { concept: "SecuredDebt", value: "3" }];
+  assert.deepEqual(unreadDebtAmounts(facts, K25.accn, D25, unread), expected);
+  for (const order of ARRIVALS) assert.deepEqual(unreadDebtAmounts(arriving(facts, order), K25.accn, D25, order(unread)), expected);
+});
+
+test("readSecBalanceFace reads the same in the original, reversed and interleaved arrival orders of the companyfacts points (#966)", async () => {
+  // MSFT's FY2026 10-K, with two unread lines it states: one beside a later filing's amount, one twice and differently.
+  const filing = { accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" };
+  const point = (val_token: string, by = filing) => ({ ...by, end: "2026-06-30", val: Number(val_token), val_token });
+  const facts = structuredClone(MSFT_FACTS);
+  facts.facts["us-gaap"]!.SecuredDebt = { label: "", description: "", units: { USD: [point("5", { ...filing, accn: "0001193125-27-000001", fy: 2027, filed: "2027-07-29" }), point("3")] } };
+  facts.facts["us-gaap"]!.NotesPayableCurrent = { label: "", description: "", units: { USD: [point("7"), point("8")] } };
+  const metaLinks = withLine(withLine(METALINKS.MSFT, "us-gaap_SecuredDebt", { localname: "SecuredDebt", crdr: "credit" }), "us-gaap_NotesPayableCurrent", { localname: "NotesPayableCurrent", crdr: "credit" });
+  const read = (facts: SecCompanyFacts) => readSecBalanceFace(async (path) => secFetched(metaLinks, { url: path, completed_at: "2026-12-09T10:00:00.000Z" }), {
+    issuerId: "11111111-1111-4111-8111-111111111111", cik: 789019, accessionNumber: K26, sourceId: sourceIdForAccession(K26), balanceDate: "2026-06-30", filed: "2026-07-29",
+    lines: new Set(["total_assets", "cash_and_equivalents", "short_term_investments", "long_term_debt_current", "long_term_debt_noncurrent"]),
+    facts, attemptedAt: "2026-12-09T09:59:00.000Z", logger: { warn: () => {} },
+  });
+  const first = await read(facts);
+  assert.deepEqual([first.failure, first.unread_debt_lines, first.off_face_debt_lines, first.unread_debt_amounts, first.liabilities_ceiling],
+    [null, ["NotesPayableCurrent", "SecuredDebt"], [], [{ concept: "SecuredDebt", value: "3" }], { value: "315989000000", subtracted: ["StockholdersEquity"] }]);
+  for (const order of ARRIVALS) assert.deepEqual(await read(arriving(facts, order)), first);
+});
+
 // Final review of the unread debt bound: the ceiling stands only on children that add, with their weights, exactly into L&SE.
 test("an equity total presented on its own line is not unread debt (ET's partners' capital)", () => {
   const face = lseFace({ "us-gaap_PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest": { localname: "PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest" } });
@@ -1037,16 +1082,31 @@ test("on a face with an axis, an unstated child holds nothing only where the sta
     "us-gaap_StatementClassOfStockAxis": { localname: "StatementClassOfStockAxis", xbrltype: "stringItemType", crdr: undefined, calculation: undefined },
   });
   assert.equal(face.dimensional, true);
-  // A temporary equity cell of -100 companyfacts lacks: the stated lines add up to 1100, not 1000.
-  const hidden = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  // A temporary equity cell of -100M companyfacts lacks: the stated lines add up to 1,100M, not 1,000M.
+  // In millions, as a 10-K prints them: round tokens like "1000" would read as a printed unit of a thousand.
+  const hidden = { LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("800000000")], StockholdersEquity: [at("300000000")] };
   assert.equal(liabilitiesCeiling(face, multiFactsOf(hidden), K25.accn, D25), null);
   assert.deepEqual(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25)?.value, "1200", "they add up, so it holds nothing");
 });
 
 test("liabilitiesCeiling is null when the children don't add up to L&SE: one missing, or equity counted twice", () => {
-  const missing = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  const missing = { LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("800000000")], StockholdersEquity: [at("300000000")] };
   assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(missing), K25.accn, D25), null, "NEE's redeemable NCI calculated elsewhere");
   const twice = lseFace({ "us-gaap_StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest": { localname: "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest" } });
-  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("600")], StockholdersEquity: [at("350")], StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [at("400")] });
+  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("600000000")], StockholdersEquity: [at("350000000")], StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [at("400000000")] });
   assert.equal(liabilitiesCeiling(twice, facts, K25.accn, D25), null);
+});
+
+// #966 item 7: TMO, BMY, BDX, YUM, BR, CCL and ZBH print L&SE one unit off the lines that add into it.
+test("liabilitiesCeiling lets the lines miss L&SE by their printed rounding, and takes the larger reading, so it is never below the liabilities", () => {
+  // In millions: liabilities of 1,201 and equity of -200 add up one unit above L&SE of 1,000.
+  const over = { LiabilitiesAndStockholdersEquity: [at("1000000000")], Liabilities: [at("1201000000")], StockholdersEquity: [at("-200000000")] };
+  assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(over), K25.accn, D25), { value: "1201000000", subtracted: ["StockholdersEquity"] }, "the liabilities as printed, above L&SE less equity");
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf({ ...over, Liabilities: [at("1199000000")] }), K25.accn, D25)?.value, "1200000000", "L&SE less equity, above the liabilities printed");
+  // Two units is past three lines' rounding, half a unit each: a line is missing.
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf({ ...over, Liabilities: [at("1202000000")] }), K25.accn, D25), null);
+  // In thousands, the unit is a thousand.
+  const thousands = { LiabilitiesAndStockholdersEquity: [at("1000001000")], Liabilities: [at("1200003000")], StockholdersEquity: [at("-200003000")] };
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(thousands), K25.accn, D25)?.value, "1200004000");
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf({ ...thousands, Liabilities: [at("1200006000")] }), K25.accn, D25), null);
 });

@@ -450,7 +450,7 @@ function total(values: ReadonlyArray<ExactRational | null>): ExactRational | nul
  * Whether what is left between figures is their rounding: at most half a unit of the last digit each is printed to.
  * companyfacts keeps no printed decimals, so a unit is read from trailing zeros and is a million at most.
  */
-function roundsToZero(left: ExactRational, figures: ReadonlyArray<ExactRational>): boolean {
+export function roundsToZero(left: ExactRational, figures: ReadonlyArray<ExactRational>): boolean {
   const halves = total(figures.map((value) => (rationalSign(value) === 0 ? ZERO : rationalFromDecimal({ coefficient: 5n, scale: Math.max(-6, value.numerator.scale) + 1 }))));
   const size = rationalSign(left) < 0 ? subtractRationals(ZERO, left) : left;
   return halves !== null && size !== null && compareRationals(size, halves) <= 0;

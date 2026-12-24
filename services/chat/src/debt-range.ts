@@ -16,8 +16,11 @@ export type RangeLine = Readonly<{
   concept: string;
   // null: no stored amount on the date.
   amount: ExactRational | null;
-  counted_at: "high";
+  // "under_ceiling": the liabilities ceiling caps the widest end, so it bounds the line there in its place (#966).
+  counted_at: "high" | "under_ceiling";
   why: "off_face" | "unread_face" | "lease_placement" | "lease_disagreement" | "lease_unread" | "missing_component" | "liabilities_ceiling";
+  // The liabilities ceiling's line alone: the equity totals it takes from LiabilitiesAndStockholdersEquity, as the read names them.
+  subtracted?: ReadonlyArray<string>;
 }>;
 
 export type DebtRange = Readonly<{
@@ -171,10 +174,12 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   // One below the low end can't bound it: the filing disagrees with itself, and the end stays as the lines leave it.
   const ceiling = face.liabilities_ceiling === null || !usd ? null : rational(face.liabilities_ceiling.value);
   const capped = ceiling !== null && compareRationals(ceiling, lowValue) >= 0 && (linesHigh === null || compareRationals(ceiling, linesHigh) < 0);
-  if (capped) lines.push({ concept: "us-gaap:LiabilitiesAndStockholdersEquity", amount: ceiling, counted_at: "high", why: "liabilities_ceiling" });
+  const ranged: RangeLine[] = capped
+    ? [...lines.map((line) => ({ ...line, counted_at: "under_ceiling" as const })), { concept: "us-gaap:LiabilitiesAndStockholdersEquity", amount: ceiling, counted_at: "high", why: "liabilities_ceiling", subtracted: face.liabilities_ceiling!.subtracted }]
+    : lines;
   const highValue = capped ? ceiling : linesHigh;
   for (const row of highAdd) used.add(row);
-  return { low: lowValue, high: highValue, lines: lines.sort(byConcept), rows: [...used], face, high_basis: capped ? "liabilities_ceiling" : linesHigh === null ? null : "lines" };
+  return { low: lowValue, high: highValue, lines: ranged.sort(byConcept), rows: [...used], face, high_basis: capped ? "liabilities_ceiling" : linesHigh === null ? null : "lines" };
 }
 
 /** Cash with a component reported before and missing now: its floor is what is present, its ceiling open. */

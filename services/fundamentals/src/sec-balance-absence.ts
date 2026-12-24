@@ -9,9 +9,9 @@
 // or a line the 10-K leaves empty on its balance date, has no line for any
 // other component on that side.
 
-import { BALANCE_COMPONENTS, explainsAbsence, FINANCE_LEASE_KEYS, includesComponent, type BalanceComponent, type FinanceLeaseKey } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, explainsAbsence, FINANCE_LEASE_KEYS, includesComponent, roundsToZero, type BalanceComponent, type FinanceLeaseKey } from "../../financial-core/src/definitions.ts";
 import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
-import { addRationals, compareRationals, rationalFromDecimal, rationalSign, rationalToValue, subtractRationals } from "../../financial-core/src/rational.ts";
+import { addRationals, compareRationals, rationalFromDecimal, rationalSign, rationalToValue, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecFetchResult, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
@@ -176,9 +176,13 @@ export type LiabilitiesCeiling = Readonly<{ value: string; subtracted: ReadonlyA
  * straight into it, each stated for the date. Every debt line and finance lease
  * is a liability, so total debt can't exceed it. It stands only when the lines
  * adding into the total are all us-gaap, each at weight 1, and add up to it
- * exactly: MetaLinks keeps one parent per line, so a line calculated elsewhere
- * would be missing (NEE's redeemable NCI), and a line whose cell companyfacts
- * lacks (a face with an axis) would hold what the stated ones leave over. Each
+ * within their printed rounding: MetaLinks keeps one parent per line, so a line
+ * calculated elsewhere would be missing (NEE's redeemable NCI), and a line whose
+ * cell companyfacts lacks (a face with an axis) would hold what the stated ones
+ * leave over. A 10-K rounds each line on its own, so they may miss the total by
+ * a unit (TMO, BMY, BDX, YUM, BR, CCL, ZBH, #966): the ceiling is then the
+ * larger of the total less equity and the other lines' sum, never below the
+ * liabilities the filing prints. Each
  * line left in must be stated at zero or more, or left empty, which the exact
  * sum proves holds nothing: a negative one would put the ceiling below the
  * liabilities, and a company line's sign is unknown. Null otherwise.
@@ -194,16 +198,20 @@ export function liabilitiesCeiling(face: SecBalanceSheetFace, facts: SecCompanyF
   if (total === null || subtracted.length === 0 || children.some(([concept, weight]) => concept.includes(":") || weight !== 1)) return null;
   let sum = exact("0")!;
   let equity = exact("0")!;
+  const figures: ExactRational[] = [total];
   for (const [concept] of children) {
     const empty = statedPoints(facts, concept, accessionNumber, date).length === 0;
     if (empty && EQUITY_TOTALS.has(concept)) return null;
     const amount = empty ? exact("0") : value(concept);
     if (amount === null || (!EQUITY_TOTALS.has(concept) && rationalSign(amount) < 0)) return null;
     sum = addRationals(sum, amount)!;
+    figures.push(amount);
     if (EQUITY_TOTALS.has(concept)) equity = addRationals(equity, amount)!;
   }
-  if (compareRationals(sum, total) !== 0) return null;
-  const represented = rationalToValue(subtractRationals(total, equity)!);
+  // The printed unit comes from each exact token's trailing zeros (roundsToZero), never from a JavaScript number.
+  if (!roundsToZero(subtractRationals(sum, total)!, figures)) return null;
+  const [fromTotal, lines] = [subtractRationals(total, equity)!, subtractRationals(sum, equity)!];
+  const represented = rationalToValue(compareRationals(lines, fromTotal) > 0 ? lines : fromTotal);
   return represented?.exact ? { value: canonicalDecimalString(represented.value), subtracted } : null;
 }
 
