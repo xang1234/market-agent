@@ -24,6 +24,8 @@ export type SecBalanceSheetFace = Readonly<{
   assets: ReadonlySet<string>;
   /** Lines the statement's calculation adds, at any weight, into us-gaap Assets or an equity total: inside assets or equity, so no debt (spec 2026-12-22). */
   outsideLiabilities: ReadonlySet<string>;
+  /** Lines the statement's calculation adds, at any weight, into us-gaap Liabilities, LiabilitiesAndStockholdersEquity or an equity total, itself included: inside liabilities or equity, so no cash (#965). */
+  outsideAssets: ReadonlySet<string>;
   /** The presented lines the calculation adds straight into LiabilitiesAndStockholdersEquity, named as in concepts, sorted, each with its weight. */
   lseChildren: ReadonlyMap<string, number>;
   /** Whether the statement presents an axis, member, or table, so a line may hold a dimensional fact companyfacts lacks. */
@@ -109,19 +111,23 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
     const tag = id === undefined ? undefined : byId.get(id);
     return tag !== undefined && usGaap(tag) && names.includes(tag.localname as string);
   };
-  // Any weight: a contra-asset subtracts into Assets, treasury stock into equity, and either is still inside that total.
-  const outside = (start: string) => {
-    // The line itself too: an equity total presented on its own line is equity.
+  // The lines whose calculation path reaches one of the totals. Any weight: a contra-asset subtracts into Assets,
+  // treasury stock into equity, and either is still inside that total. The line itself too: an equity total
+  // presented on its own line is equity. The walk stops at its own side's totals: on a net-assets face (equity =
+  // Assets - Liabilities) a line under Assets is still an asset line, one under Liabilities still a liability (#967).
+  const linesWithin = (stops: ReadonlyArray<string>, ...totals: ReadonlyArray<string>) => new Set(lines.filter(([start]) => {
     for (let id: string | undefined = start, seen = new Set<string>(); id !== undefined && !seen.has(id); id = parentOf(id)) {
       seen.add(id);
-      if (isUsGaapLine(id, "Assets", ...EQUITY_TOTALS)) return true;
+      if (isUsGaapLine(id, ...stops)) return false; // first, so a total ever listed in both fails closed
+      if (isUsGaapLine(id, ...totals)) return true;
     }
     return false;
-  };
+  }).map(name));
   return {
     role,
     concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
-    outsideLiabilities: new Set(lines.filter(([id]) => outside(id)).map(name)),
+    outsideLiabilities: linesWithin(["Liabilities", "LiabilitiesCurrent", "LiabilitiesNoncurrent"], "Assets", ...EQUITY_TOTALS),
+    outsideAssets: linesWithin(["Assets", "AssetsCurrent", "AssetsNoncurrent"], "Liabilities", "LiabilitiesAndStockholdersEquity", ...EQUITY_TOTALS),
     lseChildren: new Map(onRole.filter(([id, tag]) => typeof tag.localname === "string" && isUsGaapLine(parentOf(id), "LiabilitiesAndStockholdersEquity"))
       .map((line) => [name(line), Number(stepOf(line[0])!.weight)] as const).sort(([left], [right]) => left.localeCompare(right))),
     assets: new Set(lines.filter(([id, tag]) => tag.crdr === "debit" && addsIntoAssets(id)).map(name)),
@@ -301,7 +307,10 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
 // holding debt. Any other unmapped concept fails closed on BOTH sides, because
 // XBRL crdr reflects debit/credit balance rather than asset/liability section
 // (e.g. a contra-liability debt discount has crdr="debit"), unless the
-// statement's own calculation adds it into Assets (SecBalanceSheetFace.assets). Unclassified
+// statement's own calculation places it: a debit line added into Assets is a
+// cash-side line (SecBalanceSheetFace.assets), a line inside Assets or equity
+// holds no debt (outsideLiabilities), and one inside liabilities or equity holds
+// no cash (outsideAssets), so the debt discount leaves only the debt side unread. Unclassified
 // "other assets" lines are here, never in HOLDS_NO_COMPONENT: DE's OtherAssets
 // holds equity-method investments and restricted cash. Finance-arm receivables, a
 // disposal group's liabilities, unmapped borrowings and insurance, bank or
@@ -482,6 +491,8 @@ const ALL_SIDES: ReadonlySet<"cash" | "debt"> = new Set(["cash", "debt"]);
  * read part on a line of its own beside a
  * read total that includes it is unread (#900): each line adds into the
  * statement's total, so counting the part inside the total would drop it.
+ * A line the statement adds into liabilities or equity holds no cash (#965):
+ * GRMN's warranty accrual leaves only the debt side unread.
  */
 export function unreadBalanceLines(
   face: SecBalanceSheetFace,
@@ -502,7 +513,7 @@ export function unreadBalanceLines(
     } else if (metric !== undefined && LEASE_CONCEPTS.has(metric)) {
       if (!statement.lines.has(metric)) unread.debt.push(concept);
     } else if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
-      unread.cash.push(concept);
+      if (!face.outsideAssets.has(concept)) unread.cash.push(concept);
       if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept) && !face.outsideLiabilities.has(concept)) unread.debt.push(concept);
     }
   }
