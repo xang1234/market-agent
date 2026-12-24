@@ -421,9 +421,9 @@ test("a declined five-year solve still reports, hashes, and tags the exit's term
 
 // ACME's FY2026 with 2B of current debt its 10-K states off the balance sheet, or an unread borrowing line: total debt is
 // withheld, and the dossier bounds it (spec 2026-12-21). Debt 8B to 10B, so net cash 30B at the widest and 32B at the narrowest.
-const faceRead = (lines: Readonly<{ off_face_debt_lines?: string[]; unread_debt_lines?: string[] }>) => ok([{
+const faceRead = (lines: Readonly<{ off_face_debt_lines?: string[]; unread_debt_lines?: string[]; liabilities_ceiling?: { value: string; subtracted: string[] } }>) => ok([{
   period_end: "2026-01-25", source_id: stableUuid("valuation-test:10-K"), evidence_ref: "https://www.sec.gov/Archives/edgar/data/1/0001/MetaLinks.json", evidence_hash: "c".repeat(64),
-  statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  statement_role: "http://acme.example/role/BalanceSheet", unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, unread_debt_amounts: null, liabilities_ceiling: null, failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...lines,
 }]);
 const withheldDossier = (faces: ReturnType<typeof faceRead>) => buildTurnDossier({ as_of: AS_OF, companies: [companyRead(
@@ -470,4 +470,18 @@ test("certified inputs are unchanged and say basis certified", () => {
   assert.ok(result.companies.every((company) => company.status !== "ok" || (company.basis === "certified" && company.approximate_note === undefined)));
   const read = computeValuation(withheldDossier(faceRead({})), { tickers_or_issuers: ["ACME"] });
   assert.ok(read.status === "ok" && read.companies.length === 1 && read.companies[0]!.status === "ok" && read.companies[0]!.basis === "certified", "a face that reads in full certifies");
+});
+
+test("a conservative end the liabilities ceiling closes is loose: it decides nothing, and the Call is never PASS on it", () => {
+  const loose = computeValuation(withheldDossier(faceRead({ unread_debt_lines: ["acme:Borrowings"], liabilities_ceiling: { value: "50000000000", subtracted: ["StockholdersEquity"] } })),
+    { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
+  const [conservative] = loose.status === "ok" ? loose.companies : [];
+  assert.ok(conservative?.status === "ok", JSON.stringify(loose));
+  assert.ok(conservative.approximate_note!.includes("Loose: debt counted at most at total liabilities. This end decides nothing; the Call is undecided at the conservative end, never PASS on it."), conservative.approximate_note);
+  assert.ok(!conservative.approximate_note!.includes("judge on this end"), conservative.approximate_note);
+  const optimistic = loose.status === "ok" ? loose.companies[1] : undefined;
+  assert.ok(optimistic?.status === "ok" && optimistic.approximate_note!.includes("The end to judge on is loose, so this is not the answer."), JSON.stringify(optimistic));
+  const lines = computeValuation(withheldDossier(faceRead({ off_face_debt_lines: ["LongTermDebtCurrent"] })), { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
+  const [summed] = lines.status === "ok" ? lines.companies : [];
+  assert.ok(summed?.status === "ok" && summed.approximate_note!.includes("judge on this end"), JSON.stringify(summed));
 });

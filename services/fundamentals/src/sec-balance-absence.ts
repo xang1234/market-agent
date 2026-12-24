@@ -10,6 +10,8 @@
 // other component on that side.
 
 import { BALANCE_COMPONENTS, explainsAbsence, FINANCE_LEASE_KEYS, includesComponent, type BalanceComponent, type FinanceLeaseKey } from "../../financial-core/src/definitions.ts";
+import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
+import { addRationals, compareRationals, rationalFromDecimal, rationalSign, rationalToValue, subtractRationals } from "../../financial-core/src/rational.ts";
 import { US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue, type SecEdgarFetcher, type SecFetchResult, type SecSourceToken } from "./sec-edgar.ts";
 import type { FundamentalsQueryExecutor } from "./sec-facts-repository.ts";
 import type { UUID } from "./subject-ref.ts";
@@ -20,6 +22,10 @@ export type SecBalanceSheetFace = Readonly<{
   concepts: ReadonlyMap<string, "debit" | "credit">;
   /** Debit lines the statement's calculation adds, at weight 1 each step, into us-gaap Assets: assets, which hold no borrowing (#886). */
   assets: ReadonlySet<string>;
+  /** Lines the statement's calculation adds, at any weight, into us-gaap Assets or an equity total: inside assets or equity, so no debt (spec 2026-12-22). */
+  outsideLiabilities: ReadonlySet<string>;
+  /** The presented lines the calculation adds straight into LiabilitiesAndStockholdersEquity, named as in concepts, sorted, each with its weight. */
+  lseChildren: ReadonlyMap<string, number>;
   /** Whether the statement presents an axis, member, or table, so a line may hold a dimensional fact companyfacts lacks. */
   dimensional: boolean;
 }>;
@@ -39,6 +45,13 @@ const US_GAAP_NAMESPACE = /^http:\/\/fasb\.org\/us-gaap\/\d{4}(?:-\d{2}-\d{2})?$
 export function secMetaLinksUrl(cik: number, accessionNumber: string): string {
   return `https://www.sec.gov/Archives/edgar/data/${cik}/${accessionNumber.replaceAll("-", "")}/MetaLinks.json`;
 }
+
+/** The us-gaap equity totals: a line adding into one is equity, never debt (spec 2026-12-22). */
+export const EQUITY_TOTALS: ReadonlySet<string> = new Set([
+  "StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "MinorityInterest",
+  "PartnersCapital", "PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest",
+  "MembersEquity", "MembersEquityIncludingPortionAttributableToNoncontrollingInterest",
+]);
 
 /**
  * The monetary lines a filing's balance sheet presents, each with its balance:
@@ -86,9 +99,31 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
     }
     return false;
   };
+  const stepOf = (id: string) => {
+    const calculation = byId.get(id)?.calculation;
+    const step = isRecord(calculation) && Object.hasOwn(calculation, role) ? calculation[role] : undefined;
+    return isRecord(step) && typeof step.parentTag === "string" ? { parent: step.parentTag, weight: step.weight } : undefined;
+  };
+  const parentOf = (id: string) => stepOf(id)?.parent;
+  const isUsGaapLine = (id: string | undefined, ...names: ReadonlyArray<string>) => {
+    const tag = id === undefined ? undefined : byId.get(id);
+    return tag !== undefined && usGaap(tag) && names.includes(tag.localname as string);
+  };
+  // Any weight: a contra-asset subtracts into Assets, treasury stock into equity, and either is still inside that total.
+  const outside = (start: string) => {
+    // The line itself too: an equity total presented on its own line is equity.
+    for (let id: string | undefined = start, seen = new Set<string>(); id !== undefined && !seen.has(id); id = parentOf(id)) {
+      seen.add(id);
+      if (isUsGaapLine(id, "Assets", ...EQUITY_TOTALS)) return true;
+    }
+    return false;
+  };
   return {
     role,
     concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
+    outsideLiabilities: new Set(lines.filter(([id]) => outside(id)).map(name)),
+    lseChildren: new Map(onRole.filter(([id, tag]) => typeof tag.localname === "string" && isUsGaapLine(parentOf(id), "LiabilitiesAndStockholdersEquity"))
+      .map((line) => [name(line), Number(stepOf(line[0])!.weight)] as const).sort(([left], [right]) => left.localeCompare(right))),
     assets: new Set(lines.filter(([id, tag]) => tag.crdr === "debit" && addsIntoAssets(id)).map(name)),
     dimensional: onRole.some(([, tag]) => tag.xbrltype === "domainItemType" || (typeof tag.localname === "string" && (tag.localname.endsWith("Axis") || tag.localname.endsWith("Table")))),
   };
@@ -100,6 +135,70 @@ export function secStatedConcepts(facts: SecCompanyFacts, accessionNumber: strin
     .filter(([, concept]) => Object.values(concept.units).some((values) =>
       values.some((value) => value.accn === accessionNumber && value.start === undefined && value.end === date)))
     .map(([concept]) => concept));
+}
+
+/** The 10-K's exact USD amount of a us-gaap concept on a balance date, outside any dimension; null when it states none, two that differ, or one with no exact token. */
+export function secStatedValue(facts: SecCompanyFacts, concept: string, accessionNumber: string, date: string): string | null {
+  const tokens = new Set(statedPoints(facts, concept, accessionNumber, date).map((value) => value.val_token));
+  const [token] = tokens;
+  return tokens.size === 1 && token !== undefined ? token : null;
+}
+
+const statedPoints = (facts: SecCompanyFacts, concept: string, accessionNumber: string, date: string) =>
+  (facts.facts["us-gaap"]?.[concept]?.units.USD ?? []).filter((value) => value.accn === accessionNumber && value.start === undefined && value.end === date);
+
+const exact = (token: string) => {
+  const parsed = parseFinancialDecimal(token);
+  return parsed.ok ? rationalFromDecimal(parsed.value) : null;
+};
+
+export type UnreadDebtAmount = Readonly<{ concept: string; value: string }>;
+
+/** The amount the 10-K states for each unread us-gaap line that may hold debt (spec 2026-12-22, part 2); a company line has none. */
+export function unreadDebtAmounts(facts: SecCompanyFacts, accessionNumber: string, date: string, unread: ReadonlyArray<string>): UnreadDebtAmount[] {
+  return unread.filter((concept) => !concept.includes(":")).flatMap((concept) => {
+    const value = secStatedValue(facts, concept, accessionNumber, date);
+    return value === null ? [] : [{ concept, value }];
+  }).sort((left, right) => left.concept.localeCompare(right.concept));
+}
+
+export type LiabilitiesCeiling = Readonly<{ value: string; subtracted: ReadonlyArray<string> }>;
+
+/**
+ * At most what the balance sheet holds outside equity (spec 2026-12-22, part 3):
+ * LiabilitiesAndStockholdersEquity less the equity totals its calculation adds
+ * straight into it, each stated for the date. Every debt line and finance lease
+ * is a liability, so total debt can't exceed it. It stands only when the lines
+ * adding into the total are all us-gaap, each at weight 1, and add up to it
+ * exactly: MetaLinks keeps one parent per line, so a line calculated elsewhere
+ * would be missing (NEE's redeemable NCI), and a line whose cell companyfacts
+ * lacks (a face with an axis) would hold what the stated ones leave over. Each
+ * line left in must be stated at zero or more, or left empty, which the exact
+ * sum proves holds nothing: a negative one would put the ceiling below the
+ * liabilities, and a company line's sign is unknown. Null otherwise.
+ */
+export function liabilitiesCeiling(face: SecBalanceSheetFace, facts: SecCompanyFacts, accessionNumber: string, date: string): LiabilitiesCeiling | null {
+  const value = (concept: string) => {
+    const token = secStatedValue(facts, concept, accessionNumber, date);
+    return token === null ? null : exact(token);
+  };
+  const total = value("LiabilitiesAndStockholdersEquity");
+  const children = [...face.lseChildren];
+  const subtracted = children.flatMap(([concept]) => (EQUITY_TOTALS.has(concept) ? [concept] : []));
+  if (total === null || subtracted.length === 0 || children.some(([concept, weight]) => concept.includes(":") || weight !== 1)) return null;
+  let sum = exact("0")!;
+  let equity = exact("0")!;
+  for (const [concept] of children) {
+    const empty = statedPoints(facts, concept, accessionNumber, date).length === 0;
+    if (empty && EQUITY_TOTALS.has(concept)) return null;
+    const amount = empty ? exact("0") : value(concept);
+    if (amount === null || (!EQUITY_TOTALS.has(concept) && rationalSign(amount) < 0)) return null;
+    sum = addRationals(sum, amount)!;
+    if (EQUITY_TOTALS.has(concept)) equity = addRationals(equity, amount)!;
+  }
+  if (compareRationals(sum, total) !== 0) return null;
+  const represented = rationalToValue(subtractRationals(total, equity)!);
+  return represented?.exact ? { value: canonicalDecimalString(represented.value), subtracted } : null;
 }
 
 // Unmapped us-gaap lines that hold no standalone cash or debt component, as the
@@ -396,7 +495,7 @@ export function unreadBalanceLines(
       if (!statement.lines.has(metric)) unread.debt.push(concept);
     } else if (metric === undefined && !HOLDS_NO_COMPONENT.has(concept)) {
       unread.cash.push(concept);
-      if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept)) unread.debt.push(concept);
+      if (!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !face.assets.has(concept) && !face.outsideLiabilities.has(concept)) unread.debt.push(concept);
     }
   }
   for (const [concept, part] of read) {
@@ -655,6 +754,10 @@ export type SecBalanceFaceRead = Readonly<{
   unread_debt_lines: ReadonlyArray<string> | null;
   off_face_debt_lines: ReadonlyArray<string> | null;
   finance_lease_lines: FinanceLeaseLines | null;
+  /** The amount the 10-K states for each us-gaap line in unread_debt_lines; none on a face with an axis (spec 2026-12-22). Null on a failure. */
+  unread_debt_amounts: ReadonlyArray<UnreadDebtAmount> | null;
+  /** At most the face's liabilities (liabilitiesCeiling); null where it doesn't stand, and on a failure. */
+  liabilities_ceiling: LiabilitiesCeiling | null;
   failure: string | null;
   observed_at: string;
 }>;
@@ -789,12 +892,12 @@ export async function readSecBalanceFace(
     fetched = await fetcher(url);
   } catch (error) {
     const failure = `its index could not be fetched (${error instanceof Error ? error.message : String(error)})`;
-    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, failure, observed_at: input.attemptedAt };
+    return { evidence_ref: url, evidence_hash: null, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, unread_debt_amounts: null, liabilities_ceiling: null, failure, observed_at: input.attemptedAt };
   }
   const read = { evidence_ref: fetched.url, evidence_hash: fetched.body_sha256, observed_at: fetched.completed_at };
   const face = secBalanceSheetFace(fetched.json);
   if (face === null) {
-    return { ...read, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
+    return { ...read, statement_role: null, unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, unread_debt_amounts: null, liabilities_ceiling: null, failure: "its index presents no single balance sheet whose monetary lines each have a debit or credit balance" };
   }
   const stated = secStatedConcepts(input.facts, input.accessionNumber, input.balanceDate);
   const { debt } = unreadBalanceLines(face, { cik: input.cik, lines: input.lines, stated });
@@ -805,6 +908,9 @@ export async function readSecBalanceFace(
     // A line presents a stored component only where the 10-K states it for the date, on a face with an axis too.
     off_face_debt_lines: offFaceDebtLines({ ...face, concepts: new Map([...face.concepts].filter(([concept]) => stated.has(concept))) }, statedDebtFigures(input)),
     finance_lease_lines: financeLeaseLines(face, input),
+    // A face with an axis may show a cell companyfacts doesn't hold, so its stated amount is not the line's.
+    unread_debt_amounts: unreadDebtAmounts(input.facts, input.accessionNumber, input.balanceDate, face.dimensional ? [] : debt),
+    liabilities_ceiling: liabilitiesCeiling(face, input.facts, input.accessionNumber, input.balanceDate),
     failure: null,
   };
 }
@@ -817,8 +923,8 @@ export async function storeSecBalanceFaceRead(
 ): Promise<void> {
   await db.query(
     `insert into balance_sheet_face_reads
-       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines, finance_lease_lines)
-     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[], $12::jsonb)
+       (issuer_id, period_end, source_id, evidence_ref, evidence_hash, statement_role, unread_debt_lines, failure, reported_at, observed_at, off_face_debt_lines, finance_lease_lines, unread_debt_amounts, liabilities_ceiling)
+     values ($1::uuid, $2::date, $3::uuid, $4, $5, $6, $7::text[], $8, $9::timestamptz, $10::timestamptz, $11::text[], $12::jsonb, $13::jsonb, $14::jsonb)
      on conflict do nothing`,
     [
       filing.issuerId,
@@ -834,6 +940,8 @@ export async function storeSecBalanceFaceRead(
       read.observed_at,
       read.off_face_debt_lines,
       read.finance_lease_lines === null ? null : JSON.stringify(read.finance_lease_lines),
+      read.unread_debt_amounts === null ? null : JSON.stringify(read.unread_debt_amounts),
+      read.liabilities_ceiling === null ? null : JSON.stringify(read.liabilities_ceiling),
     ],
   );
 }

@@ -1290,10 +1290,10 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     }
     assert.deepEqual(await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read }), [{
       period_end: "2020-01-26", source_id: indexSource, evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index", evidence_hash: "b".repeat(64), statement_role: "balance-sheet-role",
-      unread_debt_lines: ["nvda:Borrowings"], off_face_debt_lines: ["CommercialPaper"], finance_lease_lines: { finance_lease: null, finance_lease_current: "OtherLiabilitiesCurrent" }, failure: null, reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
+      unread_debt_lines: ["nvda:Borrowings"], off_face_debt_lines: ["CommercialPaper"], finance_lease_lines: { finance_lease: null, finance_lease_current: "OtherLiabilitiesCurrent" }, unread_debt_amounts: null, liabilities_ceiling: null, failure: null, reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-01T00:00:00.000Z",
     }, {
       period_end: "2020-01-26", source_id: indexSource, evidence_ref: "https://www.sec.gov/nvda-balance-sheet-index", evidence_hash: null, statement_role: null,
-      unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)", reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-02T00:00:00.000Z",
+      unread_debt_lines: null, off_face_debt_lines: null, finance_lease_lines: null, unread_debt_amounts: null, liabilities_ceiling: null, failure: "its index could not be fetched (sec_edgar: HTTP 503)", reported_at: "2020-02-20T00:00:00.000Z", observed_at: "2021-03-02T00:00:00.000Z",
     }], "only a 10-K filed and read by the cutoff");
     // A read on another user's private source is that user's alone.
     const privateIndex = (await client.query<{ id: string }>(

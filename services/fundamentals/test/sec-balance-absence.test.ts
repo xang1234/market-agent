@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
-import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
+import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
@@ -593,7 +593,7 @@ test("no line sits in two lists, a cash-side line never blocks debt, and the lin
   for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mapped.has(concept), concept);
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.ok(!mapped.has(concept), concept);
   const lone = (concept: string, crdr: "debit" | "credit") =>
-    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
+    [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), lseChildren: new Map(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.deepEqual(lone(concept, "debit"), ["cash"], concept);
   // A cash component the stored statement lacks leaves the cash side alone unread.
   for (const concept of ["DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent", "DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent"]) {
@@ -700,6 +700,8 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
     "11111111-1111-4111-8111-111111111111", "2026-06-30", sourceIdForAccession(K26), index, MSFT_ROLE, [], null, "2026-07-29T00:00:00.000Z", "2026-12-09T10:00:00.000Z",
   ], "MSFT's debt side reads in full");
   assert.match(String(hash), /^[0-9a-f]{64}$/u);
+  // Nothing unread, so no amounts; the ceiling is 758.376B of liabilities and equity less 442.387B of equity, MSFT's stated liabilities.
+  assert.deepEqual(read.queries[0]!.slice(12), ["[]", JSON.stringify({ value: "315989000000", subtracted: ["StockholdersEquity"] })]);
 
   const stating = structuredClone(MSFT_FACTS);
   stating.facts["us-gaap"]!.SecuredDebt = { label: "", description: "", units: { USD: [{ end: "2026-06-30", val: 1, accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" }] } } as never;
@@ -718,7 +720,7 @@ test("each 10-K's face read records the debt-side lines nothing reads, or why th
   const failed = await record({ fail: new Error("sec_edgar: HTTP 503") });
   assert.deepEqual(failed.queries[0], [
     "11111111-1111-4111-8111-111111111111", "2026-06-30", sourceIdForAccession(K26), index, null, null, null,
-    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null, null,
+    "its index could not be fetched (sec_edgar: HTTP 503)", "2026-07-29T00:00:00.000Z", "2026-12-09T09:59:00.000Z", null, null, null, null,
   ], "a failed fetch is a failure, never a balance sheet with nothing unread");
   const twoBalanceSheets = structuredClone(METALINKS.MSFT) as { instance: Record<string, { report: Record<string, { role: string }>; tag: Record<string, { presentation: string[] }> }> };
   const [instance] = Object.values(twoBalanceSheets.instance);
@@ -863,4 +865,120 @@ test("the newly read #887 sides prove what their 10-Ks dropped: NEE's 2019 short
   assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS), [["marketable_securities_current"]], "its cash side reads too: 2025's 3M are equity securities");
   assert.deepEqual(await recordCut(NEE!, "2026-02-13", earlier.NEE, UPS!.cik), []);
   assert.deepEqual(await recordCut(UPS!, "2026-02-17", earlier.UPS, NEE!.cik), []);
+});
+
+// Unread debt bound (spec 2026-12-22, part 1): a line the face's calculation puts inside Assets or equity, at any weight, is no debt.
+const msftWith = (id: string, tag: Record<string, unknown>) => secBalanceSheetFace(withLine(METALINKS.MSFT, id, tag))!;
+const unreadDebtOf = (face: SecBalanceSheetFace) => unreadBalanceLines(face, { cik: 789019, lines: new Set(), stated: new Set() }).debt;
+
+test("a contra-asset at weight -1 under Assets is not unread debt", () => {
+  const face = msftWith("us-gaap_FinancingReceivableAllowanceForCreditLossExcludingAccruedInterest", {
+    localname: "FinancingReceivableAllowanceForCreditLossExcludingAccruedInterest", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_AssetsCurrent", weight: -1 } },
+  });
+  assert.ok(!unreadDebtOf(face).includes("FinancingReceivableAllowanceForCreditLossExcludingAccruedInterest"));
+});
+
+test("an equity line under StockholdersEquity is not unread debt", () => {
+  const face = msftWith("acme_CommonStockHeldInTrust", {
+    nsuri: "http://acme.example/2026", localname: "CommonStockHeldInTrust", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_StockholdersEquity", weight: -1 } },
+  });
+  assert.ok(!unreadDebtOf(face).includes("acme:CommonStockHeldInTrust"));
+});
+
+test("an extension line under Liabilities stays unread debt", () => {
+  const face = msftWith("acme_FloorPlanPayable", {
+    nsuri: "http://acme.example/2026", localname: "FloorPlanPayable", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesCurrent", weight: 1 } },
+  });
+  assert.ok(unreadDebtOf(face).includes("acme:FloorPlanPayable"));
+});
+
+test("lseChildren lists the direct calculation children of LiabilitiesAndStockholdersEquity", () => {
+  assert.deepEqual([...secBalanceSheetFace(METALINKS.MSFT)!.lseChildren], [["CommitmentsAndContingencies", 1], ["Liabilities", 1], ["StockholdersEquity", 1]]);
+});
+
+// Unread debt bound (spec 2026-12-22, parts 2 and 3): amounts the 10-K states, and the liabilities ceiling.
+const D25 = "2025-12-31";
+const at = (val_token: string, accn = K25) => ({ ...accn, end: D25, val_token });
+const lseFace = (extra: Readonly<Record<string, Record<string, unknown>>> = {}) => {
+  let metaLinks: unknown = METALINKS.MSFT;
+  for (const [id, tag] of Object.entries(extra)) metaLinks = withLine(metaLinks, id, { crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesAndStockholdersEquity", weight: 1 } }, ...tag });
+  return secBalanceSheetFace(metaLinks)!;
+};
+const msftTotals = { LiabilitiesAndStockholdersEquity: [at("1000")], StockholdersEquity: [at("-200")], Liabilities: [at("1200")] };
+
+test("secStatedValue returns null when two points for the date disagree", () => {
+  const facts = multiFactsOf({ Liabilities: [at("100"), { ...at("101"), filed: "2026-02-21" }] });
+  assert.equal(secStatedValue(facts, "Liabilities", K25.accn, D25), null);
+  assert.equal(secStatedValue(multiFactsOf({ Liabilities: [at("100"), at("100")] }), "Liabilities", K25.accn, D25), "100");
+});
+
+test("liabilitiesCeiling subtracts the equity totals that add into L&SE, a negative one too", () => {
+  assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(msftTotals), K25.accn, D25), { value: "1200", subtracted: ["StockholdersEquity"] });
+  // The same in every arrival order of the points.
+  const later = { ...K25, accn: "0000000001-27-000010", filed: "2027-02-20" };
+  const points = { LiabilitiesAndStockholdersEquity: [at("1000"), at("990", later)], StockholdersEquity: [at("-200"), at("-210", later)], Liabilities: [at("1200")] };
+  const reversed = Object.fromEntries(Object.entries(points).map(([concept, values]) => [concept, [...values].reverse()]));
+  assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(reversed), K25.accn, D25), liabilitiesCeiling(lseFace(), multiFactsOf(points), K25.accn, D25));
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(points), K25.accn, D25)?.value, "1200");
+});
+
+test("liabilitiesCeiling counts a us-gaap child the 10-K leaves empty as nothing", () => {
+  assert.ok(lseFace().lseChildren.has("CommitmentsAndContingencies"));
+  assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(msftTotals), K25.accn, D25)?.value, "1200");
+});
+
+test("liabilitiesCeiling is null with a negative child it does not subtract", () => {
+  const face = lseFace({ "us-gaap_RetainedEarningsAccumulatedDeficit": { localname: "RetainedEarningsAccumulatedDeficit" } });
+  assert.equal(liabilitiesCeiling(face, multiFactsOf({ ...msftTotals, RetainedEarningsAccumulatedDeficit: [at("-50")] }), K25.accn, D25), null);
+});
+
+test("liabilitiesCeiling is null with a company-extension child", () => {
+  const face = lseFace({ amzn_LeaseLiabilityNoncurrent: { nsuri: "http://amazon.com/20251231", localname: "LeaseLiabilityNoncurrent" } });
+  assert.ok(face.lseChildren.has("amzn:LeaseLiabilityNoncurrent"));
+  assert.equal(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25), null);
+});
+
+test("liabilitiesCeiling is null with no equity total among the children, or a total unstated", () => {
+  const { StockholdersEquity: _, ...noEquity } = msftTotals;
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(noEquity), K25.accn, D25), null);
+  const face = lseFace({ "us-gaap_StockholdersEquity": { localname: "StockholdersEquity", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_Liabilities", weight: 1 } } } });
+  assert.equal(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25), null);
+});
+
+test("unreadDebtAmounts takes the stated amount of each us-gaap unread line, and none for an extension line", () => {
+  const facts = multiFactsOf({ OtherLiabilitiesNoncurrent: [at("42")], OtherLiabilitiesCurrent: [at("7", { ...K25, accn: "0000000001-26-000099" })] });
+  assert.deepEqual(unreadDebtAmounts(facts, K25.accn, D25, ["acme:FloorPlanPayable", "OtherLiabilitiesNoncurrent", "OtherLiabilitiesCurrent"]),
+    [{ concept: "OtherLiabilitiesNoncurrent", value: "42" }]);
+});
+
+// Final review of the unread debt bound: the ceiling stands only on children that add, with their weights, exactly into L&SE.
+test("an equity total presented on its own line is not unread debt (ET's partners' capital)", () => {
+  const face = lseFace({ "us-gaap_PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest": { localname: "PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest" } });
+  assert.ok(!unreadDebtOf(face).includes("PartnersCapitalIncludingPortionAttributableToNoncontrollingInterest"));
+});
+
+test("liabilitiesCeiling is null with a child that subtracts into L&SE (CSL's treasury stock at weight -1)", () => {
+  const face = lseFace({ "us-gaap_TreasuryStockCommonValue": { localname: "TreasuryStockCommonValue", crdr: "debit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesAndStockholdersEquity", weight: -1 } } } });
+  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("400")], TreasuryStockCommonValue: [at("200")] });
+  assert.equal(liabilitiesCeiling(face, facts, K25.accn, D25), null);
+});
+
+test("on a face with an axis, an unstated child holds nothing only where the stated ones add up to L&SE", () => {
+  const face = lseFace({
+    "us-gaap_TemporaryEquityCarryingAmountAttributableToParent": { localname: "TemporaryEquityCarryingAmountAttributableToParent" },
+    "us-gaap_StatementClassOfStockAxis": { localname: "StatementClassOfStockAxis", xbrltype: "stringItemType", crdr: undefined, calculation: undefined },
+  });
+  assert.equal(face.dimensional, true);
+  // A temporary equity cell of -100 companyfacts lacks: the stated lines add up to 1100, not 1000.
+  const hidden = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  assert.equal(liabilitiesCeiling(face, multiFactsOf(hidden), K25.accn, D25), null);
+  assert.deepEqual(liabilitiesCeiling(face, multiFactsOf(msftTotals), K25.accn, D25)?.value, "1200", "they add up, so it holds nothing");
+});
+
+test("liabilitiesCeiling is null when the children don't add up to L&SE: one missing, or equity counted twice", () => {
+  const missing = { LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("800")], StockholdersEquity: [at("300")] };
+  assert.equal(liabilitiesCeiling(lseFace(), multiFactsOf(missing), K25.accn, D25), null, "NEE's redeemable NCI calculated elsewhere");
+  const twice = lseFace({ "us-gaap_StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest": { localname: "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest" } });
+  const facts = multiFactsOf({ LiabilitiesAndStockholdersEquity: [at("1000")], Liabilities: [at("600")], StockholdersEquity: [at("350")], StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest: [at("400")] });
+  assert.equal(liabilitiesCeiling(twice, facts, K25.accn, D25), null);
 });

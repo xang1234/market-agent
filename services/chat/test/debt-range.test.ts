@@ -20,7 +20,7 @@ const COST: ReadonlyArray<FactRow> = [
 ];
 const faceAt = (overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
   period_end: FY, source_id: stableUuid("debt-range-test:index"), evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE,
-  unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, unread_debt_amounts: null, liabilities_ceiling: null, failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
 });
 
@@ -320,4 +320,73 @@ test("a lease the face presents leaves the high end open when a related lease fi
   const zeroParts = withCash(at("long_term_debt_and_lease_current", "500000000"), at("long_term_debt_and_lease_noncurrent", "5000000000"),
     at("finance_lease_current", "0"), at("finance_lease_noncurrent", "0"), disputed("finance_lease", "200000000"), disputed("finance_lease", "800000000"));
   assert.equal(ends(range([faceAt({ unread_debt_lines: ["FinanceLeaseLiabilityCurrent"], finance_lease_lines: null })], [], zeroParts))[1], null);
+});
+
+// The unread debt bound (spec 2026-12-22): an unread line's stated amount, and the liabilities ceiling.
+const CEILING = (value: string) => ({ value, subtracted: ["StockholdersEquity"] });
+const highBasis = (result: DebtRange | null) => result?.high_basis;
+
+test("an unread us-gaap line with no stored row counts its face-read amount at the high end", () => {
+  const result = range([faceAt({ unread_debt_lines: ["NotesPayableCurrent"], unread_debt_amounts: [{ concept: "NotesPayableCurrent", value: "42" }] })]);
+  assert.deepEqual(ends(result), ["6162000000", "6162000042"]);
+  assert.equal(highBasis(result), "lines");
+  assert.deepEqual(result!.lines.map(({ concept, why, amount }) => ({ concept, why, amount: amount && decimalText(amount) })), [{ concept: "us-gaap:NotesPayableCurrent", why: "unread_face", amount: "42" }]);
+});
+
+test("an unread extension line is capped by the liabilities ceiling", () => {
+  const result = range([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: CEILING("9000000000") })]);
+  assert.deepEqual(ends(result), ["6162000000", "9000000000"]);
+  assert.equal(highBasis(result), "liabilities_ceiling");
+  const ceiling = result!.lines.find((line) => line.why === "liabilities_ceiling");
+  assert.deepEqual(ceiling && { concept: ceiling.concept, amount: decimalText(ceiling.amount!) }, { concept: "us-gaap:LiabilitiesAndStockholdersEquity", amount: "9000000000" });
+});
+
+test("the high end is the smaller of the line sum and the ceiling", () => {
+  const face = (ceiling: string) => faceAt({ unread_debt_lines: ["NotesPayableCurrent"], unread_debt_amounts: [{ concept: "NotesPayableCurrent", value: "1000000000" }], liabilities_ceiling: CEILING(ceiling) });
+  const capped = range([face("7000000000")]);
+  assert.deepEqual([ends(capped)[1], highBasis(capped)], ["7000000000", "liabilities_ceiling"]);
+  const summed = range([face("8000000000")]);
+  assert.deepEqual([ends(summed)[1], highBasis(summed)], ["7162000000", "lines"]);
+  assert.ok(!summed!.lines.some((line) => line.why === "liabilities_ceiling"), "a ceiling not taken is not a line");
+});
+
+test("an open lease is capped by the ceiling too", () => {
+  const result = range([faceAt({ finance_lease_lines: { finance_lease: null }, liabilities_ceiling: CEILING("9000000000") })], [at("finance_lease", "300000000")]);
+  assert.equal(highBasis(range([faceAt({ finance_lease_lines: { finance_lease: null } })], [at("finance_lease", "300000000")])), "lines", "without a ceiling the lease's own figure bounds it");
+  const open = range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], finance_lease_lines: { finance_lease: null }, liabilities_ceiling: CEILING("9000000000") })]);
+  assert.deepEqual([ends(open)[1], highBasis(open)], ["9000000000", "liabilities_ceiling"]);
+  assert.ok(result !== null);
+});
+
+test("a ceiling below the low end leaves the high end open", () => {
+  const result = range([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: CEILING("5000000000") })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+  assert.equal(highBasis(result), null);
+  assert.ok(!result!.lines.some((line) => line.why === "liabilities_ceiling"), "a ceiling that can't stand is counted at no end, so no line names it");
+});
+
+test("a read stored before 0097 (no amounts, no ceiling) gives the range it gave before", () => {
+  const result = range([faceAt({ unread_debt_lines: ["NotesPayableCurrent", "orcl:NotesPayable"] })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+  assert.equal(highBasis(result), null);
+});
+
+// Final review of the unread debt bound.
+test("a negative stated amount for an unread line leaves the high end open", () => {
+  const result = range([faceAt({ unread_debt_lines: ["OtherLiabilities"], unread_debt_amounts: [{ concept: "OtherLiabilities", value: "-300000000" }] })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+});
+
+test("a mapped line the store doesn't hold stays open, whatever amount the 10-K states (a disputed or lease line)", () => {
+  const result = range([faceAt({ unread_debt_lines: ["CommercialPaper"], unread_debt_amounts: [{ concept: "CommercialPaper", value: "42" }] })]);
+  assert.deepEqual(ends(result), ["6162000000", null]);
+  const leases = [at("finance_lease_current", "100000000"), at("finance_lease_noncurrent", "200000000")];
+  const leased = range([faceAt({ unread_debt_lines: ["FinanceLeaseLiability"], unread_debt_amounts: [{ concept: "FinanceLeaseLiability", value: "300000000" }], finance_lease_lines: { finance_lease: "FinanceLeaseLiability" } })], leases);
+  assert.notEqual(ends(leased)[1], "6762000000", "the lease is never counted twice");
+});
+
+test("the 10-K's USD amounts and ceiling bound only USD lines", () => {
+  const cad = COST.map((row) => ({ ...row, currency: "CAD" }));
+  const result = range([faceAt({ unread_debt_lines: ["NotesPayableCurrent"], unread_debt_amounts: [{ concept: "NotesPayableCurrent", value: "42" }], liabilities_ceiling: CEILING("9000000000") })], [], cad);
+  assert.deepEqual(ends(result), ["6162000000", null]);
 });

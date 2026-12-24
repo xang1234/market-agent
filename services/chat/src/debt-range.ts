@@ -17,7 +17,7 @@ export type RangeLine = Readonly<{
   // null: no stored amount on the date.
   amount: ExactRational | null;
   counted_at: "high";
-  why: "off_face" | "unread_face" | "lease_placement" | "lease_disagreement" | "lease_unread" | "missing_component";
+  why: "off_face" | "unread_face" | "lease_placement" | "lease_disagreement" | "lease_unread" | "missing_component" | "liabilities_ceiling";
 }>;
 
 export type DebtRange = Readonly<{
@@ -29,6 +29,8 @@ export type DebtRange = Readonly<{
   rows: ReadonlyArray<FactRow>;
   // The read that withheld the certified sum.
   face: BalanceFaceRead;
+  // What closes the high end: the lines summed, or the liabilities ceiling below them (spec 2026-12-22); null while open.
+  high_basis: "lines" | "liabilities_ceiling" | null;
 }>;
 
 export type CashRange = Readonly<{ low: ExactRational; high: ExactRational | null; rows: ReadonlyArray<FactRow>; missing: ReadonlyArray<string> }>;
@@ -75,6 +77,16 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
     for (const key of high.reason === "missing" ? high.missing : []) lines.push({ concept: key, amount: null, counted_at: "high", why: "missing_component" });
   }
   const highAdd: FactRow[] = [];
+  // Amounts the 10-K states for unread lines the store doesn't hold: no fact row, so they are summed apart. Only for an
+  // unmapped line: a mapped one the store lacks is disputed, or a lease placed below. A negative amount would lower the end.
+  // The face read takes USD alone, so it bounds only USD lines.
+  const stated: ExactRational[] = [];
+  const usd = [...highRows.values(), ...balances.values()].every((row) => row.unit !== "currency" || row.currency?.trim().toUpperCase() === "USD");
+  const statedAmount = (concept: string, key: string | undefined) => {
+    const entry = key !== undefined || !usd ? undefined : face.unread_debt_amounts?.find((amount) => amount.concept === concept);
+    const amount = entry === undefined ? null : rational(entry.value);
+    return amount !== null && rationalSign(amount) >= 0 ? amount : null;
+  };
   const used = new Set<FactRow>([...highRows.values(), ...lowRows.values()]);
 
   for (const concept of face.off_face_debt_lines) {
@@ -94,9 +106,11 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
     // A lease line stored is placed below; one not stored has no figure, as any other line.
     if (key !== undefined && (highRows.has(key) || (lease && balances.has(key)))) continue;
     const row = key === undefined ? undefined : balances.get(key);
-    if (row === undefined) open = true;
-    else highAdd.push(row);
-    lines.push({ concept: qualified(concept), amount: valueOf(row), counted_at: "high", why: "unread_face" });
+    const amount = row === undefined ? statedAmount(concept, key) : valueOf(row);
+    if (row !== undefined) highAdd.push(row);
+    else if (amount !== null) stated.push(amount);
+    else open = true;
+    lines.push({ concept: qualified(concept), amount, counted_at: "high", why: "unread_face" });
   }
 
   // Finance leases, debt by owner policy (#949). Where the certified placement settles every lease, and the face presents
@@ -152,9 +166,15 @@ export function debtRange(input: RangeInput & Readonly<{ faces: ReadonlyArray<Ba
   }
 
   const lowValue = addRationals(sum([...lowRows.values()].map((row) => valueOf(row)!)), leaseLow)!;
-  const highValue = open ? null : addRationals(sum([...highRows.values(), ...highAdd].map((row) => valueOf(row)!)), leaseHigh)!;
+  const linesHigh = open ? null : addRationals(addRationals(sum([...highRows.values(), ...highAdd].map((row) => valueOf(row)!)), leaseHigh)!, sum(stated))!;
+  // Every debt line and finance lease is a liability, so the ceiling bounds the sum whatever is unread, unplaced or off the face.
+  // One below the low end can't bound it: the filing disagrees with itself, and the end stays as the lines leave it.
+  const ceiling = face.liabilities_ceiling === null || !usd ? null : rational(face.liabilities_ceiling.value);
+  const capped = ceiling !== null && compareRationals(ceiling, lowValue) >= 0 && (linesHigh === null || compareRationals(ceiling, linesHigh) < 0);
+  if (capped) lines.push({ concept: "us-gaap:LiabilitiesAndStockholdersEquity", amount: ceiling, counted_at: "high", why: "liabilities_ceiling" });
+  const highValue = capped ? ceiling : linesHigh;
   for (const row of highAdd) used.add(row);
-  return { low: lowValue, high: highValue, lines: lines.sort(byConcept), rows: [...used], face };
+  return { low: lowValue, high: highValue, lines: lines.sort(byConcept), rows: [...used], face, high_basis: capped ? "liabilities_ceiling" : linesHigh === null ? null : "lines" };
 }
 
 /** Cash with a component reported before and missing now: its floor is what is present, its ceiling open. */

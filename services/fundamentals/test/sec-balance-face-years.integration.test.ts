@@ -188,15 +188,27 @@ test("a 10-K's comparative column is read from its own index and committed with 
   });
 
   await t.test("a comparative column reads the lines later filings recovered for the earlier 10-K: GEHC's FY2023 current debt (#807)", async () => {
-    // GEHC's FY2023 10-K presents an equity line no review covers, so its Q1 2024 10-Q's 1.002B of current debt for
-    // 2023-12-31 is stored beside the 10-K's 1.006B of short-term borrowings. The FY2024 10-K states it on no face line.
+    // GEHC's FY2023 10-K presents gehc:NetParentInvestment, which its calculation adds into StockholdersEquity: equity, no
+    // debt (spec 2026-12-22), so its debt side reads in full and nothing is withheld.
+    // As though that line added into nothing, it would leave the debt side unread, so the Q1 2024 10-Q's 1.002B of current debt
+    // for 2023-12-31 is stored beside the 10-K's 1.006B of short-term borrowings. The FY2024 10-K states it on no face line.
     const hydrateGehc = async (n: number, indexes: Readonly<Record<string, unknown>>) => {
       const issuerId = await issuer(n, "1932393");
       await hydrateSecIssuerLatestYears(pool, { issuerId, reads: new Map([["revenue", 2]]), fetcher: ibmFetcher([], indexes, GEHC_FACTS), sourceId: FALLBACK_SOURCE_ID, clock, logger: { warn: () => {} } });
       const read = (await facesOf(issuerId)).find((face) => face.period_end === "2023-12-31" && face.source_id === sourceIdForAccession(GEHC_K24))!;
       return { unread_debt_lines: read.unread_debt_lines, off_face_debt_lines: read.off_face_debt_lines };
     };
-    assert.deepEqual(await hydrateGehc(5, GEHC_METALINKS), { unread_debt_lines: [], off_face_debt_lines: ["LongTermDebtCurrent"] },
+    assert.deepEqual(await hydrateGehc(9, GEHC_METALINKS), { unread_debt_lines: [], off_face_debt_lines: [] }, "the equity line is no debt");
+    // The read stores its ceiling: 32.454B of liabilities and equity less 7.145B of equity, the 25.144B of liabilities and 165M of
+    // redeemable noncontrolling interest (spec 2026-12-22); with nothing unread, no amounts.
+    const stored = await pool.query(
+      `select r.unread_debt_amounts, r.liabilities_ceiling from balance_sheet_face_reads r join issuers i on i.issuer_id = r.issuer_id
+        where i.cik = '1932393' and r.period_end = '2023-12-31' and r.source_id = $1 order by r.observed_at desc limit 1`, [sourceIdForAccession(GEHC_K24)]);
+    assert.deepEqual(stored.rows[0], { unread_debt_amounts: [], liabilities_ceiling: { value: "25309000000", subtracted: ["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"] } });
+    const k23 = structuredClone(GEHC_METALINKS["0001932393-24-000013"]) as { instance: Record<string, { tag: Record<string, Record<string, unknown>> }> };
+    delete Object.values(k23.instance)[0]!.tag.gehc_NetParentInvestment!.calculation;
+    const unplaced = { ...GEHC_METALINKS, "0001932393-24-000013": k23 };
+    assert.deepEqual(await hydrateGehc(5, unplaced), { unread_debt_lines: [], off_face_debt_lines: ["LongTermDebtCurrent"] },
       "the recovered line is named, so 10.444B is withheld");
     // As though the FY2024 10-K presented current debt on its balance sheet: the recovered line reads it.
     const index = GEHC_METALINKS[GEHC_K24] as { instance: Record<string, { tag: Record<string, unknown>; report: Record<string, { role: string }> }> };
@@ -205,6 +217,6 @@ test("a 10-K's comparative column is read from its own index and committed with 
     const presented = { instance: { [name]: { ...instance, tag: { ...instance.tag, "us-gaap_LongTermDebtCurrent": {
       xbrltype: "monetaryItemType", nsuri: "http://fasb.org/us-gaap/2024", localname: "LongTermDebtCurrent", crdr: "credit", presentation: [role],
     } } } } };
-    assert.deepEqual(await hydrateGehc(6, { ...GEHC_METALINKS, [GEHC_K24]: presented }), { unread_debt_lines: [], off_face_debt_lines: [] });
+    assert.deepEqual(await hydrateGehc(6, { ...unplaced, [GEHC_K24]: presented }), { unread_debt_lines: [], off_face_debt_lines: [] });
   });
 });

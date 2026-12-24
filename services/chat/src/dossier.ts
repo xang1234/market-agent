@@ -220,6 +220,9 @@ export type BalanceFaceRead = Readonly<{
   unread_debt_lines: ReadonlyArray<string> | null;
   off_face_debt_lines: ReadonlyArray<string> | null;
   finance_lease_lines: Readonly<Record<string, string | null>> | null;
+  // The amount the 10-K states for each unread us-gaap line, and at most the liabilities (spec 2026-12-22); null before 0097.
+  unread_debt_amounts: ReadonlyArray<Readonly<{ concept: string; value: string }>> | null;
+  liabilities_ceiling: Readonly<{ value: string; subtracted: ReadonlyArray<string> }> | null;
   failure: string | null;
   reported_at: string;
   observed_at: string;
@@ -371,6 +374,8 @@ export type ApproximateValuation = Readonly<{
   provenance: DerivedProvenance;
   // What each end is, by the side that is ranged: "debt at its widest", "cash at its floor" when only cash is, and both, joined by "and", when both are.
   end_labels: Ends<string>;
+  // The liabilities ceiling, not the lines, closes debt's widest end (spec 2026-12-22): shown, but it decides nothing.
+  loose: boolean;
 }>;
 
 export type ReverseDcfSection =
@@ -1421,7 +1426,8 @@ function approximateValuation(input: Readonly<{
   const fcf = ocf && capex ? sub(rational(ocf.value), rational(capex.value)) : null;
   const operands = [shareRow, ...(ocf && capex ? [ocf, capex] : []), ...rows];
   const ends = (cashWord: string, debtWord: string) => [cash && `cash at its ${cashWord}`, debt && `debt at its ${debtWord}`].filter(Boolean).join(" and ");
-  const endLabels = { conservative: ends("floor", "widest"), optimistic: ends("ceiling", "narrowest") };
+  const loose = debt?.high_basis === "liabilities_ceiling";
+  const endLabels = { conservative: `${ends("floor", "widest")}${loose ? ", conservative end loose (at most total liabilities)" : ""}`, optimistic: ends("ceiling", "narrowest") };
   const at = (side: "conservative" | "optimistic") => {
     const word = endLabels[side];
     const suffix = `, approximate (${word})`;
@@ -1429,7 +1435,7 @@ function approximateValuation(input: Readonly<{
     const formula = !debt
       ? `${side === "conservative" ? "cash at its floor: the components present" : "cash at its ceiling"} − certified total debt`
       : side === "conservative"
-        ? `${cash ? "cash at its floor" : "certified cash and investments"} − debt at its widest: every debt line whose placement the filing does not prove counted in full`
+        ? `${cash ? "cash at its floor" : "certified cash and investments"} − debt at its widest: ${loose ? "at most total liabilities, the balance sheet less its equity, which bound every debt line" : "every debt line whose placement the filing does not prove counted in full"}`
         : `${cash ? "cash at its ceiling" : "certified cash and investments"} − debt at its narrowest: every debt line whose placement the filing does not prove left out`;
     const net = inCurrency(rows, filingCurrency) ? sub(cashEnd, debtEnd) : null;
     const netId = net && book.derived({ company, label: `Net cash${suffix}`, period: `${end.label} (ended ${end.end})`, period_end: end.end, value: net, unit: "currency", currency: filingCurrency, formula, primary: null, operands: rows, sources });
@@ -1473,6 +1479,7 @@ function approximateValuation(input: Readonly<{
     reverse_dcf: { conservative: low.reverse, optimistic: high.reverse },
     provenance: derivedProvenance(revenue ? [...operands, revenue] : operands, sources),
     end_labels: endLabels,
+    loose,
   };
 }
 
@@ -1483,11 +1490,13 @@ const RANGE_WHY: Readonly<Record<RangeLine["why"], string>> = {
   lease_disagreement: "finance lease figures that disagree",
   lease_unread: "a finance lease, read before lease lines were recorded",
   missing_component: "reported before and missing on this date",
+  liabilities_ceiling: "at most total liabilities: the balance sheet less its equity, an upper bound and not debt",
 };
 
 // The dossier's "Approximate valuation" block: what differs between the ends, then each end priced.
 function approximateLines(approximate: ApproximateValuation, named: (id: string) => string): string[] {
   const out = ["- Approximate valuation (the certified figures are withheld above; these bound them from stored lines, and are not certified):"];
+  if (approximate.loose) out.push("  - The widest end is loose: only total liabilities bound its debt, so it decides nothing. The Call is undecided at the conservative end, never PASS on it.");
   const money = (value: ExactRational | null, row: FactRow | undefined) => (value === null ? "no stored amount" : displayValue(value, "currency", row?.currency ?? "USD"));
   for (const line of approximate.debt?.lines ?? []) {
     out.push(`  - Debt line ${line.concept}: ${money(line.amount, approximate.debt!.rows[0])}, ${RANGE_WHY[line.why]}; counted at the widest end only.`);

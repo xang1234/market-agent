@@ -1341,7 +1341,7 @@ test("reported EPS growth and its consensus gap need both years' diluted EPS on 
 
 // A 10-K's balance sheet read for lines that may hold debt on its own date (#886), by default COST's FY2026 one, which reads in full.
 const faceAt = (overrides: Partial<BalanceFaceRead> = {}): BalanceFaceRead => ({
-  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, failure: null,
+  period_end: FY, source_id: INDEX_SOURCE, evidence_ref: INDEX, evidence_hash: "c".repeat(64), statement_role: ROLE, unread_debt_lines: [], off_face_debt_lines: [], finance_lease_lines: {}, unread_debt_amounts: null, liabilities_ceiling: null, failure: null,
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z", ...overrides,
 });
 
@@ -1460,6 +1460,20 @@ test("an open high end declines the conservative reverse DCF and names the open 
   assert.ok(approximate.reverse_dcf.conservative.text.includes("no stored amount"), approximate.reverse_dcf.conservative.text);
   assert.ok(renderDossierMarkdown(dossier).includes("  - Debt line us-gaap:NotesPayableCurrent: no stored amount, presented on the balance sheet and read by no stored line; counted at the widest end only."));
   assert.equal(derived(dossier, approximate.net_cash.optimistic!).numeric_value, SHAPES.COST.net_cash, "the optimistic end is the stored lines alone");
+});
+
+test("a conservative end the liabilities ceiling closes is labelled loose, and the ceiling is named as no debt", () => {
+  const dossier = faceDossier(ok([faceAt({ unread_debt_lines: ["orcl:NotesPayable"], liabilities_ceiling: { value: "9000000000", subtracted: ["StockholdersEquity"] } })]));
+  const approximate = approximateOf(dossier)!;
+  assert.equal(approximate.loose, true);
+  assert.ok(approximate.end_labels.conservative.endsWith("conservative end loose (at most total liabilities)"), approximate.end_labels.conservative);
+  assert.equal(derived(dossier, approximate.net_cash.conservative!).label, `Net cash, approximate (${approximate.end_labels.conservative})`);
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /  - Debt line us-gaap:LiabilitiesAndStockholdersEquity: \$9[.0]*B, at most total liabilities: the balance sheet less its equity, an upper bound and not debt; counted at the widest end only\./u);
+  assert.ok(markdown.includes("  - The widest end is loose: only total liabilities bound its debt, so it decides nothing. The Call is undecided at the conservative end, never PASS on it."), markdown);
+  assert.ok(!derived(dossier, approximate.net_cash.conservative!).formula.includes("counted in full"), "the ceiling, not the lines, bounds it");
+  assert.equal(approximateOf(faceDossier(ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })])))!.loose, false);
+  assert.ok(!renderDossierMarkdown(faceDossier(ok([faceAt({ off_face_debt_lines: ["LongTermDebtCurrent"] })]))).includes("is loose"));
 });
 
 test("a certified valuation has no approximate field", () => {
