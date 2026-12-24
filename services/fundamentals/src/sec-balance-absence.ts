@@ -118,8 +118,8 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
   const linesWithin = (stops: ReadonlyArray<string>, ...totals: ReadonlyArray<string>) => new Set(lines.filter(([start]) => {
     for (let id: string | undefined = start, seen = new Set<string>(); id !== undefined && !seen.has(id); id = parentOf(id)) {
       seen.add(id);
+      if (isUsGaapLine(id, ...stops)) return false; // first, so a total ever listed in both fails closed
       if (isUsGaapLine(id, ...totals)) return true;
-      if (isUsGaapLine(id, ...stops)) return false;
     }
     return false;
   }).map(name));
@@ -302,7 +302,7 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
 // statement's own calculation places it: a debit line added into Assets is a
 // cash-side line (SecBalanceSheetFace.assets), a line inside Assets or equity
 // holds no debt (outsideLiabilities), and one inside liabilities or equity holds
-// no cash (outsideAssets), so the debt discount leaves the debt side alone. Unclassified
+// no cash (outsideAssets), so the debt discount leaves only the debt side unread. Unclassified
 // "other assets" lines are here, never in HOLDS_NO_COMPONENT: DE's OtherAssets
 // holds equity-method investments and restricted cash. Finance-arm receivables, a
 // disposal group's liabilities, unmapped borrowings and insurance, bank or

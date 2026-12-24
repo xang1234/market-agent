@@ -947,9 +947,17 @@ test("a net-assets face (Assets and Liabilities under equity) hides neither side
   (tags["us-gaap_Assets"]!.calculation as Record<string, unknown>)[MSFT_ROLE] = { parentTag: "us-gaap_StockholdersEquity", weight: 1 };
   (tags["us-gaap_Liabilities"]!.calculation as Record<string, unknown>)[MSFT_ROLE] = { parentTag: "us-gaap_StockholdersEquity", weight: -1 };
   tags.acme_LoanPayable = { xbrltype: "monetaryItemType", nsuri: "http://acme.example/2026", presentation: [MSFT_ROLE], localname: "LoanPayable", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesCurrent", weight: 1 } } };
+  // Lines straight under the side totals and the noncurrent subtotals stop there too.
+  for (const [id, parent, crdr] of [["acme_Vault", "us-gaap_Assets", "debit"], ["acme_Escrow", "us-gaap_AssetsNoncurrent", "debit"],
+    ["acme_Bonds", "us-gaap_Liabilities", "credit"], ["acme_TermLoan", "us-gaap_LiabilitiesNoncurrent", "credit"]] as const) {
+    tags[id] = { xbrltype: "monetaryItemType", nsuri: "http://acme.example/2026", presentation: [MSFT_ROLE], localname: id.slice(5), crdr, calculation: { [MSFT_ROLE]: { parentTag: parent, weight: 1 } } };
+  }
+  for (const [id, parent] of [["us-gaap_AssetsNoncurrent", "us-gaap_Assets"], ["us-gaap_LiabilitiesNoncurrent", "us-gaap_Liabilities"]] as const) {
+    tags[id] = { xbrltype: "monetaryItemType", nsuri: "http://fasb.org/us-gaap/2025", presentation: [MSFT_ROLE], localname: id.slice(8), crdr: parent.endsWith("Assets") ? "debit" : "credit", calculation: { [MSFT_ROLE]: { parentTag: parent, weight: 1 } } };
+  }
   const face = secBalanceSheetFace(copy)!;
-  assert.ok(unreadCashOf(face).includes("acme:FundsHeldInTrust"));
-  assert.ok(unreadDebtOf(face).includes("acme:LoanPayable"));
+  for (const line of ["acme:FundsHeldInTrust", "acme:Vault", "acme:Escrow"]) assert.ok(unreadCashOf(face).includes(line), line);
+  for (const line of ["acme:LoanPayable", "acme:Bonds", "acme:TermLoan"]) assert.ok(unreadDebtOf(face).includes(line), line);
 });
 
 test("lseChildren lists the direct calculation children of LiabilitiesAndStockholdersEquity", () => {
