@@ -113,19 +113,21 @@ export function secBalanceSheetFace(metaLinks: unknown): SecBalanceSheetFace | n
   };
   // The lines whose calculation path reaches one of the totals. Any weight: a contra-asset subtracts into Assets,
   // treasury stock into equity, and either is still inside that total. The line itself too: an equity total
-  // presented on its own line is equity.
-  const linesWithin = (...totals: ReadonlyArray<string>) => new Set(lines.filter(([start]) => {
+  // presented on its own line is equity. The walk stops at its own side's totals: on a net-assets face (equity =
+  // Assets - Liabilities) a line under Assets is still an asset line, one under Liabilities still a liability (#967).
+  const linesWithin = (stops: ReadonlyArray<string>, ...totals: ReadonlyArray<string>) => new Set(lines.filter(([start]) => {
     for (let id: string | undefined = start, seen = new Set<string>(); id !== undefined && !seen.has(id); id = parentOf(id)) {
       seen.add(id);
       if (isUsGaapLine(id, ...totals)) return true;
+      if (isUsGaapLine(id, ...stops)) return false;
     }
     return false;
   }).map(name));
   return {
     role,
     concepts: new Map(lines.map((line) => [name(line), line[1].crdr as "debit" | "credit"] as const)),
-    outsideLiabilities: linesWithin("Assets", ...EQUITY_TOTALS),
-    outsideAssets: linesWithin("Liabilities", "LiabilitiesAndStockholdersEquity", ...EQUITY_TOTALS),
+    outsideLiabilities: linesWithin(["Liabilities", "LiabilitiesCurrent", "LiabilitiesNoncurrent"], "Assets", ...EQUITY_TOTALS),
+    outsideAssets: linesWithin(["Assets", "AssetsCurrent", "AssetsNoncurrent"], "Liabilities", "LiabilitiesAndStockholdersEquity", ...EQUITY_TOTALS),
     lseChildren: new Map(onRole.filter(([id, tag]) => typeof tag.localname === "string" && isUsGaapLine(parentOf(id), "LiabilitiesAndStockholdersEquity"))
       .map((line) => [name(line), Number(stepOf(line[0])!.weight)] as const).sort(([left], [right]) => left.localeCompare(right))),
     assets: new Set(lines.filter(([id, tag]) => tag.crdr === "debit" && addsIntoAssets(id)).map(name)),
@@ -297,7 +299,10 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
 // holding debt. Any other unmapped concept fails closed on BOTH sides, because
 // XBRL crdr reflects debit/credit balance rather than asset/liability section
 // (e.g. a contra-liability debt discount has crdr="debit"), unless the
-// statement's own calculation adds it into Assets (SecBalanceSheetFace.assets). Unclassified
+// statement's own calculation places it: a debit line added into Assets is a
+// cash-side line (SecBalanceSheetFace.assets), a line inside Assets or equity
+// holds no debt (outsideLiabilities), and one inside liabilities or equity holds
+// no cash (outsideAssets), so the debt discount leaves the debt side alone. Unclassified
 // "other assets" lines are here, never in HOLDS_NO_COMPONENT: DE's OtherAssets
 // holds equity-method investments and restricted cash. Finance-arm receivables, a
 // disposal group's liabilities, unmapped borrowings and insurance, bank or

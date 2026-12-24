@@ -586,7 +586,7 @@ test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borro
   assert.deepEqual(surveyedSides("ORCL"), ["debt"], "ORCL: NotesPayableCurrent");
   assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: RestrictedCashCurrent; LongTermDebt, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
   assert.deepEqual(surveyedSides("ADBE"), ["debt"], "ADBE: LongTermDebt");
-  assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: deposits, trading lines and company lines");
+  assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: its trading and company lines keep cash unread; its deposits, liabilities, keep only debt unread (#965)");
 });
 
 test("no line sits in two lists, a cash-side line never blocks debt, and the lines left out fail closed on both sides", () => {
@@ -760,6 +760,7 @@ test("PLTR's customer deposits and ABT's long-term liabilities line read for the
   assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { cik: REVIEWED_887.ABT.cik }), { cash: [], debt: pltrDeposits }, "PLTR's lines on another CIK");
   assert.deepEqual(unreadOf(REVIEWED_887.ABT, { cik: REVIEWED_887.PLTR.cik }).debt, ["abt:PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities"], "ABT's line on another CIK");
   const flipped = withLine(REVIEWED_887.PLTR.metaLinks, "pltr_CustomerDepositCurrent", { ...tagOf(REVIEWED_887.PLTR, "pltr_CustomerDepositCurrent"), crdr: "debit" });
+  // Its place under liabilities already keeps it off the cash side (#965), so only the debt half tests the review's balance.
   assert.deepEqual(unreadOf(REVIEWED_887.PLTR, { metaLinks: flipped }), { cash: [], debt: ["pltr:CustomerDepositCurrent"] }, "a reviewed line with another balance");
   const abtLine = "abt_PostEmploymentObligationsDeferredIncomeTaxesAndOtherLongTermLiabilities";
   const abtFlipped = withLine(REVIEWED_887.ABT.metaLinks, abtLine, { ...tagOf(REVIEWED_887.ABT, abtLine), crdr: "debit" });
@@ -934,6 +935,21 @@ test("a line with no calculation path, or one under Assets, stays unread cash (#
   assert.ok(investments.assets.has("acme:Investments"));
   assert.ok(unreadCashOf(investments).includes("acme:Investments"));
   assert.ok(!unreadDebtOf(investments).includes("acme:Investments"));
+});
+
+test("a net-assets face (Assets and Liabilities under equity) hides neither side's lines (#967)", () => {
+  // A fund or trust may compute equity as assets less liabilities. A line under Assets is still an asset line,
+  // and a line under Liabilities still a liability line: the walk stops at the other side's total.
+  const copy = structuredClone(withLine(METALINKS.MSFT, "acme_FundsHeldInTrust", {
+    nsuri: "http://acme.example/2026", localname: "FundsHeldInTrust", crdr: "debit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_AssetsCurrent", weight: 1 } },
+  })) as MetaLinksTags;
+  const tags = Object.values(copy.instance)[0]!.tag;
+  (tags["us-gaap_Assets"]!.calculation as Record<string, unknown>)[MSFT_ROLE] = { parentTag: "us-gaap_StockholdersEquity", weight: 1 };
+  (tags["us-gaap_Liabilities"]!.calculation as Record<string, unknown>)[MSFT_ROLE] = { parentTag: "us-gaap_StockholdersEquity", weight: -1 };
+  tags.acme_LoanPayable = { xbrltype: "monetaryItemType", nsuri: "http://acme.example/2026", presentation: [MSFT_ROLE], localname: "LoanPayable", crdr: "credit", calculation: { [MSFT_ROLE]: { parentTag: "us-gaap_LiabilitiesCurrent", weight: 1 } } };
+  const face = secBalanceSheetFace(copy)!;
+  assert.ok(unreadCashOf(face).includes("acme:FundsHeldInTrust"));
+  assert.ok(unreadDebtOf(face).includes("acme:LoanPayable"));
 });
 
 test("lseChildren lists the direct calculation children of LiabilitiesAndStockholdersEquity", () => {
