@@ -914,7 +914,7 @@ test("secStatedValue returns null when two points for the date disagree", () => 
 
 test("liabilitiesCeiling subtracts the equity totals that add into L&SE, a negative one too", () => {
   assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(msftTotals), K25.accn, D25), { value: "1200", subtracted: ["StockholdersEquity"] });
-  // The same in every arrival order of the points.
+  // The same in the original, reversed and interleaved arrival orders of the points.
   const later = { ...K25, accn: "0000000001-27-000010", filed: "2027-02-20" };
   const points = { LiabilitiesAndStockholdersEquity: [at("1000"), at("990", later)], StockholdersEquity: [at("-200"), at("-210", later)], Liabilities: [at("1200")] };
   const reversed = Object.fromEntries(Object.entries(points).map(([concept, values]) => [concept, [...values].reverse()]));
@@ -964,7 +964,7 @@ const arriving = (facts: SecCompanyFacts, order: Arrival): SecCompanyFacts => ({
 });
 const LATER_10K = { ...K25, accn: "0000000001-27-000010", fy: 2026, filed: "2027-02-20" };
 
-test("unreadDebtAmounts is the same in every arrival order of the points and the lines (#966)", () => {
+test("unreadDebtAmounts is the same in the original, reversed and interleaved arrival orders of the points and the lines (#966)", () => {
   const facts = multiFactsOf({
     OtherLiabilitiesNoncurrent: [at("42"), at("43", LATER_10K), at("42")],
     // The 10-K states two amounts for the date: none stands.
@@ -977,7 +977,7 @@ test("unreadDebtAmounts is the same in every arrival order of the points and the
   for (const order of ARRIVALS) assert.deepEqual(unreadDebtAmounts(arriving(facts, order), K25.accn, D25, order(unread)), expected);
 });
 
-test("readSecBalanceFace reads the same in every arrival order of the companyfacts points (#966)", async () => {
+test("readSecBalanceFace reads the same in the original, reversed and interleaved arrival orders of the companyfacts points (#966)", async () => {
   // MSFT's FY2026 10-K, with two unread lines it states: one beside a later filing's amount, one twice and differently.
   const filing = { accn: K26, fy: 2026, fp: "FY", form: "10-K", filed: "2026-07-29" };
   const point = (val_token: string, by = filing) => ({ ...by, end: "2026-06-30", val: Number(val_token), val_token });

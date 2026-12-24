@@ -386,7 +386,10 @@ function companyValuation(dossier: TurnDossier, query: string, settings: Setting
   const debtWhy = "certified total debt is withheld, so every debt line whose placement the filing does not prove is";
   const conservativeWhy = [
     approximate.cash && "a cash component reported before is missing on this date, so the cash components present are all that count",
-    approximate.debt && `${debtWhy} counted in full`,
+    // A loose end counts the unplaced lines at no amount of their own: the ceiling bounds them in their place.
+    approximate.debt && (approximate.loose
+      ? "certified total debt is withheld, so only total liabilities bound every debt line whose placement the filing does not prove"
+      : `${debtWhy} counted in full`),
   ].filter(Boolean).join("; and ");
   const conservative = approximate.inputs.conservative
     ? run(approximate.inputs.conservative, "approximate_conservative", `On approximate net cash, ${approximate.end_labels.conservative.replaceAll(" at", " counted at")}: ${conservativeWhy}. Not certified${approximate.loose ? ". Loose: debt counted at most at total liabilities. This end decides nothing: the Call is undecided, never PASS on it, and the narrower end is not the answer." : "; judge on this end."}`)

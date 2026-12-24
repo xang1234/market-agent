@@ -479,6 +479,9 @@ test("a conservative end the liabilities ceiling closes is loose: it decides not
   assert.ok(conservative?.status === "ok", JSON.stringify(loose));
   assert.ok(conservative.approximate_note!.includes("Loose: debt counted at most at total liabilities. This end decides nothing: the Call is undecided, never PASS on it, and the narrower end is not the answer."), conservative.approximate_note);
   assert.ok(!conservative.approximate_note!.includes("judge on this end"), conservative.approximate_note);
+  // The ceiling bounds the unplaced lines in their place: none is counted in full.
+  assert.ok(!conservative.approximate_note!.includes("counted in full"), conservative.approximate_note);
+  assert.ok(conservative.approximate_note!.includes("only total liabilities bound every debt line whose placement the filing does not prove"), conservative.approximate_note);
   const optimistic = loose.status === "ok" ? loose.companies[1] : undefined;
   assert.ok(optimistic?.status === "ok" && optimistic.approximate_note!.includes("The end to judge on is loose, so this is not the answer."), JSON.stringify(optimistic));
   const lines = computeValuation(withheldDossier(faceRead({ off_face_debt_lines: ["LongTermDebtCurrent"] })), { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
