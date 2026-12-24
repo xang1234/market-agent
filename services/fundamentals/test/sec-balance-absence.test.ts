@@ -914,7 +914,7 @@ test("secStatedValue returns null when two points for the date disagree", () => 
 
 test("liabilitiesCeiling subtracts the equity totals that add into L&SE, a negative one too", () => {
   assert.deepEqual(liabilitiesCeiling(lseFace(), multiFactsOf(msftTotals), K25.accn, D25), { value: "1200", subtracted: ["StockholdersEquity"] });
-  // The same in the original, reversed and interleaved arrival orders of the points.
+  // The same in the original and reversed arrival orders of the points.
   const later = { ...K25, accn: "0000000001-27-000010", filed: "2027-02-20" };
   const points = { LiabilitiesAndStockholdersEquity: [at("1000"), at("990", later)], StockholdersEquity: [at("-200"), at("-210", later)], Liabilities: [at("1200")] };
   const reversed = Object.fromEntries(Object.entries(points).map(([concept, values]) => [concept, [...values].reverse()]));
