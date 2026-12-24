@@ -9,6 +9,7 @@ alter table balance_sheet_face_reads add column if not exists liabilities_ceilin
 alter table balance_sheet_face_reads drop constraint if exists balance_sheet_face_reads_debt_bound_check;
 alter table balance_sheet_face_reads add constraint balance_sheet_face_reads_debt_bound_check check (
   (unread_debt_amounts is null or (failure is null and jsonb_typeof(unread_debt_amounts) = 'array'))
-  and (liabilities_ceiling is null or (failure is null and jsonb_typeof(liabilities_ceiling) = 'object'
-    and jsonb_typeof(liabilities_ceiling -> 'value') = 'string' and jsonb_typeof(liabilities_ceiling -> 'subtracted') = 'array'))
+  -- A missing key reads as null, which a check passes: coalesce makes it a violation.
+  and (liabilities_ceiling is null or coalesce(failure is null and jsonb_typeof(liabilities_ceiling) = 'object'
+    and jsonb_typeof(liabilities_ceiling -> 'value') = 'string' and jsonb_typeof(liabilities_ceiling -> 'subtracted') = 'array', false))
 );
