@@ -7,7 +7,7 @@ import { createFact } from "../../evidence/src/fact-repo.ts";
 import { recordFactPrecisionAttestation } from "../../evidence/src/financial-attestations.ts";
 import { recordFactFinancialContext } from "../../evidence/src/financial-context.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
-import { loadIssuerConsensus, loadIssuerFacts, loadIssuerSegments, loadTurnDossier } from "../src/dossier-loaders.ts";
+import { loadIssuerConsensus, loadIssuerFacts, loadIssuerSegments, loadStoredFilings, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { buildTurnDossier, renderDossierMarkdown } from "../src/dossier.ts";
 import { companyRead } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, GOLDEN_COMPANIES, GOLDEN_SOURCE_ID, seedGoldenDataset } from "./golden/dataset.ts";
@@ -122,4 +122,32 @@ test("the accounting lines, segment operating income and geographic revenue are 
   assert.match(markdown, /\n### Revenue by geography, Q4 FY2026 \(only period on file; no prior geographic history\)\n- United States: \$31\.05B \[F\d+\], 50\.00% \[D\d+\] of revenue\n/u);
   // 12.914B of R&D on 209.911B of FY2026 revenue.
   assert.match(markdown, /\n- R&D % of revenue \(FY2026\): 6\.15% \[D\d+\]\n/u);
+});
+
+test("filings filed the same day are ordered by accession, latest first, never by their random document ids", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for dossier loader coverage");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-stored-filings-order");
+  const client = await connectedClient(t, databaseUrl);
+  await seedGoldenDataset(client);
+  const filedAt = "2026-08-20T21:00:00Z";
+  // The later accession has the higher-sorting document id's opposite; one with no accession sorts last.
+  const filing = async (documentId: string, accession: string | null) => {
+    await client.query(
+      `insert into documents (document_id, source_id, kind, title, published_at, content_hash, raw_blob_id, parse_status, created_at, provider_doc_id)
+       values ($1::uuid, $2::uuid, 'filing', '10-Q', $3::timestamptz, $4, 'blob:' || $1, 'parsed', $3::timestamptz, $5)`,
+      [documentId, GOLDEN_SOURCE_ID, filedAt, `sha256:${createHash("sha256").update(documentId).digest("hex")}`, accession],
+    );
+    await client.query(
+      `insert into mentions (document_id, subject_kind, subject_id, prominence, confidence, created_at) values ($1::uuid, 'issuer', $2::uuid, 'headline', 1, $3::timestamptz)`,
+      [documentId, NVDA.issuer_id, filedAt],
+    );
+  };
+  await filing("00000000-0000-4000-8000-000000000001", null);
+  await filing("00000000-0000-4000-8000-000000000002", "0001045810-26-000001");
+  await filing("ffffffff-0000-4000-8000-000000000003", "0001045810-26-000002");
+  const filings = await loadStoredFilings(client as unknown as QueryExecutor, { issuer_id: NVDA.issuer_id, as_of: AS_OF, user_id: null }, "10-Q", 20);
+  assert.deepEqual(filings.filter((row) => row.filed_on === "2026-08-20").map((row) => row.accession), ["0001045810-26-000002", "0001045810-26-000001", null]);
 });

@@ -1623,7 +1623,7 @@ export async function searchFilingClaims(db: QueryExecutor, read: IssuerRead & R
     "c.text_canonical ilike $7::text desc");
 }
 
-/** The company's latest stored filings of a form, filed and stored by the cutoff and visible to the user, newest first. */
+/** The company's latest stored filings of a form, filed and stored by the cutoff and visible to the user, newest first: on one day, by accession. */
 export async function loadStoredFilings(db: QueryExecutor, read: IssuerRead, form: FilingForm, limit: number): Promise<StoredFiling[]> {
   const { rows } = await db.query<Omit<StoredFiling, "filed_on"> & { published_at: Date | string }>(
     `select d.document_id::text as document_id, d.source_id::text as source_id, d.title as form, d.published_at,
@@ -1636,7 +1636,7 @@ export async function loadStoredFilings(db: QueryExecutor, read: IssuerRead, for
         and d.deleted_at is null and d.parse_status <> 'superseded'
         and d.created_at <= $2::timestamptz and d.published_at <= $2::timestamptz
         and (s.user_id is null or s.user_id = $3::uuid)
-      order by d.published_at desc, d.document_id
+      order by d.published_at desc, d.provider_doc_id desc nulls last, d.document_id
       limit $5::int`,
     [read.issuer_id, read.as_of, read.user_id, form, limit],
   );
