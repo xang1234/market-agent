@@ -550,6 +550,14 @@
               "description": "Analyst commentary written on a financial answer's results, shown apart from that answer.",
               "const": true
             },
+            "agent_opinion": {
+              "description": "A Pod IC memo: the agent's opinion, shown headed as such and dated, with no verification label (ADR 0007).",
+              "const": true
+            },
+            "analyst_mode": {
+              "description": "The mode a user's question asked for, when it was not factual (ADR 0007).",
+              "const": "pod_ic"
+            },
             "commentary": {
               "description": "Analyst commentary as its parts, beside its segments (the same answer as one Markdown text), so a reader can lead with its inferences.",
               "type": "array",

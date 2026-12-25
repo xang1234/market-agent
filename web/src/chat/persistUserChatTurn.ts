@@ -1,16 +1,14 @@
 import { authenticatedJson } from '../http/authFetch.ts'
-import type { ChatResearchMode } from './composer.ts'
+import { turnRequest } from './composer.ts'
 import type { ChatMessage } from './messageTypes.ts'
 
+// content is the turn's text as the composer formats it; a leading /ic is sent as the mode.
 export async function persistUserChatTurn(input: {
   threadId: string
   userId: string
   content: string
-  mode?: ChatResearchMode
 }): Promise<ChatMessage> {
-  const payload = input.mode === 'pod_ic'
-    ? { content: input.content, mode: 'pod_ic' as const }
-    : { content: input.content }
+  const payload = turnRequest(input.content)
   const body = await authenticatedJson<{ message?: ChatMessage }>(`/v1/chat/threads/${encodeURIComponent(input.threadId)}/messages`, {
     userId: input.userId,
     method: 'POST',

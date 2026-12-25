@@ -126,6 +126,10 @@ export type RichTextBlock = BaseBlock & {
   segments: ReadonlyArray<RichTextSegment>
   // Commentary written on a financial answer's results, shown apart from it.
   analyst_commentary?: true
+  // A Pod IC memo: the agent's opinion, headed as such and never labelled verified (ADR 0007).
+  agent_opinion?: true
+  // The mode a user's question asked for, when it was not factual.
+  analyst_mode?: 'pod_ic'
   // The same commentary as its parts, so it can lead with its inferences.
   // Messages saved before it have only segments.
   commentary?: ReadonlyArray<CommentaryPart>

@@ -1,3 +1,4 @@
+import { turnRequest } from './composer.ts'
 import { CHAT_SSE_EVENT_TYPES, type ChatSseEvent } from './sseEventTypes.ts'
 
 type ChatTurnStreamCallbacks = {
@@ -23,10 +24,12 @@ export function openChatTurnStream(
   callbacks: ChatTurnStreamCallbacks,
   EventSourceCtor: typeof EventSource = EventSource,
 ): EventSource {
+  // A turn it starts says its mode explicitly, factual included (ADR 0007).
+  const asked = input.attach ? null : turnRequest(input.userIntent)
   const params = new URLSearchParams({
     run_id: input.runId,
     turn_id: input.turnId ?? input.runId,
-    ...(input.attach ? {} : { user_intent: input.userIntent }),
+    ...(asked ? { user_intent: asked.content, mode: asked.mode } : {}),
     user_id: input.userId,
     ...(input.attach ? { attach: '1' } : { live_prose: '1' }),
     ...(input.afterSeq ? { last_event_id: String(input.afterSeq) } : {}),

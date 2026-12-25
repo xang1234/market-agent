@@ -16,7 +16,6 @@ import {
 import { parseThreadMessages, type ChatMessage, type RunRef } from './messageTypes.ts'
 import { openChatTurnStream } from './openChatTurnStream.ts'
 import type { ChatSseEvent } from './sseEventTypes.ts'
-import { detectChatMode } from './composer.ts'
 import { persistUserChatTurn } from './persistUserChatTurn.ts'
 import { createThread } from './threadActions.ts'
 import { cachedThreadHistory, forgetThreadHistory, rememberThreadHistory } from './threadHistoryCache.ts'
@@ -255,13 +254,7 @@ export function useChatSession({ userId, threadId, navigate, onThreadCreated }: 
     }
     let message: ChatMessage
     try {
-      const mode = detectChatMode(turn.text)
-      message = await persistUserChatTurn({
-        threadId: sendThreadId,
-        userId,
-        content: turn.text,
-        ...(mode === 'pod_ic' ? { mode } : {}),
-      })
+      message = await persistUserChatTurn({ threadId: sendThreadId, userId, content: turn.text })
     } catch (caught) {
       fail(caught)
       return
