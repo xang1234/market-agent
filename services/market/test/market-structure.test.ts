@@ -98,6 +98,26 @@ test("computeLiquidity declines with a named reason on too few sessions, a sessi
   assert.equal(halted.adv_60d_usd.ok ? "ok" : halted.adv_60d_usd.reason, "zero_or_missing_volume");
 });
 
+test("daysToExit and the volume check refuse an infinite ADV or volume", () => {
+  assert.equal(daysToExit(50_000_000, Number.POSITIVE_INFINITY), null);
+  assert.equal(daysToExit(Number.POSITIVE_INFINITY, 250_000_000), null);
+  const result = computeLiquidity(nySeries(weekdays(20).map((date, n) => ({ date, close: 100, volume: n === 7 ? Number.POSITIVE_INFINITY : 1e6 }))));
+  assert.equal(result.ok ? "ok" : result.reason, "zero_or_missing_volume");
+});
+
+test("a bar whose high is below its low or whose close sits outside its range is an invalid price, named by the same session whatever the arrival order", () => {
+  const dates = weekdays(25);
+  const rows = dates.map((date, n): Row => (n === 4 ? { date, close: 100, high: 99, low: 98 } : n === 9 ? { date, close: 100, high: 101, low: 102 } : { date, close: 100 }));
+  const detail = (series: Row[]) => {
+    const result = computeLiquidity(nySeries(series));
+    return result.ok ? "ok" : `${result.reason}: ${result.detail}`;
+  };
+  const forward = detail(rows);
+  assert.equal(forward, `invalid_price: the ${dates[4]} bar has no positive close, high and low with high ≥ close ≥ low`);
+  assert.equal(detail([...rows].reverse()), forward);
+  assert.equal(detail(dates.map((date, n) => (n === 2 ? { date, close: 100, high: 101, low: 102 } : { date, close: 100 }))).split(":")[0], "invalid_price");
+});
+
 test("computeRealizedVolatility annualizes the sample standard deviation of simple daily returns, with the 52-week range and drawdown", () => {
   // 252 returns alternating +2% and -1%: over any even window of N returns the
   // mean is 0.5%, every deviation is 1.5%, so the sample variance is N * 0.015^2 / (N - 1).
@@ -219,6 +239,17 @@ test("computeBenchmarkBeta declines under 30 shared return pairs, on a flat benc
   assert.equal(trimmed.return_pairs, 40);
   assert.equal(trimmed.window_start_date, d100[59]);
   assert.equal(trimmed.window_end_date, d100[99]);
+});
+
+test("a perfectly correlated pair reports correlation and R² of exactly 1, never a float above it", () => {
+  const dates = weekdays(40);
+  const benchmark = dates.map((_, n) => 100 + ((n * 6) % 7) + n * 0.3);
+  const target = [100];
+  for (let n = 1; n < benchmark.length; n++) target.push(target[n - 1]! * (1 + (1 + 6 / 997) * (benchmark[n]! / benchmark[n - 1]! - 1)));
+  const result = computeBenchmarkBeta(nySeries(dates.map((date, n) => ({ date, close: target[n]! }))), nySeries(dates.map((date, n) => ({ date, close: benchmark[n]! }))));
+  assert.ok(result.ok);
+  assert.equal(result.correlation, 1);
+  assert.equal(result.r_squared, 1);
 });
 
 test("computeIdiosyncraticMove splits a move into its market-implied and idiosyncratic parts", () => {

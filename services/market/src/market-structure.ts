@@ -92,9 +92,11 @@ const declined = <Reason extends string>(reason: Reason, detail: string): Declin
 
 function sessionBars(series: DailySeries): { ok: true; bars: SessionBar[] } | Declined<SeriesReason> {
   const bars = series.bars.map((bar) => ({ ...bar, date: dailyBarSessionDate(bar.ts, series.timeZone) }));
-  const invalid = bars.find((bar) => ![bar.close, bar.high, bar.low].every((price) => Number.isFinite(price) && price > 0));
-  if (invalid !== undefined) return declined("invalid_price", `the ${invalid.date} bar has no positive close, high or low`);
+  // Sorted first, so the bar named is the earliest bad session whatever order the bars arrived in.
   bars.sort((a, b) => a.date.localeCompare(b.date));
+  const invalid = bars.find((bar) =>
+    ![bar.close, bar.high, bar.low].every((price) => Number.isFinite(price) && price > 0) || !(bar.high >= bar.close && bar.close >= bar.low));
+  if (invalid !== undefined) return declined("invalid_price", `the ${invalid.date} bar has no positive close, high and low with high ≥ close ≥ low`);
   const repeat = bars.find((bar, n) => n > 0 && bar.date === bars[n - 1]!.date);
   if (repeat !== undefined) return declined("duplicate_session", `two bars fall on the ${repeat.date} session`);
   return { ok: true, bars };
@@ -109,7 +111,7 @@ function simpleReturns(bars: ReadonlyArray<SessionBar>): number[] {
 // Sessions needed to exit `positionUsd` trading `participation` of an average
 // day's dollar volume; null when the volume or participation cannot carry it.
 export function daysToExit(positionUsd: number, advUsd: number, participation = POD_PARTICIPATION): number | null {
-  if (!(positionUsd >= 0) || !(advUsd > 0) || !(participation > 0 && participation <= 1)) return null;
+  if (!(Number.isFinite(positionUsd) && positionUsd >= 0) || !(Number.isFinite(advUsd) && advUsd > 0) || !(participation > 0 && participation <= 1)) return null;
   return positionUsd / (advUsd * participation);
 }
 
@@ -122,7 +124,7 @@ export function computeLiquidity(series: DailySeries): LiquidityResult {
   if (!prepared.ok) return prepared;
   const { bars } = prepared;
   if (bars.length < 20) return declined("insufficient_bars", `20-day ADV needs 20 sessions; got ${bars.length}`);
-  const noVolume = (window: ReadonlyArray<SessionBar>) => window.find((bar) => !(bar.volume > 0));
+  const noVolume = (window: ReadonlyArray<SessionBar>) => window.find((bar) => !(Number.isFinite(bar.volume) && bar.volume > 0));
   const last20 = bars.slice(-20);
   const silent = noVolume(last20);
   if (silent !== undefined) return declined("zero_or_missing_volume", `the ${silent.date} session has no volume`);
@@ -234,7 +236,8 @@ export function computeBenchmarkBeta(
   if (!(stt > 0)) return declined("zero_target_variance", "the target's returns do not vary over the window");
 
   const beta = stb / sbb;
-  const correlation = stb / Math.sqrt(stt * sbb);
+  // Rounding can carry a perfect fit just past 1.
+  const correlation = Math.min(1, Math.max(-1, stb / Math.sqrt(stt * sbb)));
   const targetCumulative = shared.at(-1)!.close / shared[0]!.close - 1;
   const benchmarkCumulative = benchmarkShared.at(-1)!.close / benchmarkShared[0]!.close - 1;
   return {
