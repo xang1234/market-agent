@@ -211,6 +211,32 @@ test("segments show each one's revenue and its share of the company's revenue fo
   assert.match(renderDossierMarkdown(annualSameDate), /\n### Segments, Q2 FY2027 \(only period on file; no prior segment history\)\n/u, "an annual row on the same date does not supply prior quarterly history");
 });
 
+test("a segment's operating margin takes the operating income of its revenue's own duration, never a longer period ending that day", () => {
+  const seg = (metric: string, start: string, value: string, extra: Partial<FactRow> = {}) =>
+    ({ ...fact(metric, "fiscal_q", "2026-07-26", value, { fiscal_year: 2027, fiscal_period: "Q2", period_start: start, ...extra }), fact_id: stableUuid(`dossier-test:segment-duration:${metric}:${start}`), segment_name: "Data Center" });
+  const revenue = [seg("revenue", "2026-04-27", "55200000000")];
+  const operating = [
+    // The 13-week quarter, its currency as filed with a stray space.
+    seg("operating_income", "2026-04-27", "33120000000", { currency: " usd" }),
+    // The 52-week year ending the same day, stored under the quarter's period kind.
+    seg("operating_income", "2025-07-28", "120000000000"),
+  ];
+  for (const order of [(rows: typeof operating) => rows, (rows: typeof operating) => [...rows].reverse()]) {
+    const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok(revenue), segment_operating_income: ok(order(operating)) })] });
+    const section = dossier.companies[0]!.segments;
+    assert.equal(section.status, "ok");
+    const [center] = section.data.rows;
+    assert.ok(center!.operating_margin !== undefined, "the quarter's own operating income gives a margin");
+    assert.equal(entry(dossier, center!.operating_margin).value_text, "60.00%");
+    assert.deepEqual(derived(dossier, center!.operating_margin).operand_fact_ids, [operating[0]!.fact_id, revenue[0]!.fact_id]);
+  }
+  // The year alone is no quarter's operating income.
+  const yearOnly = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok(revenue), segment_operating_income: ok(operating.slice(1)) })] });
+  const alone = yearOnly.companies[0]!.segments;
+  assert.ok(alone.status === "ok");
+  assert.deepEqual([alone.data.rows[0]!.operating_income, alone.data.rows[0]!.operating_margin], [undefined, undefined]);
+});
+
 test("a segment shows its operating income and margin beside its revenue for the same period, and geography is a revenue mix of its own", () => {
   const seg = (metric: string, end: string, period: string, value: string, name: string) =>
     ({ ...fact(metric, "fiscal_q", end, value, { fiscal_year: 2027, fiscal_period: period }), fact_id: stableUuid(`dossier-test:segment:${metric}:${name}:${end}`), segment_name: name });

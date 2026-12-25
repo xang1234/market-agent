@@ -1830,12 +1830,13 @@ function segmentsSection(
     const revenue = book.fact(row, company, `${row.segment_name} revenue`);
     const shareId = share === null ? null : book.derived({ company, label: `${row.segment_name} share of revenue`, period: periodLabel(row), period_end: row.period_end!, value: share, unit: "percent",
       formula: total ? `${kind} revenue / company revenue` : `${kind} revenue / sum of ${kind} revenue`, primary: row, operands: total ? [row, total] : shown });
-    // Rows of two lengths ending that day (a 52- and a 53-week year) that state two figures are no one figure.
-    const incomes = operating.filter((each) => each.segment_name === row.segment_name && each.period_kind === row.period_kind && each.period_end === row.period_end)
+    // The same duration: a start each row carries must agree. Rows of two lengths ending that day that state two figures are no one figure.
+    const incomes = operating.filter((each) => each.segment_name === row.segment_name && each.period_kind === row.period_kind && each.period_end === row.period_end
+      && (each.period_start === null || row.period_start === null || each.period_start === row.period_start))
       .sort((a, b) => a.fact_id.localeCompare(b.fact_id));
     const income = incomes.every((each) => sameFactFigure(each, incomes[0]!)) ? incomes[0] : undefined;
     if (income === undefined) return { revenue, share: shareId };
-    const margin = (income.currency ?? "").toUpperCase() === (row.currency ?? "").toUpperCase() ? percentOf(rational(income.value)!, rational(row.value)!) : null;
+    const margin = (income.currency ?? "").trim().toUpperCase() === (row.currency ?? "").trim().toUpperCase() ? percentOf(rational(income.value)!, rational(row.value)!) : null;
     return {
       revenue,
       share: shareId,
