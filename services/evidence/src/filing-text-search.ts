@@ -83,6 +83,8 @@ const MIN_CONTEXT_CHARS = 120;
 const DEFAULT_FOOTNOTE_CONTEXT_CHARS = 750;
 const DEFAULT_RISK_MATCH_THRESHOLD = 0.28;
 const DEFAULT_RISK_UNCHANGED_THRESHOLD = 0.95;
+// A size a caller left out or gave as NaN or Infinity reads as its default.
+const finiteOr = (value: number | undefined, fallback: number) => (value !== undefined && Number.isFinite(value) ? value : fallback);
 
 const STOP_WORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
@@ -315,10 +317,10 @@ function minCoveringTokenSpan(
 export function searchFilingPassages(
   input: SearchFilingPassagesInput,
 ): FilingPassageMatch[] {
-  const maxResults = input.maxResults ?? DEFAULT_MAX_RESULTS;
+  const maxResults = finiteOr(input.maxResults, DEFAULT_MAX_RESULTS);
   if (maxResults <= 0 || input.text.length === 0) return [];
 
-  const targetChars = Math.max(MIN_CONTEXT_CHARS, input.contextChars ?? DEFAULT_CONTEXT_CHARS);
+  const targetChars = Math.max(MIN_CONTEXT_CHARS, finiteOr(input.contextChars, DEFAULT_CONTEXT_CHARS));
   const queryTerms = parseQueryTerms(input.query);
   if (queryTerms.length === 0) return [];
 
@@ -568,8 +570,8 @@ export function extractFootnoteTopics(
 ): FootnoteTopicMatch[] {
   if (item8Text.trim().length === 0) return [];
 
-  const maxPerTopic = Math.max(1, options?.maxPassagesPerTopic ?? 1);
-  const contextChars = Math.max(MIN_CONTEXT_CHARS, options?.contextChars ?? DEFAULT_FOOTNOTE_CONTEXT_CHARS);
+  const maxPerTopic = Math.max(1, finiteOr(options?.maxPassagesPerTopic, 1));
+  const contextChars = Math.max(MIN_CONTEXT_CHARS, finiteOr(options?.contextChars, DEFAULT_FOOTNOTE_CONTEXT_CHARS));
   const noteSpans = parseNoteSpans(item8Text, options?.blockStarts ?? lineStarts(item8Text));
   const notesStart = noteSpans[0]?.start ?? 0;
 

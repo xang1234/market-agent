@@ -275,3 +275,17 @@ test("extractFootnoteTopics reads McDonald's revenue disaggregation from its fra
   assert.match(revenue[0]!.quote, /This disaggregation and presentation of revenue/);
   for (const match of revenue) assert.doesNotMatch(match.quote, /deferred tax (?:assets|liabilities)/i, match.quote.slice(0, 120));
 });
+
+test("a non-finite maxResults, contextChars or maxPassagesPerTopic reads as its default", () => {
+  const text = tenKAnalystSections(fixture("aapl"))["7"] as FilingSection<TenKAnalystItem>;
+  const query = "gross margin foreign currency";
+  const byDefault = searchFilingPassages({ text: text.text, query });
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.deepEqual(searchFilingPassages({ text: text.text, query, maxResults: bad, contextChars: bad }), byDefault, String(bad));
+  }
+  const item8 = tenKAnalystSections(fixture("aapl"))["8"] as FilingSection<TenKAnalystItem>;
+  assert.deepEqual(
+    extractFootnoteTopics(item8.text, { blockStarts: item8.edges, maxPassagesPerTopic: Number.NaN, contextChars: Number.NaN }),
+    extractFootnoteTopics(item8.text, { blockStarts: item8.edges }),
+  );
+});
