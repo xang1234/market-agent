@@ -1,15 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { buildTurnDossier } from "../src/dossier.ts";
+import { stableUuid } from "../src/chat-ids.ts";
+import { buildTurnDossier, type CompanyRead, type FactRow, type SegmentFactRow } from "../src/dossier.ts";
 import {
   computeDriverModel,
   computeRiskRewardSkew,
   DRIVER_MODEL_VERSION,
   runDriverModelTool,
   tagDriverModel,
+  type DossierDriverModelRequest,
+  type DriverValue,
+  type Given,
 } from "../src/driver-model.ts";
-import { AS_OF, companyRead, ok, PRICE_SOURCE, QUARTERS, YEARS } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, year } from "./dossier-fixtures.ts";
+
+const filed = (value: string): Given => ({ value, kind: "reported_fact" });
+const observed = (value: string): Given => ({ value, kind: "market_observation" });
+const assumed = (value: string): Given => ({ value, kind: "analyst_assumption", basis: "peer range in the test" });
 
 test("operating_drivers: 5-year exact-rational projection with flat margins, zero dilution, and EV/EBITDA exit", () => {
   // Base revenue = 100, growth = 10% every year for 5 years.
@@ -19,7 +27,7 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
   // SBC = 2% rev -> FCF-less-SBC = 0.13 * rev
   // EBITDA = (0.20 + 0.05) * rev = 0.25 * rev; Year-5 EBITDA = 0.25 * 161.051 = 40.26275
   // Exit at 10x EV/EBITDA -> Terminal EV = 402.6275
-  // Hurdle rate = 10%:
+  // Required return (the owner's) = 10%:
   //   Each year's PV(FCF_t) = 0.15 * 100 * (1.1^t) / (1.1^t) = 15 exactly!
   //   Sum of 5 years PV(FCF) = 75 exactly!
   //   PV(Exit) = 402.6275 / 1.1^5 = 0.25 * 100 * 10 = 250 exactly!
@@ -29,7 +37,7 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
     mode: "operating_drivers",
     company: "ACME",
     horizon_years: 5,
-    base_revenue: "100",
+    base_revenue: filed("100"),
     revenue_growth: "0.10",
     target_operating_margin: "0.20",
     operating_margin_fade: "flat",
@@ -38,12 +46,11 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
     cash_tax_rate: "0.25",
     sbc_pct_revenue: "0.02",
     annual_share_dilution: "0",
-    hurdle_rate: "0.10",
     exit_metric: "ev_to_ebitda",
-    exit_multiple: "10",
-    shares: "10",
-    net_cash: "25",
-    current_price: "28",
+    exit_multiple: assumed("10"),
+    shares: filed("10"),
+    net_cash: filed("25"),
+    current_price: observed("28"),
     currency: "USD",
   });
 
@@ -52,9 +59,14 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
   assert.equal(result.mode, "operating_drivers");
   assert.equal(result.years.length, 5);
 
-  // ADR 0005: explicit separation of reported_fact vs analyst_assumption vs deterministic_result
-  assert.ok(result.inputs.reported_facts.every((item) => item.kind === "reported_fact"));
-  assert.ok(result.inputs.analyst_assumptions.every((item) => item.kind === "analyst_assumption"));
+  // ADR 0005/0007: every input carries its kind; the required return is the owner's, never the agent's.
+  const input = (label: string) => result.inputs.find((item) => item.label === label)!;
+  assert.deepEqual([input("Base revenue").kind, input("Shares").kind, input("Current share price").kind], ["reported_fact", "reported_fact", "market_observation"]);
+  assert.deepEqual(input("Required return"), { kind: "owner_policy", label: "Required return", value_text: "10.00%", numeric_value: "10", unit: "percent", basis: "the owner's fixed setting (ADR 0006)" });
+  assert.equal(input("Annual revenue growth").kind, "analyst_assumption");
+  assert.equal(input("Annual revenue growth").basis, "judgment");
+  assert.equal(input("Exit multiple (ev_to_ebitda)").basis, "peer range in the test");
+  assert.equal(result.years[0]!.fcf.label, "Year-1 FCF (NOPAT + D&A − capex; excludes working-capital change)");
   assert.equal(result.value_per_share.kind, "deterministic_result");
   assert.equal(result.price_gap.kind, "deterministic_result");
 
@@ -70,8 +82,6 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
   assert.equal(result.terminal_ev.numeric_value, "402.6275");
   assert.equal(result.pv_cash_flows.numeric_value, "75");
   assert.equal(result.pv_exit_value.numeric_value, "250");
-  assert.equal(result.net_cash_bridge.numeric_value, "25");
-  assert.equal(result.net_cash_bridge.kind, "reported_fact");
   assert.equal(result.implied_equity_value.numeric_value, "350");
   assert.equal(result.value_per_share.numeric_value, "35");
   assert.equal(result.value_per_share.value_text, "$35.00");
@@ -88,19 +98,18 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
   const atFair = computeDriverModel({
     mode: "operating_drivers",
     horizon_years: 5,
-    base_revenue: "100",
+    base_revenue: filed("100"),
     revenue_growth: "0.10",
     target_operating_margin: "0.20",
     operating_margin_fade: "flat",
     da_pct_revenue: "0.05",
     capex_pct_revenue: "0.05",
     cash_tax_rate: "0.25",
-    hurdle_rate: "0.10",
     exit_metric: "ev_to_ebitda",
-    exit_multiple: "10",
-    shares: "10",
-    net_cash: "25",
-    current_price: "35",
+    exit_multiple: assumed("10"),
+    shares: filed("10"),
+    net_cash: filed("25"),
+    current_price: observed("35"),
   });
   assert.equal(atFair.status, "ok");
   assert.equal(atFair.mode, "operating_drivers");
@@ -109,12 +118,12 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
   assert.ok(Math.abs(Number(atFair.implied_irr.irr.numeric_value) - 10) <= 0.01);
 });
 
-test("operating_drivers: 3-year per-year growth path, linear margin fade, share dilution, and all exit metrics", () => {
+test("operating_drivers: 3-year per-year growth path, linear margin fade, share dilution, and the FCF exit", () => {
   const result = computeDriverModel({
     mode: "operating_drivers",
     horizon_years: 3,
-    base_revenue: "1000",
-    base_operating_margin: "0.10",
+    base_revenue: filed("1000"),
+    base_operating_margin: filed("0.10"),
     revenue_growth: ["0.20", "0.15", "0.10"],
     target_operating_margin: "0.25",
     operating_margin_fade: "linear",
@@ -122,12 +131,11 @@ test("operating_drivers: 3-year per-year growth path, linear margin fade, share 
     capex_pct_revenue: "0.06",
     cash_tax_rate: "0.20",
     annual_share_dilution: "0.02",
-    hurdle_rate: "0.10",
     exit_metric: "ev_to_ebit",
-    exit_multiple: "15",
-    shares: "100",
-    net_cash: "-200",
-    current_price: "35",
+    exit_multiple: assumed("15"),
+    shares: filed("100"),
+    net_cash: filed("-200"),
+    current_price: observed("35"),
   });
 
   assert.equal(result.status, "ok");
@@ -147,24 +155,23 @@ test("operating_drivers: 3-year per-year growth path, linear margin fade, share 
   // Share dilution compounds: 100 * 1.02^3 = 106.1208
   assert.equal(result.years[2]!.shares.numeric_value, "106.1208");
 
-  // Also test ev_to_fcf and pe exit metrics
-  for (const exit_metric of ["ev_to_fcf", "pe"] as const) {
+  // Also test the ev_to_fcf exit metric
+  for (const exit_metric of ["ev_to_fcf"] as const) {
     const out = computeDriverModel({
       mode: "operating_drivers",
       horizon_years: 3,
-      base_revenue: "1000",
+      base_revenue: filed("1000"),
       revenue_growth: "0.10",
       target_operating_margin: "0.20",
       operating_margin_fade: "flat",
       da_pct_revenue: "0.05",
       capex_pct_revenue: "0.05",
       cash_tax_rate: "0.20",
-      hurdle_rate: "0.10",
       exit_metric,
-      exit_multiple: "18",
-      shares: "100",
-      net_cash: "0",
-      current_price: "25",
+      exit_multiple: assumed("18"),
+      shares: filed("100"),
+      net_cash: filed("0"),
+      current_price: observed("25"),
     });
     assert.equal(out.status, "ok");
     assert.equal(out.mode, "operating_drivers");
@@ -177,25 +184,24 @@ test("operating_drivers: declines invalid inputs and double-counting SBC with di
   const wrongLength = computeDriverModel({
     mode: "operating_drivers",
     horizon_years: 5,
-    base_revenue: "100",
+    base_revenue: filed("100"),
     revenue_growth: ["0.1", "0.1"],
     target_operating_margin: "0.2",
     da_pct_revenue: "0.05",
     capex_pct_revenue: "0.05",
     cash_tax_rate: "0.2",
-    hurdle_rate: "0.1",
     exit_metric: "ev_to_ebitda",
-    exit_multiple: "10",
-    shares: "10",
-    net_cash: "0",
-    current_price: "10",
+    exit_multiple: assumed("10"),
+    shares: filed("10"),
+    net_cash: filed("0"),
+    current_price: observed("10"),
   });
   assert.equal(wrongLength.status, "invalid_arguments");
 
   const doubleCount = computeDriverModel({
     mode: "operating_drivers",
     horizon_years: 3,
-    base_revenue: "100",
+    base_revenue: filed("100"),
     revenue_growth: "0.1",
     target_operating_margin: "0.2",
     da_pct_revenue: "0.05",
@@ -204,50 +210,48 @@ test("operating_drivers: declines invalid inputs and double-counting SBC with di
     sbc_pct_revenue: "0.03",
     annual_share_dilution: "0.02",
     deduct_sbc_from_fcf: true,
-    hurdle_rate: "0.1",
     exit_metric: "ev_to_fcf",
-    exit_multiple: "15",
-    shares: "10",
-    net_cash: "0",
-    current_price: "10",
+    exit_multiple: assumed("15"),
+    shares: filed("10"),
+    net_cash: filed("0"),
+    current_price: observed("10"),
   });
   assert.equal(doubleCount.status, "invalid_arguments");
 
   const nonPositiveExit = computeDriverModel({
     mode: "operating_drivers",
     horizon_years: 3,
-    base_revenue: "100",
+    base_revenue: filed("100"),
     revenue_growth: "0.05",
     target_operating_margin: "-0.10",
     operating_margin_fade: "flat",
     da_pct_revenue: "0.02",
     capex_pct_revenue: "0.02",
     cash_tax_rate: "0.20",
-    hurdle_rate: "0.10",
     exit_metric: "ev_to_ebit",
-    exit_multiple: "12",
-    shares: "10",
-    net_cash: "0",
-    current_price: "10",
+    exit_multiple: assumed("12"),
+    shares: filed("10"),
+    net_cash: filed("0"),
+    current_price: observed("10"),
   });
   assert.equal(nonPositiveExit.status, "declined");
   assert.equal(nonPositiveExit.reason_code, "non_positive_exit_metric");
 });
 
-test("sotp: sum-of-the-parts across mixed revenue/ebit/ebitda segments with corporate overhead and net cash bridge", () => {
+test("sotp: sum-of-the-parts across revenue and ebit segments with corporate overhead and net cash bridge", () => {
   const result = computeDriverModel({
     mode: "sotp",
     company: "CONGLOM",
     segments: [
-      { name: "Cloud", revenue: "50000000000", operating_income: "20000000000", metric: "ebit", exit_multiple: "20" }, // 400B
-      { name: "Ads", revenue: "80000000000", ebitda: "35000000000", metric: "ebitda", exit_multiple: "10" }, // 350B
-      { name: "AI Labs", revenue: "5000000000", metric: "revenue", exit_multiple: "10" }, // 50B
+      { name: "Cloud", metric: "ebit", base: filed("20000000000"), exit_multiple: assumed("20") }, // 400B
+      { name: "Ads", metric: "ebit", base: filed("35000000000"), exit_multiple: assumed("10") }, // 350B
+      { name: "AI Labs", metric: "revenue", base: filed("5000000000"), exit_multiple: assumed("10") }, // 50B
     ],
     corporate_overhead: "5000000000",
-    corporate_overhead_multiple: "10", // 50B deduction
-    shares: "10000000000",
-    net_cash: "50000000000", // +50B
-    current_price: "64",
+    corporate_overhead_multiple: assumed("10"), // 50B deduction
+    shares: filed("10000000000"),
+    net_cash: filed("50000000000"), // +50B
+    current_price: observed("64"),
     currency: "USD",
   });
 
@@ -281,10 +285,10 @@ test("normalized_midcycle: values cyclicals or negative-FCF issuers from normali
     normalized_revenue: "10000000000",
     margin_metric: "ebitda_margin",
     midcycle_margin: "0.20",
-    target_multiple: "8",
-    shares: "400000000",
-    net_cash: "-4000000000",
-    current_price: "20",
+    target_multiple: assumed("8"),
+    shares: filed("400000000"),
+    net_cash: filed("-4000000000"),
+    current_price: observed("20"),
     currency: "USD",
   });
 
@@ -327,39 +331,143 @@ test("computeRiskRewardSkew: computes exact upside/downside and skew ratio acros
   assert.equal(inverted.skew_ratio, null);
 });
 
-test("runDriverModelTool + tagDriverModel: pulls reported facts from a TurnDossier and registers sealable [D#] entries", () => {
-  const dossier = buildTurnDossier({
+// Three companies, as the peer comp sheet tests build them. ALPHA (the subject): EV 900B; BETA:
+// EV/FCF 25x, EV/LTM revenue 10x, EV/EBIT 20x, EV/EBITDA 16.67x; GAMMA: EV/FCF 20x, EV/revenue 4x,
+// EV/EBIT 20x, no D&A so no EV/EBITDA.
+function issuer(ticker: string, o: Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex: string; shares: string; cash: string; debt: string; price: string }>, segments: ReadonlyArray<SegmentFactRow> = []): CompanyRead {
+  const listingId = stableUuid(`driver-test:listing:${ticker}`);
+  const rows: FactRow[] = [
+    ...year(o.fyEnd, 2026, {
+      revenue: o.revenue, operating_income: o.operatingIncome, ...(o.da ? { depreciation_and_amortization: o.da } : {}),
+      net_income: o.operatingIncome, net_income_consolidated: o.operatingIncome, operating_cash_flow: o.ocf, capex: o.capex,
+      weighted_average_diluted_shares: o.shares, income_tax_expense: "0", pretax_income: o.operatingIncome,
+    }),
+    fact("cash_and_equivalents", "point", o.fyEnd, o.cash, { fiscal_year: 2026, fiscal_period: "FY" }),
+    fact("total_debt", "point", o.fyEnd, o.debt, { fiscal_year: 2026, fiscal_period: "FY" }),
+    fact("shares_outstanding", "point", "2026-07-01", o.shares, { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-15T00:00:00.000Z" }),
+  ].map((row) => ({ ...row, fact_id: stableUuid(`driver-test:fact:${ticker}:${row.metric_key}:${row.period_kind}:${row.period_end}`), source_id: stableUuid(`driver-test:source:${ticker}`) }));
+  return companyRead(rows, {
+    issuer_id: stableUuid(`driver-test:${ticker}`),
+    company: ticker,
+    profile: ok({ ticker, legal_name: `${ticker} Corp`, cik: "00001", sector: "Technology", industry: "Semiconductors", listing_id: listingId, exchange: "XNAS", listing_timezone: "America/New_York" }),
+    price: ok({ value: o.price, trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: "USD" }),
+    splits: { status: "ok", listing_id: listingId, timezone: "America/New_York", checked_at: AS_OF, splits: [] },
+    ...(segments.length > 0 ? { segments: ok(segments) } : {}),
+  });
+}
+
+const segmentRow = (name: string, kind: FactRow["period_kind"], end: string, value: string): SegmentFactRow =>
+  ({ ...fact("revenue", kind, end, value, { fiscal_year: 2026, fiscal_period: kind === "fiscal_y" ? "FY" : "Q4" }), fact_id: stableUuid(`driver-test:segment:${name}:${kind}`), segment_name: name });
+
+const alphaRead = (segments: ReadonlyArray<SegmentFactRow> = []) =>
+  issuer("ALPHA", { fyEnd: "2026-06-30", revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" }, segments);
+
+function peerDossier(alphaSegments: ReadonlyArray<SegmentFactRow> = []) {
+  return buildTurnDossier({
     as_of: AS_OF,
     companies: [
-      companyRead([...QUARTERS, ...YEARS], {
-        price: ok({ value: "100", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: "USD" }),
-        splits: { status: "ok", listing_id: "00000000-0000-4000-8000-000000000001", timezone: "America/New_York", checked_at: AS_OF, splits: [] },
-      }),
+      alphaRead(alphaSegments),
+      issuer("BETA", { fyEnd: "2026-01-25", revenue: "50000000000", operatingIncome: "25000000000", da: "5000000000", ocf: "25000000000", capex: "5000000000", shares: "5000000000", cash: "50000000000", debt: "50000000000", price: "100" }),
+      issuer("GAMMA", { fyEnd: "2025-12-31", revenue: "200000000000", operatingIncome: "40000000000", ocf: "50000000000", capex: "10000000000", shares: "20000000000", cash: "0", debt: "200000000000", price: "30" }),
     ],
   });
+}
 
-  const computed = runDriverModelTool(dossier, {
-    company: "ACME",
-    mode: "operating_drivers",
-    horizon_years: 3,
-    revenue_growth: "0.15",
-    target_operating_margin: "0.55",
-    da_pct_revenue: "0.03",
-    capex_pct_revenue: "0.05",
-    cash_tax_rate: "0.15",
-    hurdle_rate: "0.10",
-    exit_metric: "ev_to_ebit",
-    exit_multiple: "20",
-  });
+const drivers = (overrides: Partial<Extract<DossierDriverModelRequest, { mode: "operating_drivers" }>> = {}): DossierDriverModelRequest => ({
+  company: "ALPHA", mode: "operating_drivers", horizon_years: 3, revenue_growth: "0.10", target_operating_margin: "0.40",
+  da_pct_revenue: "0.10", capex_pct_revenue: "0.10", cash_tax_rate: "0.15", exit_metric: "ev_to_fcf", exit_multiple: "22", ...overrides,
+});
+const alphaFactIds = () => new Set((alphaRead().facts as { data: ReadonlyArray<FactRow> }).data.map((row) => row.fact_id));
 
-  assert.equal(computed.status, "ok");
-  assert.equal(computed.result.mode, "operating_drivers");
-  const tagged = tagDriverModel(dossier, computed);
-  const vpsTag = tagged.result.value_per_share_tag;
-  assert.match(vpsTag!, /^D\d+$/u);
-  const entry = tagged.dossier.entries.get(vpsTag!);
-  assert.ok(entry && entry.kind === "derived");
-  assert.match(entry.formula, /deterministic_result/u);
-  assert.match(entry.formula, /analyst_assumption/u);
-  assert.ok(entry.source_ids.includes(PRICE_SOURCE), "carries underlying dossier provenance for sealing");
+test("runDriverModelTool: binds only the dossier figures it used, and anchors the exit multiple to the peer range", () => {
+  const dossier = peerDossier();
+  const run = runDriverModelTool(dossier, drivers());
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  const input = (label: string) => run.result.inputs.find((item) => item.label === label)!;
+  assert.equal(input("Current share price").kind, "market_observation");
+  assert.equal(input("Base revenue").kind, "reported_fact");
+  assert.equal(input("Required return").kind, "owner_policy");
+  assert.equal(input("Exit multiple (ev_to_fcf)").kind, "analyst_assumption");
+  assert.equal(input("Exit multiple (ev_to_fcf)").basis, "anchored to the peer EV / LTM FCF 20.00x (GAMMA) to 25.00x (BETA) across 2 peers");
+  assert.equal(run.anchors.length, 1);
+  assert.deepEqual([run.anchors[0]!.low.company, run.anchors[0]!.high.company], ["GAMMA", "BETA"]);
+
+  // Its figures rest on ALPHA's filings alone; the peers' figures back the anchor, not the value.
+  const alpha = alphaFactIds();
+  assert.ok(run.provenance.operand_fact_ids.length > 0);
+  assert.ok(run.provenance.operand_fact_ids.every((id) => alpha.has(id)), "no peer fact backs ALPHA's value");
+  assert.ok(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:revenue:fiscal_y:2026-06-30")));
+
+  const tagged = tagDriverModel(dossier, run);
+  const vps = tagged.dossier.entries.get(tagged.result.value_per_share_tag!);
+  assert.ok(vps?.kind === "derived");
+  assert.deepEqual(vps.operand_fact_ids, run.provenance.operand_fact_ids);
+  assert.match(vps.formula, /^driver_model\.v1 \[deterministic_result from analyst_assumption\]/u);
+  const anchors = tagged.result.anchors as unknown as Array<{ low_tag: string; high_tag: string }>;
+  assert.equal(tagged.dossier.entries.get(anchors[0]!.low_tag)?.company, "GAMMA");
+  assert.equal(tagged.dossier.entries.get(anchors[0]!.high_tag)?.company, "BETA");
+  const high = tagged.dossier.entries.get(anchors[0]!.high_tag);
+  assert.ok(high?.kind === "derived" || high?.kind === "fact");
+  assert.equal(high.value_text, "25.00x");
+});
+
+test("runDriverModelTool: an override is the agent's assumption and binds no fact", () => {
+  const dossier = peerDossier();
+  const run = runDriverModelTool(dossier, drivers({ base_revenue: "150000000000", shares: "9000000000", operating_margin_fade: "flat" }));
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  for (const label of ["Base revenue", "Shares"]) {
+    const overridden: DriverValue = run.result.inputs.find((item) => item.label === label)!;
+    assert.equal(overridden.kind, "analyst_assumption", label);
+    assert.equal(overridden.basis, "judgment; overrides the figure on file", label);
+  }
+  assert.equal(run.result.inputs.some((item) => item.label === "Base operating margin"), false, "a flat margin reads no base margin");
+  assert.equal(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:revenue:fiscal_y:2026-06-30")), false);
+  assert.equal(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:shares_outstanding:point:2026-07-01")), false);
+});
+
+test("runDriverModelTool: declines an exit multiple outside the peer range, or with no range to anchor it", () => {
+  const dossier = peerDossier();
+  const outside = runDriverModelTool(dossier, drivers({ exit_multiple: "30" }));
+  assert.equal(outside.status, "declined");
+  assert.equal((outside as { reason_code: string }).reason_code, "exit_multiple_outside_anchor");
+  assert.match((outside as { text: string }).text, /30\.00x is outside the peer EV \/ LTM FCF 20\.00x \(GAMMA\) to 25\.00x \(BETA\)/u);
+
+  // GAMMA files no D&A, so EV/EBITDA is on file for one peer only.
+  const onePeer = runDriverModelTool(dossier, drivers({ exit_metric: "ev_to_ebitda", exit_multiple: "16" }));
+  assert.equal(onePeer.status, "declined");
+  assert.equal((onePeer as { reason_code: string }).reason_code, "no_peer_anchor");
+
+  const alone = runDriverModelTool(buildTurnDossier({ as_of: AS_OF, companies: [issuer("ALPHA", { fyEnd: "2026-06-30", revenue: "100000000000", operatingIncome: "40000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" })] }), drivers());
+  assert.equal(alone.status, "declined");
+  assert.equal((alone as { reason_code: string }).reason_code, "no_peer_anchor");
+
+  const midcycle = runDriverModelTool(dossier, { company: "ALPHA", mode: "normalized_midcycle", normalized_revenue: "100000000000", margin_metric: "operating_margin", midcycle_margin: "0.3", target_multiple: "19" });
+  assert.equal((midcycle as { reason_code?: string }).reason_code, "exit_multiple_outside_anchor", "EV/EBIT peers are 20x to 20x");
+});
+
+test("runDriverModelTool sotp: segment bases come from the dossier's annual segment rows, never the model", () => {
+  // The review's probe: an invented 999B Data Center revenue, with no segments on file.
+  const probe = { company: "ALPHA", mode: "sotp", segments: [{ name: "Data Center", revenue: 999e9, metric: "revenue", exit_multiple: 10 }] } as unknown as DossierDriverModelRequest;
+  const none = runDriverModelTool(peerDossier(), probe);
+  assert.equal(none.status, "declined");
+  assert.equal((none as { reason_code: string }).reason_code, "no_segments");
+
+  const quarterly = runDriverModelTool(peerDossier([segmentRow("Data Center", "fiscal_q", "2026-06-30", "15000000000")]), probe);
+  assert.equal((quarterly as { reason_code?: string }).reason_code, "segment_not_annual");
+
+  const dossier = peerDossier([segmentRow("Data Center", "fiscal_y", "2026-06-30", "60000000000"), segmentRow("Gaming", "fiscal_y", "2026-06-30", "40000000000")]);
+  const unknown = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Automotive", metric: "revenue", exit_multiple: "8" }] });
+  assert.equal((unknown as { reason_code?: string }).reason_code, "segment_not_on_file");
+
+  const run = runDriverModelTool(dossier, { ...probe, segments: [{ name: "data center", revenue: 999e9, metric: "revenue", exit_multiple: 8 }] } as unknown as DossierDriverModelRequest);
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  assert.equal(run.result.mode, "sotp");
+  const segment = run.result.segments[0]!;
+  assert.equal(segment.name, "Data Center");
+  assert.deepEqual([segment.base_value.kind, segment.base_value.numeric_value], ["reported_fact", "60000000000"]);
+  assert.equal(segment.implied_ev.numeric_value, "480000000000", "60B on file at 8x, not the 999B the model sent");
+  assert.ok(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:segment:Data Center:fiscal_y")));
+
+  const overhead = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Gaming", metric: "revenue", exit_multiple: "8" }], corporate_overhead: "1000000000" });
+  assert.equal((overhead as { reason_code?: string }).reason_code, "invalid_multiple", "an overhead multiple needs an anchor too");
 });

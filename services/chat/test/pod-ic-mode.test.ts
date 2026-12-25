@@ -43,10 +43,18 @@ test("POD_IC_INSTRUCTIONS and constants: enforce institutional sections, citatio
   assert.equal(POD_IC_MAX_STEPS, 7);
   assert.equal(POD_IC_TURN_MS, 120_000);
   assert.deepEqual(POD_IC_TOOLS_EXTRA.map((t) => t.name), ["run_driver_model", "get_peer_comp_sheet"]);
+  const driver = POD_IC_TOOLS_EXTRA[0]!.parameters as { properties: Record<string, { enum?: unknown[]; items?: { properties: object } }> };
+  for (const gone of ["hurdle_rate", "current_price", "currency"]) assert.equal(gone in driver.properties, false, gone);
+  assert.deepEqual(driver.properties.exit_metric!.enum, ["ev_to_ebitda", "ev_to_ebit", "ev_to_fcf"]);
+  assert.deepEqual(Object.keys(driver.properties.segments!.items!.properties), ["name", "metric", "exit_multiple"]);
 
   for (const required of [
     /Executive Verdict & Position Framing/u,
-    /Long \/ Short \/ Pair Trade \/ Pass/u,
+    /Long \/ Short \/ Pair \/ Pass/u,
+    /your opinion, never a verified fact/u,
+    /give no probability for any scenario/u,
+    /owner's fixed required return, which you do not choose/u,
+    /inside the peer range of the same multiple/u,
     /Variant Perception & Key Debate/u,
     /Driver-Based Bull \/ Base \/ Bear Valuation & Skew/u,
     /Calendarized Peer Comps & Relative Valuation/u,

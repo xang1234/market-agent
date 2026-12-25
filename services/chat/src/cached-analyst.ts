@@ -205,7 +205,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   ]));
 
   checkSignal(signal);
-  const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
+  const turn = turnTools(deps, db, { podIc, dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "medium";
@@ -563,9 +563,19 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
 ];
 
-export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [...TOOLS, ...POD_IC_TOOLS_EXTRA];
+// Pod IC's tools: the factual ones, with the valuation rerun taking no required return, since the
+// hurdle is the owner's fixed setting (ADR 0007), then the driver model and the peer comp sheet.
+export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [
+  ...TOOLS.map((tool) => {
+    if (tool.name !== VALUATION_TOOL) return tool;
+    const { required_return: _, ...properties } = tool.parameters.properties as JsonObject;
+    return { ...tool, parameters: { ...tool.parameters, properties } };
+  }),
+  ...POD_IC_TOOLS_EXTRA,
+];
 
 type TurnState = Readonly<{
+  podIc: boolean;
   dossier: TurnDossier;
   read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>;
   notes: ReadonlyArray<string>;
@@ -739,6 +749,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
 
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
     [VALUATION_TOOL]: async (args) => {
+      if (state.podIc && args.required_return !== undefined) return invalid("in Pod IC the required return is the owner's fixed setting; leave required_return out");
       const result = computeValuation(live, args as unknown as ValuationRequest);
       if (result.status !== "ok") return json(result.status, result as unknown as JsonObject);
       const tagged = tagValuation(live, result);
@@ -749,7 +760,8 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     },
     [DRIVER_MODEL_TOOL]: async (args) => {
       const output = runDriverModelTool(live, args as unknown as DossierDriverModelRequest);
-      if (output.status !== "ok") return json(output.status, output as unknown as JsonObject);
+      // A decline is logged with its reason, as the model reads it.
+      if (output.status !== "ok") return { ...json(output.status, output as unknown as JsonObject), logged: output as unknown as JsonObject };
       const tagged = tagDriverModel(live, output);
       live = tagged.dossier;
       return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: output.result as unknown as JsonObject };

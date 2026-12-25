@@ -1005,46 +1005,31 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.match(prose, /Filings for AMD are still loading; ask again in a minute\./u);
   });
 
-  await t.test("pod_ic mode, sent explicitly, exposes driver-model and peer-comp tools, allows 7 steps, seals [D#] citations, and marks its answer as opinion that a factual follow-up reads as such", async () => {
+  await t.test("pod_ic mode, sent explicitly, offers the driver model and peer sheet, declines an unanchored multiple, and marks its answer as opinion that a factual follow-up reads as such", async () => {
+    const results = (request: LlmChatRequest, name: string) =>
+      request.messages.filter((message) => message.role === "toolResult" && message.toolName === name).map((message) => JSON.parse(message.content as string) as Record<string, unknown>);
     const router = scripted([
       () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
       () => ({
         toolCalls: [
           call("get_peer_comp_sheet", { target: "NVDA" }),
+          // One peer loaded, so an EV/EBIT exit has no range to sit in.
           call("run_driver_model", {
-            company: "NVDA",
-            mode: "operating_drivers",
-            horizon_years: 3,
-            revenue_growth: 0.2,
-            target_operating_margin: 0.6,
-            da_pct_revenue: 0.03,
-            capex_pct_revenue: 0.04,
-            cash_tax_rate: 0.15,
-            hurdle_rate: 0.1,
-            exit_metric: "ev_to_ebit",
-            exit_multiple: 20,
+            company: "NVDA", mode: "operating_drivers", horizon_years: 3, revenue_growth: 0.2, target_operating_margin: 0.6,
+            da_pct_revenue: 0.03, capex_pct_revenue: 0.04, cash_tax_rate: 0.15, exit_metric: "ev_to_ebit", exit_multiple: 20,
           }),
+          call("run_driver_model", { company: "NVDA", mode: "risk_reward_skew", bull: 250, base: 180, bear: 120 }),
         ],
       }),
       (request) => {
-        const comp = JSON.parse(toolResult(request, "get_peer_comp_sheet")) as {
-          status: string;
-          markdown: string;
-          metrics: Array<{ key: string; peer_median?: { value_text: string } | null; peer_median_tag?: string }>;
-        };
-        const driver = JSON.parse(toolResult(request, "run_driver_model")) as {
-          status: string;
-          value_per_share: { value_text: string };
-          value_per_share_tag: string;
-          price_gap: { value_text: string };
-          price_gap_tag: string;
-        };
+        const comp = results(request, "get_peer_comp_sheet")[0] as { status: string; metrics: Array<{ key: string; peer_median?: { value_text: string } | null; peer_median_tag?: string }> };
+        const [drivers, skew] = results(request, "run_driver_model") as [{ status: string; reason_code: string }, { status: string; bull_vs_price: { value_text: string }; bull_vs_price_tag: string }];
         assert.equal(comp.status, "ok");
-        assert.equal(driver.status, "ok");
-        assert.match(comp.markdown, /Calendarized LTM Peer Comp Sheet/u);
+        assert.deepEqual([drivers.status, drivers.reason_code], ["declined", "no_peer_anchor"]);
+        assert.equal(skew.status, "ok");
         const opMargin = comp.metrics.find((m) => m.key === "ltm_operating_margin")!;
         return {
-          text: `**Executive Verdict & Position Framing:** Under my driver-based base case, NVDA implies ${driver.value_per_share.value_text} [${driver.value_per_share_tag}] (${driver.price_gap.value_text} [${driver.price_gap_tag}] vs price), while peer median LTM operating margin sits at ${opMargin.peer_median!.value_text} [${opMargin.peer_median_tag}].`,
+          text: `**Executive Verdict & Position Framing:** My stance is Long, as opinion: the bull case sits ${skew.bull_vs_price.value_text} [${skew.bull_vs_price_tag}] above the price, and the peer median LTM operating margin is ${opMargin.peer_median!.value_text} [${opMargin.peer_median_tag}]. With one peer loaded there is no exit-multiple range, so the operating model is left out.`,
         };
       },
     ]);
@@ -1066,7 +1051,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(router.sent[0]!.messages.at(-1)!.content, "Pitch NVDA vs peers");
     assert.equal(result.blocks[0]!.agent_opinion, true, "the memo is the agent's opinion");
     assert.ok(logged.some((entry) => entry.tool_name === "get_peer_comp_sheet" && entry.status === "ok"));
-    assert.ok(logged.some((entry) => entry.tool_name === "run_driver_model" && entry.status === "ok"));
+    const driverRuns = logged.filter((entry) => entry.tool_name === "run_driver_model").map((entry) => (entry.result as { status?: string; reason_code?: string }));
+    assert.deepEqual(driverRuns.map((run) => [run.status, run.reason_code]), [["declined", "no_peer_anchor"], ["ok", undefined]]);
 
     // The next turn, factual, reads that memo as opinion and answers with the factual prompt and tools.
     const followUp = "What was NVDA's latest quarterly revenue?";
@@ -1097,9 +1083,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
   });
 });
 
-test("factual TOOLS stays untouched while POD_IC_TOOLS appends run_driver_model and get_peer_comp_sheet", () => {
+test("factual TOOLS stays untouched while POD_IC_TOOLS appends run_driver_model and get_peer_comp_sheet, and its valuation takes no required return", () => {
   assert.ok(!TOOLS.some((t) => t.name === "run_driver_model" || t.name === "get_peer_comp_sheet"));
-  assert.deepEqual(POD_IC_TOOLS.slice(0, TOOLS.length), TOOLS);
+  const properties = (tool: (typeof TOOLS)[number]) => Object.keys((tool.parameters as { properties: object }).properties);
+  assert.ok(properties(TOOLS.find((t) => t.name === "compute_valuation")!).includes("required_return"));
+  POD_IC_TOOLS.slice(0, TOOLS.length).forEach((tool, i) => {
+    if (tool.name !== "compute_valuation") return assert.deepEqual(tool, TOOLS[i]);
+    assert.deepEqual(properties(tool), properties(TOOLS[i]!).filter((name) => name !== "required_return"));
+  });
   assert.deepEqual(POD_IC_TOOLS.slice(TOOLS.length).map((t) => t.name), ["run_driver_model", "get_peer_comp_sheet"]);
 });
 
