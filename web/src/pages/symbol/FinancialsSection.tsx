@@ -348,18 +348,31 @@ function RevenueBars({ response }: { response: GetStatementsResponse }) {
   return <MetricBars bars={bars} testId="revenue-bars" ariaLabel="Revenue by period" />
 }
 
+// Raw values for a spreadsheet, each line's unit beside it; a value not on file is an empty cell.
 function buildExportRows(
   rows: ReadonlyArray<StatementLineSpec>,
   periods: ReadonlyArray<StatementResultEntry>,
 ): TableRows {
-  const header = ['Line item', ...periods.map((entry) => entry.period)]
+  const statements = periods.map((entry) => (entry.outcome.outcome === 'available' ? entry.outcome.data : null))
+  const header = ['Line item', 'Unit', ...periods.map((entry) => entry.period)]
   const body = rows.map((row) => [
     row.label,
-    ...periods.map((entry) =>
-      formatLineCell(entry.outcome.outcome === 'available' ? entry.outcome.data : null, row),
-    ),
+    exportUnit(statements, row.metric_key),
+    ...statements.map((statement) => String(findLineValue(statement, row.metric_key) ?? '')),
   ])
   return [header, ...body]
+}
+
+// ponytail: the unit of the newest period that files the line; a line whose currency changed across periods shows the newest.
+function exportUnit(statements: ReadonlyArray<NormalizedStatement | null>, metricKey: string): string {
+  for (const statement of statements) {
+    const line = statement?.lines.find((candidate) => candidate.metric_key === metricKey)
+    if (!statement || !line) continue
+    const currency = line.currency ?? statement.reporting_currency
+    if (line.unit === 'currency') return currency
+    return line.unit === 'currency_per_share' ? `${currency}/share` : line.unit
+  }
+  return ''
 }
 
 function statementCsvFilename(subjectLabel: string, family: StatementFamily): string {

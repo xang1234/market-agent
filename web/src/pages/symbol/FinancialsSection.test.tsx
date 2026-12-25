@@ -320,9 +320,11 @@ test('FinancialsSection switches between Income Statement, Balance Sheet, and Ca
       copyBtn.click()
       await Promise.resolve()
     })
-    assert.match(copiedText, /Line item\t2026-FY/)
-    assert.match(copiedText, /Total assets\t/)
-    assert.match(copiedText, /Remaining performance obligations\t/)
+    // Raw numbers with their unit beside them, not display strings ("365.00B") with the currency dropped.
+    assert.match(copiedText, /^Line item\tUnit\t2026-FY\b/)
+    assert.match(copiedText, /\r\nTotal assets\tUSD\t365000000000\b/)
+    assert.match(copiedText, /\r\nRemaining performance obligations\tUSD\t12000000000\b/)
+    assert.doesNotMatch(copiedText, /365\.0+B/)
 
     // Switch to Cash Flow
     const cashflowBtn = doc.querySelector<HTMLButtonElement>('[data-testid="statement-family-cashflow"]')
