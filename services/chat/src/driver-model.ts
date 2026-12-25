@@ -904,7 +904,8 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     const baseMargin = request.operating_margin_fade === "flat"
       ? undefined
       : overridden(request.base_operating_margin, () => onFile(annual?.values.operating_margin, "reported_fact", HUNDRED));
-    const exitMultiple = anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric] ?? "ev_to_ltm_ebit", `Exit multiple (${request.exit_metric})`);
+    if (!Object.hasOwn(EXIT_ANCHOR, request.exit_metric)) return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
+    const exitMultiple = anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric], `Exit multiple (${request.exit_metric})`);
     if (isDecline(exitMultiple)) return exitMultiple;
     computed = computeDriverModel({
       ...request, ...common, base_revenue: baseRevenue, exit_multiple: exitMultiple,
@@ -916,10 +917,12 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     if (!Array.isArray(request.segments as unknown)) return invalid("invalid_segments", "segments must be an array");
     const segments: SotpSegmentInput[] = [];
     for (const segment of request.segments) {
-      const row = segmentsOnFile.rows.find((each) => each.name.toLowerCase() === String(segment?.name ?? "").trim().toLowerCase());
-      if (!row) return declined("segment_not_on_file", `${String(segment?.name ?? "")} is not a segment on file for ${company.company}; on file: ${segmentsOnFile.rows.map((each) => each.name).join(", ")}`);
-      const id = segment.metric === "ebit" ? row.operating_income : segment.metric === "revenue" ? row.revenue : undefined;
-      if (id === undefined) return declined("segment_metric_not_on_file", `${row.name} ${segment.metric === "ebit" ? "operating income" : String(segment.metric)} is not on file for ${company.company}`);
+      if (!Object.hasOwn(SEGMENT_ANCHOR, segment?.metric)) return invalid("invalid_segment_metric", "each segment's metric must be revenue or ebit");
+      const row = segmentsOnFile.rows.find((each) => each.name.toLowerCase() === String(segment.name ?? "").trim().toLowerCase());
+      if (!row) return declined("segment_not_on_file", `${String(segment.name ?? "")} is not a segment on file for ${company.company}; on file: ${segmentsOnFile.rows.map((each) => each.name).join(", ")}`);
+      if (segments.some((each) => each.name === row.name)) return invalid("duplicate_segment", `${row.name} is named twice; a sum of the parts counts each segment once`);
+      const id = segment.metric === "ebit" ? row.operating_income : row.revenue;
+      if (id === undefined) return declined("segment_metric_not_on_file", `${row.name} operating income is not on file for ${company.company}`);
       const entry = dossier.entries.get(id);
       // A sum of the parts capitalizes a year's figure; a quarter's would understate it four times over.
       if (entry?.kind !== "fact" || entry.binding.period_kind !== "fiscal_y") {
@@ -935,7 +938,8 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     if (isDecline(overheadMultiple)) return overheadMultiple;
     computed = computeDriverModel({ ...request, ...common, segments, ...(overheadMultiple ? { corporate_overhead_multiple: overheadMultiple } : { corporate_overhead_multiple: undefined }) });
   } else {
-    const targetMultiple = anchored(request.target_multiple, MIDCYCLE_ANCHOR[request.margin_metric] ?? "ev_to_ltm_ebit", "Target multiple");
+    if (!Object.hasOwn(MIDCYCLE_ANCHOR, request.margin_metric)) return invalid("invalid_margin_metric", "margin_metric must be 'operating_margin' or 'ebitda_margin'");
+    const targetMultiple = anchored(request.target_multiple, MIDCYCLE_ANCHOR[request.margin_metric], "Target multiple");
     if (isDecline(targetMultiple)) return targetMultiple;
     computed = computeDriverModel({ ...request, ...common, target_multiple: targetMultiple });
   }
@@ -966,7 +970,11 @@ export function tagDriverModel(
   const entries: Array<Unnumbered<DerivedEntry>> = [];
   const walk = (tag: (value: DriverValue, formulaDetail: string) => string, anchorTag: (end: AnchorEnd, metric: string) => string): JsonObject => {
     const res = output.result;
-    const anchors = output.anchors.map((anchor) => ({ ...anchor, low_tag: anchorTag(anchor.low, anchor.metric), high_tag: anchorTag(anchor.high, anchor.metric) }));
+    // What the memo cites of each anchor; its provenance rides on the tagged entries.
+    const end = ({ company, value_text, period }: AnchorEnd) => ({ company, value_text, period });
+    const anchors = output.anchors.map((anchor) => ({
+      ...anchor, low: end(anchor.low), high: end(anchor.high), low_tag: anchorTag(anchor.low, anchor.metric), high_tag: anchorTag(anchor.high, anchor.metric),
+    }));
     if (res.mode === "operating_drivers") {
       return {
         ...res,

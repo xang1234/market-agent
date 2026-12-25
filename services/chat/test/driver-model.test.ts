@@ -403,7 +403,8 @@ test("runDriverModelTool: binds only the dossier figures it used, and anchors th
   assert.ok(vps?.kind === "derived");
   assert.deepEqual(vps.operand_fact_ids, run.provenance.operand_fact_ids);
   assert.match(vps.formula, /^driver_model\.v1 \[deterministic_result from analyst_assumption\]/u);
-  const anchors = tagged.result.anchors as unknown as Array<{ low_tag: string; high_tag: string }>;
+  const anchors = tagged.result.anchors as unknown as Array<{ low: object; low_tag: string; high_tag: string }>;
+  assert.deepEqual(Object.keys(anchors[0]!.low), ["company", "value_text", "period"], "the model reads what it cites, not the provenance");
   assert.equal(tagged.dossier.entries.get(anchors[0]!.low_tag)?.company, "GAMMA");
   assert.equal(tagged.dossier.entries.get(anchors[0]!.high_tag)?.company, "BETA");
   const high = tagged.dossier.entries.get(anchors[0]!.high_tag);
@@ -441,6 +442,9 @@ test("runDriverModelTool: declines an exit multiple outside the peer range, or w
   assert.equal(alone.status, "declined");
   assert.equal((alone as { reason_code: string }).reason_code, "no_peer_anchor");
 
+  const stale = runDriverModelTool(dossier, drivers({ exit_metric: "pe" as never }));
+  assert.equal((stale as { reason_code?: string }).reason_code, "invalid_exit_metric", "a P/E exit is gone, never anchored to EV/EBIT");
+
   const midcycle = runDriverModelTool(dossier, { company: "ALPHA", mode: "normalized_midcycle", normalized_revenue: "100000000000", margin_metric: "operating_margin", midcycle_margin: "0.3", target_multiple: "19" });
   assert.equal((midcycle as { reason_code?: string }).reason_code, "exit_multiple_outside_anchor", "EV/EBIT peers are 20x to 20x");
 });
@@ -467,6 +471,11 @@ test("runDriverModelTool sotp: segment bases come from the dossier's annual segm
   assert.deepEqual([segment.base_value.kind, segment.base_value.numeric_value], ["reported_fact", "60000000000"]);
   assert.equal(segment.implied_ev.numeric_value, "480000000000", "60B on file at 8x, not the 999B the model sent");
   assert.ok(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:segment:Data Center:fiscal_y")));
+
+  const twice = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Gaming", metric: "revenue", exit_multiple: "8" }, { name: "gaming", metric: "revenue", exit_multiple: "8" }] });
+  assert.equal((twice as { reason_code?: string }).reason_code, "duplicate_segment");
+  const ebitda = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Gaming", metric: "ebitda" as never, exit_multiple: "8" }] });
+  assert.equal((ebitda as { reason_code?: string }).reason_code, "invalid_segment_metric");
 
   const overhead = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Gaming", metric: "revenue", exit_multiple: "8" }], corporate_overhead: "1000000000" });
   assert.equal((overhead as { reason_code?: string }).reason_code, "invalid_multiple", "an overhead multiple needs an anchor too");
