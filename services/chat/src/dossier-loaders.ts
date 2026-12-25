@@ -1150,8 +1150,10 @@ export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listin
   return { status: "ok", data: { target, benchmark } };
 }
 
-// Every completed bar by the cutoff of one stored split-adjusted daily range, so all share one split basis:
-// the range reaching back a year and a quarter if any does, then the newest, then the one fetched last.
+// Every completed bar in the 15 months to the cutoff of one stored split-adjusted daily range, so
+// all share one split basis: of the ranges whose bars end in that window, the one ending on the latest day,
+// then the one starting first, then the one fetched last. A range stored before a split executed by the
+// cutoff is on another basis than the cutoff's (splitFactor), so none is read.
 // ponytail: one range, never stitched; a window longer than the newest range is the upgrade if beta needs it.
 async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<StoredDailyBars | null> {
   const { rows } = await db.query<{ ts: Date | string; high: string; low: string; close: string; volume: string; source_id: string; currency: string; range_as_of: Date | string; fetched_at: Date | string }>(
@@ -1162,7 +1164,11 @@ async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Lis
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
           and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz
           and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-        order by r.range_start <= $2::timestamptz - interval '15 months' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
+          and least(r.range_end, r.fetched_at) > $2::timestamptz - interval '15 months'
+          and not exists (select 1 from listing_splits sp where sp.listing_id = r.listing_id
+                            and sp.execution_date > (greatest(r.as_of, r.fetched_at) at time zone $4)::date
+                            and sp.execution_date <= ($2::timestamptz at time zone $4)::date)
+        order by (least(r.range_end, r.fetched_at) at time zone $4)::date desc, r.range_start, r.fetched_at desc, r.bar_range_id
         limit 1
      )
      select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
@@ -1170,7 +1176,7 @@ async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Lis
        from market_bars b join picked p using (bar_range_id)
       where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '15 months'
       order by b.ts`,
-    [listing.id, read.as_of, read.user_id],
+    [listing.id, read.as_of, read.user_id, listing.timezone],
   );
   const bars = rows.flatMap((row) => {
     const bar = storedClose(row, read.as_of, listing.timezone);
