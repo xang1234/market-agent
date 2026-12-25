@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { BALANCE_COMPONENTS, FINANCE_LEASE_KEYS } from "../../financial-core/src/definitions.ts";
 import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, readSecBalanceFace, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
-import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
+import { BALANCE_KEYS, sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
 
 // The FY2026 10-Ks' MetaLinks.json, cut to their statement roles: MSFT's and
@@ -587,6 +587,16 @@ test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borro
   assert.deepEqual(surveyedSides("QCOM"), ["cash", "debt"], "QCOM: RestrictedCashCurrent; LongTermDebt, and OtherLiabilities, which AXP's 10-K shows can hold bank overdrafts");
   assert.deepEqual(surveyedSides("ADBE"), ["debt"], "ADBE: LongTermDebt");
   assert.deepEqual(surveyedSides("JPM"), ["cash", "debt"], "JPM: its trading and company lines keep cash unread; its deposits, liabilities, keep only debt unread (#965)");
+});
+
+// unreadBalanceLines reads a mapped concept by its metric, so a balance concept mapped for another use (working capital, the EV
+// bridge) skips the unmapped lines' fail-closed rule: each one is reviewed and listed, never read as holding nothing by default.
+test("every mapped balance concept that is not a cash or debt component is listed in HOLDS_NO_COMPONENT", () => {
+  const componentKeys = new Set<string>([...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS]);
+  const unlisted = Object.entries(US_GAAP_TO_METRIC_KEY)
+    .filter(([concept, key]) => BALANCE_KEYS.has(key) && !componentKeys.has(key) && !HOLDS_NO_COMPONENT.has(concept))
+    .map(([concept]) => concept);
+  assert.deepEqual(unlisted, []);
 });
 
 test("no line sits in two lists, a cash-side line never blocks debt, and the lines left out fail closed on both sides", () => {

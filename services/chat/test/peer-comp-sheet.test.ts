@@ -6,7 +6,7 @@ import { resolveDossierCitations } from "../src/citation-resolver.ts";
 import { buildTurnDossier, type CompanyRead, type FactRow } from "../src/dossier.ts";
 import { buildPeerCompSheet, renderPeerCompSheetMarkdown, tagPeerCompSheet } from "../src/peer-comp-sheet.ts";
 import { auditAnswerProse, knownFigures } from "../src/prose-audit.ts";
-import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, QUARTERS, quarter, year, YEARS } from "./dossier-fixtures.ts";
 
 function makeIssuer(
   ticker: string,
@@ -104,19 +104,25 @@ function makeIssuer(
   });
 }
 
-function buildThreePeerDossier() {
+type Ends = Readonly<Record<"ALPHA" | "BETA" | "GAMMA", readonly [fyEnd: string, priorFyEnd: string]>>;
+// Fiscal years ending months apart, as filed when no quarter is on file.
+const STAGGERED: Ends = { ALPHA: ["2026-06-30", "2025-06-30"], BETA: ["2026-01-25", "2025-01-26"], GAMMA: ["2025-12-31", "2024-12-31"] };
+// Fiscal years ending within 45 days of ALPHA's.
+const ALIGNED: Ends = { ALPHA: ["2026-06-30", "2025-06-30"], BETA: ["2026-07-26", "2025-07-27"], GAMMA: ["2026-06-30", "2025-06-30"] };
+
+function buildThreePeerDossier(ends: Ends = ALIGNED) {
   // Three companies with staggered fiscal calendars (>45 days apart!):
   // ALPHA: FY ends 2026-06-30 (subject)
   //   Rev=100B (prior 80B -> +25% YoY), GP=60B (60%), OI=40B (40%), D&A=10B -> EBITDA=50B,
   //   OCF=40B, CapEx=10B -> FCF=30B (FCF margin 30%), EPS=4.00, Shares=10B, Price=$100 -> MktCap=1000B,
   //   Cash=100B, Debt=0 -> NetCash=100B, EV=900B.
   //   EV/Rev=9x, EV/EBITDA=18x, EV/EBIT=22.5x, EV/FCF=30x, P/E=25x, FCF Yield=30/1000=3.00%.
-  // BETA: FY ends 2026-01-25 (~5 months offset from ALPHA!)
+  // BETA: FY ends 2026-07-26 aligned, 2026-01-25 staggered (~5 months offset from ALPHA)
   //   Rev=50B (prior 40B -> +25% YoY), GP=35B (70%), OI=25B (50%), D&A=5B -> EBITDA=30B,
   //   OCF=25B, CapEx=5B -> FCF=20B (FCF margin 40%), EPS=5.00, Shares=5B, Price=$100 -> MktCap=500B,
   //   Cash=50B, Debt=50B -> NetCash=0, EV=500B.
   //   EV/Rev=10x, EV/EBITDA=16.666...x, EV/EBIT=20x, EV/FCF=25x, P/E=20x, FCF Yield=20/500=4.00%.
-  // GAMMA: FY ends 2025-12-31 (~6 months offset from ALPHA!), NO D&A (to test explicit missing EV/EBITDA)
+  // GAMMA: FY ends 2026-06-30 aligned, 2025-12-31 staggered (~6 months offset from ALPHA), NO D&A (to test explicit missing EV/EBITDA)
   //   Rev=200B (prior 200B -> 0% YoY), GP=100B (50%), OI=40B (20%), no D&A,
   //   OCF=50B, CapEx=10B -> FCF=40B (FCF margin 20%), EPS=2.00, Shares=20B, Price=$30 -> MktCap=600B,
   //   Cash=0, Debt=200B -> NetCash=-200B, EV=800B.
@@ -125,7 +131,7 @@ function buildThreePeerDossier() {
     as_of: AS_OF,
     companies: [
       makeIssuer("ALPHA", {
-        fyEnd: "2026-06-30", priorFyEnd: "2025-06-30",
+        fyEnd: ends.ALPHA[0], priorFyEnd: ends.ALPHA[1],
         revenue: "100000000000", priorRevenue: "80000000000",
         grossProfit: "60000000000", operatingIncome: "40000000000", da: "10000000000",
         netIncome: "32000000000", ocf: "40000000000", capex: "10000000000",
@@ -133,7 +139,7 @@ function buildThreePeerDossier() {
         equity: "200000000000", priorEquity: "200000000000", tax: "8000000000", pretax: "40000000000", price: "100",
       }),
       makeIssuer("BETA", {
-        fyEnd: "2026-01-25", priorFyEnd: "2025-01-26",
+        fyEnd: ends.BETA[0], priorFyEnd: ends.BETA[1],
         revenue: "50000000000", priorRevenue: "40000000000",
         grossProfit: "35000000000", operatingIncome: "25000000000", da: "5000000000",
         netIncome: "20000000000", ocf: "25000000000", capex: "5000000000",
@@ -141,7 +147,7 @@ function buildThreePeerDossier() {
         equity: "100000000000", priorEquity: "100000000000", tax: "5000000000", pretax: "25000000000", price: "100",
       }),
       makeIssuer("GAMMA", {
-        fyEnd: "2025-12-31", priorFyEnd: "2024-12-31",
+        fyEnd: ends.GAMMA[0], priorFyEnd: ends.GAMMA[1],
         revenue: "200000000000", priorRevenue: "200000000000",
         grossProfit: "100000000000", operatingIncome: "40000000000",
         netIncome: "30000000000", ocf: "50000000000", capex: "10000000000",
@@ -152,25 +158,38 @@ function buildThreePeerDossier() {
   });
 }
 
-test("buildPeerCompSheet: solves >45-day fiscal calendar blackout with LTM end-date disclosures and exact peer stats", () => {
-  const dossier = buildThreePeerDossier();
+test("buildPeerCompSheet: discloses fiscal ends more than 45 days apart and leaves those figures out of every peer statistic", () => {
+  const sheet = buildPeerCompSheet(buildThreePeerDossier(STAGGERED), { target: "ALPHA" });
+  assert.equal(sheet.status, "ok");
+
+  const meta = (name: string) => sheet.companies.find((c) => c.company === name)!;
+  assert.equal(meta("ALPHA").ltm_end_date, "2026-06-30");
+  assert.equal(meta("ALPHA").calendar_offset_months, 0);
+  assert.equal(meta("BETA").ltm_end_date, "2026-01-25");
+  assert.equal(meta("BETA").calendar_offset_months, -5);
+  assert.equal(meta("GAMMA").ltm_end_date, "2025-12-31");
+  assert.equal(meta("GAMMA").calendar_offset_months, -6);
+  assert.match(sheet.calendar_disclosure!, /months apart/u);
+
+  // BETA (156 days) and GAMMA (181 days) are more than 45 days from ALPHA's 2026-06-30: no peer statistic spans them.
+  const opMargin = sheet.metrics.find((m) => m.key === "ltm_operating_margin")!;
+  assert.equal(opMargin.cells.filter((c) => c.status === "ok").length, 3, "each company's own figure is still shown");
+  assert.equal(opMargin.peer_median, null);
+  assert.equal(opMargin.peer_mean, null);
+  assert.equal(opMargin.subject_vs_peer_median, null);
+  assert.equal(opMargin.subject_percentile_rank, null);
+  assert.equal(opMargin.all_group_median?.numeric_value, "40", "only ALPHA's own figure is at the reference end");
+  assert.match(opMargin.note ?? "", /2 of 3 figures left out .*more than 45 days from the reference end 2026-06-30 \(BETA 2026-01-25, GAMMA 2025-12-31\)/u);
+});
+
+test("buildPeerCompSheet: exact peer stats over fiscal ends within 45 days", () => {
+  const dossier = buildThreePeerDossier(ALIGNED);
   const sheet = buildPeerCompSheet(dossier, { target: "ALPHA" });
   assert.equal(sheet.status, "ok");
   assert.equal(sheet.target, "ALPHA");
   assert.equal(sheet.companies.length, 3);
-
-  // Calendar offset disclosure for staggered fiscal year ends
-  const alphaMeta = sheet.companies.find((c) => c.company === "ALPHA")!;
-  const betaMeta = sheet.companies.find((c) => c.company === "BETA")!;
-  const gammaMeta = sheet.companies.find((c) => c.company === "GAMMA")!;
-  assert.equal(alphaMeta.ltm_end_date, "2026-06-30");
-  assert.equal(alphaMeta.calendar_offset_months, 0);
-  assert.equal(betaMeta.ltm_end_date, "2026-01-25");
-  assert.equal(betaMeta.calendar_offset_months, -5);
-  assert.equal(gammaMeta.ltm_end_date, "2025-12-31");
-  assert.equal(gammaMeta.calendar_offset_months, -6);
-  assert.ok(sheet.calendar_disclosure !== null);
-  assert.match(sheet.calendar_disclosure!, /months apart/u);
+  assert.equal(sheet.calendar_disclosure, null);
+  assert.ok(sheet.metrics.every((m) => m.note === undefined), "no figure is left out");
 
   // Check explicit null + reason for missing EV/LTM EBITDA on GAMMA
   const ebitdaRow = sheet.metrics.find((m) => m.key === "ev_to_ltm_ebitda")!;
@@ -210,7 +229,9 @@ test("buildPeerCompSheet: solves >45-day fiscal calendar blackout with LTM end-d
 
   // LTM FCF Margin: ALPHA=30%, BETA=40%, GAMMA=20%
   const fcfMargin = sheet.metrics.find((m) => m.key === "ltm_fcf_margin")!;
-  assert.equal(fcfMargin.cells.find((c) => c.company === "ALPHA")?.value?.numeric_value, "30");
+  const alphaFcfMargin = fcfMargin.cells.find((c) => c.company === "ALPHA")!;
+  assert.equal(alphaFcfMargin.value?.numeric_value, "30");
+  assert.equal(alphaFcfMargin.status === "ok" ? alphaFcfMargin.period : null, "FY ended 2026-06-30", "both operands are FY: the label says so");
   assert.equal(fcfMargin.peer_median?.numeric_value, "30");
 
   // ROIC: ALPHA NOPAT = 32B, IC = 200B + 0 - 100B = 100B -> ROIC = 32%
@@ -250,4 +271,36 @@ test("tagPeerCompSheet + renderPeerCompSheetMarkdown: tags every figure cleanly 
     known: knownFigures([markdown]),
   });
   assert.deepEqual(failures, [], `expected 0 prose-audit failures, got: ${JSON.stringify(failures)}`);
+});
+
+// ACME's fiscal year ends 2026-01-25; its quarters run to 2026-07-26.
+function acmeSheet(extra: ReadonlyArray<FactRow>) {
+  const sheet = buildPeerCompSheet(buildTurnDossier({ as_of: AS_OF, companies: [companyRead([...QUARTERS, ...YEARS, ...extra])] }));
+  assert.equal(sheet.status, "ok");
+  const cell = (key: string) => sheet.metrics.find((m) => m.key === key)!.cells[0]!;
+  return { sheet, cell };
+}
+
+test("buildPeerCompSheet: the LTM end date is the end the figures use, not a quarter whose LTM was not formed", () => {
+  // Only the latest two quarters are on file, so no TTM to 2026-07-26 forms and every figure is the fiscal year's.
+  const { sheet, cell } = acmeSheet([]);
+  const revenue = cell("ltm_revenue");
+  assert.equal(revenue.status === "ok" ? revenue.period : null, "FY2026");
+  assert.equal(sheet.companies[0]!.ltm_end_date, "2026-01-25");
+  const margin = cell("ltm_fcf_margin");
+  assert.equal(margin.status, "ok");
+  assert.equal(margin.status === "ok" ? margin.period : null, "FY ended 2026-01-25");
+});
+
+test("buildPeerCompSheet: FCF margin takes FCF and revenue from one column, never FY FCF over LTM revenue", () => {
+  // The quarter a year before Q1 FY2027 forms LTM revenue to 2026-07-26; LTM cash flow still does not form.
+  const { sheet, cell } = acmeSheet(quarter("2025-04-27", 2026, "Q1", { revenue: "40000000000" }));
+  const revenue = cell("ltm_revenue");
+  assert.equal(revenue.status === "ok" ? revenue.value.numeric_value : null, "233106000000", "LTM revenue to 2026-07-26");
+  assert.equal(sheet.companies[0]!.ltm_end_date, "2026-07-26");
+  const margin = cell("ltm_fcf_margin");
+  assert.equal(margin.status, "ok");
+  // FY2026: (90B - 10B) / 200B, both operands ending 2026-01-25.
+  assert.equal(margin.status === "ok" ? margin.value.numeric_value : null, "40");
+  assert.equal(margin.status === "ok" ? margin.period : null, "FY ended 2026-01-25");
 });

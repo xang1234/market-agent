@@ -8,8 +8,8 @@ import {
   type QualityFigure,
 } from "../src/accounting-quality.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import type { BalanceFaceRead, FactRow } from "../src/dossier.ts";
-import { fact, ok, quarter, year } from "./dossier-fixtures.ts";
+import { buildTurnDossier, type BalanceFaceRead, type FactRow } from "../src/dossier.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
 
 const M = (millions: number) => `${millions}000000`;
 
@@ -156,6 +156,22 @@ test("computes exact-rational working capital, accrual quality, full EV bridge, 
   assert.match(md, /RED FLAG/u);
 });
 
+test("interest coverage names a narrower interest concept in its label and formula", () => {
+  for (const [scope, name] of [["debt_interest_expense", /interest on debt only/u], ["nonoperating_interest_expense", /nonoperating/u]] as const) {
+    const rows = replaced(baseRows(), "interest_expense", "2025-12-31", M(25), { concept_scopes: [scope] });
+    const result = computeAccountingQuality({ rows });
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    const coverage = expectValue(result.data.credit_and_ev.interest_coverage);
+    assert.equal(coverage.kind === "value" ? coverage.numeric_value : null, "10");
+    assert.match(coverage.kind === "value" ? coverage.formula : "", name, scope);
+    assert.match(coverage.kind === "value" ? coverage.label ?? "" : "", name, scope);
+    assert.match(accountingQualityMarkdown(result.data).join("\n"), new RegExp(`- Interest coverage \\(operating income / [^)]*${name.source}`, "u"), scope);
+  }
+  const plain = computeAccountingQuality({ rows: baseRows() });
+  assert.match(plain.status === "ok" ? accountingQualityMarkdown(plain.data).join("\n") : "", /- Interest coverage \(operating income \/ interest expense\) \(FY2025\): 10\.00x/u);
+});
+
 test("red-flag thresholds are strict (> 10 days for DSO/DIO and > +5% for Sloan accruals)", () => {
   // Construct exact boundary: DSO delta = exactly +10 days, DIO delta = 0, Sloan accruals = exactly +5%.
   // Rev = 365M -> 1M AR = 1 day DSO. 2024 AR = 20M (20d), 2025 AR = 30M (30d) -> delta = +10d (no flag).
@@ -209,7 +225,7 @@ test("working capital uses LTM flows when a newer quarter has balance-sheet line
   assert.equal(expectValue(result.data.working_capital.ccc).numeric_value, "40");
 });
 
-test("missing balance-sheet lines are never treated as zero: CCC declines on missing inventory, and EV bridge names unverified preferred/NCI lines", () => {
+test("missing balance-sheet lines are never treated as zero: CCC declines on missing inventory, and the EV bridge's own label names the preferred and NCI lines it leaves out", () => {
   const noInvOrMinority = without(without(without(baseRows(), "inventory", "2025-12-31"), "preferred_stock"), "noncontrolling_interest");
   const result = computeAccountingQuality({
     rows: noInvOrMinority,
@@ -220,12 +236,27 @@ test("missing balance-sheet lines are never treated as zero: CCC declines on mis
   const cccDecline = expectDeclined(result.data.working_capital.ccc, "missing_input");
   assert.match(cccDecline.text, /DIO/u);
 
-  // Full EV bridge still computes from certified debt/cash + market cap, but explicitly names unverified preferred stock and NCI!
-  assert.equal(result.data.credit_and_ev.full_ev_bridge.kind, "value");
-  assert.equal(result.data.credit_and_ev.full_ev_bridge.enterprise_value.numeric_value, "5600000000");
-  assert.deepEqual(result.data.credit_and_ev.full_ev_bridge.unverified_lines, ["preferred_stock", "noncontrolling_interest"]);
+  // No balance-sheet read proves preferred stock or NCI absent, so neither counts as zero: the figure is the EV without
+  // them (5,000 + 1,000 - 400), and its own label, formula and markdown line say which lines it leaves out.
+  const bridge = result.data.credit_and_ev.full_ev_bridge;
+  assert.equal(bridge.kind, "value");
+  if (bridge.kind !== "value") return;
+  assert.deepEqual(bridge.unverified_lines, ["preferred_stock", "noncontrolling_interest"]);
+  assert.equal(bridge.preferred_stock, null);
+  assert.equal(bridge.noncontrolling_interest, null);
+  assert.equal(bridge.enterprise_value.numeric_value, "5600000000");
+  assert.equal(bridge.enterprise_value.label, "Enterprise value excluding preferred stock and noncontrolling interest (not on file)");
+  assert.match(bridge.enterprise_value.formula, /leaves out preferred stock and noncontrolling interest, not on file$/u);
   const md = accountingQualityMarkdown(result.data).join("\n");
-  assert.match(md, /not on file.*not assumed zero/u);
+  assert.doesNotMatch(md, /Full enterprise value bridge/u);
+  assert.match(md, /- Enterprise value excluding preferred stock and noncontrolling interest \(not on file\) \(balance sheet at 2025-12-31, market cap at 2026-05-15\): \$5\.60B/u);
+  assert.match(md, /Preferred stock at 2025-12-31 is not on file.*not assumed zero/u);
+
+  // One line on file: the label names only the other.
+  const nciOnly = computeAccountingQuality({ rows: without(baseRows(), "preferred_stock"), market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" } });
+  const nciBridge = nciOnly.status === "ok" ? nciOnly.data.credit_and_ev.full_ev_bridge : null;
+  assert.equal(nciBridge?.kind === "value" ? nciBridge.enterprise_value.label : null, "Enterprise value excluding preferred stock (not on file)");
+  assert.equal(nciBridge?.kind === "value" ? nciBridge.enterprise_value.numeric_value : null, "5650000000");
 
   // Explicit zero inventory computes DIO = 0 and CCC = DSO - DPO cleanly.
   const zeroInv = replaced(baseRows(), "inventory", "2025-12-31", "0");
@@ -305,6 +336,42 @@ test("explicit decline reasons cover missing inputs, zero/nonpositive denominato
   assert.equal(withheld.data.credit_and_ev.full_ev_bridge.kind, "declined");
   assert.equal(withheld.data.credit_and_ev.full_ev_bridge.reason_code, "absence_unverified");
   expectDeclined(withheld.data.credit_and_ev.net_debt_to_ebitda, "absence_unverified");
+});
+
+test("the full EV bridge takes the balance sheet the valuation's LTM EV takes, and names it and the market cap's date", () => {
+  // A December filer read after its first quarter: the valuation's LTM EV is on the 2026-03-31 balance sheet.
+  const rows = [
+    ...baseRows(),
+    ...quarter("2026-03-31", 2026, "Q1", { revenue: M(300) }),
+    ...quarter("2025-03-31", 2025, "Q1", { revenue: M(250) }),
+    fact("cash_and_equivalents", "point", "2026-03-31", M(500), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("long_term_debt_noncurrent", "point", "2026-03-31", M(900), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("preferred_stock", "point", "2026-03-31", M(150), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("noncontrolling_interest", "point", "2026-03-31", M(60), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("shares_outstanding", "point", "2026-07-20", "100000000", { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-25T00:00:00.000Z" }),
+  ];
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(rows, {
+      price: ok({ value: "50", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: "USD" }),
+      splits: { status: "ok", listing_id: LISTING, timezone: "America/New_York", checked_at: AS_OF, splits: [] },
+    })],
+  });
+  const [company] = dossier.companies;
+  assert.equal(company!.valuation.status, "ok");
+  if (company!.valuation.status !== "ok") return;
+  const evToLtmRevenue = dossier.entries.get(company!.valuation.data.values.ev_to_ltm_revenue!);
+  assert.match(evToLtmRevenue && evToLtmRevenue.kind !== "claim" ? evToLtmRevenue.label : "", /to 2026-03-31; balance sheet 2026-03-31\)/u);
+  assert.equal(company!.valuation.data.ltm_ev_balance_date, "2026-03-31");
+  assert.equal(company!.accounting_quality.status, "ok");
+  if (company!.accounting_quality.status !== "ok") return;
+  const bridge = company!.accounting_quality.data.data.credit_and_ev.full_ev_bridge;
+  assert.equal(bridge.kind, "value");
+  if (bridge.kind !== "value") return;
+  // 5,000M market cap + 900M debt - 500M cash + 150M preferred + 60M NCI, all at 2026-03-31.
+  assert.equal(bridge.enterprise_value.numeric_value, "5610000000");
+  assert.equal(bridge.enterprise_value.period, "balance sheet at 2026-03-31, market cap at 2026-08-31");
+  assert.equal(bridge.total_debt.period, "at 2026-03-31");
 });
 
 test("matches prior periods by end date (not fiscal label) and is invariant to FactRow arrival order", () => {

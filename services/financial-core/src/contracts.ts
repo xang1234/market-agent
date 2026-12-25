@@ -219,6 +219,16 @@ export type NonoperatingInterestExpenseV1 = {
 };
 
 /**
+ * Interest expense a filer tags as InterestExpenseDebt instead of
+ * InterestExpense: the cost of borrowed funds alone, leaving out interest on
+ * other obligations. A filing that tags a broader concept is read as that.
+ */
+export type DebtInterestExpenseV1 = {
+  kind: "debt_interest_expense";
+  concept: "InterestExpenseDebt";
+};
+
+/**
  * D&A a filer tags as DepreciationAndAmortization instead of
  * DepreciationDepletionAndAmortization (MCD, #932). The concept leaves out
  * depletion. A filing whose figures allow it is read as the broader concept.
@@ -243,7 +253,7 @@ export type DepreciationOnlyDaV1 = {
  * reviewed one, so it is a measure of its own, never compared with that
  * concept's (#731, #743, #875, #910, #932).
  */
-export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1 | AllClassesDividendsV1 | AllEquityRepurchasesV1 | NonoperatingInterestExpenseV1 | DepreciationAndAmortizationWithoutDepletionV1 | DepreciationOnlyDaV1;
+export type ConceptScopeV1 = ProductiveAssetsCapexV1 | ContinuingOperationsOcfV1 | ContinuingOperationsEpsV1 | AllClassesDividendsV1 | AllEquityRepurchasesV1 | NonoperatingInterestExpenseV1 | DebtInterestExpenseV1 | DepreciationAndAmortizationWithoutDepletionV1 | DepreciationOnlyDaV1;
 
 /**
  * A share count filed without its scale (MCD tags 716.4 diluted shares from its
@@ -288,6 +298,7 @@ const CONCEPT_SCOPE_KIND: Readonly<Record<ConceptScopeV1["kind"], true>> = {
   all_classes_dividends: true,
   all_equity_repurchases: true,
   nonoperating_interest_expense: true,
+  debt_interest_expense: true,
   without_depletion_da: true,
   depreciation_only_da: true,
 };
@@ -319,6 +330,8 @@ export function inferenceNote(inference: Pick<FactInferenceV1, "kind" | "concept
       return { label: "Scope", text: `Share repurchases are filed as ${inference.concept}, which may include preferred stock as well as common stock.` };
     case "nonoperating_interest_expense":
       return { label: "Scope", text: `Interest expense is filed as ${inference.concept}, which leaves out any interest classified as operating.` };
+    case "debt_interest_expense":
+      return { label: "Scope", text: `Interest expense is filed as ${inference.concept}, interest on debt alone, which leaves out interest on other obligations.` };
     case "without_depletion_da":
       return { label: "Scope", text: `D&A is filed as ${inference.concept}, which leaves out depletion.` };
     case "depreciation_only_da":
