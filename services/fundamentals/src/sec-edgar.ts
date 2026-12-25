@@ -269,6 +269,8 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   // interest a filer classifies as operating. A filer that tags only it
   // certifies with that scope recorded; a filing that tags both is read as the
   // total, since this order picks the first concept with a value.
+  // InterestExpenseDebt, interest on borrowings alone, certifies the same way
+  // with its own scope (debt_interest_expense).
   InterestExpense: "interest_expense",
   InterestExpenseNonoperating: "interest_expense",
   InterestExpenseDebt: "interest_expense",

@@ -156,6 +156,22 @@ test("computes exact-rational working capital, accrual quality, full EV bridge, 
   assert.match(md, /RED FLAG/u);
 });
 
+test("interest coverage names a narrower interest concept in its label and formula", () => {
+  for (const [scope, name] of [["debt_interest_expense", /interest on debt only/u], ["nonoperating_interest_expense", /nonoperating/u]] as const) {
+    const rows = replaced(baseRows(), "interest_expense", "2025-12-31", M(25), { concept_scopes: [scope] });
+    const result = computeAccountingQuality({ rows });
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    const coverage = expectValue(result.data.credit_and_ev.interest_coverage);
+    assert.equal(coverage.kind === "value" ? coverage.numeric_value : null, "10");
+    assert.match(coverage.kind === "value" ? coverage.formula : "", name, scope);
+    assert.match(coverage.kind === "value" ? coverage.label ?? "" : "", name, scope);
+    assert.match(accountingQualityMarkdown(result.data).join("\n"), new RegExp(`- Interest coverage \\(operating income / [^)]*${name.source}`, "u"), scope);
+  }
+  const plain = computeAccountingQuality({ rows: baseRows() });
+  assert.match(plain.status === "ok" ? accountingQualityMarkdown(plain.data).join("\n") : "", /- Interest coverage \(operating income \/ interest expense\) \(FY2025\): 10\.00x/u);
+});
+
 test("red-flag thresholds are strict (> 10 days for DSO/DIO and > +5% for Sloan accruals)", () => {
   // Construct exact boundary: DSO delta = exactly +10 days, DIO delta = 0, Sloan accruals = exactly +5%.
   // Rev = 365M -> 1M AR = 1 day DSO. 2024 AR = 20M (20d), 2025 AR = 30M (30d) -> delta = +10d (no flag).

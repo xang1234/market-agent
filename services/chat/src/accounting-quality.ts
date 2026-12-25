@@ -16,6 +16,7 @@ import {
   subtractRationals,
   type ExactRational,
 } from "../../financial-core/src/rational.ts";
+import { figureLabel } from "../../financial-core/src/definitions.ts";
 import { fixed } from "../../financial-core/src/value-text.ts";
 import {
   balancesAt,
@@ -60,6 +61,8 @@ export type QualityValue = Readonly<{
   formula: string;
   period: string;
   operand_fact_ids: ReadonlyArray<string>;
+  // The figure's own name when an operand is filed under a narrower concept than its metric's (interest coverage).
+  label?: string;
 }>;
 
 export type QualityFigure = QualityValue | QualityDecline;
@@ -897,8 +900,10 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
     if (!oneCurrency(used)) return decline("incompatible_currency", "Interest coverage", `${fyLabel} operating income and interest expense are not in one currency`);
     const intVal = rational(intRow!.value)!;
     if (rationalSign(intVal) <= 0) return decline("nonpositive_denominator", "Interest coverage", `${fyLabel} interest expense is not positive`);
-    const scopeNote = intRow!.concept_scopes?.includes("nonoperating_interest_expense") ? " (nonoperating interest expense only)" : "";
-    return valueFigure(div(rational(ebitRow!.value)!, intVal), "multiple", fyLabel, `operating income / interest expense${scopeNote}`, used);
+    // Interest filed under a narrower concept (nonoperating, or on debt alone) is named, so the coverage reads as what it divides by.
+    const interestName = figureLabel("interest_expense", intRow!.concept_scopes ?? [])!.replace(/^I/u, "i");
+    const formula = `operating income / ${interestName}`;
+    return { ...valueFigure(div(rational(ebitRow!.value)!, intVal), "multiple", fyLabel, formula, used), label: `Interest coverage (${formula})` };
   })();
 
   return {
@@ -923,7 +928,7 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
 /** Renders the accounting quality, working capital, EV bridge, and credit analysis as Markdown lines. */
 export function accountingQualityMarkdown(data: AccountingQualityData): string[] {
   const fmt = (label: string, fig: QualityFigure): string =>
-    fig.kind === "value" ? `- ${label} (${fig.period}): ${fig.display}` : `- ${fig.text}`;
+    fig.kind === "value" ? `- ${fig.label ?? label} (${fig.period}): ${fig.display}` : `- ${fig.text}`;
   const wc = data.working_capital;
   const eq = data.earnings_quality;
   const ce = data.credit_and_ev;
@@ -969,7 +974,7 @@ export function accountingQualityMarkdown(data: AccountingQualityData): string[]
 
   out.push(
     fmt("Net debt / EBITDA", ce.net_debt_to_ebitda),
-    fmt("Interest coverage (EBIT / Interest)", ce.interest_coverage),
+    fmt("Interest coverage", ce.interest_coverage),
   );
 
   if (data.warnings.length > 0) {
