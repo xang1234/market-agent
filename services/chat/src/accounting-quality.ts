@@ -111,6 +111,8 @@ export type EvBridgeUnverifiedLine = "preferred_stock" | "noncontrolling_interes
 export type FullEvBridge =
   | Readonly<{
       kind: "value";
+      // The balance sheet the debt, cash, preferred and NCI lines are read at (the LTM EV's); market cap is at its price date.
+      balance_date: IsoDate;
       enterprise_value: QualityValue;
       market_cap: QualityValue;
       total_debt: QualityValue;
@@ -870,6 +872,7 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
 
     return {
       kind: "value",
+      balance_date: bridgeEnd,
       enterprise_value: excluded.length === 0 ? enterpriseValue : { ...enterpriseValue, label: `Enterprise value excluding ${excludedNames} (not on file)` },
       market_cap: valueFigure(marketCap.value, "currency", `at ${marketCap.price_date}`, "market cap input", [], marketCap.currency),
       total_debt: proved(valueFigure(debtSum.value, "currency", `at ${bridgeEnd}`, debtProof.formula, debtSum.rows, marketCap.currency), debtProof),
