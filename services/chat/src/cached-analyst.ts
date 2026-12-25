@@ -59,6 +59,9 @@ import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from 
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
 import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
+import { DRIVER_MODEL_TOOL, runDriverModelTool, tagDriverModel, type DossierDriverModelRequest } from "./driver-model.ts";
+import { buildPeerCompSheet, PEER_COMP_SHEET_TOOL, renderPeerCompSheetMarkdown, tagPeerCompSheet, type PeerCompSheetOptions } from "./peer-comp-sheet.ts";
+import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS, resolveAnalystMode, stripPodIcPrefix } from "./pod-ic-mode.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -126,7 +129,11 @@ function checkSignal(signal: AbortSignal): void {
 }
 
 export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
-  return (context) => withTurnDeadline(deps.turnMs ?? TURN_MS, (signal) => analystTurn(deps, context, signal));
+  return (context) => {
+    const mode = resolveAnalystMode({ explicitMode: context.mode, question: context.userIntent ?? "" });
+    const deadlineMs = deps.turnMs ?? (mode === "pod_ic" ? POD_IC_TURN_MS : TURN_MS);
+    return withTurnDeadline(deadlineMs, (signal) => analystTurn(deps, context, signal));
+  };
 }
 
 async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
@@ -144,7 +151,9 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext,
 async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
   if (!context.userId || !isUuid(context.threadId)) return null;
   checkSignal(signal);
-  const question = context.userIntent ?? "";
+  const rawQuestion = context.userIntent ?? "";
+  const mode = resolveAnalystMode({ explicitMode: context.mode, question: rawQuestion });
+  const question = mode === "pod_ic" ? stripPodIcPrefix(rawQuestion) || rawQuestion : rawQuestion;
   const routing = deps.router();
   void routing.catch(() => {});
   const companies = await raceSignal(signal, turnCompanies(deps, context));
@@ -198,13 +207,16 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);
+  const instructions = mode === "pod_ic" ? POD_IC_INSTRUCTIONS : INSTRUCTIONS;
+  const tools = mode === "pod_ic" ? POD_IC_TOOLS : TOOLS;
+  const maxSteps = mode === "pod_ic" ? POD_IC_MAX_STEPS : MAX_STEPS;
   const request = {
     messages: [
-      { role: "system", content: `${INSTRUCTIONS}\n\n${dossierText}` },
-      ...history(earlier, question),
+      { role: "system", content: `${instructions}\n\n${dossierText}` },
+      ...history(earlier, rawQuestion),
       { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
     ],
-    tools: TOOLS,
+    tools,
     reasoning,
     maxTokens,
     cacheRetention: "short",
@@ -214,7 +226,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     loop = await runToolLoop({
       router,
       policy: localReads(LOCAL_READS),
-      maxSteps: MAX_STEPS,
+      maxSteps,
       ...(prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : {}),
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
         checkSignal(signal);
@@ -524,6 +536,8 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
 ];
 
+export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [...TOOLS, ...POD_IC_TOOLS_EXTRA];
+
 type TurnState = Readonly<{
   dossier: TurnDossier;
   read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>;
@@ -706,6 +720,25 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       // so identical reruns in one turn hash identically while any cell or input change alters the hash.
       return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: result as unknown as JsonObject };
     },
+    [DRIVER_MODEL_TOOL]: async (args) => {
+      const output = runDriverModelTool(live, args as unknown as DossierDriverModelRequest);
+      if (output.status !== "ok") return json(output.status, output as unknown as JsonObject);
+      const tagged = tagDriverModel(live, output);
+      live = tagged.dossier;
+      return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: output.result as unknown as JsonObject };
+    },
+    [PEER_COMP_SHEET_TOOL]: async (args) => {
+      const opts: PeerCompSheetOptions = {
+        ...(typeof args.target === "string" && args.target.trim() !== "" ? { target: args.target.trim() } : {}),
+        ...(Array.isArray(args.companies) ? { companies: args.companies.filter((c): c is string => typeof c === "string") } : {}),
+      };
+      const sheet = buildPeerCompSheet(live, opts);
+      if (sheet.status !== "ok") return json(sheet.status, sheet as unknown as JsonObject);
+      const tagged = tagPeerCompSheet(live, sheet);
+      live = tagged.dossier;
+      const markdown = renderPeerCompSheetMarkdown(tagged.sheet);
+      return { status: "ok", content: JSON.stringify({ ...tagged.sheet, markdown }), logged: sheet as unknown as JsonObject };
+    },
     get_company_dossier: forCompany(async (found) => {
       const held = companyIn(live, found.issuer_id);
       if (held) return { status: "ok", content: section(live, held) };
@@ -866,6 +899,8 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
 // Labels stream to the reader before anything is checked, so they show only the tool and the dossier's own company labels.
 const TOOL_WORDS: Readonly<Record<string, (who: string) => string>> = {
   [VALUATION_TOOL]: (who) => `Running the valuation for ${who}`,
+  [DRIVER_MODEL_TOOL]: (who) => `Running the driver model for ${who}`,
+  [PEER_COMP_SHEET_TOOL]: (who) => `Building the peer comp sheet for ${who}`,
   get_company_dossier: () => "Reading another company's dossier",
   get_peer_set: (who) => `Finding ${who}'s industry peers`,
   get_segments: (who) => `Reading ${who}'s segments`,
@@ -880,7 +915,7 @@ const TOOL_WORDS: Readonly<Record<string, (who: string) => string>> = {
 };
 
 function stepLabel(call: LlmToolCall, dossier: TurnDossier): string {
-  const names = [call.arguments.company, ...(Array.isArray(call.arguments.companies) ? call.arguments.companies : []), ...(Array.isArray(call.arguments.tickers_or_issuers) ? call.arguments.tickers_or_issuers : [])];
+  const names = [call.arguments.company, call.arguments.target, ...(Array.isArray(call.arguments.companies) ? call.arguments.companies : []), ...(Array.isArray(call.arguments.tickers_or_issuers) ? call.arguments.tickers_or_issuers : [])];
   const who = labelList([...new Set(names.flatMap((name) => {
     const entry = companyIn(dossier, name);
     return entry ? [labelOf(entry)] : [];

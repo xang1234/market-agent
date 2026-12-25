@@ -28,6 +28,7 @@ import {
 import { workSummaryRecorder, type ChatWorkSummarySave } from "./work-summary.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import { ChatTurnStoppedError, claimAnswerSave, TurnStop } from "./turn-stop.ts";
+import { stripPodIcPrefix, type AnalystMode } from "./pod-ic-mode.ts";
 
 // The claims an answer quoted that its seal left out, by claim id (#557):
 // withdrawn, no longer citable; unchecked, being changed by another session,
@@ -42,6 +43,7 @@ export type ChatTurnInput = {
   userIntent?: string;
   userId?: string;
   liveProse?: boolean;
+  mode?: AnalystMode;
 };
 
 export type ChatTurnEmit = (
@@ -887,6 +889,7 @@ function normalizeTurnInput(input: ChatTurnInput): NormalizedChatTurnInput {
     ...(userIntent ? { userIntent } : {}),
     ...(input.userId ? { userId: input.userId } : {}),
     ...(input.liveProse ? { liveProse: true } : {}),
+    ...(input.mode ? { mode: input.mode } : {}),
   };
 }
 
@@ -901,7 +904,8 @@ function assertSameTurnInput(existing: ChatTurnInput, incoming: ChatTurnInput) {
     existing.turnId !== incoming.turnId ||
     existing.subjectText !== incoming.subjectText ||
     existing.userIntent !== incoming.userIntent ||
-    existing.userId !== incoming.userId
+    existing.userId !== incoming.userId ||
+    existing.mode !== incoming.mode
   ) {
     throw new ChatTurnInputMismatchError();
   }
@@ -1091,7 +1095,7 @@ async function resolveTurnSubjects(
   preResolve: ChatSubjectPreResolver,
   loadPriorSubjects: ChatPriorSubjectsLoader | undefined,
 ): Promise<TurnSubjects> {
-  const text = nonEmptySubjectText(context.userIntent);
+  const text = nonEmptySubjectText(context.userIntent ? stripPodIcPrefix(context.userIntent) : undefined);
   const loadingPrior: Promise<ChatPriorSubjects> = loadPriorSubjects
     ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) })
     : Promise.resolve({ subjects: [], askedForCompanies: false });

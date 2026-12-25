@@ -10,7 +10,7 @@ import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } fr
 import { LlmProviderError, type ControlledRouter, type LlmChatRequest, type LlmToolCall, type LlmUsage } from "../../llm/src/router.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
-import { cachedAnalystRunner, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { cachedAnalystRunner, POD_IC_TOOLS, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import { buildTurnDossier } from "../src/dossier.ts";
@@ -939,6 +939,91 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const prose = segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "text").map((segment) => segment.text).join("");
     assert.match(prose, /Filings for AMD are still loading; ask again in a minute\./u);
   });
+
+  await t.test("pod_ic mode strips /ic prefix, exposes driver-model and peer-comp tools, allows 7 steps, and seals [D#] citations", async () => {
+    const router = scripted([
+      () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
+      () => ({
+        toolCalls: [
+          call("get_peer_comp_sheet", { target: "NVDA" }),
+          call("run_driver_model", {
+            company: "NVDA",
+            mode: "operating_drivers",
+            horizon_years: 3,
+            revenue_growth: 0.2,
+            target_operating_margin: 0.6,
+            da_pct_revenue: 0.03,
+            capex_pct_revenue: 0.04,
+            cash_tax_rate: 0.15,
+            hurdle_rate: 0.1,
+            exit_metric: "ev_to_ebit",
+            exit_multiple: 20,
+          }),
+        ],
+      }),
+      (request) => {
+        const comp = JSON.parse(toolResult(request, "get_peer_comp_sheet")) as {
+          status: string;
+          markdown: string;
+          metrics: Array<{ key: string; peer_median?: { value_text: string } | null; peer_median_tag?: string }>;
+        };
+        const driver = JSON.parse(toolResult(request, "run_driver_model")) as {
+          status: string;
+          value_per_share: { value_text: string };
+          value_per_share_tag: string;
+          price_gap: { value_text: string };
+          price_gap_tag: string;
+        };
+        assert.equal(comp.status, "ok");
+        assert.equal(driver.status, "ok");
+        assert.match(comp.markdown, /Calendarized LTM Peer Comp Sheet/u);
+        const opMargin = comp.metrics.find((m) => m.key === "ltm_operating_margin")!;
+        return {
+          text: `**Executive Verdict & Position Framing:** Under my driver-based base case, NVDA implies ${driver.value_per_share.value_text} [${driver.value_per_share_tag}] (${driver.price_gap.value_text} [${driver.price_gap_tag}] vs price), while peer median LTM operating margin sits at ${opMargin.peer_median!.value_text} [${opMargin.peer_median_tag}].`,
+        };
+      },
+    ]);
+    const context: ChatTurnRunContext = {
+      threadId: randomUUID(),
+      runId: randomUUID(),
+      turnId: randomUUID(),
+      userId: USER_ID,
+      userIntent: "/ic Pitch NVDA vs peers",
+      subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" }) as never,
+    };
+    const result = await agentOf(router)(context);
+    assert.ok(result !== null && typeof result === "object");
+    assert.equal(result.verification.ok, true, JSON.stringify(result.verification));
+    assert.deepEqual(router.sent[0]!.tools!.map((t) => t.name), POD_IC_TOOLS.map((t) => t.name));
+    assert.match(system(router.sent[0]!), /Executive Verdict & Position Framing/u);
+    assert.equal(router.sent[0]!.messages.at(-1)!.content, "Pitch NVDA vs peers", "/ic prefix is stripped");
+    assert.ok(logged.some((entry) => entry.tool_name === "get_peer_comp_sheet" && entry.status === "ok"));
+    assert.ok(logged.some((entry) => entry.tool_name === "run_driver_model" && entry.status === "ok"));
+
+    // Verify 7-step budget in pod_ic mode (6 tool rounds + 1 answer step succeeds, whereas factual stops at 5).
+    const sixToolCalls = Array.from({ length: 6 }, () => () => ({ toolCalls: [call("get_insider_trades", { company: "NVDA" })] }));
+    const deepRouter = scripted([...sixToolCalls, () => ({ text: "Completed deep IC review after six tool rounds." })]);
+    const deepResult = await agentOf(deepRouter)({
+      threadId: randomUUID(),
+      runId: randomUUID(),
+      turnId: randomUUID(),
+      userId: USER_ID,
+      userIntent: "Write an IC memo on NVDA",
+      mode: "pod_ic",
+      subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" }) as never,
+    });
+    assert.ok(deepResult !== null && typeof deepResult === "object");
+    assert.equal(deepRouter.sent.length, 7);
+    assert.match(prose(deepResult.blocks[0]!), /Completed deep IC review/u);
+  });
+});
+
+test("factual TOOLS stays untouched while POD_IC_TOOLS appends run_driver_model and get_peer_comp_sheet", () => {
+  assert.ok(!TOOLS.some((t) => t.name === "run_driver_model" || t.name === "get_peer_comp_sheet"));
+  assert.deepEqual(POD_IC_TOOLS.slice(0, TOOLS.length), TOOLS);
+  assert.deepEqual(POD_IC_TOOLS.slice(TOOLS.length).map((t) => t.name), ["run_driver_model", "get_peer_comp_sheet"]);
 });
 
 test("compute_valuation's schema offers no negative share change and excludes netting buybacks against issuance (#916)", () => {
