@@ -374,9 +374,10 @@ function callOf(release: ReleaseRow, quarter: Period, revenue: FactRow, eps: Fac
     });
   };
 
-  // Prefer reported non-GAAP diluted EPS for the same quarter end when reconciled.
+  // Prefer reported non-GAAP diluted EPS for the same quarter end when reconciled, by the release the move
+  // answered: a later 8-K/A reconciles figures the market had not seen, so that quarter keeps to GAAP.
   const nonGaapQuarter: NonGaapQuarter | undefined = context.non_gaap?.status === "ok"
-    ? context.non_gaap.data.quarters.find((row) => row.quarter_end === quarter.end && row.reconciled && row.eps !== null)
+    ? context.non_gaap.data.quarters.find((row) => row.quarter_end === quarter.end && row.filed_on <= release.filed_on && row.reconciled && row.eps !== null)
     : undefined;
   if (nonGaapQuarter?.eps != null) {
     const nonGaapVal = rational(String(nonGaapQuarter.eps.non_gaap));
