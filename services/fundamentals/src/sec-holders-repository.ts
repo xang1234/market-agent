@@ -83,6 +83,7 @@ export function createSecHoldersRepository(db: HoldersQueryExecutor): HoldersRep
         holders,
         as_of: new Date(newestFiled.filed_at).toISOString(),
         source_id: newestFiled.source_id as UUID,
+        provider: "sec",
       });
     },
   };
@@ -138,5 +139,6 @@ async function findInstitutional(db: HoldersQueryExecutor, issuer_id: UUID): Pro
     holders,
     as_of: `${latest.filing_period}T00:00:00.000Z`,
     source_id: latest.source_id as UUID,
+    provider: "sec",
   });
 }

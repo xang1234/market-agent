@@ -1,6 +1,6 @@
 import { useMemo } from 'react'
 import { webDevFlags } from '../../devFlags.ts'
-import { useResource } from '../../fetch/resource.ts'
+import { useResource, type VisibleFetchState } from '../../fetch/resource.ts'
 import { useSubjectDetailContext } from '../../shell/subjectDetailOutletContext.ts'
 import { Card } from '../../symbol/Card.tsx'
 import { FetchStateView, ISSUER_NOT_LINKED_MESSAGE } from '../../symbol/FetchStateView.tsx'
@@ -16,6 +16,7 @@ import {
   institutionalHolders,
   type InsiderTransaction,
   type InsiderTransactionType,
+  type HoldersProvider,
   type InstitutionalHolder,
 } from '../../symbol/holders.ts'
 import { isFilingKind, recentIssuerNews, type IssuerNewsItem } from '../../symbol/issuerNews.ts'
@@ -123,7 +124,7 @@ function LiveSignalsView({ issuerId }: { issuerId: string | null }) {
       <Card
         testId="signals-insider-activity"
         headingId="signals-insider-activity-heading"
-        heading="Recent insider activity (Form 4)"
+        heading={`Recent insider activity${sourceSuffix(insider, 'Form 4')}`}
       >
         <FetchStateView
           state={insider}
@@ -141,7 +142,7 @@ function LiveSignalsView({ issuerId }: { issuerId: string | null }) {
       <Card
         testId="signals-institutional-positioning"
         headingId="signals-institutional-positioning-heading"
-        heading="Institutional positioning (13F)"
+        heading={`Institutional positioning${sourceSuffix(institutional, '13F')}`}
       >
         <FetchStateView
           state={institutional}
@@ -158,6 +159,18 @@ function LiveSignalsView({ issuerId }: { issuerId: string | null }) {
       </Card>
     </div>
   )
+}
+
+const PROVIDER_LABEL: Readonly<Record<Exclude<HoldersProvider, 'sec'>, string>> = {
+  yfinance: 'yfinance',
+  fixture: 'dev fixture',
+}
+
+// The card names the source its envelope came from: the SEC form, or the provider that stood in.
+function sourceSuffix(state: VisibleFetchState<{ provider: HoldersProvider }>, secForm: string): string {
+  if (state.status !== 'ready') return ''
+  const { provider } = state.data
+  return ` (${provider === 'sec' ? secForm : PROVIDER_LABEL[provider]})`
 }
 
 function LiveDocumentsBody({ items }: { items: ReadonlyArray<IssuerNewsItem> }) {
@@ -255,7 +268,7 @@ function LiveInstitutionalBody({
   if (holders.length === 0) {
     return (
       <p className={PLACEHOLDER_CLASS} data-testid="signals-institutional-empty">
-        No recent institutional 13F holder signals on file for this issuer.
+        No recent institutional holder signals on file for this issuer.
       </p>
     )
   }

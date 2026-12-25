@@ -101,6 +101,7 @@ function sidecarInstitutionalHoldersInput(
     currency: stringValue(data.currency) ?? fallbackCurrency,
     as_of: data.asOf,
     source_id: sourceId,
+    provider: "yfinance",
     holders: data.holders.map(sidecarInstitutionalHolder),
   };
 }
@@ -117,6 +118,7 @@ function sidecarInsiderHoldersInput(
     currency: stringValue(data.currency) ?? fallbackCurrency,
     as_of: data.asOf,
     source_id: sourceId,
+    provider: "yfinance",
     holders: data.holders.map(sidecarInsiderTransaction),
   };
 }

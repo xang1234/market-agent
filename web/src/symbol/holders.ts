@@ -33,6 +33,9 @@ export type InsiderTransaction = {
   value: number | null
 }
 
+// Who supplied an envelope's rows: SEC filings (13F institutional, Form 4 insider), the yfinance dev provider, or dev fixtures.
+export type HoldersProvider = 'sec' | 'yfinance' | 'fixture'
+
 export type InstitutionalHoldersEnvelope = {
   subject: SubjectRef & { kind: 'issuer' }
   family: 'holders'
@@ -41,6 +44,7 @@ export type InstitutionalHoldersEnvelope = {
   holders: ReadonlyArray<InstitutionalHolder>
   as_of: string
   source_id: string
+  provider: HoldersProvider
 }
 
 export type InsiderHoldersEnvelope = {
@@ -51,6 +55,7 @@ export type InsiderHoldersEnvelope = {
   holders: ReadonlyArray<InsiderTransaction>
   as_of: string
   source_id: string
+  provider: HoldersProvider
 }
 
 export type HoldersEnvelope = InstitutionalHoldersEnvelope | InsiderHoldersEnvelope
