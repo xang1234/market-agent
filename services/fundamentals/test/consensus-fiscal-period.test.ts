@@ -49,60 +49,19 @@ test("no annual period on file names no year, and a quarter alone still names ne
   assert.equal(consensusFiscalPeriod("next_q", { annual: null, quarter: null }, "2026-10-14"), null);
 });
 
-test("assigns the upcoming unreported period during the SEC filing-lag window (up to 135d for quarters and 455d for years)", () => {
-  // FY2026 ended 2026-09-26, 10-K reports 2026-10-30: on 2026-10-15 (pre-earnings),
-  // Q3 is 110 days back (<= 135) and FY2025 is 383 days back (<= 455, with FY2026 Q3 on file).
+test("once a period on file could have been followed by another unreported one, the label is left unnamed", () => {
+  // FY2026 ended 2026-09-26 but only FY2025 is on file: Finviz may or may not have rolled.
   const beforeTenK: ReportedPeriods = {
     annual: { fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-09-27" },
     quarter: { fiscal_year: 2026, fiscal_period: "Q3", period_end: "2026-06-27" },
   };
-  assert.deepEqual(consensusFiscalPeriod("this_y", beforeTenK, "2026-10-15"), {
-    fiscal_period: "FY2026",
-    fiscal_period_basis:
-      'Finviz "this Y" read as the fiscal year after FY2025, the latest annual period on file (ended 2025-09-27). Captured 383 days after it ended, within the 455-day annual reporting window before FY2026 is reported.',
-  });
-  assert.equal(consensusFiscalPeriod("next_y", beforeTenK, "2026-10-15")?.fiscal_period, "FY2027");
-  assert.deepEqual(consensusFiscalPeriod("next_q", beforeTenK, "2026-10-15"), {
-    fiscal_period: "FY2026 Q4",
-    fiscal_period_basis:
-      'Finviz "next Q" read as the quarter after FY2026 Q3, the latest quarter on file (ended 2026-06-27). Captured 110 days after it ended, within the 135-day quarterly reporting window before FY2026 Q4 is reported.',
-  });
-
-  // Exact quarterly filing-lag boundary for CALENDAR (Q3 ended 2026-09-30):
-  // Day 85 (2026-12-24) through Day 135 (2027-02-12) assigns FY2026 Q4; Day 136 (2027-02-13) returns null
-  // before FY2027 Q1 (>= 168 days for two 12-week quarters) can end.
-  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, "2026-12-24")?.fiscal_period, "FY2026 Q4");
-  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, "2027-02-12")?.fiscal_period, "FY2026 Q4");
-  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, "2027-02-13"), null);
-
-  // Exact annual filing-lag boundary for CALENDAR (FY2025 ended 2025-12-31, FY2026 Q3 on file):
-  // Day 365 (2026-12-31) through Day 455 (2027-03-31) assigns FY2026; Day 456 (2027-04-01) returns null.
-  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, "2026-12-31")?.fiscal_period, "FY2026");
-  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, "2027-03-31")?.fiscal_period, "FY2026");
-  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, "2027-04-01"), null);
+  assert.equal(consensusFiscalPeriod("this_y", beforeTenK, "2026-10-15"), null);
+  assert.equal(consensusFiscalPeriod("next_q", beforeTenK, "2026-10-15"), null);
+  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, "2026-12-30")?.fiscal_period, "FY2026");
+  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, "2026-12-31"), null);
+  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, "2026-12-23")?.fiscal_period, "FY2026 Q4");
+  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, "2026-12-24"), null);
   assert.equal(consensusFiscalPeriod("this_y", CALENDAR, "2025-12-31"), null);
-});
-
-test("rejects stale filers whose quarterly filings are >1 quarter overdue or whose year has already reported Q4", () => {
-  const overdueQuarterFiler: ReportedPeriods = {
-    annual: { fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-12-31" },
-    quarter: { fiscal_year: 2026, fiscal_period: "Q2", period_end: "2026-06-30" },
-  };
-  assert.equal(consensusFiscalPeriod("next_q", overdueQuarterFiler, "2027-01-15"), null);
-  assert.equal(consensusFiscalPeriod("this_y", overdueQuarterFiler, "2027-01-15"), null);
-
-  const missingAllQuartersAfterYear: ReportedPeriods = {
-    annual: { fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-12-31" },
-    quarter: { fiscal_year: 2025, fiscal_period: "Q3", period_end: "2025-09-30" },
-  };
-  assert.equal(consensusFiscalPeriod("this_y", missingAllQuartersAfterYear, "2027-01-15"), null);
-
-  const q4AlreadyReportedWithoutAnnualRow: ReportedPeriods = {
-    annual: { fiscal_year: 2025, fiscal_period: "FY", period_end: "2025-12-31" },
-    quarter: { fiscal_year: 2026, fiscal_period: "Q4", period_end: "2026-12-31" },
-  };
-  assert.equal(consensusFiscalPeriod("this_y", q4AlreadyReportedWithoutAnnualRow, "2027-02-01"), null);
-  assert.equal(consensusFiscalPeriod("next_q", q4AlreadyReportedWithoutAnnualRow, "2027-02-01")?.fiscal_period, "FY2027 Q1");
 });
 
 test("a quarter on file past the year after the latest annual leaves the years unnamed", () => {
@@ -114,4 +73,11 @@ test("a quarter on file past the year after the latest annual leaves the years u
   assert.equal(consensusFiscalPeriod("this_y", transition, "2026-11-09"), null);
   assert.equal(consensusFiscalPeriod("next_y", transition, "2026-11-09"), null);
   assert.equal(consensusFiscalPeriod("next_q", transition, "2026-11-09")?.fiscal_period, "FY2027 Q2");
+});
+
+test("a capture 119 days after the last quarter end on file names no quarter or year", () => {
+  // Finviz rolls "next Q" at the 8-K press release, before the 10-Q that would name the quarter is on file.
+  const capturedOn = "2027-01-27"; // 119 days after CALENDAR's Q3 ended 2026-09-30
+  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, capturedOn), null);
+  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, capturedOn), null);
 });
