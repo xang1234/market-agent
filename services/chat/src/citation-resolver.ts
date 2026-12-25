@@ -9,7 +9,7 @@
 // not hold is dropped, never shown.
 
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
-import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "./chat-ids.ts";
 import type { DroppedClaims } from "./coordinator.ts";
 import type { DossierEntry, DossierUnit, FactBinding, TurnDossier } from "./dossier.ts";
@@ -29,7 +29,7 @@ export type CitationWarning = Readonly<{
 
 // A figure in the writer's Markdown that a tag bound to its entry, at its offsets there.
 // "unit_changed": the writer's unit was not the entry's, so the corrected chip changed what the sentence states.
-// "same_unit" with material=true: the written figure drifted materially from the dossier (>5% relative, >1 pp, >1x multiple, or opposite sign).
+// "same_unit" with material=true: the written figure's size drifted materially from the dossier's (>5% relative, a percent past one unit of its last printed decimal, >1x multiple).
 export type BoundFigure = Readonly<{
   start: number;
   end: number;
@@ -283,22 +283,19 @@ function labelTarget(entry: Numeric, written: Written, lead: string, rest: strin
   return { value_text, numeric_value: hit.numeric_value, unit: hit.unit };
 }
 
-function isMaterialMismatch(written: ExactRational, actual: ExactRational, unit: DossierUnit): boolean {
-  const wSign = rationalSign(written);
-  const aSign = rationalSign(actual);
-  if (wSign !== 0 && aSign !== 0 && wSign !== aSign) return true;
-  const diff = abs(subtractRationals(written, actual)!);
-  const mag = abs(actual);
-  if (unit === "percent" || unit === "percentage_points") {
-    return compareRationals(diff, ONE) > 0;
-  }
+// Sizes compare without sign: "an operating loss of $134M" for −134M states it, and the chip shows the sign.
+// A percent drifts materially past one unit of its last printed decimal (74.3% for 74.396% is a slip, 1.2% for 0.4% is not).
+function isMaterialMismatch(written: Written, actual: ExactRational, unit: DossierUnit): boolean {
+  const size = abs(actual);
+  const diff = abs(subtractRationals(abs(written.value), size)!);
+  if (unit === "percent" || unit === "percentage_points") return compareRationals(diff, addRationals(written.halfUnit, written.halfUnit)!) > 0;
   if (unit === "multiple" && compareRationals(diff, ONE) > 0) return true;
-  return aSign === 0 ? wSign !== 0 : compareRationals(multiplyRationals(diff, TWENTY)!, mag) > 0;
+  return rationalSign(size) === 0 ? rationalSign(written.value) !== 0 : compareRationals(multiplyRationals(diff, TWENTY)!, size) > 0;
 }
 
 function sameUnitMaterial(written: Written, target: Readonly<{ numeric_value: string; unit: DossierUnit }>): boolean {
   const actual = exact(target.numeric_value);
-  return actual !== null && isMaterialMismatch(written.value, actual, target.unit);
+  return actual !== null && isMaterialMismatch(written, actual, target.unit);
 }
 
 function leadOf(before: string, written: Written): string {
@@ -623,6 +620,23 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     provenance_series_specs: [...specs.values()],
     warnings,
   };
+}
+
+export type MaterialDrift = Readonly<{ kind: "material_figure_mismatch"; figure: string; detail: string }>;
+
+// Each figure written in its entry's unit whose size drifted materially from the entry (sameUnitMaterial).
+// The chip already shows the dossier's value; this fails the answer so repair rewrites the prose too.
+export function materialDrifts(markdown: string, resolved: ResolvedCitations, dossier: TurnDossier): MaterialDrift[] {
+  return resolved.figures.flatMap((figure) => {
+    const entry = dossier.entries.get(figure.id);
+    if (figure.correction !== "same_unit" || !figure.material || entry === undefined || entry.kind === "claim") return [];
+    const raw = markdown.slice(figure.start, figure.end).trim();
+    const text = raw.startsWith("[") ? entry.value_text : raw;
+    const company = dossier.companies.find((held) => held.issuer_id === entry.issuer_id);
+    const ticker = (company?.profile.status === "ok" ? company.profile.data.ticker : null) ?? company?.company ?? entry.issuer_id;
+    const expected = figure.expected ?? entry.value_text;
+    return [{ kind: "material_figure_mismatch", figure: text, detail: `${text} [${figure.id}] is ${ticker}'s ${entry.label} (${entry.period}), ${expected}; wrote ${text}, which differs materially.` }];
+  });
 }
 
 export type DossierBlockInput = Readonly<{

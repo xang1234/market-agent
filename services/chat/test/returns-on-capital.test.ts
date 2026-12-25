@@ -76,12 +76,10 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
   // 4,000 against FY2024's 3,900 is under 5% growth: no return on so small a change.
   assert.deepEqual(declinedText(ROIIC(data, 1)), ["small_capital_change", "ROIIC over 1 year is not computed: invested capital grew less than 5% from FY2024 to FY2025, too little for a return on the change to mean anything."]);
   assert.deepEqual(data.returns.trajectory, { kind: "falling", roiic: three.id });
-  // (150 + 250) / (900 − 100) = 50%; reinvestment rate 1 − FCF / NOPAT = 1 − 800 / 800 = 0%, so sustainable growth is 0%.
+  // (150 + 250) / (900 − 100) = 50%; FCF 800 equals NOPAT 800, so 1 − FCF / NOPAT is no reinvestment rate.
   assert.equal(data.payout.kind, "value");
   assert.equal(value(data.payout.id).numeric_value, "50");
-  assert.equal(data.sustainable_growth.kind, "value");
-  assert.equal(value(data.sustainable_growth.id).numeric_value, "0");
-  assert.equal(value(data.sustainable_growth.id).formula, "ROIC × (1 − FCF / NOPAT)");
+  assert.deepEqual(declinedText(data.sustainable_growth), ["incompatible_basis", "Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope."]);
 
   const section = markdown.slice(markdown.indexOf("### Returns on capital"), markdown.indexOf("- Basis:"));
   assert.equal(section, [
@@ -94,7 +92,7 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
     `- ROIIC over 5 years, FY2020 to FY2025: 13.33% [${five.id}]`,
     `- ROIIC over three years 16.00% [${three.id}] is below ROIC 20.00% [${data.returns.roic}]: returns on new capital are below the current return, so ROIC is falling.`,
     `- Reinvestment payout, FY2025: 50.00% [${data.payout.id}]`,
-    `- Sustainable growth, FY2025: 0.00% [${data.sustainable_growth.id}]`,
+    "- Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope.",
     "",
   ].join("\n"));
   assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
@@ -104,7 +102,6 @@ test("a payout line filed for every class of equity computes, and the basis name
   const scoped = replaced(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { concept_scopes: ["all_classes_dividends"] }), "share_repurchases", "2025-12-31", M(250), { concept_scopes: ["all_equity_repurchases"] });
   const { data, value, markdown } = returnsOf(scoped);
   assert.equal(data.payout.kind === "value" && value(data.payout.id).numeric_value, "50");
-  assert.equal(data.sustainable_growth.kind === "value" && value(data.sustainable_growth.id).numeric_value, "0");
   assert.match(markdown, /; the reinvestment payout reads Dividends paid \(all classes, may include preferred and noncontrolling-interest dividends\), Share repurchases \(all equity, may include preferred stock\)\.$/mu);
   assert.doesNotMatch(returnsOf(rows()).markdown, /the reinvestment payout reads/u);
 });
@@ -300,11 +297,16 @@ test("the reinvestment payout declines when neither dividends nor buybacks are o
   // Mixed currency in dividends declines payout while sustainable growth (which reads OCF/capex/NOPAT) still computes.
   const euroDiv = returnsOf(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { currency: "EUR" }));
   assert.deepEqual(declinedText(euroDiv.data.payout), ["incompatible_currency", "The reinvestment payout is not computed: FY2025 cash flow figures are not in one currency."]);
-  assert.equal(euroDiv.data.sustainable_growth.kind, "value");
+  assert.equal(returnsOf(replaced(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { currency: "EUR" }), "capex", "2025-12-31", M(500))).data.sustainable_growth.kind, "value");
 
   // Mixed currency in capex declines both.
   const euroCapex = returnsOf(replaced(rows(), "capex", "2025-12-31", M(100), { currency: "EUR" }));
   assert.deepEqual(declinedText(euroCapex.data.sustainable_growth), ["incompatible_currency", "Sustainable growth is not computed: FY2025 cash flow and NOPAT figures are not in one currency."]);
+
+  // FCF above NOPAT: OCF 1,400 − capex 100 = 1,300 against NOPAT 800 would give 1 − 1,300 / 800 = −62.5% and growth of −12.50%.
+  const fcfAboveNopat = returnsOf(replaced(rows(), "operating_cash_flow", "2025-12-31", M(1400)));
+  assert.equal(fcfAboveNopat.data.returns.kind, "value");
+  assert.deepEqual(declinedText(fcfAboveNopat.data.sustainable_growth), ["incompatible_basis", "Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope."]);
 
   // Non-positive NOPAT declines sustainable growth even when ROIC computes (negative operating income with positive pretax income).
   const negOpInc = returnsOf(replaced(rows(), "operating_income", "2025-12-31", M(-100)));

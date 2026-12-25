@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { toCsv, toTsv } from './tableCopy.ts'
+import { downloadCsv, toCsv, toTsv } from './tableCopy.ts'
 
 test('cells are tab-separated, quoted only when they hold a tab, quote, or line break', () => {
   assert.equal(
@@ -35,4 +35,22 @@ test('toCsv quotes commas, quotes, and line breaks and neutralises formula cells
       'Multiline,"line1\nline2",ok',
     ].join('\r\n'),
   )
+})
+
+test('downloadCsv keeps the object URL alive past the click, so the browser can start the download', async () => {
+  const events: string[] = []
+  const restore = { create: URL.createObjectURL, revoke: URL.revokeObjectURL, document: globalThis.document }
+  URL.createObjectURL = () => 'blob:csv'
+  URL.revokeObjectURL = (url: string) => { events.push(`revoke ${url}`) }
+  globalThis.document = { createElement: () => ({ click: () => events.push('click') }) } as unknown as Document
+  try {
+    downloadCsv('acme.csv', [['Line item'], ['Revenue']])
+    assert.deepEqual(events, ['click'], 'not revoked in the same task as the click')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    assert.deepEqual(events, ['click', 'revoke blob:csv'])
+  } finally {
+    URL.createObjectURL = restore.create
+    URL.revokeObjectURL = restore.revoke
+    globalThis.document = restore.document
+  }
 })

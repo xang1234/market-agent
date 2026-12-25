@@ -20,7 +20,7 @@ import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
 import { isUuid } from "./chat-ids.ts";
-import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId, resolveDossierCitations } from "./citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId, materialDrifts, resolveDossierCitations, type MaterialDrift } from "./citation-resolver.ts";
 import {
   ANALYST_AGENT_BUNDLE_ID,
   labelList,
@@ -257,13 +257,17 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
       ...taken.results.map((result) => result.content),
     ]),
   ]);
-  const audit = (draft: string) => (draft ? auditAnswerProse({ markdown: draft, dossier, resolved: resolveDossierCitations(draft, dossier), known }) : []);
+  const audit = (draft: string): AnswerFailure[] => {
+    if (!draft) return [];
+    const resolved = resolveDossierCitations(draft, dossier);
+    return [...auditAnswerProse({ markdown: draft, dossier, resolved, known }), ...materialDrifts(draft, resolved, dossier)];
+  };
   // A loop stopped at its step cap last asked for tools, so its text is no answer.
   const draft = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
   let answer = { written: draft, truncated: loop.stop === "truncated", failures: audit(draft), by: loop.steps.at(-1)?.reply.deployment, steps: loop.steps };
   if (answer.failures.length > 0) {
     // Clear the failed draft from the live stream immediately, buffer the repair response,
-    // and only emit repaired prose once auditAnswerProse passes with zero failures.
+    // and only emit repaired prose once the audit passes with zero failures.
     prose?.onTextReset();
     const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, signal);
     if (reply !== null) {
@@ -444,12 +448,18 @@ const INSTRUCTIONS = [
   "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings, quotable 10-K claims and verbatim passages of the latest stored 10-K and 10-Q; get_filing_disclosures reads the latest 10-K's footnote topics and risk-factor changes; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
+// What fails a draft: a figure its prose misstates (prose-audit.ts), or one whose size drifted from its tag (citation-resolver.ts).
+type AnswerFailure = AuditFailure | MaterialDrift;
+
+// How a rerun's tag labels name the share change it applied (valuation-tool.ts, ShareChange).
+const SHARE_CHANGE_BASIS = { stated: "as stated", judgment: "last fiscal year's SBC / market cap, judgment", not_on_file: "SBC not on file" } as const;
+
 // One more call on the same cached prefix, the draft and what the audit found in it, for a draft
 // without those failures. Buffered completely so unverified repair tokens never stream to the reader.
 async function repairDraft(
   router: ControlledRouter,
   request: LlmChatRequest,
-  failures: ReadonlyArray<AuditFailure>,
+  failures: ReadonlyArray<AnswerFailure>,
   signal: AbortSignal,
 ): Promise<LlmRouterResult | null> {
   const note = [
@@ -487,7 +497,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
         tickers_or_issuers: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_DOSSIER_COMPANIES, description: "Companies in the dossier, by ticker." },
         exit_multiples: numbers("Year-5 exit multiples of FCF, e.g. [15, 20]."),
         required_return: { type: "number", description: "Annual hurdle rate as a fraction: 0.1 is 10%." },
-        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
+        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Omitted, it is last fiscal year's stock-based compensation / market cap at the price date (ADR 0006, judgment), or none when that is not on file; each run says the share change it applied and why. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
         growth_rates: numbers("Annual FCF growth rates as fractions for the grid, e.g. [0, 0.1, 0.2]."),
       },
       required: ["tickers_or_issuers"],
@@ -593,7 +603,7 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
     const ends = held.valuation.data.approximate?.end_labels;
     const suffix = certified || !ends ? "" : `, approximate (${company.basis === "approximate_conservative" ? ends.conservative : ends.optimistic})`;
     const period = `at the ${company.price_date} price`;
-    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
+    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change, ${SHARE_CHANGE_BASIS[company.share_change_from.basis]}`;
     const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
       kind: "derived", company: company.company, issuer_id: company.issuer_id, label: `${label}${suffix}`, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,

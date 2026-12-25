@@ -454,7 +454,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(taggedNvda.at_todays_multiple.base_rate_tag);
     const baseRateEntry = taggedResult.dossier.entries.get(taggedNvda.at_todays_multiple.base_rate_tag);
     assert.ok(baseRateEntry && baseRateEntry.kind === "derived");
-    assert.match(baseRateEntry.label, /exit at today's .*12\.00% required return, 0\.00% a year share change/u);
+    assert.match(baseRateEntry.label, /exit at today's .*12\.00% required return, \d+\.\d\d% a year share change, last fiscal year's SBC \/ market cap, judgment\)$/u);
     assert.ok(baseRateEntry.operand_fact_ids.includes(revenueFact.fact_id));
     assert.ok(baseRateEntry.source_ids.includes(revenueFact.source_id));
     assert.ok(baseRateEntry.bindings.some((binding) => binding.fact_id === revenueFact.fact_id));
@@ -803,6 +803,20 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.deepEqual(refused(events), [["material_figure_mismatch", "$999.99B"]]);
     assert.equal(saved, undefined);
     assert.equal(router.sent.length, 2);
+  });
+
+  await t.test("a material same_unit figure mismatch is repaired, and the repaired answer is what streams", async (st) => {
+    const revenueOf = (request: LlmChatRequest) => tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+    const router = scripted([
+      (request) => ({ chunks: [`**Verdict / Trade-off:** NVDA exploded to $999.99B [${revenueOf(request).tag}] in quarterly revenue.`] }),
+      (request) => ({ chunks: [`**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenueOf(request).value} [${revenueOf(request).tag}].`] }),
+    ]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    assert.equal(router.sent.length, 2, "one repair");
+    assert.match(router.sent[1]!.messages.at(-1)!.content as string, /\$999\.99B .*which differs materially/u, "the repair note names the drift");
+    assert.ok(saved);
+    const blockId = events.find((event) => event.type === "block.began")?.block_id;
+    assert.match(shownLive(events, blockId), /^\*\*Verdict \/ Trade-off:\*\* NVDA's latest quarterly revenue was \$[\d.]+B\.$/u);
   });
 
   await t.test("tool schema numbers (such as 2.4% or 17% from TOOLS) are never whitelisted as known figures", async (st) => {

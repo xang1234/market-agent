@@ -17,7 +17,7 @@ from .yfinance_provider import YFinanceProvider
 
 PROVIDER_TIMEOUT_SECONDS = 4
 NEGATIVE_TTL_SECONDS = 60
-DEFAULT_MAX_WORKERS = 8
+DEFAULT_MAX_WORKERS = 2
 DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES = 1024
 # finvizfinance retries a Cloudflare wall, a 429 and 5xx itself (4 attempts, backoff
 # capped at 8s), so a consensus read waits past that before it calls Finviz down.

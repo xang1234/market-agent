@@ -1,4 +1,2 @@
 # Each figure auditAnswerProse flags in a saved cached-analyst answer (prose-audit.test.ts). Every line is a real misstatement; a clean answer has none.
-2026-12-06T042407 capital-allocation-check B turn 1 | untagged_figure | 2.5% in "I tried compute_valuation with a 2.5%" has no tag, and no dossier entry or tool result states it.
 2026-12-06T105710 capital-allocation-check A turn 1 | period_kind_mismatch | $27.47B [F16] is AAPL's Net income (Q4 FY2025), a single quarter, but the sentence calls it a trailing figure.
-2026-12-06T105710 capital-allocation-check A turn 1 | untagged_figure | 2.5% in "A rerun of the valuation grid with a 2.5%" has no tag, and no dossier entry or tool result states it.

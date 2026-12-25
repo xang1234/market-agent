@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 
-import { buildDossierRichTextBlock, chartSeriesRefs, claimCitation, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, claimCitation, materialDrifts, resolveDossierCitations, writtenMatches, writtenNumber } from "../src/citation-resolver.ts";
 import { buildTurnDossier, extendTurnDossier, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
 import { AS_OF, companyRead, ok, PRICE_SOURCE as PERF_SOURCE, quarter, SOURCE as FILED_SOURCE } from "./dossier-fixtures.ts";
 
@@ -590,18 +590,47 @@ test("same_unit corrections mark material drift separately from tiny rounding sl
     value_text: "20.00x", numeric_value: "20", unit: "multiple", formula: "EV / FCF",
     primary_fact_id: null, operand_fact_ids: [], source_ids: [SRC], bindings: [],
   };
-  const custom: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, [multiple.id, multiple]]) };
+  const pct = (id: string, label: string, value: string): DossierEntry => ({
+    kind: "derived", id, ...base, label, period: "FY2026", value_text: `${value}%`, numeric_value: value, unit: "percent", formula: "reported",
+    primary_fact_id: null, operand_fact_ids: [], source_ids: [SRC], bindings: [],
+  });
+  const extra = [multiple, pct("D10", "Revenue growth", "-5"), pct("D11", "Buyback yield", "0.4")];
+  const custom: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, ...extra.map((entry) => [entry.id, entry] as const)]) };
   const fig = (markdown: string) => resolveDossierCitations(markdown, custom).figures[0]!;
 
   // Tiny rounding slips stay benign (same_unit, material not true).
   assert.deepEqual([fig("Revenue was $62.5B [F1].").correction, Boolean(fig("Revenue was $62.5B [F1].").material)], ["same_unit", false]);
-  assert.deepEqual([fig("Gross margin was 74.9% [D1].").correction, Boolean(fig("Gross margin was 74.9% [D1].").material)], ["same_unit", false]);
+  // 74.3% for 74.396% is off by no more than one unit of its last printed decimal.
+  assert.deepEqual([fig("Gross margin was 74.3% [D1].").correction, Boolean(fig("Gross margin was 74.3% [D1].").material)], ["same_unit", false]);
+  // A figure written without its entry's sign states the same size: the chip shows the sign.
+  assert.deepEqual([fig("Operating loss was $134M [D3].").correction, Boolean(fig("Operating loss was $134M [D3].").material)], ["same_unit", false]);
+  assert.deepEqual([fig("Revenue fell 5% [D10].").correction, Boolean(fig("Revenue fell 5% [D10].").material)], ["same_unit", false]);
   assert.deepEqual([fig("Multiple was 20.5x [D9].").correction, Boolean(fig("Multiple was 20.5x [D9].").material)], ["same_unit", false]);
 
-  // Material same_unit drift (>5% amount, >1 pp percent, >1x or >5% multiple, or sign flip) is marked material.
+  // Material same_unit drift (>5% amount, a percent past one unit of its last printed decimal, >1x or >5% multiple) is marked material.
   assert.deepEqual([fig("Revenue was $71.4B [F1].").correction, fig("Revenue was $71.4B [F1].").material], ["same_unit", true]);
   assert.deepEqual([fig("Gross margin was 45% [D1].").correction, fig("Gross margin was 45% [D1].").material], ["same_unit", true]);
   assert.deepEqual([fig("Multiple was 25.0x [D9].").correction, fig("Multiple was 25.0x [D9].").material], ["same_unit", true]);
-  assert.deepEqual([fig("Loss was $134M [D3].").correction, fig("Loss was $134M [D3].").material], ["same_unit", true]);
+  // A percent's tolerance comes from its printed decimals, not a fixed 1 pp: 1.2% for 0.4% and 74.9% for 74.396% are material.
+  assert.deepEqual([fig("Buyback yield was 1.2% [D11].").correction, fig("Buyback yield was 1.2% [D11].").material], ["same_unit", true]);
+  assert.deepEqual([fig("Gross margin was 74.9% [D1].").correction, fig("Gross margin was 74.9% [D1].").material], ["same_unit", true]);
   assert.deepEqual([fig("Revenue was $71.4B in Q4 FY2026 [F1].").correction, fig("Revenue was $71.4B in Q4 FY2026 [F1].").material], ["same_unit", true]);
+});
+
+test("materialDrifts fails each figure whose size drifted materially from its entry in the entry's unit", () => {
+  const pct = (id: string, label: string, value: string): DossierEntry => ({
+    kind: "derived", id, ...base, label, period: "FY2026", value_text: `${value}%`, numeric_value: value, unit: "percent", formula: "reported",
+    primary_fact_id: null, operand_fact_ids: [], source_ids: [SRC], bindings: [],
+  });
+  const extra = [pct("D11", "Buyback yield", "0.4"), pct("D12", "Gross margin", "74.30")];
+  const custom: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, ...extra.map((entry) => [entry.id, entry] as const)]) };
+  const drifts = (markdown: string) => materialDrifts(markdown, resolveDossierCitations(markdown, custom), custom);
+  const kinds = (markdown: string) => drifts(markdown).map((failure) => [failure.kind, failure.figure]);
+
+  assert.deepEqual(kinds("Operating loss was $134M [D3]."), [], "a figure that differs only in sign states the same size; the chip shows the sign");
+  assert.deepEqual(kinds("Gross margin was 74.3% [D12]."), [], "74.3% states a 74.30% entry");
+  assert.deepEqual(kinds("Gross margin was 74.9% [D12]."), [["material_figure_mismatch", "74.9%"]], "past one unit of its last printed decimal, a percent drifts materially");
+  assert.deepEqual(kinds("Buyback yield was 1.2% [D11]."), [["material_figure_mismatch", "1.2%"]], "1.2% for 0.4% is no rounding slip");
+  assert.deepEqual(kinds("Revenue was 71.4% [F1]."), [], "a unit change is the prose audit's to fail");
+  assert.deepEqual(drifts("Gross margin was 74.9% [D12].").map((failure) => failure.detail), [`74.9% [D12] is ${base.issuer_id}'s Gross margin (FY2026), 74.30%; wrote 74.9%, which differs materially.`]);
 });

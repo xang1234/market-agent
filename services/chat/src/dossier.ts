@@ -389,7 +389,7 @@ export type ApproximateValuation = Readonly<{
 }>;
 
 export type ReverseDcfSection =
-  | (Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }> & ReverseDcfChecks)
+  | (Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; share_change: string; base_rate: string | null; base_rate_note: string | null }> & ReverseDcfChecks)
   | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
 // A business segment's operating income and margin are shown when filed for the same period as its revenue.
@@ -1473,9 +1473,12 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
           if (ltmDa !== null) {
             const ltmEbitda = add(ltmEbit.value, ltmDa.value)!;
             if (rationalSign(ltmEbitda) > 0) {
+              // A D&A line filed under a narrower concept (depreciation only, depletion left out) is named, so the EBITDA reads as what it adds back.
+              const daScopes = conceptScopesOf(ltmDa.rows);
+              const daLabel = daScopes.length === 0 ? null : figureLabel("depreciation_and_amortization", daScopes);
               values.ev_to_ltm_ebitda = plain(
-                `EV / LTM EBITDA (to ${ltmEnd}; ${ltmEv.balanceNote})`,
-                div(ltmEv.value, ltmEbitda)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / (LTM operating income + LTM depreciation and amortization); ${ltmEbit.rule}`,
+                `EV / LTM EBITDA (${daLabel === null ? "" : `D&A: ${daLabel}; `}to ${ltmEnd}; ${ltmEv.balanceNote})`,
+                div(ltmEv.value, ltmEbitda)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / (LTM operating income + LTM ${daLabel ?? "depreciation and amortization"}); ${ltmEbit.rule}`,
                 uniqueRows([shareRow, ...ltmEv.balanceRows, ...ltmEbit.rows, ...ltmDa.rows]), period, ltmEv.sources,
               );
             }
@@ -1710,7 +1713,7 @@ function approximateLines(approximate: ApproximateValuation, named: (id: string)
   }
   for (const [word, section] of [[approximate.end_labels.conservative, approximate.reverse_dcf.conservative], [approximate.end_labels.optimistic, approximate.reverse_dcf.optimistic]] as const) {
     if (section === null) continue;
-    if (section.kind === "value") out.push(`  - ${named(section.todays_multiple)}`, `  - ${named(section.required_growth)}`);
+    if (section.kind === "value") out.push(`  - ${named(section.todays_multiple)}`, `  - ${named(section.required_growth)}`, `  - Share change the solve applies: ${section.share_change}`);
     else out.push(`  - Reverse DCF (${word}): ${section.text}`);
   }
   return out;
@@ -1729,7 +1732,9 @@ function reverseDcfSection(result: ReverseDcf, years: ReadonlyArray<Period>, com
     kind: "value",
     required_return: REQUIRED_RETURN,
     todays_multiple: entry("Today's EV / FCF (reverse DCF)", result.todays_multiple, "multiple", "(price × shares − net cash) / free cash flow"),
-    required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price"),
+    required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price, shares changing as the share change line says"),
+    // The annual share change d the solve applied (ADR 0006), and its basis.
+    share_change: `${fixed(roundRational(mul(result.share_change.value, HUNDRED)!, 2), 2)}% a year, ${result.share_change.text}`,
     base_rate: rate.kind === "value"
       ? book.derived({
         company, label: `Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year`, period: `SEC filers' history, ${rate.archive_date} archive`,
@@ -2395,7 +2400,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       out.push("", "### Valuation");
       for (const metric of VALUATION_METRICS) if (v.values[metric]) out.push(`- ${named(v.values[metric])}`);
       if (v.reverse_dcf.kind === "value") {
-        out.push(`- ${named(v.reverse_dcf.todays_multiple)}`, `- ${named(v.reverse_dcf.required_growth)}`);
+        out.push(`- ${named(v.reverse_dcf.todays_multiple)}`, `- ${named(v.reverse_dcf.required_growth)}`, `- Share change the solve applies: ${v.reverse_dcf.share_change}`);
         if (v.reverse_dcf.base_rate) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}: ${tagged(v.reverse_dcf.base_rate)}`);
         else if (v.reverse_dcf.base_rate_note) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}`);
         out.push(...reverseDcfCheckLines(v.reverse_dcf, named, tagged));

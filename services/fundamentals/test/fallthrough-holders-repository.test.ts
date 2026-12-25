@@ -4,6 +4,7 @@ import { FundamentalsDataUnavailableError } from "../src/availability.ts";
 import { createFallthroughHoldersRepository } from "../src/fallthrough-holders-repository.ts";
 import { freezeInstitutionalHoldersEnvelope } from "../src/holders.ts";
 import type { HoldersRepository } from "../src/holders-repository.ts";
+import { SEC_INSTITUTIONAL_HOLDERS_LIMIT } from "../src/sec-holders-repository.ts";
 
 const ISSUER_ID = "11111111-1111-4111-8111-111111111111";
 const SEC_SOURCE = "22222222-2222-4222-8222-222222222222";
@@ -28,12 +29,13 @@ test("fallthrough falls back when primary returns null", async () => {
   assert.equal(await composed.find(ISSUER_ID, "institutional"), DEV_ENV);
 });
 
-test("institutional fallthrough merges SEC 13F superinvestor rows with fallback top holders and deduplicates name variants", async () => {
+test("a short SEC 13F list gives way to the fallback's whole envelope, never its rows under SEC provenance, and a full one is served as is", async () => {
   const secEnvelope = freezeInstitutionalHoldersEnvelope({
     subject: { kind: "issuer", id: ISSUER_ID },
     currency: "USD",
     as_of: "2026-03-31T00:00:00.000Z",
     source_id: SEC_SOURCE,
+    provider: "sec",
     holders: [
       {
         holder_name: "Berkshire Hathaway Inc",
@@ -58,6 +60,7 @@ test("institutional fallthrough merges SEC 13F superinvestor rows with fallback 
     currency: "USD",
     as_of: "2026-05-31T12:00:00.000Z",
     source_id: DEV_SOURCE,
+    provider: "yfinance",
     holders: [
       {
         holder_name: "The Vanguard Group, Inc.",
@@ -107,19 +110,17 @@ test("institutional fallthrough merges SEC 13F superinvestor rows with fallback 
     { find: async () => devEnvelope },
   );
   const result = await composed.find(ISSUER_ID, "institutional");
-  assert.ok(result && result.kind === "institutional");
-  assert.equal(result.source_id, SEC_SOURCE, "SEC 13F provenance is preserved on the envelope");
-  assert.equal(result.as_of, "2026-03-31T00:00:00.000Z", "13F reporting period end is preserved");
-  assert.deepEqual(
-    result.holders.map((h) => [h.holder_name, h.shares_held, h.filing_date, h.percent_of_shares_outstanding]),
-    [
-      ["The Vanguard Group, Inc.", 1_350_000_000, "2026-03-31", 8.94],
-      ["BlackRock Inc.", 1_055_000_000, "2026-03-31", 6.99],
-      ["State Street Corporation", 580_000_000, "2026-03-31", 3.84],
-      ["Berkshire Hathaway Inc", 300_000_000, "2026-05-15", null],
-      ["The Baupost Group, L.L.C.", 12_000_000, "2026-05-14", null],
-    ],
-  );
+  assert.equal(result, devEnvelope, "the yfinance envelope, its own source_id, as_of and rows");
+
+  const fullSec = freezeInstitutionalHoldersEnvelope({
+    ...secEnvelope,
+    holders: Array.from({ length: SEC_INSTITUTIONAL_HOLDERS_LIMIT }, (_, i) => ({ ...secEnvelope.holders[0]!, holder_name: `Filer ${i}`, shares_held: 1_000 + i })),
+  });
+  const full = createFallthroughHoldersRepository({ find: async () => fullSec }, { find: async () => devEnvelope });
+  assert.equal(await full.find(ISSUER_ID, "institutional"), fullSec);
+
+  const emptyFallback = createFallthroughHoldersRepository({ find: async () => secEnvelope }, { find: async () => ({ ...devEnvelope, holders: [] }) });
+  assert.equal(await emptyFallback.find(ISSUER_ID, "institutional"), secEnvelope);
 });
 
 test("institutional fallthrough serves SEC 13F rows when fallback is unsupported or unavailable, and propagates errors when primary is null", async () => {
@@ -128,6 +129,7 @@ test("institutional fallthrough serves SEC 13F rows when fallback is unsupported
     currency: "USD",
     as_of: "2026-03-31T00:00:00.000Z",
     source_id: SEC_SOURCE,
+    provider: "sec",
     holders: [
       {
         holder_name: "Pershing Square Capital Management, L.P.",

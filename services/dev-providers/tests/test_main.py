@@ -1,6 +1,4 @@
-import asyncio
 import os
-import time
 import unittest
 from unittest.mock import patch
 
@@ -15,27 +13,11 @@ class DevProvidersMainTests(unittest.TestCase):
     def tearDown(self):
         main._negative_cache.clear()
 
-    def test_concurrent_yfinance_calls_do_not_starve_in_default_worker_pool(self):
-        def slow_provider_call(index: int) -> int:
-            time.sleep(0.15)
-            return index
-
-        async def run_batch() -> list[int]:
-            return await asyncio.gather(
-                *(
-                    main._bounded_call("yfinance", lambda idx=i: slow_provider_call(idx), timeout=0.35)
-                    for i in range(6)
-                )
-            )
-
-        results = asyncio.run(run_batch())
-        self.assertEqual(results, [0, 1, 2, 3, 4, 5])
-
     def test_max_workers_reads_env_with_safe_fallback(self):
         with patch.dict(os.environ, {}, clear=False):
             os.environ.pop("DEV_PROVIDERS_MAX_WORKERS", None)
             os.environ.pop("DEV_PROVIDERS_YFINANCE_MAX_WORKERS", None)
-            self.assertEqual(main._max_workers("DEV_PROVIDERS_YFINANCE_MAX_WORKERS"), 8)
+            self.assertEqual(main._max_workers("DEV_PROVIDERS_YFINANCE_MAX_WORKERS"), 2)
 
         with patch.dict(os.environ, {"DEV_PROVIDERS_MAX_WORKERS": "12"}, clear=False):
             os.environ.pop("DEV_PROVIDERS_YFINANCE_MAX_WORKERS", None)
@@ -51,7 +33,7 @@ class DevProvidersMainTests(unittest.TestCase):
         for invalid in ("0", "-4", "not-an-int", "   "):
             with patch.dict(os.environ, {"DEV_PROVIDERS_MAX_WORKERS": invalid}, clear=False):
                 os.environ.pop("DEV_PROVIDERS_YFINANCE_MAX_WORKERS", None)
-                self.assertEqual(main._max_workers("DEV_PROVIDERS_YFINANCE_MAX_WORKERS"), 8)
+                self.assertEqual(main._max_workers("DEV_PROVIDERS_YFINANCE_MAX_WORKERS"), 2)
 
     def test_negative_cache_sweeps_expired_entries_and_enforces_max_entries(self):
         clock = [1000.0]

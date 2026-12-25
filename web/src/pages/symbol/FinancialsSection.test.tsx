@@ -206,7 +206,8 @@ test('FinancialsSection requests dynamic periods up to current UTC year and swit
     await waitFor(() => {
       assert.ok(
         statementCalls.some(
-          (call) => call.periods[0] === `${currentYear}-Q4` && call.periods.includes(`${currentYear}-Q1`),
+          // Fiscal quarters run ahead of the calendar (MSFT's Q1 FY2027 ends in Sep 2026), so the window starts a year on.
+          (call) => call.periods[0] === `${currentYear + 1}-Q4` && call.periods.includes(`${currentYear}-Q1`),
         ),
       )
     })
@@ -319,9 +320,11 @@ test('FinancialsSection switches between Income Statement, Balance Sheet, and Ca
       copyBtn.click()
       await Promise.resolve()
     })
-    assert.match(copiedText, /Line item\t2026-FY/)
-    assert.match(copiedText, /Total assets\t/)
-    assert.match(copiedText, /Remaining performance obligations\t/)
+    // Raw numbers with their unit beside them, not display strings ("365.00B") with the currency dropped.
+    assert.match(copiedText, /^Line item\tUnit\t2026-FY\b/)
+    assert.match(copiedText, /\r\nTotal assets\tUSD\t365000000000\b/)
+    assert.match(copiedText, /\r\nRemaining performance obligations\tUSD\t12000000000\b/)
+    assert.doesNotMatch(copiedText, /365\.0+B/)
 
     // Switch to Cash Flow
     const cashflowBtn = doc.querySelector<HTMLButtonElement>('[data-testid="statement-family-cashflow"]')

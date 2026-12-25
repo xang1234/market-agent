@@ -125,6 +125,7 @@ test('SignalsSection renders live news, insider, and institutional signals witho
     currency: 'USD',
     as_of: '2026-11-01T00:00:00.000Z',
     source_id: '00000000-0000-4000-a000-000000000005',
+    provider: 'sec',
     holders: [
       {
         insider_name: 'Jane Doe',
@@ -144,6 +145,7 @@ test('SignalsSection renders live news, insider, and institutional signals witho
     currency: 'USD',
     as_of: '2026-11-01T00:00:00.000Z',
     source_id: '00000000-0000-4000-a000-000000000005',
+    provider: 'yfinance',
     holders: [
       {
         holder_name: 'Vanguard Group',
@@ -177,6 +179,9 @@ test('SignalsSection renders live news, insider, and institutional signals witho
       assert.match(doc.body.textContent ?? '', /Jane Doe/)
       assert.match(doc.body.textContent ?? '', /Vanguard Group/)
     })
+    // Each heading names the source its envelope came from, not 13F unconditionally.
+    assert.equal(doc.getElementById('signals-institutional-positioning-heading')?.textContent, 'Institutional positioning (yfinance)')
+    assert.equal(doc.getElementById('signals-insider-activity-heading')?.textContent, 'Recent insider activity (Form 4)')
     assert.equal(doc.querySelector('[data-testid="signals-provenance-note"]'), null)
     assert.doesNotMatch(doc.body.textContent ?? '', /2024-11-01/)
   } finally {
@@ -200,6 +205,7 @@ test('SignalsSection renders honest empty states when no live signals are on fil
             currency: 'USD',
             as_of: '2026-11-01T00:00:00.000Z',
             source_id: '00000000-0000-4000-a000-000000000005',
+            provider: 'sec',
             holders: [],
           },
         }),
@@ -216,6 +222,7 @@ test('SignalsSection renders honest empty states when no live signals are on fil
             currency: 'USD',
             as_of: '2026-11-01T00:00:00.000Z',
             source_id: '00000000-0000-4000-a000-000000000005',
+            provider: 'sec',
             holders: [],
           },
         }),
@@ -232,6 +239,7 @@ test('SignalsSection renders honest empty states when no live signals are on fil
       assert.ok(doc.querySelector('[data-testid="signals-insider-empty"]'))
       assert.ok(doc.querySelector('[data-testid="signals-institutional-empty"]'))
     })
+    assert.equal(doc.getElementById('signals-institutional-positioning-heading')?.textContent, 'Institutional positioning (13F)')
   } finally {
     await mounted.cleanup()
   }

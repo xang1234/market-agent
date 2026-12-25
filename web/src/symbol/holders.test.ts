@@ -21,6 +21,7 @@ const institutionalEnvelope: InstitutionalHoldersEnvelope = {
   currency: 'USD',
   as_of: '2024-11-01T20:30:00.000Z',
   source_id: SOURCE_ID,
+  provider: 'sec',
   holders: [
     {
       holder_name: 'Vanguard Group Inc',
@@ -40,6 +41,7 @@ const insiderEnvelope: InsiderHoldersEnvelope = {
   currency: 'USD',
   as_of: '2024-11-01T20:30:00.000Z',
   source_id: SOURCE_ID,
+  provider: 'sec',
   holders: [
     {
       insider_name: 'COOK TIMOTHY D',

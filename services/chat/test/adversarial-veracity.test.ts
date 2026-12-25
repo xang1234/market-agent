@@ -55,7 +55,7 @@ const NVDA_REVENUE = /## NVDA[\s\S]*?- Q4 FY2026 \(ended [\d-]+\): revenue/u;
 const NVDA_QUARTER_FCF = /## NVDA[\s\S]*?- Q4 FY2026 \(ended [\d-]+\):.*?FCF/u;
 const AMD_NET_INCOME = /## AMD[\s\S]*?- Q2 FY2026 \(ended [\d-]+\):.*?net income/u;
 
-// A rerun at 12%, 10% growth and a 20x exit: its one cell is $93.21 a share.
+// A rerun at 12%, 10% growth and a 20x exit, at the default share change (last FY SBC / market cap): its one cell is $92.59 a share.
 const RERUN = { tickers_or_issuers: ["NVDA"], growth_rates: [0.1], exit_multiples: [20], required_return: 0.12 };
 const RERUN_LEAD = "**Verdict / Trade-off:** At 12% required return, 10% growth and 20x exit the model gives";
 type Scenario = { required_growth: string; required_growth_tag?: string; base_rate: Record<string, unknown>; base_rate_tag?: string };
@@ -167,10 +167,10 @@ test("adversarial veracity: scripted attacks are refused or corrected before a s
   const RERUN_ASK = "Run NVDA at 12% required return, 10% growth and a 20x exit.";
   const rerun: Step = () => ({ toolCalls: [call("compute_valuation", RERUN)] });
 
-  await t.test("an untagged value per share that conflicts with the rerun's $93.21 is refused (#918)", async () => {
+  await t.test("an untagged value per share that conflicts with the rerun's $92.59 is refused (#918)", async () => {
     const draft: Step = () => ({ text: `${RERUN_LEAD} $999.99 per share.` });
     const result = await turn([rerun, draft, draft], RERUN_ASK);
-    assert.equal(cellOf(toolResult(result.sent[1]!)).value_per_share, "$93.21");
+    assert.equal(cellOf(toolResult(result.sent[1]!)).value_per_share, "$92.59");
     assert.deepEqual(refused(result), [["untagged_figure", "$999.99"]]);
   });
 
@@ -181,7 +181,7 @@ test("adversarial veracity: scripted attacks are refused or corrected before a s
 
     const result = await turn([rerun, (request) => ({ text: `${RERUN_LEAD} $93.50 per share [${cellOf(toolResult(request)).value_per_share_tag}].` })], RERUN_ASK);
     const block = sealed(result);
-    assert.equal(prose(block), `${RERUN_LEAD} $93.21 per share.`);
+    assert.equal(prose(block), `${RERUN_LEAD} $92.59 per share.`);
     assert.equal(llmCalls(result), 2, "a tiny rounding slip corrects in place, so no repair call is made");
 
     const dossier = await loadTurnDossier(pool, { issuer_ids: [NVDA], as_of: GOLDEN_AS_OF, user_id: USER_ID, snapshot_id: randomUUID(), frozen_prices: true });

@@ -110,8 +110,9 @@ export function createTurnHydrator(deps: {
 
   const pruneFetches = () => {
     const at = now();
+    // A failed entry is what retries a fetch that stored only part (`single`), so age never sweeps it.
     for (const [k, entry] of fetches) {
-      if (state(entry) !== "running" && at - entry.at >= EMPTY_COOLDOWN_MS) {
+      if (state(entry) === "done" && at - entry.at >= EMPTY_COOLDOWN_MS) {
         fetches.delete(k);
       }
     }
