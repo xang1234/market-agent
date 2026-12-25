@@ -1866,6 +1866,14 @@ test("LTM valuation multiples compute alongside FY multiples using the latest ce
   assert.equal(noDa.data.values.ev_to_ltm_ebitda, undefined);
   assert.ok(noDa.data.values.ev_to_ltm_ebit !== undefined);
 
+  // 3b) D&A filed as depreciation only: the EBITDA label says so; filed as the reviewed concept, it says nothing.
+  assert.match(derived(fallback.dossier, fv.ev_to_ltm_ebitda).label, /^EV \/ LTM EBITDA \(to 2026-07-26; /u);
+  const depreciationOnly = valuationOn(baseRows.map((row) => (row.metric_key === "depreciation_and_amortization" ? { ...row, concept_scopes: ["depreciation_only_da" as const] } : row)));
+  const scopedEbitda = derived(depreciationOnly.dossier, depreciationOnly.data.values.ev_to_ltm_ebitda);
+  assert.equal(scopedEbitda.value_text, "35.86x");
+  assert.match(scopedEbitda.label, /^EV \/ LTM EBITDA \(D&A: Depreciation \(leaves out amortization and depletion\); to 2026-07-26; /u);
+  assert.match(scopedEbitda.formula, /LTM Depreciation \(leaves out amortization and depletion\)\)/u);
+
   // 4) When latest 10-K debt is withheld (#886), LTM EV multiples do not bypass withholding on an unreviewed 10-Q balance sheet, while LTM P/E still computes.
   const withheld = valuationOn(withQBalance, { balance_faces: ok([faceAt({ unread_debt_lines: ["NotesPayableCurrent"] })]) });
   assert.equal(withheld.data.values.enterprise_value, undefined);

@@ -1448,9 +1448,12 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
           if (ltmDa !== null) {
             const ltmEbitda = add(ltmEbit.value, ltmDa.value)!;
             if (rationalSign(ltmEbitda) > 0) {
+              // A D&A line filed under a narrower concept (depreciation only, depletion left out) is named, so the EBITDA reads as what it adds back.
+              const daScopes = conceptScopesOf(ltmDa.rows);
+              const daLabel = daScopes.length === 0 ? null : figureLabel("depreciation_and_amortization", daScopes);
               values.ev_to_ltm_ebitda = plain(
-                `EV / LTM EBITDA (to ${ltmEnd}; ${ltmEv.balanceNote})`,
-                div(ltmEv.value, ltmEbitda)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / (LTM operating income + LTM depreciation and amortization); ${ltmEbit.rule}`,
+                `EV / LTM EBITDA (${daLabel === null ? "" : `D&A: ${daLabel}; `}to ${ltmEnd}; ${ltmEv.balanceNote})`,
+                div(ltmEv.value, ltmEbitda)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / (LTM operating income + LTM ${daLabel ?? "depreciation and amortization"}); ${ltmEbit.rule}`,
                 uniqueRows([shareRow, ...ltmEv.balanceRows, ...ltmEbit.rows, ...ltmDa.rows]), period, ltmEv.sources,
               );
             }
