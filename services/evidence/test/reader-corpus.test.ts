@@ -9,6 +9,8 @@ import test from "node:test";
 import { readFigure, type ReleaseMetric } from "../src/release-figures.ts";
 import { extractNonGaapReconciliations, readTables } from "../src/reader/non-gaap-reconciliation-extractor.ts";
 import { enumerateNumerals, statedFigures, type Numeral } from "../../financial-core/src/figure-numerals.ts";
+import { diffRiskFactors, extractFootnoteTopics, type ParagraphDiff } from "../src/filing-text-search.ts";
+import { tenKAnalystSections, tenKSections } from "../src/sec-10k-sections.ts";
 
 const CORPUS = join(import.meta.dirname, "reader-corpus");
 const UPDATE = process.env.UPDATE_READER_CORPUS === "1";
@@ -168,4 +170,69 @@ test("the figure numeral reader reads every corpus text as the expected file say
   const [had, has] = [new Set(want), new Set(got)];
   const moved = [...want.filter((line) => !has.has(line)).map((line) => `- ${line}`), ...got.filter((line) => !had.has(line)).map((line) => `+ ${line}`)];
   assert.ok(moved.length === 0, ["figure-numerals.ts reads the corpus differently from test/reader-corpus/figure-numeral-readings.txt (- expected, + now):", ...moved, FIX].join("\n"));
+});
+
+// The 10-K fixtures' sections as the analyst and the claim reader read them,
+// each with its span in the filing's text and its first and last words.
+const TEN_K_FIXTURES = join(import.meta.dirname, "fixtures", "sec-10k");
+const tenKFixtures = () => readdirSync(TEN_K_FIXTURES).filter((name) => name.endsWith(".htm")).sort()
+  .map((name) => ({ name: basename(name, ".htm"), html: readFileSync(join(TEN_K_FIXTURES, name), "utf8") }));
+const ends = (text: string) => `${JSON.stringify(text.slice(0, 120))} ... ${JSON.stringify(text.slice(-120))}`;
+const diffLines = (want: ReadonlyArray<string>, got: ReadonlyArray<string>) => {
+  const [had, has] = [new Set(want), new Set(got)];
+  return [...want.filter((line) => !has.has(line)).map((line) => `- ${line}`), ...got.filter((line) => !had.has(line)).map((line) => `+ ${line}`)];
+};
+
+test("the 10-K section locator reads every fixture's sections as the expected file says", () => {
+  const got = tenKFixtures().flatMap(({ name, html }) => [
+    ...Object.values(tenKAnalystSections(html)).map((section) => "error" in section
+      ? `${name} analyst ${section.type} ${section.error}`
+      : `${name} analyst ${section.type} ${section.startOffset}..${section.endOffset} ${ends(section.text)}`),
+    ...Object.values(tenKSections(html)).map((section) => "error" in section
+      ? `${name} claims ${section.type} ${section.error}`
+      : `${name} claims ${section.type} ${section.text.length} chars ${ends(section.text)}`),
+  ]);
+  const want = expected(
+    "ten-k-section-readings.txt",
+    "# Each section tenKAnalystSections (offsets in the filing's text) and tenKSections find in the sec-10k fixtures, with its first and last 120 characters.",
+    got,
+  );
+  const moved = diffLines(want, got);
+  assert.ok(moved.length === 0, ["sec-10k-sections.ts reads the fixtures differently from test/reader-corpus/ten-k-section-readings.txt (- expected, + now):", ...moved, FIX].join("\n"));
+});
+
+// Each fixture's footnote topics as the analyst's dossier reads its Item 8
+// (three passages a topic, offsets in the filing's text), and the Risk Factors
+// diff of the two chipmakers' 10-Ks, Micron's as prior and NVIDIA's as current:
+// no fixture has a second year of one company, so the pairs it finds are
+// risks two filers word alike.
+const RISK_DIFF = ["mu", "nvda"] as const;
+const paragraph = (diff: ParagraphDiff) => `${diff.paragraphIndex} ${JSON.stringify(diff.text.slice(0, 100))}`;
+
+test("the footnote topic and risk-factor diff readers read every fixture as the expected file says", () => {
+  const fixtures = tenKFixtures().map(({ name, html }) => ({ name, sections: tenKAnalystSections(html) }));
+  const footnotes = fixtures.flatMap(({ name, sections }) => {
+    const item8 = sections["8"];
+    if ("error" in item8) return [`${name} footnotes: Item 8 ${item8.error}`];
+    return extractFootnoteTopics(item8.text, { blockStarts: item8.edges, maxPassagesPerTopic: 3 }).map((match) =>
+      `${name} footnote ${match.topic} note ${JSON.stringify(match.noteHeading)} ${item8.startOffset + match.startOffset}..${item8.startOffset + match.endOffset} ${JSON.stringify(match.quote)}`);
+  });
+  const [prior, current] = RISK_DIFF.map((name) => fixtures.find((fixture) => fixture.name === name)!.sections["1A"]);
+  const pair = RISK_DIFF.join("->");
+  const risks = (() => {
+    if ("error" in prior! || "error" in current!) return [`${pair} risk diff: Item 1A not found`];
+    const diff = diffRiskFactors(prior!, current!);
+    return [
+      `${pair} risk counts added ${diff.added.length} removed ${diff.removed.length} materially_changed ${diff.materiallyChanged.length} unchanged ${diff.unchangedCount}`,
+      ...diff.materiallyChanged.map((change) => `${pair} risk changed ${change.similarity} prior ${paragraph(change.prior)} current ${paragraph(change.current)}`),
+    ];
+  })();
+  const got = [...footnotes, ...risks];
+  const want = expected(
+    "filing-text-search-readings.txt",
+    "# Each footnote topic extractFootnoteTopics finds in the sec-10k fixtures' Item 8 (three a topic, offsets in the filing's text), and diffRiskFactors' pairs from Micron's Item 1A to NVIDIA's.",
+    got,
+  );
+  const moved = diffLines(want, got);
+  assert.ok(moved.length === 0, ["filing-text-search.ts reads the fixtures differently from test/reader-corpus/filing-text-search-readings.txt (- expected, + now):", ...moved, FIX].join("\n"));
 });

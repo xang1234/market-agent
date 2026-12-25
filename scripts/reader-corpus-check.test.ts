@@ -48,6 +48,16 @@ test("chat's company-mention reader is registered with its real-question corpus 
   assert.deepEqual(missingExpectations(["services/chat/src/subject-extraction.ts", "services/chat/test/subject-mention-corpus.tsv"]), []);
 });
 
+test("the analyst's 10-K section locator and filing text search are registered with their fixture readings", () => {
+  const SECTIONS = "services/evidence/src/sec-10k-sections.ts";
+  const SEARCH = "services/evidence/src/filing-text-search.ts";
+  assert.match(missingExpectations([SECTIONS])[0]!, /sec-10k-sections\.ts changed but its corpus did not\..*ten-k-section-readings\.txt/u);
+  assert.match(missingExpectations([SEARCH])[0]!, /filing-text-search\.ts changed but its corpus did not\..*filing-text-search-readings\.txt/u);
+  assert.deepEqual(missingExpectations([SECTIONS, "services/evidence/test/reader-corpus/ten-k-section-readings.txt"]), []);
+  assert.deepEqual(missingExpectations([SEARCH, "services/evidence/test/fixtures/sec-10k/msft.htm"]), [], "a new 10-K fixture is a corpus input");
+  assert.equal(missingExpectations([SEARCH, "services/evidence/test/reader-corpus/ten-k-section-readings.txt"]).length, 1, "the locator's file does not count for search");
+});
+
 test("every reader and expected file the check names exists", () => {
   for (const [reader, corpus] of Object.entries(READER_CORPUS)) {
     assert.ok(existsSync(join(REPO_ROOT, reader)), reader);
