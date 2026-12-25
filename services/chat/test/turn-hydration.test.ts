@@ -1087,7 +1087,8 @@ test("a cold company's latest 8-Ks and segment revenue reach its dossier on the 
   assert.deepEqual(catalysts.documents.map((document) => [document.title, document.accession]), [["8-K", EARNINGS]]);
   assert.deepEqual(catalysts.events.find((event) => event.event_type === "guidance_update")!.claims.map((claim) => claim.predicate), ["material_event.guidance_update"]);
 
-  assert.equal((await loadIssuerSegments(pool, read)).length, 6);
+  const segmentReads = await loadIssuerSegments(pool, read);
+  assert.deepEqual([segmentReads.revenue.length, segmentReads.operating_income.length, segmentReads.geographic_revenue.length], [6, 0, 0], "META's instance states business revenue alone");
   const dossier = await loadTurnDossier(pool, { issuer_ids: [META], as_of: read.as_of, user_id: USER_ID, snapshot_id: randomUUID() });
   const segments = dossier.companies[0]!.segments;
   assert.equal(segments.status, "ok");

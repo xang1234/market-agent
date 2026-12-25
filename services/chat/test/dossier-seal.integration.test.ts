@@ -431,7 +431,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     await recordFactPrecisionAttestation(client, { fact_id: legacySegFactId, precision_class: "legacy_unverified", validation_method: "backfill:value_mismatch" });
     const issuerFacts = await loadIssuerFacts(client, { issuer_id: NVDA, ...read });
     assert.equal(issuerFacts.some((row) => row.fact_id === legacyFactId), false, "legacy_unverified issuer fact is excluded");
-    const segmentFacts = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    const segmentFacts = (await loadIssuerSegments(client, { issuer_id: NVDA, ...read })).revenue;
     assert.equal(segmentFacts.some((row) => row.fact_id === legacySegFactId), false, "legacy_unverified segment fact is excluded");
 
     // Full cover count dated 2026-06-01, filed 2026-06-20, with a 2:1 split on 2026-06-10 in between -> ambiguous split basis.
@@ -671,7 +671,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     const q2Revenue = facts.find((row) => row.metric_key === "revenue" && row.period_end === q2Ni.period_end);
     assert.ok(q2Revenue && !("first_reported" in q2Revenue), "a figure never restated is its own first report");
     assert.equal(facts.some((row) => row.metric_key === "operating_income" && row.period_end === q3Op.period_end), false, "conflicting originals decline Q3 operating_income");
-    const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    const segments = (await loadIssuerSegments(client, { issuer_id: NVDA, ...read })).revenue;
     assert.equal(segments.some((row) => row.segment_name === "Data Center" && row.period_end === dcSeg.period_end), false, "conflicting segment originals decline Data Center");
   });
 
@@ -817,7 +817,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     ] as const) {
       assert.equal(facts.some((row) => row.fact_id === id), false, `${label} is excluded`);
     }
-    const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    const segments = (await loadIssuerSegments(client, { issuer_id: NVDA, ...read })).revenue;
     assert.equal(segments.some((row) => row.fact_id === noPubSegId || row.fact_id === latePubSegId), false, "unproven or post-cutoff segment facts are excluded");
   });
 
@@ -1310,7 +1310,7 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
     assert.ok(!(await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read })).some((face) => face.source_id === privateIndex), "another user's read never reaches this one");
     assert.ok((await loadBalanceFaceReads(client, { issuer_id: NVDA, ...read, user_id: OTHER_USER })).some((face) => face.source_id === privateIndex), "its owner reads it");
 
-    const segments = await loadIssuerSegments(client, { issuer_id: NVDA, ...read });
+    const segments = (await loadIssuerSegments(client, { issuer_id: NVDA, ...read })).revenue;
     const segQ1 = segments.find((row) => row.segment_name === "Ancestry Gaming" && row.period_end === "2022-05-01");
     assert.equal(segQ1?.fact_id, segCorrId, "segment extraction_correction of superseded economic_restatement beats original");
   });

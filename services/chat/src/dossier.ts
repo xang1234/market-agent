@@ -47,6 +47,7 @@ import { changeGrid, changeGridMarkdown, type ChangeGrid } from "./change-grid.t
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
 import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 import { cashRange, debtRange, type CashRange, type DebtRange, type RangeLine } from "./debt-range.ts";
+import { accountingQualityMarkdown, computeAccountingQuality, type AccountingQualityData, type QualityUnit, type QualityValue } from "./accounting-quality.ts";
 
 type IsoDate = string;
 
@@ -306,7 +307,10 @@ export type CompanyRead = Readonly<{
   facts: SectionStatus<ReadonlyArray<FactRow>>;
   balance_presence?: SectionStatus<BalanceComponentPresence>;
   balance_faces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>;
+  // Top-level business segments' revenue; their operating income and geographic regions' revenue, each read apart.
   segments: SectionStatus<ReadonlyArray<SegmentFactRow>>;
+  segment_operating_income?: SectionStatus<ReadonlyArray<SegmentFactRow>>;
+  geographic_revenue?: SectionStatus<ReadonlyArray<SegmentFactRow>>;
   price: PriceSectionStatus;
   splits: SubjectSplitHistory | null;
   perf: SectionStatus<PerfRead>;
@@ -385,8 +389,9 @@ export type ReverseDcfSection =
   | (Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }> & ReverseDcfChecks)
   | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
-type SegmentShare = Readonly<{ revenue: string; share: string | null }>;
-// Each segment's revenue and share for the latest period, then for the earlier periods of its kind shown, newest first.
+// A business segment's operating income and margin are shown when filed for the same period as its revenue.
+type SegmentShare = Readonly<{ revenue: string; share: string | null; operating_income?: string; operating_margin?: string }>;
+// Each segment's (or region's) revenue and share for the latest period, then for the earlier periods of its kind shown, newest first.
 export type SegmentsData = Readonly<{
   period: string; period_end: IsoDate; period_count: number;
   rows: ReadonlyArray<SegmentShare & Readonly<{ name: string; prior: ReadonlyArray<SegmentShare & Readonly<{ period: string }>> }>>;
@@ -407,6 +412,7 @@ export type CompanyDossier = Readonly<{
   annual_financials: SectionStatus<ReadonlyArray<PeriodRow>>;
   valuation: SectionStatus<ValuationData>;
   segments: SectionStatus<SegmentsData>;
+  geographic_revenue: SectionStatus<SegmentsData>;
   price_performance: SectionStatus<PerformanceData>;
   guidance_record: SectionStatus<GuidanceData>;
   non_gaap: SectionStatus<NonGaapData>;
@@ -423,7 +429,11 @@ export type CompanyDossier = Readonly<{
   change_grid: SectionStatus<ChangeGrid>;
   margin_history: SectionStatus<MarginHistory>;
   earnings_reactions: SectionStatus<EarningsReactions>;
+  accounting_quality: SectionStatus<AccountingQualitySection>;
 }>;
+
+// The section as accounting-quality.ts computes it, with each figure's entry id by its path in the data ("working_capital.dso").
+export type AccountingQualitySection = Readonly<{ data: AccountingQualityData; ids: Readonly<Record<string, string>> }>;
 
 export type ComparisonSection = Readonly<{ spreads: ReadonlyArray<Readonly<{ issuer_id: string; ids: ReadonlyArray<string> }>> }>;
 
@@ -696,14 +706,19 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const reverse = valuation.status === "ok" ? valuation.data.reverse_dcf : null;
   const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
   const basis = splitBasis(read, asOf);
-  const sections: Omit<CompanyDossier, "reinvestment_profile" | "margin_history" | "earnings_reactions"> = {
+  const sections: Omit<CompanyDossier, "reinvestment_profile" | "margin_history" | "earnings_reactions" | "accounting_quality"> = {
     issuer_id: read.issuer_id,
     company: read.company,
     profile: read.profile,
     quarterly_financials: periods ? nonEmpty(periods.quarters) : passThrough(facts),
     annual_financials: annual,
     valuation,
-    segments: read.segments.status === "ok" ? segmentsSection(read.segments.data, facts.status === "ok" ? facts.data : [], company, book) : passThrough(read.segments),
+    segments: read.segments.status === "ok"
+      ? segmentsSection(read.segments.data, facts.status === "ok" ? facts.data : [], company, book, "segment", read.segment_operating_income?.status === "ok" ? read.segment_operating_income.data : [])
+      : passThrough(read.segments),
+    geographic_revenue: read.geographic_revenue?.status === "ok"
+      ? segmentsSection(read.geographic_revenue.data, facts.status === "ok" ? facts.data : [], company, book, "region", [])
+      : passThrough(read.geographic_revenue ?? { status: "not_on_file" }),
     price_performance: read.perf.status === "ok" ? performanceSection(read.perf.data, company, book, charts) : passThrough(read.perf),
     guidance_record: read.guidance.status === "ok" ? guidanceSection(read.guidance.data, company, book) : passThrough(read.guidance),
     non_gaap: read.non_gaap.status === "ok" ? nonGaapSection(read.non_gaap.data, company, book) : passThrough(read.non_gaap),
@@ -744,6 +759,8 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
       non_gaap: read.non_gaap,
       shown: { quarters: sections.quarterly_financials, consensus: sections.consensus },
     }),
+    // After the lookback, so the ids the sections above were issued are the ones they had before this section.
+    accounting_quality: facts.status === "ok" ? accountingQualitySection(read, facts.data, valuation, company, book) : passThrough(facts),
   };
 }
 
@@ -1770,7 +1787,14 @@ function latestShares(rows: ReadonlyArray<FactRow>, latest: Period | undefined, 
 // The periods a breakdown shows: the latest and the two before it, as one 10-K states them.
 const SEGMENT_PERIODS = 3;
 
-function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: ReadonlyArray<FactRow>, company: Company, book: Book): SectionStatus<SegmentsData> {
+function segmentsSection(
+  rows: ReadonlyArray<SegmentFactRow>,
+  issuerRows: ReadonlyArray<FactRow>,
+  company: Company,
+  book: Book,
+  kind: "segment" | "region",
+  operating: ReadonlyArray<SegmentFactRow>,
+): SectionStatus<SegmentsData> {
   // The latest period's quarter before its fiscal year, when both end that day.
   const latest = [...rows].filter((row) => row.period_end !== null)
     .sort((a, b) => b.period_end!.localeCompare(a.period_end!) || a.period_kind.localeCompare(b.period_kind) || a.fact_id.localeCompare(b.fact_id))[0];
@@ -1783,10 +1807,23 @@ function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: Readon
     const total = issuerRows.find((issuerRow) => issuerRow.metric_key === "revenue" && issuerRow.period_kind === row.period_kind && issuerRow.period_end === row.period_end);
     const denominator = total ? rational(total.value) : shown.reduce<ExactRational | null>((acc, each) => add(acc, rational(each.value)), rational("0"));
     const share = denominator === null ? null : percentOf(rational(row.value)!, denominator);
+    const revenue = book.fact(row, company, `${row.segment_name} revenue`);
+    const shareId = share === null ? null : book.derived({ company, label: `${row.segment_name} share of revenue`, period: periodLabel(row), period_end: row.period_end!, value: share, unit: "percent",
+      formula: total ? `${kind} revenue / company revenue` : `${kind} revenue / sum of ${kind} revenue`, primary: row, operands: total ? [row, total] : shown });
+    // Rows of two lengths ending that day (a 52- and a 53-week year) that state two figures are no one figure.
+    const incomes = operating.filter((each) => each.segment_name === row.segment_name && each.period_kind === row.period_kind && each.period_end === row.period_end)
+      .sort((a, b) => a.fact_id.localeCompare(b.fact_id));
+    const income = incomes.every((each) => sameFactFigure(each, incomes[0]!)) ? incomes[0] : undefined;
+    if (income === undefined) return { revenue, share: shareId };
+    const margin = (income.currency ?? "").toUpperCase() === (row.currency ?? "").toUpperCase() ? percentOf(rational(income.value)!, rational(row.value)!) : null;
     return {
-      revenue: book.fact(row, company, `${row.segment_name} revenue`),
-      share: share === null ? null : book.derived({ company, label: `${row.segment_name} share of revenue`, period: periodLabel(row), period_end: row.period_end!, value: share, unit: "percent",
-        formula: total ? "segment revenue / company revenue" : "segment revenue / sum of segment revenue", primary: row, operands: total ? [row, total] : shown }),
+      revenue,
+      share: shareId,
+      operating_income: book.fact(income, company, `${row.segment_name} operating income`),
+      ...(margin === null ? {} : {
+        operating_margin: book.derived({ company, label: `${row.segment_name} operating margin`, period: periodLabel(row), period_end: row.period_end!, value: margin, unit: "percent",
+          formula: "segment operating income / segment revenue", primary: income, operands: [income, row] }),
+      }),
     };
   };
   const shown = ofPeriod(latest.period_end!);
@@ -1804,6 +1841,85 @@ function segmentsSection(rows: ReadonlyArray<SegmentFactRow>, issuerRows: Readon
       })),
     },
   };
+}
+
+const QUALITY_UNITS: Readonly<Record<QualityUnit, DossierUnit>> = {
+  days: "number", days_delta: "number", percent: "percent", percentage_points: "percentage_points", currency: "currency", multiple: "multiple",
+};
+
+// Each figure's entry label, by the last key of its path.
+const QUALITY_LABELS: Readonly<Record<string, string>> = {
+  dso: "DSO", dio: "DIO", dpo: "DPO", ccc: "Cash conversion cycle",
+  dso_yoy_days: "DSO YoY change", dio_yoy_days: "DIO YoY change", dpo_yoy_days: "DPO YoY change", ccc_yoy_days: "CCC YoY change",
+  sloan_accruals: "Sloan accruals", fcf_less_sbc: "FCF less SBC", fcf_less_sbc_yield: "FCF less SBC yield",
+  incremental_operating_margin: "Incremental operating margin", rule_of_40: "Rule of 40",
+  deferred_rev_vs_rev_spread: "Deferred revenue (or RPO) growth less revenue growth", rd_pct_revenue: "R&D % of revenue", sga_pct_revenue: "SG&A % of revenue",
+  enterprise_value: "Enterprise value (full bridge)", total_debt: "Total debt (EV bridge)", cash_and_investments: "Cash and investments (EV bridge)",
+  preferred_stock: "Preferred stock", noncontrolling_interest: "Noncontrolling interest",
+  net_debt_to_ebitda: "Net debt / EBITDA", interest_coverage: "Interest coverage",
+};
+
+// Every computed figure of the section's data, with its path, in the data's own order.
+function qualityFigures(node: unknown, path = ""): Array<readonly [string, QualityValue]> {
+  if (node === null || typeof node !== "object" || Array.isArray(node)) return [];
+  if ("numeric_value" in node) return [[path, node as QualityValue]];
+  return Object.entries(node).flatMap(([key, child]) => qualityFigures(child, path ? `${path}.${key}` : key));
+}
+
+// The data with each figure's display replaced, for the markdown.
+function redisplayed(node: unknown, display: (path: string) => string, path = ""): unknown {
+  if (node === null || typeof node !== "object" || Array.isArray(node)) return node;
+  if ("numeric_value" in node) return { ...node, display: display(path) };
+  return Object.fromEntries(Object.entries(node).map(([key, child]) => [key, redisplayed(child, display, path ? `${path}.${key}` : key)]));
+}
+
+/** accounting-quality.ts over the filed rows, each figure an entry on its operands; a figure resting on market cap also rests on the valuation's. */
+function accountingQualitySection(read: CompanyRead, rows: ReadonlyArray<FactRow>, valuation: SectionStatus<ValuationData>, company: Company, book: Book): SectionStatus<AccountingQualitySection> {
+  const capId = valuation.status === "ok" ? valuation.data.values.market_cap : undefined;
+  const cap = capId === undefined ? undefined : book.entries.get(capId) as DerivedEntry;
+  const computed = computeAccountingQuality({
+    rows,
+    market_cap: cap && read.price.status === "ok" ? { value: cap.numeric_value, currency: read.price.data.currency } : null,
+    ...(read.balance_presence ? { balance_presence: read.balance_presence } : {}),
+    ...(read.balance_faces ? { balance_faces: read.balance_faces } : {}),
+  });
+  if (computed.status !== "ok") return computed;
+  const data = computed.data;
+  const byId = new Map(rows.map((row) => [row.fact_id, row]));
+  const ids: Record<string, string> = {};
+  for (const [path, figure] of qualityFigures(data)) {
+    const key = path.slice(path.lastIndexOf(".") + 1);
+    if (key === "market_cap" && capId !== undefined) {
+      ids[path] = capId;
+      continue;
+    }
+    const own = derivedProvenance(figure.operand_fact_ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])));
+    const onCap = cap !== undefined && (key === "fcf_less_sbc_yield" || key === "enterprise_value");
+    ids[path] = book.derivedEntry({
+      kind: "derived", company: company.label, issuer_id: company.issuer_id, label: QUALITY_LABELS[key] ?? key, period: figure.period,
+      period_end: path.startsWith("working_capital.") ? data.working_capital.period_end : data.period_end,
+      value_text: figure.display, numeric_value: decimalText(figure.value), unit: QUALITY_UNITS[figure.unit], formula: figure.formula, primary_fact_id: null,
+      ...own,
+      ...(onCap ? {
+        operand_fact_ids: [...new Set([...own.operand_fact_ids, ...cap.operand_fact_ids])],
+        source_ids: [...new Set([...own.source_ids, ...cap.source_ids])],
+        bindings: [...new Map([...own.bindings, ...cap.bindings].map((binding) => [binding.fact_id, binding])).values()],
+      } : {}),
+    });
+  }
+  return { status: "ok", data: { data, ids } };
+}
+
+function accountingQualityLines(section: AccountingQualitySection, tagged: (id: string) => string | null): string[] {
+  const figures = qualityFigures(section.data);
+  const display = (path: string) => tagged(section.ids[path]!)!;
+  const data = redisplayed(section.data, display) as AccountingQualityData;
+  // A warning quotes its figure: the quote carries the figure's tag.
+  const warnings = section.data.warnings.map((warning) => {
+    const [path, figure] = figures.find(([each]) => each.endsWith(`.${warning.metric}`)) ?? [];
+    return path === undefined ? warning : { ...warning, message: warning.message.replace(figure!.display, display(path)) };
+  });
+  return accountingQualityMarkdown({ ...data, warnings });
 }
 
 function performanceSection(read: PerfRead, company: Company, book: Book, charts: ReadonlyArray<Record<string, unknown>>): SectionStatus<PerformanceData> {
@@ -2207,8 +2323,8 @@ const SCOPED_LABELS: Readonly<Partial<Record<PeriodMetric, string | null>>> = {
 };
 
 const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
-  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["reinvestment_profile", "reinvestment profile"], ["financial_bridges", "financial bridges"], ["valuation", "valuation"],
-  ["segments", "segments"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
+  ["profile", "profile"], ["quarterly_financials", "quarterly financials"], ["annual_financials", "annual financials"], ["change_grid", "change grid"], ["returns_on_capital", "returns on capital"], ["reinvestment_profile", "reinvestment profile"], ["financial_bridges", "financial bridges"], ["accounting_quality", "accounting quality"], ["valuation", "valuation"],
+  ["segments", "segments"], ["geographic_revenue", "geographic revenue"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
   ["price_move", "price move split"], ["floor_math", "floor math"], ["margin_history", "margin and ROIC history"], ["earnings_reactions", "earnings-day reactions"],
 ];
@@ -2264,6 +2380,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
     if (company.reinvestment_profile.status === "ok") out.push("", ...reinvestmentProfileMarkdown(company.reinvestment_profile.data, named, tagged));
     if (company.margin_history.status === "ok") out.push("", ...marginHistoryMarkdown(company.margin_history.data, tagged));
     if (company.financial_bridges.status === "ok") out.push("", ...financialBridgesMarkdown(company.financial_bridges.data, named, tagged));
+    if (company.accounting_quality.status === "ok") out.push("", ...accountingQualityLines(company.accounting_quality.data, tagged));
     if (company.valuation.status === "ok") {
       const v = company.valuation.data;
       out.push("", "### Valuation");
@@ -2279,14 +2396,19 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       if (v.approximate) out.push(...approximateLines(v.approximate, named));
     }
     if (company.floor_math.status === "ok") out.push("", ...floorMathLines(company.floor_math.data, tagged));
-    if (company.segments.status === "ok") {
-      const s = company.segments.data;
-      out.push("", `### Segments, ${s.period}${s.period_count === 1 ? " (only period on file; no prior segment history)" : ""}`);
+    const operating = (share: SegmentShare) =>
+      `${share.operating_income ? `, operating income ${tagged(share.operating_income)}` : ""}${share.operating_margin ? `, ${tagged(share.operating_margin)} operating margin` : ""}`;
+    const breakdown = (title: string, history: string, section: SectionStatus<SegmentsData>) => {
+      if (section.status !== "ok") return;
+      const s = section.data;
+      out.push("", `### ${title}, ${s.period}${s.period_count === 1 ? ` (only period on file; no prior ${history} history)` : ""}`);
       for (const row of s.rows) {
-        const prior = row.prior.map((earlier) => `; ${earlier.period}: ${tagged(earlier.revenue)}${earlier.share ? `, ${tagged(earlier.share)}` : ""}`).join("");
-        out.push(`- ${row.name}: ${tagged(row.revenue)}${row.share ? `, ${tagged(row.share)} of revenue` : ""}${prior}`);
+        const prior = row.prior.map((earlier) => `; ${earlier.period}: ${tagged(earlier.revenue)}${earlier.share ? `, ${tagged(earlier.share)}` : ""}${operating(earlier)}`).join("");
+        out.push(`- ${row.name}: ${tagged(row.revenue)}${row.share ? `, ${tagged(row.share)} of revenue` : ""}${operating(row)}${prior}`);
       }
-    }
+    };
+    breakdown("Segments", "segment", company.segments);
+    breakdown("Revenue by geography", "geographic", company.geographic_revenue);
     if (company.price_performance.status === "ok") {
       const p = company.price_performance.data;
       out.push("", "### Price performance");
