@@ -918,8 +918,12 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     const skew = computeRiskRewardSkew({ bull: request.bull, base: request.base, bear: request.bear, current_price: price.value, currency });
     return skew.status === "ok" ? wrap(skew) : skew;
   }
-  const shares = overridden(request.shares, () => onFile(val?.values.shares ?? annual?.values.diluted_shares, "reported_fact"));
-  if (shares === undefined) return declined("missing_shares", `no share count is on file for ${company.company}`);
+  // Only the valuation's share count, on the price's split basis; when it withholds one, its reverse DCF says why.
+  const shares = overridden(request.shares, () => onFile(val?.values.shares, "reported_fact"));
+  if (shares === undefined) {
+    const why = val?.reverse_dcf.kind === "declined" ? val.reverse_dcf.text : "no share count is on file";
+    return declined("shares_withheld", `${company.company}'s share count is withheld: ${why}`);
+  }
   const netCash = overridden(request.net_cash, () => onFile(annual?.values.net_cash, "reported_fact"));
   if (netCash === undefined) return declined("missing_net_cash", `no certified net cash is on file for ${company.company}`);
   const common = { company: company.company, shares, net_cash: netCash, current_price: price };

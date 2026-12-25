@@ -521,3 +521,24 @@ test("runDriverModelTool: declines a price and filed figures in different curren
   assert.ok("value_per_share" in run.result);
   assert.match(run.result.value_per_share.value_text, / EUR$/u);
 });
+
+test("runDriverModelTool: uses only the valuation's share count, and declines with its reason when the valuation withholds it", () => {
+  // NVDA: a post-split price over pre-split diluted shares, with the split history not on file.
+  const nvda = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [issuer("ALPHA", { ...ALPHA, shares: "1000000000" }, [], { splits: { status: "gap", reason_code: "split_history_missing" } }), issuer("BETA", BETA), issuer("GAMMA", GAMMA)],
+  });
+  const alpha = nvda.companies[0]!;
+  assert.ok(alpha.valuation.status === "ok" && alpha.valuation.data.values.price !== undefined && alpha.valuation.data.values.shares === undefined);
+  assert.ok(alpha.annual_financials.status === "ok" && alpha.annual_financials.data[0]!.values.diluted_shares !== undefined);
+
+  const run = declineOf(runDriverModelTool(nvda, drivers()));
+  assert.equal(run.status, "declined", JSON.stringify(run));
+  assert.equal(run.reason_code, "shares_withheld");
+  assert.match(run.text, /split history is not verified/u);
+  assert.equal("result" in run, false, "no value per share comes out");
+
+  const overridden = runDriverModelTool(nvda, drivers({ shares: "10000000000" }));
+  assert.equal(overridden.status, "ok", JSON.stringify(overridden));
+  assert.equal(overridden.result.inputs.find((item) => item.label === "Shares")!.kind, "analyst_assumption");
+});
