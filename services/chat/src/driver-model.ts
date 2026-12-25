@@ -775,14 +775,17 @@ export type DossierDriverModelRequest =
 export type AnchorEnd = Readonly<{ company: string; issuer_id: string; value_text: string; numeric_value: string; period: string; tag?: string; formula?: string; provenance: DerivedProvenance }>;
 export type MultipleAnchor = Readonly<{ applies_to: string; metric: string; peers: number; low: AnchorEnd; high: AnchorEnd }>;
 
+// An input a run may read from the dossier; a segment by its name on file.
+export type InputOnFile = "price" | "shares" | "net_cash" | "base_revenue" | "base_operating_margin" | `segment:${string}`;
+
 export type DriverModelToolOutput =
   | Readonly<{
     status: "ok";
     company: string;
     issuer_id: string;
     as_of: string;
-    // The dossier figures the run used, and only those: an override binds nothing.
-    provenance: DerivedProvenance;
+    // The dossier entry each input on file was read from: an override reads none, so binds nothing.
+    inputs_read: Readonly<Partial<Record<InputOnFile, string>>>;
     anchors: ReadonlyArray<MultipleAnchor>;
     result: OperatingDriversResult | SotpResult | NormalizedMidcycleResult | Extract<RiskRewardSkewResult, { status: "ok" }>;
   }>
@@ -839,16 +842,16 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
 
   const val = company.valuation.status === "ok" ? company.valuation.data : null;
   const annual = company.annual_financials.status === "ok" ? company.annual_financials.data[0] : undefined;
-  const used: string[] = [];
+  const read: Partial<Record<InputOnFile, string>> = {};
   const anchors: MultipleAnchor[] = [];
 
-  // A dossier figure, as the kind it is, recorded as used; or the model's override of it, an assumption.
-  const onFile = (id: string | undefined, kind: Given["kind"], scale?: ExactRational): Given | undefined => {
+  // A dossier figure, as the kind it is, recorded as read for its input; or the model's override of it, an assumption.
+  const onFile = (input: InputOnFile, id: string | undefined, kind: Given["kind"], scale?: ExactRational): Given | undefined => {
     const entry = id === undefined ? undefined : dossier.entries.get(id);
     if (!entry || entry.kind === "claim") return undefined;
     const value = parseExact(entry.numeric_value);
     if (value === null) return undefined;
-    used.push(id!);
+    read[input] = id!;
     return { value: decimalText(scale ? div(value, scale)! : value), kind };
   };
   const overridden = (value: DecimalInput | undefined, filed: () => Given | undefined): Given | undefined =>
@@ -894,12 +897,12 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     return { value: decimalText(multiple), kind: "analyst_assumption", basis: `anchored to the peer ${range}` };
   };
 
-  const price = onFile(val?.values.price, "market_observation");
+  const price = onFile("price", val?.values.price, "market_observation");
   if (price === undefined) return declined("missing_price", `no share price is on file for ${company.company}`);
   // The run is in the price's currency, and every amount on file it reads must be too: the model converts none.
   const runCurrency = (): string | DriverModelDecline => {
-    const amounts = used.map((id) => dossier.entries.get(id) as Exclude<DossierEntry, { kind: "claim" }>).filter((entry) => entry.unit === "currency" || entry.unit === "per_share");
-    const priceCurrency = amountCurrency(dossier.entries.get(val!.values.price!) as Exclude<DossierEntry, { kind: "claim" }>);
+    const amounts = Object.values(read).flatMap((id) => (id === undefined ? [] : [dossier.entries.get(id) as Exclude<DossierEntry, { kind: "claim" }>])).filter((entry) => entry.unit === "currency" || entry.unit === "per_share");
+    const priceCurrency = amountCurrency(dossier.entries.get(read.price!) as Exclude<DossierEntry, { kind: "claim" }>);
     if (priceCurrency === null) return declined("unknown_currency", `the share price on file for ${company.company} names no currency`);
     for (const entry of amounts) {
       const currency = amountCurrency(entry);
@@ -910,7 +913,7 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     return priceCurrency;
   };
   const wrap = (result: Extract<DriverModelToolOutput, { status: "ok" }>["result"]): DriverModelToolOutput =>
-    ({ status: "ok", company: company.company, issuer_id: company.issuer_id, as_of: dossier.as_of, provenance: collectProvenance(dossier, used), anchors, result });
+    ({ status: "ok", company: company.company, issuer_id: company.issuer_id, as_of: dossier.as_of, inputs_read: read, anchors, result });
 
   if (request.mode === "risk_reward_skew") {
     const currency = runCurrency();
@@ -919,22 +922,22 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     return skew.status === "ok" ? wrap(skew) : skew;
   }
   // Only the valuation's share count, on the price's split basis; when it withholds one, its reverse DCF says why.
-  const shares = overridden(request.shares, () => onFile(val?.values.shares, "reported_fact"));
+  const shares = overridden(request.shares, () => onFile("shares", val?.values.shares, "reported_fact"));
   if (shares === undefined) {
     const why = val?.reverse_dcf.kind === "declined" ? val.reverse_dcf.text : "no share count is on file";
     return declined("shares_withheld", `${company.company}'s share count is withheld: ${why}`);
   }
-  const netCash = overridden(request.net_cash, () => onFile(annual?.values.net_cash, "reported_fact"));
+  const netCash = overridden(request.net_cash, () => onFile("net_cash", annual?.values.net_cash, "reported_fact"));
   if (netCash === undefined) return declined("missing_net_cash", `no certified net cash is on file for ${company.company}`);
   const common = { company: company.company, shares, net_cash: netCash, current_price: price };
 
   let model: DriverModelRequest;
   if (request.mode === "operating_drivers") {
-    const baseRevenue = overridden(request.base_revenue, () => onFile(annual?.values.revenue, "reported_fact"));
+    const baseRevenue = overridden(request.base_revenue, () => onFile("base_revenue", annual?.values.revenue, "reported_fact"));
     if (baseRevenue === undefined) return declined("missing_base_revenue", `no annual revenue is on file for ${company.company}`);
     const baseMargin = request.operating_margin_fade === "flat"
       ? undefined
-      : overridden(request.base_operating_margin, () => onFile(annual?.values.operating_margin, "reported_fact", HUNDRED));
+      : overridden(request.base_operating_margin, () => onFile("base_operating_margin", annual?.values.operating_margin, "reported_fact", HUNDRED));
     if (!Object.hasOwn(EXIT_ANCHOR, request.exit_metric)) return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
     const exitMultiple = anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric], `Exit multiple (${request.exit_metric})`);
     if (isDecline(exitMultiple)) return exitMultiple;
@@ -961,7 +964,7 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
       }
       const multiple = anchored(segment.exit_multiple, SEGMENT_ANCHOR[segment.metric], `${row.name} exit multiple (EV/${segment.metric})`);
       if (isDecline(multiple)) return multiple;
-      segments.push({ name: row.name, metric: segment.metric, base: onFile(id, "reported_fact")!, exit_multiple: multiple });
+      segments.push({ name: row.name, metric: segment.metric, base: onFile(`segment:${row.name.trim()}`, id, "reported_fact")!, exit_multiple: multiple });
     }
     const overheadMultiple = request.corporate_overhead !== undefined && Number(request.corporate_overhead) > 0
       ? anchored(request.corporate_overhead_multiple, "ev_to_ltm_ebit", "Corporate overhead multiple (EV/EBIT)")
@@ -992,7 +995,7 @@ export type TaggedDriverModelResult = Readonly<{
 
 /**
  * Registers every deterministic output figure of a driver model or risk/reward skew run into the
- * TurnDossier as [D#] entries carrying only the dossier figures the run used, and each end of an
+ * TurnDossier as [D#] entries, each carrying only the dossier figures it depends on, and each end of an
  * exit multiple's peer anchor as the peer figure it is, returning the updated dossier and JSON
  * payload with sibling `*_tag` fields.
  */
@@ -1002,7 +1005,8 @@ export function tagDriverModel(
 ): TaggedDriverModelResult {
   const period = `driver model as of ${output.as_of.slice(0, 10)}`;
   const entries: Array<Unnumbered<DerivedEntry>> = [];
-  const walk = (tag: (value: DriverValue, formulaDetail: string) => string, anchorTag: (end: AnchorEnd, metric: string) => string): JsonObject => {
+  // Each figure names the inputs on file it depends on; one resting on assumptions alone binds nothing.
+  const walk = (tag: (value: DriverValue, formulaDetail: string, dependsOn: ReadonlyArray<InputOnFile>) => string, anchorTag: (end: AnchorEnd, metric: string) => string): JsonObject => {
     const res = output.result;
     // What the memo cites of each anchor; its provenance rides on the tagged entries.
     const end = ({ company, value_text, period }: AnchorEnd) => ({ company, value_text, period });
@@ -1010,66 +1014,72 @@ export function tagDriverModel(
       ...anchor, low: end(anchor.low), high: end(anchor.high), low_tag: anchorTag(anchor.low, anchor.metric), high_tag: anchorTag(anchor.high, anchor.metric),
     }));
     if (res.mode === "operating_drivers") {
+      // Shares cancel out of the PVs: the per-share flows and exit are scaled back by the same count.
+      const operations = ["base_revenue", "base_operating_margin"] as const;
+      const equity = [...operations, "net_cash"] as const;
+      const perShare = [...equity, "shares"] as const;
+      const priced = [...perShare, "price"] as const;
       return {
         ...res,
         anchors,
         years: res.years.map((y) => ({
           ...y,
-          revenue_tag: tag(y.revenue, `projected Year-${y.year} revenue`),
-          ebit_tag: tag(y.ebit, `projected Year-${y.year} EBIT`),
-          ebitda_tag: tag(y.ebitda, `projected Year-${y.year} EBITDA`),
-          fcf_tag: tag(y.fcf, `projected Year-${y.year} FCF = ${FCF_BASIS}`),
-          fcf_less_sbc_tag: tag(y.fcf_less_sbc, `projected Year-${y.year} FCF less SBC`),
+          revenue_tag: tag(y.revenue, `projected Year-${y.year} revenue`, ["base_revenue"]),
+          ebit_tag: tag(y.ebit, `projected Year-${y.year} EBIT`, operations),
+          ebitda_tag: tag(y.ebitda, `projected Year-${y.year} EBITDA`, operations),
+          fcf_tag: tag(y.fcf, `projected Year-${y.year} FCF = ${FCF_BASIS}`, operations),
+          fcf_less_sbc_tag: tag(y.fcf_less_sbc, `projected Year-${y.year} FCF less SBC`, operations),
         })),
-        terminal_ev_tag: tag(res.terminal_ev, `Year-${res.horizon_years} terminal value on ${res.exit_metric}`),
-        pv_cash_flows_tag: tag(res.pv_cash_flows, `PV of Year-1..Year-${res.horizon_years} cash flows at the required return`),
-        pv_exit_value_tag: tag(res.pv_exit_value, "PV of terminal exit value at the required return"),
-        implied_equity_value_tag: tag(res.implied_equity_value, "PV(cash flows) + PV(exit value) + net cash"),
-        value_per_share_tag: tag(res.value_per_share, "implied equity value / shares"),
-        price_gap_tag: tag(res.price_gap, "(implied value per share - current price) / current price"),
+        terminal_ev_tag: tag(res.terminal_ev, `Year-${res.horizon_years} terminal value on ${res.exit_metric}`, operations),
+        pv_cash_flows_tag: tag(res.pv_cash_flows, `PV of Year-1..Year-${res.horizon_years} cash flows at the required return`, operations),
+        pv_exit_value_tag: tag(res.pv_exit_value, "PV of terminal exit value at the required return", operations),
+        implied_equity_value_tag: tag(res.implied_equity_value, "PV(cash flows) + PV(exit value) + net cash", equity),
+        value_per_share_tag: tag(res.value_per_share, "implied equity value / shares", perShare),
+        price_gap_tag: tag(res.price_gap, "(implied value per share - current price) / current price", priced),
         ...(res.implied_irr.status === "ok"
-          ? { implied_irr_tag: tag(res.implied_irr.irr, "bisection solver over discount rate r where V(r) = P") }
+          ? { implied_irr_tag: tag(res.implied_irr.irr, "bisection solver over discount rate r where V(r) = P", priced) }
           : {}),
       } as unknown as JsonObject;
     }
     if (res.mode === "sotp") {
+      const segments = res.segments.map((seg): InputOnFile => `segment:${seg.name}`);
       return {
         ...res,
         anchors,
-        segments: res.segments.map((seg) => ({
+        segments: res.segments.map((seg, index) => ({
           ...seg,
-          implied_ev_tag: tag(seg.implied_ev, `SOTP segment ${seg.name} ${seg.metric} * exit multiple`),
-          ...(seg.share_of_gross_ev ? { share_of_gross_ev_tag: tag(seg.share_of_gross_ev, `SOTP segment ${seg.name} share of gross EV`) } : {}),
+          implied_ev_tag: tag(seg.implied_ev, `SOTP segment ${seg.name} ${seg.metric} * exit multiple`, [segments[index]!]),
+          ...(seg.share_of_gross_ev ? { share_of_gross_ev_tag: tag(seg.share_of_gross_ev, `SOTP segment ${seg.name} share of gross EV`, segments) } : {}),
         })),
-        gross_ev_tag: tag(res.gross_ev, "sum of SOTP segment EVs"),
-        net_ev_tag: tag(res.net_ev, "gross EV - corporate overhead deduction"),
-        implied_equity_value_tag: tag(res.implied_equity_value, "SOTP net EV + net cash"),
-        value_per_share_tag: tag(res.value_per_share, "SOTP implied equity value / shares"),
-        price_gap_tag: tag(res.price_gap, "(SOTP value per share - current price) / current price"),
+        gross_ev_tag: tag(res.gross_ev, "sum of SOTP segment EVs", segments),
+        net_ev_tag: tag(res.net_ev, "gross EV - corporate overhead deduction", segments),
+        implied_equity_value_tag: tag(res.implied_equity_value, "SOTP net EV + net cash", [...segments, "net_cash"]),
+        value_per_share_tag: tag(res.value_per_share, "SOTP implied equity value / shares", [...segments, "net_cash", "shares"]),
+        price_gap_tag: tag(res.price_gap, "(SOTP value per share - current price) / current price", [...segments, "net_cash", "shares", "price"]),
       } as unknown as JsonObject;
     }
     if (res.mode === "normalized_midcycle") {
       return {
         ...res,
         anchors,
-        normalized_earnings_tag: tag(res.normalized_earnings, "normalized mid-cycle revenue * mid-cycle margin"),
-        implied_ev_tag: tag(res.implied_ev, "normalized earnings * target multiple"),
-        implied_equity_value_tag: tag(res.implied_equity_value, "implied EV + net cash"),
-        value_per_share_tag: tag(res.value_per_share, "normalized mid-cycle implied equity value / shares"),
-        price_gap_tag: tag(res.price_gap, "(normalized mid-cycle value per share - current price) / current price"),
+        normalized_earnings_tag: tag(res.normalized_earnings, "normalized mid-cycle revenue * mid-cycle margin", []),
+        implied_ev_tag: tag(res.implied_ev, "normalized earnings * target multiple", []),
+        implied_equity_value_tag: tag(res.implied_equity_value, "implied EV + net cash", ["net_cash"]),
+        value_per_share_tag: tag(res.value_per_share, "normalized mid-cycle implied equity value / shares", ["net_cash", "shares"]),
+        price_gap_tag: tag(res.price_gap, "(normalized mid-cycle value per share - current price) / current price", ["net_cash", "shares", "price"]),
       } as unknown as JsonObject;
     }
     return {
       ...res,
-      bull_vs_price_tag: tag(res.bull_vs_price, "(bull value per share - current price) / current price"),
-      base_vs_price_tag: tag(res.base_vs_price, "(base value per share - current price) / current price"),
-      bear_vs_price_tag: tag(res.bear_vs_price, "(bear value per share - current price) / current price"),
-      ...(res.skew_ratio ? { skew_ratio_tag: tag(res.skew_ratio, "(bull - price) / (price - bear)") } : {}),
+      bull_vs_price_tag: tag(res.bull_vs_price, "(bull value per share - current price) / current price", ["price"]),
+      base_vs_price_tag: tag(res.base_vs_price, "(base value per share - current price) / current price", ["price"]),
+      bear_vs_price_tag: tag(res.bear_vs_price, "(bear value per share - current price) / current price", ["price"]),
+      ...(res.skew_ratio ? { skew_ratio_tag: tag(res.skew_ratio, "(bull - price) / (price - bear)", ["price"]) } : {}),
     } as unknown as JsonObject;
   };
 
   walk(
-    (value, formulaDetail) => {
+    (value, formulaDetail, dependsOn) => {
       entries.push({
         kind: "derived",
         company: output.company,
@@ -1081,7 +1091,7 @@ export function tagDriverModel(
         unit: value.unit,
         formula: `${DRIVER_MODEL_VERSION} [${value.kind} from analyst_assumption]: ${formulaDetail}`,
         primary_fact_id: null,
-        ...output.provenance,
+        ...collectProvenance(dossier, dependsOn.flatMap((input) => output.inputs_read[input] ?? [])),
       });
       return "";
     },

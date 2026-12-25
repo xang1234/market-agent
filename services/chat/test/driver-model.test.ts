@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { stableUuid } from "../src/chat-ids.ts";
+import { resolveDossierCitations } from "../src/citation-resolver.ts";
 import { buildTurnDossier, type CompanyRead, type FactRow, type SegmentFactRow } from "../src/dossier.ts";
 import {
   computeDriverModel,
@@ -400,15 +401,16 @@ test("runDriverModelTool: binds only the dossier figures it used, and anchors th
   assert.deepEqual([run.anchors[0]!.low.company, run.anchors[0]!.high.company], ["GAMMA", "BETA"]);
 
   // Its figures rest on ALPHA's filings alone; the peers' figures back the anchor, not the value.
-  const alpha = alphaFactIds();
-  assert.ok(run.provenance.operand_fact_ids.length > 0);
-  assert.ok(run.provenance.operand_fact_ids.every((id) => alpha.has(id)), "no peer fact backs ALPHA's value");
-  assert.ok(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:revenue:fiscal_y:2026-06-30")));
-
   const tagged = tagDriverModel(dossier, run);
+  const gap = tagged.dossier.entries.get(tagged.result.price_gap_tag!);
+  assert.ok(gap?.kind === "derived");
+  const alpha = alphaFactIds();
+  assert.ok(gap.operand_fact_ids.length > 0);
+  assert.ok(gap.operand_fact_ids.every((id) => alpha.has(id)), "no peer fact backs ALPHA's value");
+  assert.ok(gap.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:revenue:fiscal_y:2026-06-30")));
   const vps = tagged.dossier.entries.get(tagged.result.value_per_share_tag!);
   assert.ok(vps?.kind === "derived");
-  assert.deepEqual(vps.operand_fact_ids, run.provenance.operand_fact_ids);
+  assert.deepEqual(vps.operand_fact_ids, gap.operand_fact_ids, "the price adds a source, no fact");
   assert.match(vps.formula, /^driver_model\.v1 \[deterministic_result from analyst_assumption\]/u);
   const anchors = tagged.result.anchors as unknown as Array<{ low: object; low_tag: string; high_tag: string }>;
   assert.deepEqual(Object.keys(anchors[0]!.low), ["company", "value_text", "period"], "the model reads what it cites, not the provenance");
@@ -438,8 +440,11 @@ test("runDriverModelTool: an override is the agent's assumption and binds no fac
     assert.equal(overridden.basis, "judgment; overrides the figure on file", label);
   }
   assert.equal(run.result.inputs.some((item) => item.label === "Base operating margin"), false, "a flat margin reads no base margin");
-  assert.equal(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:revenue:fiscal_y:2026-06-30")), false);
-  assert.equal(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:shares_outstanding:point:2026-07-01")), false);
+  const tagged = tagDriverModel(dossier, run);
+  const gap = tagged.dossier.entries.get(tagged.result.price_gap_tag!);
+  assert.ok(gap?.kind === "derived");
+  assert.equal(gap.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:revenue:fiscal_y:2026-06-30")), false);
+  assert.equal(gap.operand_fact_ids.includes(stableUuid("driver-test:fact:ALPHA:shares_outstanding:point:2026-07-01")), false);
 });
 
 test("runDriverModelTool: declines an exit multiple outside the peer range, or with no range to anchor it", () => {
@@ -486,7 +491,9 @@ test("runDriverModelTool sotp: segment bases come from the dossier's annual segm
   assert.equal(segment.name, "Data Center");
   assert.deepEqual([segment.base_value.kind, segment.base_value.numeric_value], ["reported_fact", "60000000000"]);
   assert.equal(segment.implied_ev.numeric_value, "480000000000", "60B on file at 8x, not the 999B the model sent");
-  assert.ok(run.provenance.operand_fact_ids.includes(stableUuid("driver-test:segment:Data Center:fiscal_y")));
+  const tagged = tagDriverModel(dossier, run);
+  const vps = tagged.dossier.entries.get(tagged.result.value_per_share_tag!);
+  assert.ok(vps?.kind === "derived" && vps.operand_fact_ids.includes(stableUuid("driver-test:segment:Data Center:fiscal_y")));
 
   const twice = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Gaming", metric: "revenue", exit_multiple: "8" }, { name: "gaming", metric: "revenue", exit_multiple: "8" }] });
   assert.equal((twice as { reason_code?: string }).reason_code, "duplicate_segment");
@@ -541,4 +548,52 @@ test("runDriverModelTool: uses only the valuation's share count, and declines wi
   const overridden = runDriverModelTool(nvda, drivers({ shares: "10000000000" }));
   assert.equal(overridden.status, "ok", JSON.stringify(overridden));
   assert.equal(overridden.result.inputs.find((item) => item.label === "Shares")!.kind, "analyst_assumption");
+});
+
+test("tagDriverModel: each [D#] figure binds only the filed inputs it depends on", () => {
+  const dossier = peerDossier([segmentRow("Data Center", "fiscal_y", "2026-06-30", "60000000000"), segmentRow("Gaming", "fiscal_y", "2026-06-30", "40000000000")]);
+  const factOf = (metric: string, kind: string, end: string) => stableUuid(`driver-test:fact:ALPHA:${metric}:${kind}:${end}`);
+  const shares = factOf("shares_outstanding", "point", "2026-07-01");
+  const netCash = [factOf("cash_and_equivalents", "point", "2026-06-30"), factOf("total_debt", "point", "2026-06-30")];
+  const dataCenter = stableUuid("driver-test:segment:Data Center:fiscal_y");
+  const gaming = stableUuid("driver-test:segment:Gaming:fiscal_y");
+  const tagged = (request: DossierDriverModelRequest) => {
+    const run = runDriverModelTool(dossier, request);
+    assert.equal(run.status, "ok", JSON.stringify(run));
+    const out = tagDriverModel(dossier, run);
+    return { result: out.result as unknown as Record<string, unknown>, entry: (tag: unknown) => {
+      const entry = out.dossier.entries.get(tag as string);
+      assert.ok(entry?.kind === "derived");
+      return entry;
+    }, dossier: out.dossier };
+  };
+
+  // The mid-cycle's earnings and EV are the agent's assumptions alone: they bind no filed fact or source.
+  const mid = tagged(midcycle);
+  for (const key of ["normalized_earnings_tag", "implied_ev_tag"]) {
+    const entry = mid.entry(mid.result[key]);
+    assert.deepEqual([entry.operand_fact_ids, entry.source_ids, entry.bindings], [[], [], []], key);
+  }
+  assert.deepEqual([...mid.entry(mid.result.value_per_share_tag).operand_fact_ids].sort(), [...netCash, shares].sort());
+  assert.equal(mid.entry(mid.result.value_per_share_tag).source_ids.includes(PRICE_SOURCE), false, "a value per share does not rest on the price");
+  assert.ok(mid.entry(mid.result.price_gap_tag).source_ids.includes(PRICE_SOURCE));
+  // A figure resting on nothing filed cites as plain text with nothing to seal.
+  const earnings = mid.entry(mid.result.normalized_earnings_tag);
+  const cited = resolveDossierCitations(`Mid-cycle EBIT is ${earnings.value_text} [${earnings.id}].`, mid.dossier);
+  assert.deepEqual([cited.warnings, cited.provenance_fact_refs, cited.source_refs], [[], [], []]);
+
+  // A SOTP segment's EV binds its own segment fact alone; the value per share binds every segment, net cash and shares.
+  const sotp = tagged({ company: "ALPHA", mode: "sotp", segments: [{ name: "Data Center", metric: "revenue", exit_multiple: "8" }, { name: "Gaming", metric: "revenue", exit_multiple: "8" }] });
+  const segments = sotp.result.segments as Array<Record<string, unknown>>;
+  assert.deepEqual(sotp.entry(segments[0]!.implied_ev_tag).operand_fact_ids, [dataCenter]);
+  assert.deepEqual(sotp.entry(segments[1]!.implied_ev_tag).operand_fact_ids, [gaming]);
+  assert.deepEqual([...sotp.entry(sotp.result.value_per_share_tag).operand_fact_ids].sort(), [dataCenter, gaming, ...netCash, shares].sort());
+
+  // A projected year's revenue binds the base revenue alone, never shares, net cash or the price.
+  const op = tagged(drivers());
+  const years = op.result.years as Array<Record<string, unknown>>;
+  const revenue = op.entry(years[0]!.revenue_tag);
+  assert.deepEqual(revenue.operand_fact_ids, [factOf("revenue", "fiscal_y", "2026-06-30")]);
+  assert.equal(revenue.source_ids.includes(PRICE_SOURCE), false);
+  assert.ok(op.entry(op.result.value_per_share_tag).operand_fact_ids.includes(shares));
 });
