@@ -52,7 +52,7 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import type { ObjectStore } from "../../evidence/src/object-store.ts";
-import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName } from "./filing-text.ts";
+import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText, type StoredFiling } from "./filing-text.ts";
 import { liveProse } from "./live-prose.ts";
 import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
@@ -538,8 +538,8 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
       properties: {
         company,
         query: { type: "string", description: "Words in the filing's title, claim text or full text, e.g. 8-K, customer concentration, debt maturities." },
-        section: { type: "string", enum: [...FILING_SECTION_NAMES], description: "Search only this section of the full text." },
-        form: { type: "string", enum: [...FILING_FORMS], description: "Search only the latest stored filing of this form; default both." },
+        section: { type: "string", enum: [...FILING_SECTION_NAMES], description: "With a query: search only this section of the full text." },
+        form: { type: "string", enum: [...FILING_FORMS], description: "With a query: search only the latest stored filing of this form; default both." },
         limit: { type: "integer", minimum: 1, maximum: 20 },
       },
       required: ["company"],
@@ -585,6 +585,10 @@ type TurnState = Readonly<{
 
 const json = (status: string, body: JsonObject = {}): ToolAnswer => ({ status, content: JSON.stringify({ status, ...body }) });
 const invalid = (reason: string) => json("invalid_arguments", { reason });
+// The filings whose text read failed, each with its cause: what they hold is unknown, never absent.
+const readFailures = (texts: ReadonlyArray<FilingText>) => texts.flatMap((text) => (text.kind === "unreadable" && text.failed
+  ? [{ form: text.filing.form, filed_on: text.filing.filed_on, document_id: text.filing.document_id, reason: text.reason }]
+  : []));
 const isOptionalInteger = (value: unknown): value is number | undefined => value === undefined || Number.isInteger(value);
 
 // A dossier company by ticker, label, legal name or issuer id.
@@ -675,6 +679,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   const charts: Block[] = [];
   const adding = new Map<string, Promise<ToolAnswer>>();
   const lateLoading = new Set<string>();
+  // One read of a filing a turn, shared by every call that needs it. readFilingText never rejects: a failed read is its answer.
+  const filingTexts = new Map<string, Promise<FilingText>>();
+  const readText = (filing: StoredFiling): Promise<FilingText> => {
+    if (!filingTexts.has(filing.raw_blob_id)) filingTexts.set(filing.raw_blob_id, readFilingText(deps.objectStore ?? null, filing));
+    return filingTexts.get(filing.raw_blob_id)!;
+  };
   const advanceAsOf = () => {
     const next = deps.asOf();
     if (Date.parse(next) > Date.parse(currentAsOf)) currentAsOf = next;
@@ -853,6 +863,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       const limit = typeof args.limit === "number" ? args.limit : undefined;
       if (args.section !== undefined && !FILING_SECTION_NAMES.includes(args.section as FilingSectionName)) return invalid(`section is one of ${FILING_SECTION_NAMES.join(", ")}`);
       if (args.form !== undefined && !FILING_FORMS.includes(args.form as FilingForm)) return invalid(`form is one of ${FILING_FORMS.join(", ")}`);
+      if (query === undefined && (args.section !== undefined || args.form !== undefined)) return invalid("section and form filter a full-text query, so they need a query");
       const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
       if (query !== undefined) {
         const forms = args.form === undefined ? FILING_FORMS : [args.form as FilingForm];
@@ -862,12 +873,14 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
           Promise.all(forms.map((form) => loadStoredFilings(db, read, form, 1))),
         ]);
         const filings = stored.flat();
-        const texts = await Promise.all(filings.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
+        const texts = await Promise.all(filings.map(readText));
         const { passages, notes } = searchFilingTexts(texts, query, args.section as FilingSectionName | undefined);
         const fullText = filings.length === 0
           ? [`no ${forms.join(" or ")} of ${found.label} is stored, so no full text was searched; filings are not fetched from SEC here`]
-          : passages.length === 0 ? [...notes, "no passage of the stored full text read holds a query word"] : notes;
+          : passages.length === 0 && texts.some((text) => text.kind === "text") ? [...notes, "no passage of the stored full text read holds a query word"] : notes;
         if (documents.length + matched.length + passages.length === 0) {
+          const failed = readFailures(texts);
+          if (failed.length > 0) return json("read_failed", { company: found.label, query, reason: "no stored filing title or extracted claim matches, and a filing's full text could not be read, so whether it holds the query is unknown", filings: failed });
           return json("not_on_file", { company: found.label, query, reason: `no stored filing title matches the query phrase and no extracted claim holds every query word. ${fullText.join(" ")}` });
         }
         const quoted = quotable(found, matched, (predicate) => predicate);
@@ -899,8 +912,13 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     get_filing_disclosures: forCompany(async (found) => {
       const tenKs = await loadStoredFilings(db, issuerRead(found.issuer_id), "10-K", 2);
       if (tenKs.length === 0) return json("not_on_file", { company: found.label, reason: `no 10-K of ${found.label} is stored; filings are not fetched from SEC here` });
-      const texts = await Promise.all(tenKs.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
-      return json("ok", { company: found.label, ...(filingDisclosures(texts) as unknown as JsonObject), how_to_cite: "Quote a passage verbatim in quotation marks and name its form, filing date and section; these quotes carry no tag." });
+      const texts = await Promise.all(tenKs.map(readText));
+      const disclosures = filingDisclosures(texts);
+      const failed = readFailures(texts);
+      if (failed.length > 0 && "unavailable" in disclosures.footnotes && "unavailable" in disclosures.risk_factors) {
+        return json("read_failed", { company: found.label, reason: "a 10-K's text could not be read, so its footnotes and risk factors are unknown", filings: failed });
+      }
+      return json("ok", { company: found.label, ...(disclosures as unknown as JsonObject), how_to_cite: "Quote a passage verbatim in quotation marks and name its form, filing date and section; these quotes carry no tag." });
     }),
     get_price_performance: async (args) => {
       if (!isPricePeriod(args.period)) return invalid(`period is one of ${PRICE_PERIODS.join(", ")}`);
