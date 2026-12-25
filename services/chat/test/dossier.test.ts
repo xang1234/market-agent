@@ -6,6 +6,7 @@ import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
 import { divideRationals } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { resolveDossierCitations } from "../src/citation-resolver.ts";
+import { auditAnswerProse, knownFigures } from "../src/prose-audit.ts";
 import { baseRateTableAsOf, computeValuation } from "../src/valuation-tool.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, quarter, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
@@ -105,7 +106,7 @@ test("sections not on file fold into one quiet line, and a failed read says noth
   const markdown = renderDossierMarkdown(dossier);
   const missing = markdown.split("\n").filter((line) => line.startsWith("Not on file"));
   assert.equal(missing.length, 1);
-  assert.equal(missing[0], "Not on file: annual financials, returns on capital, reinvestment profile, financial bridges, valuation, segments, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus, price move split, floor math, margin and ROIC history, earnings-day reactions.");
+  assert.equal(missing[0], "Not on file: annual financials, returns on capital, reinvestment profile, financial bridges, accounting quality, valuation, segments, geographic revenue, price performance, guidance record, non-GAAP reconciliations, 13F holders, 8-K events, 10-K claims and earnings-release commentary, analyst consensus, price move split, floor math, margin and ROIC history, earnings-day reactions.");
   assert.match(markdown, /^Could not be read just now, so nothing is said about them: insider trades \(the read failed \(SQLSTATE 42P01\)\)\.$/mu);
   assert.doesNotMatch(markdown, /### (Segments|Valuation|Insider)/u);
   assert.equal(dossier.companies[0]!.annual_financials.status, "not_on_file");
@@ -208,6 +209,122 @@ test("segments show each one's revenue and its share of the company's revenue fo
     })],
   });
   assert.match(renderDossierMarkdown(annualSameDate), /\n### Segments, Q2 FY2027 \(only period on file; no prior segment history\)\n/u, "an annual row on the same date does not supply prior quarterly history");
+});
+
+test("a segment shows its operating income and margin beside its revenue for the same period, and geography is a revenue mix of its own", () => {
+  const seg = (metric: string, end: string, period: string, value: string, name: string) =>
+    ({ ...fact(metric, "fiscal_q", end, value, { fiscal_year: 2027, fiscal_period: period }), fact_id: stableUuid(`dossier-test:segment:${metric}:${name}:${end}`), segment_name: name });
+  const revenue = [
+    seg("revenue", "2026-07-26", "Q2", "55200000000", "Data Center"),
+    seg("revenue", "2026-07-26", "Q2", "6900000000", "Gaming"),
+    seg("revenue", "2026-04-26", "Q1", "50000000000", "Data Center"),
+  ];
+  const operating = [
+    seg("operating_income", "2026-07-26", "Q2", "33120000000", "Data Center"),
+    seg("operating_income", "2026-04-26", "Q1", "29000000000", "Data Center"),
+    // Gaming's operating income is for a quarter whose Gaming revenue is not on file: no margin, never a revenue line.
+    seg("operating_income", "2026-04-26", "Q1", "1000000000", "Gaming"),
+    // Two figures for Gaming's latest quarter, of two lengths ending that day, are no one figure, whichever arrives first.
+    { ...seg("operating_income", "2026-07-26", "Q2", "2000000000", "Gaming"), period_start: "2026-04-27" },
+    { ...seg("operating_income", "2026-07-26", "Q2", "2100000000", "Gaming"), period_start: "2026-04-20", fact_id: stableUuid("dossier-test:segment:gaming-q2-14-weeks") },
+  ];
+  const geography = [
+    seg("revenue", "2026-07-26", "Q2", "31050000000", "United States"),
+    seg("revenue", "2026-07-26", "Q2", "31050000000", "Taiwan"),
+  ];
+  const read = (order: <T>(rows: T[]) => T[]) => companyRead(QUARTERS, { segments: ok(order(revenue)), segment_operating_income: ok(order(operating)), geographic_revenue: ok(order(geography)) });
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [read((rows) => rows)] });
+  const section = dossier.companies[0]!.segments;
+  assert.equal(section.status, "ok");
+  const [center, gaming] = section.data.rows;
+  assert.deepEqual([entry(dossier, center!.operating_income).value_text, entry(dossier, center!.operating_margin).value_text], ["$33.12B", "60.00%"]);
+  const margin = derived(dossier, center!.operating_margin);
+  assert.equal(margin.formula, "segment operating income / segment revenue");
+  assert.deepEqual(margin.operand_fact_ids, [operating[0]!.fact_id, revenue[0]!.fact_id]);
+  assert.deepEqual([center!.prior[0]!.period, entry(dossier, center!.prior[0]!.operating_income).value_text, entry(dossier, center!.prior[0]!.operating_margin).value_text], ["Q1 FY2027", "$29.00B", "58.00%"]);
+  assert.deepEqual([gaming!.name, gaming!.operating_income, gaming!.operating_margin, gaming!.prior], ["Gaming", undefined, undefined, []]);
+
+  const geo = dossier.companies[0]!.geographic_revenue;
+  assert.equal(geo.status, "ok");
+  assert.deepEqual(geo.data.rows.map((row) => [row.name, entry(dossier, row.revenue).value_text, entry(dossier, row.share!).value_text]), [["Taiwan", "$31.05B", "50.00%"], ["United States", "$31.05B", "50.00%"]]);
+  assert.equal(derived(dossier, geo.data.rows[0]!.share!).formula, "region revenue / company revenue");
+
+  const markdown = renderDossierMarkdown(dossier);
+  assert.match(markdown, /\n- Data Center: \$55\.20B \[F\d+\], 88\.89% \[D\d+\] of revenue, operating income \$33\.12B \[F\d+\], 60\.00% \[D\d+\] operating margin; Q1 FY2027: \$50\.00B \[F\d+\], 87\.71% \[D\d+\], operating income \$29\.00B \[F\d+\], 58\.00% \[D\d+\] operating margin\n- Gaming: \$6\.90B \[F\d+\], 11\.11% \[D\d+\] of revenue\n/u);
+  assert.match(markdown, /\n### Revenue by geography, Q2 FY2027 \(only period on file; no prior geographic history\)\n- Taiwan: \$31\.05B \[F\d+\], 50\.00% \[D\d+\] of revenue\n- United States: \$31\.05B \[F\d+\], 50\.00% \[D\d+\] of revenue\n/u);
+  assert.equal(renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [read((rows) => [...rows].reverse())] })), markdown, "the same rows in another order give the same dossier");
+
+  // Business revenue alone reads as it did before; geography not on file is said.
+  const plain = renderDossierMarkdown(buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS, { segments: ok(revenue) })] }));
+  assert.match(plain, /\n- Data Center: \$55\.20B \[F\d+\], 88\.89% \[D\d+\] of revenue; Q1 FY2027: \$50\.00B \[F\d+\], 87\.71% \[D\d+\]\n/u);
+  assert.match(plain, /^Not on file: .*geographic revenue/mu);
+});
+
+// Working-capital lines, total assets and R&D at the two fiscal year ends of YEARS.
+const QUALITY_ROWS: FactRow[] = [
+  ...QUARTERS, ...YEARS,
+  ...[["accounts_receivable", "20000000000", "10000000000"], ["inventory", "6000000000", "5000000000"], ["accounts_payable", "4000000000", "3000000000"], ["total_assets", "300000000000", "200000000000"]]
+    .flatMap(([metric, latest, prior]) => [
+      fact(metric!, "point", "2026-01-25", latest!, { fiscal_year: 2026, fiscal_period: "FY" }),
+      fact(metric!, "point", "2025-01-26", prior!, { fiscal_year: 2025, fiscal_period: "FY" }),
+    ]),
+  ...year("2026-01-25", 2026, { research_and_development: "10000000000" }),
+];
+
+test("the accounting quality section tags each figure with its operands and sources, and names each one it declines", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUALITY_ROWS)] });
+  const section = dossier.companies[0]!.accounting_quality;
+  assert.equal(section.status, "ok");
+  const markdown = renderDossierMarkdown(dossier);
+  const tagOf = (line: RegExp) => {
+    const match = line.exec(markdown);
+    assert.ok(match, `${line} in\n${markdown}`);
+    return derived(dossier, match[1]);
+  };
+  assert.match(markdown, /\n### Working capital & cash conversion cycle \(FY2026, FY flows\)\n/u);
+  // 20B of receivables on 200B of revenue, a year of days.
+  const dso = tagOf(/\n- DSO \(FY2026\): 36\.50 days \[(D\d+)\]\n/u);
+  assert.deepEqual([dso.label, dso.unit, dso.numeric_value, dso.period, dso.period_end], ["DSO", "number", "36.5", "FY2026", "2026-01-25"]);
+  const receivable = QUALITY_ROWS.find((row) => row.metric_key === "accounts_receivable" && row.period_end === "2026-01-25")!;
+  const revenue = YEARS.find((row) => row.metric_key === "revenue" && row.period_end === "2026-01-25")!;
+  assert.deepEqual([...dso.operand_fact_ids].sort(), [receivable.fact_id, revenue.fact_id].sort());
+  assert.deepEqual(dso.source_ids, [SOURCE]);
+  assert.equal(dso.bindings.length, 2);
+  const yoy = tagOf(/\n- DSO YoY change \(FY2025 to FY2026\): \+8\.42 days \[(D\d+)\]\n/u);
+  assert.equal(yoy.operand_fact_ids.length, 4, "both years' receivables and revenue");
+  assert.equal(tagOf(/\n- Sloan accruals \(\(NI − OCF\) \/ Avg Assets\) \(FY2026\): 4\.00% \[(D\d+)\]\n/u).unit, "percent");
+  assert.equal(tagOf(/\n- R&D % of revenue \(FY2026\): 5\.00% \[(D\d+)\]\n/u).formula, "R&D expense / revenue");
+  // Declines are named, never a figure.
+  assert.match(markdown, /\n- Interest coverage is not computed: FY2026 interest expense is not on file\.\n/u);
+  assert.match(markdown, /\n- FCF less SBC yield is not computed: market cap is not on file\.\n/u);
+  assert.match(markdown, /\n- SG&A % of revenue is not computed: FY2026 SG&A expense is not on file\.\n/u);
+
+  // A writer citing a figure of the section resolves it and passes the prose audit.
+  const prose = `DSO was 36.5 days [${dso.id}] in FY2026, up 8.42 days [${yoy.id}] on the year.`;
+  const resolved = resolveDossierCitations(prose, dossier);
+  assert.deepEqual(resolved.warnings, []);
+  // A derived figure shows as text and seals its operands (citation-resolver.ts numericSegment).
+  assert.deepEqual(resolved.figures.map((figure) => [figure.id, figure.correction]), [[dso.id, "none"], [yoy.id, "none"]]);
+  assert.ok(yoy.operand_fact_ids.every((id) => resolved.provenance_fact_refs.includes(id)), JSON.stringify(resolved.provenance_fact_refs));
+  assert.deepEqual(auditAnswerProse({ markdown: prose, dossier, resolved, known: knownFigures([markdown]) }), []);
+});
+
+test("the accounting quality section reads market cap from the valuation, with its price source, and a company with no fiscal year has none", () => {
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUALITY_ROWS, { price: PRICE, splits: SPLITS_NONE })] });
+  const markdown = renderDossierMarkdown(dossier);
+  const valuation = dossier.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.values.market_cap);
+  // (90B OCF − 10B capex − 4B SBC) over the valuation's market cap.
+  const match = /\n- FCF less SBC yield \(FY2026\): (\d+\.\d{2})% \[(D\d+)\]\n/u.exec(markdown);
+  assert.ok(match, markdown);
+  const yieldEntry = derived(dossier, match[2]);
+  assert.ok(yieldEntry.source_ids.includes(PRICE_SOURCE) && yieldEntry.source_ids.includes(SOURCE), JSON.stringify(yieldEntry.source_ids));
+  const cap = derived(dossier, valuation.data.values.market_cap);
+  assert.ok(cap.operand_fact_ids.every((id) => yieldEntry.operand_fact_ids.includes(id)), "the market cap's share count is an operand");
+
+  const quarterly = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(QUARTERS)] });
+  assert.equal(quarterly.companies[0]!.accounting_quality.status, "not_on_file");
+  assert.match(renderDossierMarkdown(quarterly), /^Not on file: .*accounting quality/mu);
 });
 
 const CONSENSUS_SOURCE = stableUuid("dossier-test:consensus-source");

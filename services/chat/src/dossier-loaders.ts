@@ -72,6 +72,10 @@ export const DOSSIER_METRICS = [
   "income_tax_expense", "pretax_income", "pretax_income_before_equity_method", "total_equity", "dividends_paid", "share_repurchases",
   "interest_expense", "depreciation_and_amortization",
   ...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS, "total_debt",
+  // The accounting quality section's lines (accounting-quality.ts).
+  "research_and_development", "sga_expense", "acquisitions_cash", "accounts_receivable", "inventory", "accounts_payable", "deferred_revenue",
+  "remaining_performance_obligations", "goodwill", "intangible_assets", "ppe_net", "preferred_stock", "noncontrolling_interest",
+  "operating_lease_liabilities", "total_assets",
 ];
 
 const TEN_K_PREDICATES = ["business.description", "business.products", "business.customers", "business.competition", "risk.factor"];
@@ -272,7 +276,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     section(async () => listed(await loadFilingClaims(db, read, factsRead.then((read) => (read.status === "ok" ? latestQuarterEnds(read.data) : []))))),
     section(async (): Promise<SectionStatus<BalanceComponentPresence>> => ({ status: "ok", data: await loadBalanceComponentPresence(db, read) })),
     section(async (): Promise<SectionStatus<ReadonlyArray<BalanceFaceRead>>> => ({ status: "ok", data: await loadBalanceFaceReads(db, read) })),
-    section(async () => listed(await loadIssuerSegments(db, read))),
+    section(async (): Promise<SectionStatus<SegmentReads>> => ({ status: "ok", data: await loadIssuerSegments(db, read) })),
     section(() => loadIssuerGuidance(db, read)),
     section(async (): Promise<SectionStatus<NonGaapHistory>> => {
       const history = await loadNonGaapHistory(db, read);
@@ -293,7 +297,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     facts,
     balance_presence,
     balance_faces,
-    segments,
+    ...segmentSections(segments),
     price,
     splits: splits.status === "ok" ? splits.data : null,
     perf,
@@ -772,21 +776,26 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
   return out;
 }
 
-/** Business-segment revenue (top-level segments) known by the cutoff, precision-attested, publication-proven, one fact per segment and period. */
-export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentFactRow[]> {
-  const { rows } = await db.query<FactDbRow & { segment_name: string; definition_as_of: Date }>(
-    `select ${FACT_COLUMNS}, sg.name as segment_name, sg.definition_as_of,
+export type SegmentReads = Readonly<{ revenue: SegmentFactRow[]; operating_income: SegmentFactRow[]; geographic_revenue: SegmentFactRow[] }>;
+
+/**
+ * Top-level business segments' revenue and operating income, and geographic regions' revenue, known by the cutoff,
+ * precision-attested, publication-proven, one fact per segment, metric and period; each in its own list.
+ */
+export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentReads> {
+  const { rows } = await db.query<FactDbRow & { segment_name: string; axis: string; definition_as_of: Date }>(
+    `select ${FACT_COLUMNS}, sg.name as segment_name, sg.axis, sg.definition_as_of,
             ${factActiveSql("f", "$3::timestamptz")} as active,
             coalesce((${PRECISION_ELIGIBLE_SQL}), false) as eligible
        from segments sg
        join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
-       join metrics m on m.metric_id = f.metric_id and m.metric_key = 'revenue'
+       join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
        left join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
        ${PUBLICATION_LATERAL_SQL}
       where sg.issuer_id = any(issuer_family_ids($1::uuid))
-        and sg.axis = 'business'
+        and ((sg.axis = 'business' and m.metric_key in ('revenue', 'operating_income')) or (sg.axis = 'geography' and m.metric_key = 'revenue'))
         and sg.parent_segment_id is null
         and sg.definition_as_of <= $3::timestamptz
         and f.value_num is not null
@@ -797,18 +806,30 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
         and s.kind = 'filing'
         and (s.user_id is null or s.user_id = $2::uuid)
         and ${factVisibleAtSql("f", "$3::timestamptz")}
-      order by sg.name, f.period_kind, f.period_end, f.period_start, sg.definition_as_of desc, ${FACT_PRIORITY}`,
+      order by sg.axis, m.metric_key, sg.name, f.period_kind, f.period_end, f.period_start, sg.definition_as_of desc, ${FACT_PRIORITY}`,
     [read.issuer_id, read.user_id, read.as_of],
   );
-  const { groups, ancestry } = partitionVisibleFacts(rows, read.as_of, (row) => `${row.segment_name}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`);
-  const out: SegmentFactRow[] = [];
+  const { groups, ancestry } = partitionVisibleFacts(rows, read.as_of, (row) => `${row.axis}|${row.metric_key}|${row.segment_name}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`);
+  const out: { revenue: SegmentFactRow[]; operating_income: SegmentFactRow[]; geographic_revenue: SegmentFactRow[] } = { revenue: [], operating_income: [], geographic_revenue: [] };
   for (const group of groups.values()) {
     const newestDef = Math.max(...group.map((row) => Date.parse(iso(row.definition_as_of))));
     const activeDefRows = group.filter((row) => Date.parse(iso(row.definition_as_of)) === newestDef);
     const resolved = resolveFactGroup(activeDefRows, ancestry, read.as_of);
-    if (resolved !== null) out.push({ ...factRow(resolved), segment_name: resolved.segment_name });
+    if (resolved === null) continue;
+    const list = resolved.axis === "geography" ? out.geographic_revenue : resolved.metric_key === "operating_income" ? out.operating_income : out.revenue;
+    list.push({ ...factRow(resolved), segment_name: resolved.segment_name });
   }
   return out;
+}
+
+// One read, three sections: a failed read fails all three.
+function segmentSections(read: SectionStatus<SegmentReads> | Readonly<{ status: "read_failed"; reason: string }>) {
+  const of = (pick: (reads: SegmentReads) => SegmentFactRow[]): SectionStatus<ReadonlyArray<SegmentFactRow>> => (read.status === "ok" ? listed(pick(read.data)) : read);
+  return {
+    segments: of((reads) => reads.revenue),
+    segment_operating_income: of((reads) => reads.operating_income),
+    geographic_revenue: of((reads) => reads.geographic_revenue),
+  };
 }
 
 // ---------------------------------------------------------------------------

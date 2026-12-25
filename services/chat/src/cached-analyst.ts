@@ -33,7 +33,7 @@ import {
   type DroppedClaims,
 } from "./coordinator.ts";
 import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
-import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type TurnDossier, type Unnumbered } from "./dossier.ts";
+import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type SegmentFactRow, type TurnDossier, type Unnumbered } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
   CATALYST_LOOKBACK_DAYS,
@@ -494,7 +494,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
     description: "Lists a dossier company's industry peers, largest annual revenue first. Add one with get_company_dossier to compare it.",
     parameters: { type: "object", properties: { company, limit: { type: "integer", minimum: 1, maximum: PEERS_SHOWN } }, required: ["company"], additionalProperties: false },
   },
-  { name: "get_segments", description: "A company's business-segment revenue facts known at the cutoff.", parameters: companyOnly },
+  { name: "get_segments", description: "A company's business-segment revenue and operating income, and its revenue by geographic region, as filed facts known at the cutoff.", parameters: companyOnly },
   { name: "get_guidance_record", description: "A company's guidance against what it then reported, and its hit rate per metric.", parameters: companyOnly },
   { name: "get_non_gaap_history", description: "A company's GAAP to non-GAAP reconciliations over its last 8 quarters: EPS and margin spreads, SBC share, recurring add-backs.", parameters: companyOnly },
   { name: "get_insider_trades", description: "Officers' and directors' open-market buys and sells of $100k or more in the 365 days to the cutoff (Form 4).", parameters: companyOnly },
@@ -764,7 +764,16 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
         in_dossier: companyIn(live, peer.id) !== undefined,
       })), "peers");
     }),
-    get_segments: forCompany(async (found) => rows(found, (await loadIssuerSegments(db, issuerRead(found.issuer_id))).map((row) => ({ segment: row.segment_name, period_end: row.period_end, period_kind: row.period_kind, revenue: row.value })), "segments")),
+    get_segments: forCompany(async (found) => {
+      const reads = await loadIssuerSegments(db, issuerRead(found.issuer_id));
+      const at = (row: SegmentFactRow) => ({ period_end: row.period_end, period_kind: row.period_kind });
+      // Each row's keys say what it is: a segment's revenue or operating income, or a region's revenue.
+      return rows(found, [
+        ...reads.revenue.map((row) => ({ segment: row.segment_name, ...at(row), revenue: row.value })),
+        ...reads.operating_income.map((row) => ({ segment: row.segment_name, ...at(row), operating_income: row.value })),
+        ...reads.geographic_revenue.map((row) => ({ region: row.segment_name, ...at(row), revenue: row.value })),
+      ], "segments");
+    }),
     get_guidance_record: forCompany(async (found) => {
       const guidance = await loadIssuerGuidance(db, issuerRead(found.issuer_id));
       return guidance.status === "ok"
