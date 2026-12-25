@@ -9,7 +9,9 @@
 // analyst consensus captured in the dossier's window has Finviz's fetched
 // (#876). The fetches run together inside one budget per turn;
 // one still running past it keeps running and stores what it gets, and the turn
-// answers from what is stored by then. A frozen data mode fetches nothing
+// answers from what is stored by then. With a company's prices, SPY's are fetched
+// the same way when stale, for beta and the market-adjusted earnings reactions
+// (loadMarketBars). A frozen data mode fetches nothing
 // (ytd-hydration.ts), SEC is fetched only with a user agent, splits only
 // with a Polygon key, and consensus only with the dev-providers sidecar.
 
@@ -23,7 +25,8 @@ import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
-import { CONSENSUS_DAYS } from "./dossier-loaders.ts";
+import { benchmarkListing, CONSENSUS_DAYS } from "./dossier-loaders.ts";
+import { BENCHMARK_SYMBOL } from "./market-structure-section.ts";
 import { companyListings, listingsForComparison, listingTimeZones } from "./perf-block.ts";
 import { BAR_HISTORY_YEARS, barsRequestRange, frozenDataMode, marketHydrationOrigin, type HydrationListing } from "./ytd-hydration.ts";
 
@@ -179,10 +182,11 @@ export function createTurnHydrator(deps: {
     if (capped.length === 0 || (reads.length === 0 && origin === null && !fetchSplits)) return NONE;
     const ids = capped.map((company) => company.issuer_id);
     const cutoff = turn.ytdCutoff ?? new Date().toISOString();
-    const [lacking, listed, unsplit] = await Promise.all([
+    const [lacking, listed, unsplit, benchmark] = await Promise.all([
       Promise.all(reads.map((read) => read.lacking(deps.db, ids, cutoff))),
       origin === null ? [] : listingsToPrice(deps.db, capped, cutoff, turn.ytdCutoff === undefined),
       fetchSplits ? listingsWithoutSplits(deps.db, capped, cutoff) : [],
+      origin === null || turn.pricesOnly ? [] : benchmarkToPrice(deps.db, cutoff),
     ]);
     // The range a listing is requested over (barsRequestRange).
     const rangeKey = (listing: HydrationListing) => {
@@ -190,7 +194,9 @@ export function createTurnHydrator(deps: {
       return `${listing.id}@${range.start}/${range.end}`;
     };
     const ytdKey = (listings: ReadonlyArray<HydrationListing>) => `ytd:${listings.map(rangeKey).sort((a, b) => a.localeCompare(b)).join(",")}`;
-    const unpriced = listed.filter((listing) => !(now() - (noBarsAt.get(rangeKey(listing)) ?? -Infinity) < EMPTY_COOLDOWN_MS));
+    // A listing the market answered empty for is not asked again for EMPTY_COOLDOWN_MS.
+    const held = (listing: HydrationListing) => now() - (noBarsAt.get(rangeKey(listing)) ?? -Infinity) < EMPTY_COOLDOWN_MS;
+    const unpriced = listed.filter((listing) => !held(listing));
 
     // A company is fetched what it lacks on file; one with a fetch running is
     // waited on even once some of what it fetches is stored.
@@ -212,40 +218,52 @@ export function createTurnHydrator(deps: {
     const units = turn.ytdCutoff === undefined
       ? unpriced.map((listing) => ({ key: `bars:${listing.id}`, listings: [listing] }))
       : unpriced.length === 0 ? [] : [{ key: ytdKey(unpriced), listings: unpriced }];
-    const priced = units.flatMap((unit) => {
+    const toPrice = (candidates: ReadonlyArray<{ key: string; listings: typeof unpriced }>) => candidates.flatMap((unit) => {
       const entry = current(unit.key);
       return entry === undefined || state(entry) === "running" ? [{ ...unit, entry }] : [];
     });
-    const due = priced.filter(({ entry }) => !entry);
-    const dueListings = due.flatMap((unit) => unit.listings);
-    const batch = due.length === 0 ? [] : [start(due.map(({ key }) => key), dueListings.map((listing) => listing.id), async () => {
-      const outcomes = await deps.fetchBars(origin!, dueListings.map(({ id, timeZone }) => ({ id, timeZone })), cutoff);
-      const noBars = dueListings.filter((listing) => outcomes.get(listing.id)?.status === "empty");
-      const anyFailed = [...outcomes.values()].some((outcome) => outcome.status === "failed");
-      // The listings answered empty are held though another failed. The
-      // comparison's next turn leaves them out, so it is the failed rest's
-      // key that must still cool down for the minute.
-      for (const listing of dueListings) {
-        if (noBars.includes(listing)) setNoBars(rangeKey(listing), now());
-        else if (!anyFailed) noBarsAt.delete(rangeKey(listing));
-      }
-      if (anyFailed && turn.ytdCutoff !== undefined && noBars.length > 0) {
-        const existing = fetches.get(due[0]!.key);
-        if (existing) setFetch(ytdKey(dueListings.filter((listing) => !noBars.includes(listing))), existing);
-      }
-      return outcomes;
-    })];
+    // One fetch for every unit due, each listing's empty answer held for EMPTY_COOLDOWN_MS.
+    const fetchUnits = (due: ReadonlyArray<{ key: string; listings: typeof unpriced }>) => {
+      const dueListings = due.flatMap((unit) => unit.listings);
+      return due.length === 0 ? [] : [start(due.map(({ key }) => key), dueListings.map((listing) => listing.id), async () => {
+        const outcomes = await deps.fetchBars(origin!, dueListings.map(({ id, timeZone }) => ({ id, timeZone })), cutoff);
+        const noBars = dueListings.filter((listing) => outcomes.get(listing.id)?.status === "empty");
+        const anyFailed = [...outcomes.values()].some((outcome) => outcome.status === "failed");
+        // The listings answered empty are held though another failed. The
+        // comparison's next turn leaves them out, so it is the failed rest's
+        // key that must still cool down for the minute.
+        for (const listing of dueListings) {
+          if (noBars.includes(listing)) setNoBars(rangeKey(listing), now());
+          else if (!anyFailed) noBarsAt.delete(rangeKey(listing));
+        }
+        if (anyFailed && turn.ytdCutoff !== undefined && noBars.length > 0) {
+          const existing = fetches.get(due[0]!.key);
+          if (existing) setFetch(ytdKey(dueListings.filter((listing) => !noBars.includes(listing))), existing);
+        }
+        return outcomes;
+      })];
+    };
+    const priced = toPrice(units);
+    const batch = fetchUnits(priced.filter(({ entry }) => !entry));
+    // SPY's own fetch, so one that fails never fails a company's prices. SPY named as a company is fetched as one.
+    const benchmarked = toPrice(benchmark.filter((spy) => !held(spy) && !unpriced.some((listing) => listing.id === spy.id)).map((spy) => ({ key: `bars:${spy.id}`, listings: [spy] })));
+    const benchmarkBatch = fetchUnits(benchmarked.filter(({ entry }) => !entry));
     const listingLabel = new Map([...unsplit.map((listing) => [listing.issuer_id, listing.ticker] as const), ...unpriced.map((listing) => [listing.issuer_id, listing.label] as const)]);
-    const labelOf = new Map(capped.map((company) => [company.issuer_id, company.label ?? listingLabel.get(company.issuer_id) ?? company.issuer_id]));
+    const labelOf = new Map([
+      ...capped.map((company) => [company.issuer_id, company.label ?? listingLabel.get(company.issuer_id) ?? company.issuer_id] as const),
+      ...benchmark.map((spy) => [spy.issuer_id, BENCHMARK_SYMBOL] as const),
+    ]);
     const splitting = splits.filter(({ entry }) => state(entry) === "running");
 
     const pricedListings = priced.flatMap(({ listings }) => listings);
+    const benchmarkListings = benchmarked.flatMap(({ listings }) => listings);
     const steps = [
       ...filed.map(({ tool_name, noun, label, started }) => {
         const running = started.filter(({ entry }) => state(entry) === "running");
         return { tool_name, noun, label: `${label} ${labelList(running.map(({ company }) => labelOf.get(company.issuer_id)!))}`, fetches: running.map(({ entry }) => entry), subjects: running.map(({ company }) => ({ id: company.issuer_id, issuer_id: company.issuer_id })) };
       }),
       { tool_name: "load_prices", noun: "prices", label: `Loading prices for ${labelList(pricedListings.map((listing) => labelOf.get(listing.issuer_id)!))}`, fetches: [...priced.flatMap(({ entry }) => entry ?? []), ...batch], subjects: pricedListings },
+      { tool_name: "load_benchmark", noun: "benchmark prices", label: `Loading ${BENCHMARK_SYMBOL} prices for beta`, fetches: [...benchmarked.flatMap(({ entry }) => entry ?? []), ...benchmarkBatch], subjects: benchmarkListings },
       { tool_name: "load_splits", noun: "split history", label: `Checking split history for ${labelList(splitting.map(({ listing }) => labelOf.get(listing.issuer_id)!))}`, fetches: splitting.map(({ entry }) => entry), subjects: splitting.map(({ listing }) => ({ id: listing.listing_id, issuer_id: listing.issuer_id })) },
     ].filter((step) => step.fetches.length > 0).map((step) => ({ ...step, tool_call_id: `${step.tool_name}-${turn.turnId}` }));
     for (const { tool_call_id, tool_name, label } of steps) turn.emit("tool.started", { tool_call_id, tool_name, label });
@@ -318,7 +336,17 @@ async function listingsToPrice(
   const unzoned = listed.filter((listing) => listing.timezone === undefined);
   const zones = unzoned.length === 0 ? new Map<string, string>() : await listingTimeZones(db, unzoned);
   const withZones = listed.map(({ timezone, ...listing }) => ({ ...listing, timeZone: timezone ?? zones.get(listing.id) ?? "UTC" }));
-  if (!staleOnly) return withZones;
+  return staleOnly ? staleListings(db, withZones, cutoff) : withZones;
+}
+
+// SPY's listing when its bars are stale as a company's are (staleListings), labelled by its own id.
+async function benchmarkToPrice(db: QueryExecutor, cutoff: string): Promise<Array<HydrationListing & { issuer_id: string; label: string }>> {
+  const spy = await benchmarkListing(db, cutoff);
+  return spy === undefined ? [] : staleListings(db, [{ id: spy.id, timeZone: spy.timezone, issuer_id: spy.id, label: BENCHMARK_SYMBOL }], cutoff);
+}
+
+// The listings without a usable daily bar on or after the last completed regular session (listingsToPrice).
+async function staleListings<T extends HydrationListing>(db: QueryExecutor, withZones: ReadonlyArray<T>, cutoff: string): Promise<T[]> {
   const { rows } = await db.query<{ listing_id: string; ts: Date | string; fetched_at: Date | string }>(
     `select listing_id, ts, fetched_at
        from (
