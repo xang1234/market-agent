@@ -9,7 +9,8 @@ import type { NormalizedBar } from "./bar.ts";
 import { dailyBarSessionDate } from "./ytd-window.ts";
 
 export type DailyBar = Pick<NormalizedBar, "ts" | "high" | "low" | "close" | "volume">;
-export type DailySeries = Readonly<{ timeZone: string; bars: ReadonlyArray<DailyBar> }>;
+// `currency` is the listing's trading currency, the unit of its closes and so of its ADV.
+export type DailySeries = Readonly<{ timeZone: string; currency: string; bars: ReadonlyArray<DailyBar> }>;
 
 export type Declined<Reason extends string> = Readonly<{ ok: false; reason: Reason; detail: string }>;
 export type Metric<Reason extends string> = Readonly<{ ok: true; value: number }> | Declined<Reason>;
@@ -20,10 +21,12 @@ export type LiquidityResult =
   | Readonly<{
       ok: true;
       as_of_date: string;
-      adv_20d_usd: number;
-      adv_60d_usd: Metric<"insufficient_bars" | "zero_or_missing_volume">;
+      // ADV is in `currency`, the listing's own; days to exit a dollar position needs USD.
+      currency: string;
+      adv_20d: number;
+      adv_60d: Metric<"insufficient_bars" | "zero_or_missing_volume">;
       avg_share_volume_20d: number;
-      days_to_exit_50m_at_10pct: number;
+      days_to_exit_50m_at_10pct: Metric<"non_usd_listing">;
     }>
   | Declined<SeriesReason | "insufficient_bars" | "zero_or_missing_volume">;
 
@@ -92,9 +95,11 @@ const declined = <Reason extends string>(reason: Reason, detail: string): Declin
 
 function sessionBars(series: DailySeries): { ok: true; bars: SessionBar[] } | Declined<SeriesReason> {
   const bars = series.bars.map((bar) => ({ ...bar, date: dailyBarSessionDate(bar.ts, series.timeZone) }));
-  const invalid = bars.find((bar) => ![bar.close, bar.high, bar.low].every((price) => Number.isFinite(price) && price > 0));
-  if (invalid !== undefined) return declined("invalid_price", `the ${invalid.date} bar has no positive close, high or low`);
+  // Sorted first, so the bar named is the earliest bad session whatever order the bars arrived in.
   bars.sort((a, b) => a.date.localeCompare(b.date));
+  const invalid = bars.find((bar) =>
+    ![bar.close, bar.high, bar.low].every((price) => Number.isFinite(price) && price > 0) || !(bar.high >= bar.close && bar.close >= bar.low));
+  if (invalid !== undefined) return declined("invalid_price", `the ${invalid.date} bar has no positive close, high and low with high ≥ close ≥ low`);
   const repeat = bars.find((bar, n) => n > 0 && bar.date === bars[n - 1]!.date);
   if (repeat !== undefined) return declined("duplicate_session", `two bars fall on the ${repeat.date} session`);
   return { ok: true, bars };
@@ -109,20 +114,21 @@ function simpleReturns(bars: ReadonlyArray<SessionBar>): number[] {
 // Sessions needed to exit `positionUsd` trading `participation` of an average
 // day's dollar volume; null when the volume or participation cannot carry it.
 export function daysToExit(positionUsd: number, advUsd: number, participation = POD_PARTICIPATION): number | null {
-  if (!(positionUsd >= 0) || !(advUsd > 0) || !(participation > 0 && participation <= 1)) return null;
+  if (!(Number.isFinite(positionUsd) && positionUsd >= 0) || !(Number.isFinite(advUsd) && advUsd > 0) || !(participation > 0 && participation <= 1)) return null;
   return positionUsd / (advUsd * participation);
 }
 
-// Average daily dollar volume (mean of close x volume) over the last 20 and 60
-// sessions, average share volume over 20, and days to exit a $50M position at
-// 10% of 20-day ADV. A session without volume in the last 20 declines it all;
-// one in the 60-session window declines only the 60-day ADV.
+// Average daily traded value (mean of close x volume, in the listing's
+// currency) over the last 20 and 60 sessions, average share volume over 20, and
+// days to exit a $50M position at 10% of 20-day ADV, declined off a USD listing
+// since no FX rate is on file. A session without volume in the last 20 declines
+// it all; one in the 60-session window declines only the 60-day ADV.
 export function computeLiquidity(series: DailySeries): LiquidityResult {
   const prepared = sessionBars(series);
   if (!prepared.ok) return prepared;
   const { bars } = prepared;
   if (bars.length < 20) return declined("insufficient_bars", `20-day ADV needs 20 sessions; got ${bars.length}`);
-  const noVolume = (window: ReadonlyArray<SessionBar>) => window.find((bar) => !(bar.volume > 0));
+  const noVolume = (window: ReadonlyArray<SessionBar>) => window.find((bar) => !(Number.isFinite(bar.volume) && bar.volume > 0));
   const last20 = bars.slice(-20);
   const silent = noVolume(last20);
   if (silent !== undefined) return declined("zero_or_missing_volume", `the ${silent.date} session has no volume`);
@@ -138,10 +144,13 @@ export function computeLiquidity(series: DailySeries): LiquidityResult {
   return {
     ok: true,
     as_of_date: bars.at(-1)!.date,
-    adv_20d_usd: adv20,
-    adv_60d_usd: adv60,
+    currency: series.currency,
+    adv_20d: adv20,
+    adv_60d: adv60,
     avg_share_volume_20d: mean(last20.map((bar) => bar.volume)),
-    days_to_exit_50m_at_10pct: daysToExit(POD_POSITION_USD, adv20)!,
+    days_to_exit_50m_at_10pct: series.currency === "USD"
+      ? { ok: true, value: daysToExit(POD_POSITION_USD, adv20)! }
+      : declined("non_usd_listing", `the listing trades in ${series.currency} and no ${series.currency}/USD rate is on file, so a $50M position cannot be sized against its ADV`),
   };
 }
 
@@ -234,7 +243,8 @@ export function computeBenchmarkBeta(
   if (!(stt > 0)) return declined("zero_target_variance", "the target's returns do not vary over the window");
 
   const beta = stb / sbb;
-  const correlation = stb / Math.sqrt(stt * sbb);
+  // Rounding can carry a perfect fit just past 1.
+  const correlation = Math.min(1, Math.max(-1, stb / Math.sqrt(stt * sbb)));
   const targetCumulative = shared.at(-1)!.close / shared[0]!.close - 1;
   const benchmarkCumulative = benchmarkShared.at(-1)!.close / benchmarkShared[0]!.close - 1;
   return {

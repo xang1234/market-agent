@@ -6,7 +6,8 @@
 // quote is a slice of its section's text, with the section offsets it sits at.
 
 import { diffRiskFactors, extractFootnoteTopics, searchFilingPassages, type ParagraphDiff } from "../../evidence/src/filing-text-search.ts";
-import { isEphemeralRawBlobId, type ObjectStore } from "../../evidence/src/object-store.ts";
+import { isEphemeralRawBlobId, type StoredBlob } from "../../evidence/src/object-store.ts";
+import { ObjectTooLargeError } from "../../evidence/src/s3-object-store.ts";
 import { tenKAnalystSections, tenQSections, type FilingSection } from "../../evidence/src/sec-10k-sections.ts";
 
 type IsoDate = string;
@@ -42,21 +43,31 @@ export type FilingText =
   | Readonly<{ kind: "text"; filing: StoredFiling; sections: ReadonlyArray<Section> }>
   | Readonly<{ kind: "unreadable"; filing: StoredFiling; reason: string }>;
 
+// The read the store needs: S3ObjectStore honours maxBytes before downloading; a store that ignores it is checked after.
+type FilingStore = Readonly<{ get(rawBlobId: string, options?: { maxBytes?: number }): Promise<StoredBlob | null> }>;
+
+// One filing's bytes are decoded and run through whole-document regex passes, so a larger one is not read
+// (the ceiling sec-segment-revenue.ts puts on an XBRL instance).
+const MAX_FILING_BYTES = 25_000_000;
+const TOO_LARGE = `its stored text is over the ${MAX_FILING_BYTES.toLocaleString("en-US")}-byte ceiling for one filing read, so it was not read`;
+
 const NO_STORE = "chat has no object store configured (S3_BUCKET and S3_REGION are unset), so no stored filing text can be read";
 
 /** A stored filing's sections, or why its text cannot be read: a failed read keeps its cause. */
-export async function readFilingText(store: ObjectStore | null, filing: StoredFiling): Promise<FilingText> {
+export async function readFilingText(store: FilingStore | null, filing: StoredFiling): Promise<FilingText> {
   const unreadable = (reason: string): FilingText => ({ kind: "unreadable", filing, reason });
   if (store === null) return unreadable(NO_STORE);
   if (isEphemeralRawBlobId(filing.raw_blob_id)) return unreadable("its license kept no copy of its text");
   let bytes: Uint8Array | null;
   try {
-    bytes = (await store.get(filing.raw_blob_id))?.bytes ?? null;
+    bytes = (await store.get(filing.raw_blob_id, { maxBytes: MAX_FILING_BYTES }))?.bytes ?? null;
   } catch (error) {
+    if (error instanceof ObjectTooLargeError) return unreadable(TOO_LARGE);
     // The object store is a network boundary: its failure is this filing's, told with its cause, never "not on file".
     return unreadable(`the object store read failed (${error instanceof Error ? error.message : String(error)}), so nothing is known of its text`);
   }
   if (bytes === null) return unreadable("its stored bytes are missing from the object store");
+  if (bytes.byteLength > MAX_FILING_BYTES) return unreadable(TOO_LARGE);
   const html = new TextDecoder("utf-8").decode(bytes);
   const found: Record<string, FilingSection<string> | { error: string }> = filing.form === "10-K" ? tenKAnalystSections(html) : tenQSections(html);
   const sections = FILING_SECTION_NAMES.flatMap((name): Section[] => {
@@ -156,7 +167,7 @@ export function filingDisclosures(tenKs: ReadonlyArray<FilingText>): FilingDiscl
         materially_changed: diff.materiallyChanged.slice(0, RISK_ITEMS_SHOWN).map((change) => ({
           prior_text: change.prior.text, current_text: change.current.text, similarity: change.similarity, added_terms: change.addedTerms, removed_terms: change.removedTerms,
         })),
-        shown: `at most ${RISK_ITEMS_SHOWN} of each kind, in the order the current 10-K prints them`,
+        shown: `at most ${RISK_ITEMS_SHOWN} of each kind; added and materially changed paragraphs in the order the current 10-K prints them, removed ones in the order the prior 10-K printed them`,
       };
     })();
   return { footnotes, risk_factors };

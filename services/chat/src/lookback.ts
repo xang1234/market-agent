@@ -370,7 +370,7 @@ function marketSplit(movePercent: ExactRational, from: IsoDate, to: IsoDate, per
   // ponytail: today's beta splits every past reaction; a beta to each release's date is the upgrade if old ones mislead.
   const part = (label: string, fraction: number, formula: string) => context.book.derived({
     company: context.company, label: `${label} (Item 2.02 8-K filed ${release.filed_on})`, period, value: rational((fraction * 100).toFixed(10))!, unit: "percent",
-    formula, primary: null, operands: [], sources: [sourceId, market.source_id, release.source_id],
+    formula, primary: null, operands: [], sources: [...new Set([sourceId, market.target_source_id, market.source_id, release.source_id])],
   });
   return {
     kind: "value",

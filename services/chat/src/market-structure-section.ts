@@ -43,6 +43,7 @@ export type MarketStructure = Readonly<{
 
 const series = (stored: StoredDailyBars): DailySeries => ({
   timeZone: stored.timezone,
+  currency: stored.currency,
   bars: stored.bars.map((bar) => ({ ts: bar.ts, high: Number(bar.high), low: Number(bar.low), close: Number(bar.close), volume: Number(bar.volume) })),
 });
 
@@ -66,7 +67,8 @@ const declinedText = (decline: Declined<string>) => `not computed (${decline.rea
 
 /** What the earnings reactions adjust a move with: today's beta and SPY's closes by session, or why no move can be adjusted. */
 export type ReactionMarket =
-  | Readonly<{ kind: "beta"; beta: number; window: string; closes: ReadonlyMap<IsoDate, number>; source_id: string }>
+  // target_source_id: the listing's bars beta was fitted on; source_id: SPY's bars.
+  | Readonly<{ kind: "beta"; beta: number; window: string; closes: ReadonlyMap<IsoDate, number>; target_source_id: string; source_id: string }>
   | Readonly<{ kind: "none"; text: string }>;
 
 export function reactionMarket(structure: SectionStatus<MarketStructure>): ReactionMarket {
@@ -80,6 +82,7 @@ export function reactionMarket(structure: SectionStatus<MarketStructure>): React
     beta: beta.beta,
     window: `${beta.return_pairs} daily return pairs, ${beta.window_start_date} to ${beta.window_end_date}`,
     closes: new Map(benchmark.bars.map((bar) => [bar.date, Number(bar.close)])),
+    target_source_id: read.target.source_id,
     source_id: benchmark.source_id,
   };
 }
@@ -117,9 +120,10 @@ export function marketStructureSection(structure: SectionStatus<MarketStructure>
 
   const liquidityFigures = liquidity.ok
     ? {
-      adv_20d: entry({ label: "20-day average daily dollar volume", period: `20 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value: liquidity.adv_20d_usd, unit: "currency", formula: "mean of close × volume over the last 20 sessions of split-adjusted daily bars", sources }),
-      adv_60d: metric(liquidity.adv_60d_usd, (value) => entry({ label: "60-day average daily dollar volume", period: `60 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value, unit: "currency", formula: "mean of close × volume over the last 60 sessions of split-adjusted daily bars", sources })),
-      days_to_exit: entry({ label: "Sessions to exit $50M trading 10% of 20-day ADV", period: `20-day ADV to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value: liquidity.days_to_exit_50m_at_10pct, unit: "number", formula: "$50,000,000 / (20-day average daily dollar volume × 10%)", sources }),
+      // Traded value in the listing's own currency (the entry's currency), not dollars.
+      adv_20d: entry({ label: "20-day average daily traded value", period: `20 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value: liquidity.adv_20d, unit: "currency", formula: "mean of close × volume over the last 20 sessions of split-adjusted daily bars", sources }),
+      adv_60d: metric(liquidity.adv_60d, (value) => entry({ label: "60-day average daily traded value", period: `60 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value, unit: "currency", formula: "mean of close × volume over the last 60 sessions of split-adjusted daily bars", sources })),
+      days_to_exit: metric(liquidity.days_to_exit_50m_at_10pct, (value) => entry({ label: "Sessions to exit $50M trading 10% of 20-day ADV", period: `20-day ADV to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value, unit: "number", formula: "$50,000,000 / (20-day average daily traded value in USD × 10%)", sources })),
     }
     : { adv_20d: all(liquidity), adv_60d: all(liquidity), days_to_exit: all(liquidity) };
 

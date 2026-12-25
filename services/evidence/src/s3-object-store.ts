@@ -42,6 +42,18 @@ export function createS3Client(settings: S3ClientSettings): S3Client {
   });
 }
 
+// An object larger than the caller's maxBytes: it was not read into memory, or was dropped once read.
+export class ObjectTooLargeError extends Error {
+  override readonly name = "ObjectTooLargeError";
+  readonly size: number;
+  readonly maxBytes: number;
+  constructor(key: string, size: number, maxBytes: number) {
+    super(`S3ObjectStore.get: object ${key} is ${size} bytes, over the ${maxBytes}-byte limit`);
+    this.size = size;
+    this.maxBytes = maxBytes;
+  }
+}
+
 export type S3ObjectStoreConfig = {
   client: S3Client;
   bucket: string;
@@ -99,7 +111,8 @@ export class S3ObjectStore implements ObjectStore {
     });
   }
 
-  async get(rawBlobId: string): Promise<StoredBlob | null> {
+  // maxBytes refuses a larger object with ObjectTooLargeError, by its ContentLength before its body is read.
+  async get(rawBlobId: string, options?: { maxBytes?: number }): Promise<StoredBlob | null> {
     assertRawBlobId(rawBlobId);
     const key = this.#keyFor(rawBlobId);
 
@@ -116,8 +129,15 @@ export class S3ObjectStore implements ObjectStore {
     if (response.Body === undefined) {
       throw new Error(`S3ObjectStore.get: object ${key} returned no body`);
     }
+    const maxBytes = options?.maxBytes;
+    if (maxBytes !== undefined && response.ContentLength !== undefined && response.ContentLength > maxBytes) {
+      // Release the unread stream's connection.
+      (response.Body as { destroy?: () => void }).destroy?.();
+      throw new ObjectTooLargeError(key, response.ContentLength, maxBytes);
+    }
     const body = await response.Body.transformToByteArray();
     const bytes = body instanceof Uint8Array ? body : new Uint8Array(body);
+    if (maxBytes !== undefined && bytes.byteLength > maxBytes) throw new ObjectTooLargeError(key, bytes.byteLength, maxBytes);
     // Re-verify the content-address invariant on read. A corrupted or
     // tampered S3 object would otherwise propagate as if it were the
     // requested blob, silently breaking downstream evidence integrity.

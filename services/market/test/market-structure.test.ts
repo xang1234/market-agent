@@ -26,9 +26,10 @@ function weekdays(count: number, start = "2025-01-02"): string[] {
 type Row = { date: string; close: number; volume?: number; high?: number; low?: number };
 
 // New York daily bars stamped at the session's local midnight, as providers do.
-function nySeries(rows: ReadonlyArray<Row>): DailySeries {
+function nySeries(rows: ReadonlyArray<Row>, currency = "USD"): DailySeries {
   return {
     timeZone: NY,
+    currency,
     bars: rows.map(({ date, close, volume = 1_000_000, high = close, low = close }) =>
       ({ ts: `${date}T05:00:00.000Z`, close, high, low, volume })),
   };
@@ -63,10 +64,11 @@ test("computeLiquidity reads 20- and 60-day dollar ADV, 20-day share volume and 
   assert.deepEqual(result, {
     ok: true,
     as_of_date: dates[64],
-    adv_20d_usd: 200_000_000,
-    adv_60d_usd: { ok: true, value: (40 * 50_000_000 + 20 * 200_000_000) / 60 },
+    currency: "USD",
+    adv_20d: 200_000_000,
+    adv_60d: { ok: true, value: (40 * 50_000_000 + 20 * 200_000_000) / 60 },
     avg_share_volume_20d: 2_000_000,
-    days_to_exit_50m_at_10pct: 2.5,
+    days_to_exit_50m_at_10pct: { ok: true, value: 2.5 },
   });
   const interleaved = rows.filter((_, n) => n % 2 === 1).concat(rows.filter((_, n) => n % 2 === 0));
   assert.deepEqual(computeLiquidity(nySeries([...rows].reverse())), result);
@@ -88,14 +90,47 @@ test("computeLiquidity declines with a named reason on too few sessions, a sessi
 
   const short = computeLiquidity(nySeries(dates.map((date) => ({ date, close: 250 }))));
   assert.ok(short.ok);
-  assert.deepEqual(short.adv_60d_usd, { ok: false, reason: "insufficient_bars", detail: "60-day ADV needs 60 sessions; got 25" });
-  assert.equal(short.days_to_exit_50m_at_10pct, 2);
+  assert.deepEqual(short.adv_60d, { ok: false, reason: "insufficient_bars", detail: "60-day ADV needs 60 sessions; got 25" });
+  assert.deepEqual(short.days_to_exit_50m_at_10pct, { ok: true, value: 2 });
 
   // A halted session 30 sessions back declines the 60-day ADV but not the 20-day.
   const halted = computeLiquidity(nySeries(weekdays(60).map((date, n) => ({ date, close: 100, volume: n === 30 ? 0 : 1e6 }))));
   assert.ok(halted.ok);
-  assert.equal(halted.adv_20d_usd, 100_000_000);
-  assert.equal(halted.adv_60d_usd.ok ? "ok" : halted.adv_60d_usd.reason, "zero_or_missing_volume");
+  assert.equal(halted.adv_20d, 100_000_000);
+  assert.equal(halted.adv_60d.ok ? "ok" : halted.adv_60d.reason, "zero_or_missing_volume");
+});
+
+test("computeLiquidity reads ADV in the listing's own currency and declines days to exit a dollar position when that is not USD", () => {
+  // A Tokyo listing: 3,000 yen × 10M shares is 30B yen a session, about $200M, never $30B.
+  const result = computeLiquidity(nySeries(weekdays(20).map((date) => ({ date, close: 3_000, volume: 10_000_000 })), "JPY"));
+  assert.ok(result.ok);
+  assert.equal(result.currency, "JPY");
+  assert.equal(result.adv_20d, 30_000_000_000);
+  assert.deepEqual(result.days_to_exit_50m_at_10pct, {
+    ok: false,
+    reason: "non_usd_listing",
+    detail: "the listing trades in JPY and no JPY/USD rate is on file, so a $50M position cannot be sized against its ADV",
+  });
+});
+
+test("daysToExit and the volume check refuse an infinite ADV or volume", () => {
+  assert.equal(daysToExit(50_000_000, Number.POSITIVE_INFINITY), null);
+  assert.equal(daysToExit(Number.POSITIVE_INFINITY, 250_000_000), null);
+  const result = computeLiquidity(nySeries(weekdays(20).map((date, n) => ({ date, close: 100, volume: n === 7 ? Number.POSITIVE_INFINITY : 1e6 }))));
+  assert.equal(result.ok ? "ok" : result.reason, "zero_or_missing_volume");
+});
+
+test("a bar whose high is below its low or whose close sits outside its range is an invalid price, named by the same session whatever the arrival order", () => {
+  const dates = weekdays(25);
+  const rows = dates.map((date, n): Row => (n === 4 ? { date, close: 100, high: 99, low: 98 } : n === 9 ? { date, close: 100, high: 101, low: 102 } : { date, close: 100 }));
+  const detail = (series: Row[]) => {
+    const result = computeLiquidity(nySeries(series));
+    return result.ok ? "ok" : `${result.reason}: ${result.detail}`;
+  };
+  const forward = detail(rows);
+  assert.equal(forward, `invalid_price: the ${dates[4]} bar has no positive close, high and low with high ≥ close ≥ low`);
+  assert.equal(detail([...rows].reverse()), forward);
+  assert.equal(detail(dates.map((date, n) => (n === 2 ? { date, close: 100, high: 101, low: 102 } : { date, close: 100 }))).split(":")[0], "invalid_price");
 });
 
 test("computeRealizedVolatility annualizes the sample standard deviation of simple daily returns, with the 52-week range and drawdown", () => {
@@ -180,10 +215,12 @@ test("computeBenchmarkBeta keys bars by exchange-local session, so a Tokyo bar s
   // Tokyo midnight is 15:00 UTC the day before.
   const target: DailySeries = {
     timeZone: "Asia/Tokyo",
+    currency: "JPY",
     bars: dates.map((date, n): DailyBar => ({ ts: `${dayBefore(date)}T15:00:00.000Z`, close: targetCloses[n]!, high: targetCloses[n]!, low: targetCloses[n]!, volume: 1 })),
   };
   const benchmark: DailySeries = {
     timeZone: "UTC",
+    currency: "USD",
     bars: dates.map((date, n): DailyBar => ({ ts: `${date}T00:00:00.000Z`, close: benchmarkCloses[n]!, high: benchmarkCloses[n]!, low: benchmarkCloses[n]!, volume: 1 })),
   };
   const result = computeBenchmarkBeta(target, benchmark);
@@ -219,6 +256,17 @@ test("computeBenchmarkBeta declines under 30 shared return pairs, on a flat benc
   assert.equal(trimmed.return_pairs, 40);
   assert.equal(trimmed.window_start_date, d100[59]);
   assert.equal(trimmed.window_end_date, d100[99]);
+});
+
+test("a perfectly correlated pair reports correlation and R² of exactly 1, never a float above it", () => {
+  const dates = weekdays(40);
+  const benchmark = dates.map((_, n) => 100 + ((n * 6) % 7) + n * 0.3);
+  const target = [100];
+  for (let n = 1; n < benchmark.length; n++) target.push(target[n - 1]! * (1 + (1 + 6 / 997) * (benchmark[n]! / benchmark[n - 1]! - 1)));
+  const result = computeBenchmarkBeta(nySeries(dates.map((date, n) => ({ date, close: target[n]! }))), nySeries(dates.map((date, n) => ({ date, close: benchmark[n]! }))));
+  assert.ok(result.ok);
+  assert.equal(result.correlation, 1);
+  assert.equal(result.r_squared, 1);
 });
 
 test("computeIdiosyncraticMove splits a move into its market-implied and idiosyncratic parts", () => {

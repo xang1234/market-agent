@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { MemoryObjectStore, type ObjectStore } from "../../evidence/src/object-store.ts";
+import { ObjectTooLargeError } from "../../evidence/src/s3-object-store.ts";
 import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { filingDisclosures, readFilingText, searchFilingTexts, type StoredFiling } from "../src/filing-text.ts";
@@ -54,6 +55,13 @@ test("text that cannot be read says why, with its cause, and is never read as sa
   const failed = await readFilingText(down, filing);
   assert.deepEqual(failed, { kind: "unreadable", filing, reason: "the object store read failed (connect ECONNREFUSED 127.0.0.1:9000), so nothing is known of its text" });
 
+  // A filing over the byte ceiling is not decoded or searched, whether the store refuses it or hands it over.
+  const huge = await stored(memory, `${tenKHtml(RISKS_2026)}<!--${"x".repeat(25_000_000)}-->`, "2026-02-26");
+  const tooLarge = "its stored text is over the 25,000,000-byte ceiling for one filing read, so it was not read";
+  assert.deepEqual(await readFilingText(memory, huge), { kind: "unreadable", filing: huge, reason: tooLarge });
+  const refusing: ObjectStore = { ...down, get: async () => { throw new ObjectTooLargeError("blobs/sha256/x", 30_000_000, 25_000_000); } };
+  assert.deepEqual(await readFilingText(refusing, filing), { kind: "unreadable", filing, reason: tooLarge });
+
   const store = new MemoryObjectStore();
   const notIn10K = searchFilingTexts([await readFilingText(store, await stored(store, tenKHtml(RISKS_2026), "2026-02-26"))], "lawsuit", "legal_proceedings");
   assert.deepEqual(notIn10K.notes, ["the 10-K filed 2026-02-26: its legal proceedings section was not found, as a 10-K has none."]);
@@ -80,6 +88,7 @@ test("disclosures quote the latest 10-K's footnote topics and diff its risk fact
   assert.deepEqual(risks.added.map((paragraph) => paragraph.text), [RISKS_2026[2]]);
   assert.deepEqual(risks.materially_changed.map((change) => [change.prior_text, change.current_text]), [[RISKS_2025[1], RISKS_2026[1]]]);
   assert.equal(risks.removed.length, 0);
+  assert.equal(risks.shown, "at most 6 of each kind; added and materially changed paragraphs in the order the current 10-K prints them, removed ones in the order the prior 10-K printed them");
 
   const alone = filingDisclosures([latest]);
   assert.deepEqual(alone.risk_factors, { unavailable: "only one 10-K is stored (filed 2026-02-26), so there is no earlier risk factors section to compare" });
