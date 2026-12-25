@@ -52,7 +52,7 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import type { ObjectStore } from "../../evidence/src/object-store.ts";
-import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText, type StoredFiling } from "./filing-text.ts";
+import { FILING_FORMS, FILING_SECTION_NAMES, FILING_SECTIONS, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText, type StoredFiling } from "./filing-text.ts";
 import { liveProse } from "./live-prose.ts";
 import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
@@ -675,10 +675,11 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   const adding = new Map<string, Promise<ToolAnswer>>();
   const lateLoading = new Set<string>();
   // One read of a filing a turn, shared by every call that needs it. readFilingText never rejects: a failed read is its answer.
+  // Keyed by document: a read carries its filing's form, date and sections, and two filings can share one blob.
   const filingTexts = new Map<string, Promise<FilingText>>();
   const readText = (filing: StoredFiling): Promise<FilingText> => {
-    if (!filingTexts.has(filing.raw_blob_id)) filingTexts.set(filing.raw_blob_id, readFilingText(deps.objectStore ?? null, filing));
-    return filingTexts.get(filing.raw_blob_id)!;
+    if (!filingTexts.has(filing.document_id)) filingTexts.set(filing.document_id, readFilingText(deps.objectStore ?? null, filing));
+    return filingTexts.get(filing.document_id)!;
   };
   const advanceAsOf = () => {
     const next = deps.asOf();
@@ -860,7 +861,9 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       if (query === undefined && (args.section !== undefined || args.form !== undefined)) return invalid("section and form filter a full-text query, so they need a query");
       const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
       if (query !== undefined) {
-        const forms = args.form === undefined ? FILING_FORMS : [args.form as FilingForm];
+        // With a section and no form, only the forms that hold that section are read: a 10-Q's read never decides a business section.
+        const section = args.section as FilingSectionName | undefined;
+        const forms = args.form !== undefined ? [args.form as FilingForm] : FILING_FORMS.filter((form) => section === undefined || form in FILING_SECTIONS[section]);
         const [documents, matched, stored] = await Promise.all([
           searchIssuerDocuments(db, { ...read, query }),
           searchFilingClaims(db, { ...read, query }),
@@ -868,7 +871,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
         ]);
         const filings = stored.flat();
         const texts = await Promise.all(filings.map(readText));
-        const { passages, notes } = searchFilingTexts(texts, query, args.section as FilingSectionName | undefined);
+        const { passages, notes } = searchFilingTexts(texts, query, section);
         const fullText = filings.length === 0
           ? [`no ${forms.join(" or ")} of ${found.label} is stored, so no full text was searched; filings are not fetched from SEC here`]
           : passages.length === 0 && texts.some((text) => text.kind === "text") ? [...notes, "no passage of the stored full text read holds a query word"] : notes;

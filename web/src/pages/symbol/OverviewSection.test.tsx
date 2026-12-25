@@ -270,6 +270,17 @@ test('Overview starts a new symbol\'s scenario modeler over, never with the last
 
     await show(aapl)
     assert.match(card(), /No value is shown until these assumptions are yours/, "Apple's card does not start from NVIDIA's confirmed assumptions")
+
+    // Two listings of one issuer, as GOOG and GOOGL or an ADR and its home listing, each start over too.
+    const listingOf = (id: string, name: string): ResolvedSubject => ({
+      subject_ref: { kind: 'listing', id }, display_name: name, confidence: 1,
+      context: { issuer: { subject_ref: { kind: 'issuer', id: '44444444-4444-4444-a444-444444444444' }, legal_name: 'Alphabet Inc.' } },
+    })
+    await show(listingOf('55555555-5555-4555-a555-555555555555', 'GOOG'))
+    await act(async () => doc.querySelector<HTMLButtonElement>('[data-testid="scenario-preset-base"]')!.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })))
+    assert.match(card(), /above to compute your scenario/)
+    await show(listingOf('66666666-6666-4666-a666-666666666666', 'GOOGL'))
+    assert.match(card(), /No value is shown until these assumptions are yours/, "GOOGL's card does not start from GOOG's")
   } finally {
     if (root !== null) {
       await act(async () => root?.unmount())

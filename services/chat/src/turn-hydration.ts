@@ -20,7 +20,7 @@ import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers
 import { secFaceRetryDueSql } from "../../fundamentals/src/sec-balance-absence.ts";
 import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
-import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
@@ -393,9 +393,8 @@ async function staleListings<T extends HydrationListing>(db: QueryExecutor, with
     const barIso = row.ts instanceof Date ? row.ts.toISOString() : String(row.ts);
     const fetchedIso = row.fetched_at instanceof Date ? row.fetched_at.toISOString() : String(row.fetched_at);
     const tradeDate = dailyBarSessionDate(barIso, timeZone);
-    const overnightStamped = sessionDate(barIso, timeZone) !== tradeDate;
-    if (!isCompletedSession(barIso, cutoff, timeZone)) continue;
-    if (overnightStamped && !isCompletedSession(barIso, fetchedIso, timeZone)) continue;
+    // A bar fetched while its session was open was still forming: an intraday chart fetch stores today's.
+    if (!isCompletedSession(barIso, cutoff, timeZone) || !isCompletedSession(barIso, fetchedIso, timeZone)) continue;
     const prev = latestDateByListing.get(row.listing_id);
     if (prev === undefined || tradeDate > prev) latestDateByListing.set(row.listing_id, tradeDate);
   }

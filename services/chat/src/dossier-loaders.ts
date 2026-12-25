@@ -22,7 +22,7 @@ import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.
 import { readPriceObservations } from "../../market/src/price-observations.ts";
 import { selectPrice } from "../../market/src/select-price.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, isCurrentEnd, lastRegularSessionDate, sessionDate, shiftDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, isCurrentEnd, lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
@@ -948,19 +948,17 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
     .map((row) => {
       const barIso = iso(row.ts);
       const tradeDate = dailyBarSessionDate(barIso, listing.timezone);
-      const overnightStamped = sessionDate(barIso, listing.timezone) !== tradeDate;
       return {
         row,
         barIso,
         tradeDate,
-        overnightStamped,
         basisDate: localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
       };
     })
     .find((entry) =>
       entry.basisDate <= referenceDate
       && isCompletedSession(entry.barIso, read.as_of, listing.timezone)
-      && (!entry.overnightStamped || isCompletedSession(entry.barIso, iso(entry.row.fetched_at), listing.timezone)),
+      && isCompletedSession(entry.barIso, iso(entry.row.fetched_at), listing.timezone),
     );
   if (picked === undefined) return noUsableBar();
   const tradeDate = picked.tradeDate;
@@ -1068,14 +1066,13 @@ async function storedCloses(db: QueryExecutor, read: IssuerRead, listing: Listin
 }
 
 // A stored daily bar's session and the date its split basis is as of, when the session closed by the
-// cutoff and the basis is no later than the cutoff's reference date; else null. An overnight-stamped
-// bar fetched before its session closed was still forming, as loadOneYearCloses reads it.
+// cutoff and the basis is no later than the cutoff's reference date; else null. A bar fetched before its
+// session closed was still forming, however the provider stamped it: an intraday chart fetch stores today's.
 function storedClose(row: Readonly<{ ts: Date | string; range_as_of: Date | string; fetched_at: Date | string }>, asOf: string, timezone: string): { date: string; basis: string } | null {
   const barIso = iso(row.ts);
   const basis = localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), timezone);
   const date = dailyBarSessionDate(barIso, timezone);
-  const overnightStamped = sessionDate(barIso, timezone) !== date;
-  const completed = isCompletedSession(barIso, asOf, timezone) && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), timezone));
+  const completed = isCompletedSession(barIso, asOf, timezone) && isCompletedSession(barIso, iso(row.fetched_at), timezone);
   return completed && basis <= splitReferenceDate(asOf, timezone) ? { date, basis } : null;
 }
 
@@ -1261,9 +1258,7 @@ async function loadOneYearCloses(db: QueryExecutor, listing: Listing, asOf: stri
   const closes = rows.flatMap((row) => {
     const barIso = iso(row.ts);
     const date = dailyBarSessionDate(barIso, listing.timezone);
-    const overnightStamped = sessionDate(barIso, listing.timezone) !== date;
-    const completed = isCompletedSession(barIso, asOf, listing.timezone)
-      && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), listing.timezone));
+    const completed = isCompletedSession(barIso, asOf, listing.timezone) && isCompletedSession(barIso, iso(row.fetched_at), listing.timezone);
     return completed ? [{ date, close: row.close, source_id: row.source_id }] : [];
   });
   const end = closes[0];

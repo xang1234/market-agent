@@ -176,7 +176,7 @@ export function OverviewSection() {
       </Card>
       {/* Keyed by subject: another symbol's card starts over, never with the last one's inputs. */}
       <ScenarioModelerCard
-        key={issuerId ?? listingId ?? subjectDisplayName(subject) ?? 'symbol'}
+        key={listingId ?? issuerId ?? subjectDisplayName(subject) ?? 'symbol'}
         subjectLabel={subjectDisplayName(subject) ?? 'Symbol'}
         initialBaseline={scenarioBaseline.baseline}
         sources={scenarioBaseline.sources}

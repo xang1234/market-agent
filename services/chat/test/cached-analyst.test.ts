@@ -391,6 +391,60 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     }
   });
 
+  await t.test("search_filings reads each stored filing as itself, though two share one blob, and with a section and no form reads only the forms holding it", async (st) => {
+    type Searched = { status: string; passages?: Array<{ document_id: string; form: string; section: string; start_offset: number }> };
+    const { rows: [tenK] } = await client.query<{ document_id: string; previous: string }>(
+      `select d.document_id::text as document_id, d.raw_blob_id as previous
+         from documents d join mentions m on m.document_id = d.document_id
+        where m.subject_id = $1::uuid and d.title = '10-K' and d.published_at <= $2::timestamptz order by d.published_at desc limit 1`,
+      [NVDA, GOLDEN_AS_OF],
+    );
+    const store = new MemoryObjectStore();
+    const { blob } = await store.put(new TextEncoder().encode(tenKHtml(RISKS_2026)));
+    await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, blob.raw_blob_id]);
+    // A 10-Q of NVDA beside it, whose bytes are not in the store.
+    const tenQ = randomUUID();
+    await client.query(
+      `insert into documents select (jsonb_populate_record(null::documents, to_jsonb(d) || jsonb_build_object(
+         'document_id', $2::text, 'title', '10-Q', 'provider_doc_id', d.provider_doc_id || '-q', 'content_hash', d.content_hash || '-q', 'raw_blob_id', 'sha256:' || repeat('a', 64)))).*
+         from documents d where d.document_id = $1::uuid`,
+      [tenK!.document_id, tenQ],
+    );
+    await client.query(
+      `insert into mentions select (jsonb_populate_record(null::mentions, to_jsonb(m) || jsonb_build_object('mention_id', gen_random_uuid()::text, 'document_id', $2::text))).*
+         from mentions m where m.document_id = $1::uuid`,
+      [tenK!.document_id, tenQ],
+    );
+    st.after(async () => {
+      await client.query(`delete from mentions where document_id = $1::uuid`, [tenQ]);
+      await client.query(`delete from documents where document_id = $1::uuid`, [tenQ]);
+      await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, tenK!.previous]);
+    });
+
+    const results: Record<string, Searched> = {};
+    const asked = {
+      business: call("search_filings", { company: "NVDA", query: "zeppelin", section: "business" }),
+      all: call("search_filings", { company: "NVDA", query: "wafer capacity constraints" }),
+    };
+    const router = (extra: string) => scripted([
+      () => ({ toolCalls: Object.values(asked) }),
+      (request) => {
+        for (const [key, toolCall] of Object.entries(asked)) results[`${key}${extra}`] = JSON.parse(request.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCall.id)!.content);
+        return { text: "Its 10-K names foundry capacity as a supply risk." };
+      },
+    ]);
+    await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    assert.equal(results.business!.status, "not_on_file", `a 10-Q has no business section, so its failed read decides nothing: ${JSON.stringify(results.business)}`);
+
+    // The 10-Q's bytes are the 10-K's: each filing is still read and cited as itself.
+    await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenQ, blob.raw_blob_id]);
+    await ask(router(":shared"), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    const passages = results["all:shared"]!.passages ?? [];
+    assert.ok(passages.some((passage) => passage.document_id === tenK!.document_id), JSON.stringify(results["all:shared"]));
+    assert.ok(passages.every((passage) => (passage.document_id === tenQ) === (passage.form === "10-Q")), JSON.stringify(passages));
+    assert.equal(new Set(passages.map((passage) => `${passage.document_id}:${passage.section}:${passage.start_offset}`)).size, passages.length, "no passage is the other filing's, twice");
+  });
+
   const nvdaInputsRestOn = async () => {
     const dossier = await loadTurnDossier(pool, { issuer_ids: [NVDA], as_of: GOLDEN_AS_OF, user_id: USER_ID, snapshot_id: randomUUID(), frozen_prices: true });
     const valuation = dossier.companies[0]!.valuation;

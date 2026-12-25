@@ -115,6 +115,8 @@ export type PeerCompMetricRow = Readonly<{
   key: PeerCompMetricKey;
   label: string;
   unit: DossierUnit;
+  // The end every figure in the row is compared with, and the end its statistics are dated to.
+  reference_end: string | null;
   cells: ReadonlyArray<CompCell>;
   peer_median: CompStatValue | null;
   all_group_median: CompStatValue | null;
@@ -236,25 +238,25 @@ function valuationLtmEnd(company: CompanyDossier): string | null {
   return qEnd !== null && (fyEnd === null || qEnd >= fyEnd) ? qEnd : fyEnd;
 }
 
-// A figure's column: the latest twelve months, or a fiscal year. Each is compared with the target's end of the same column.
+// Where a figure is read from: the latest twelve months, or a fiscal year.
 type Column = "LTM" | "FY";
 
-type PickedInput = Readonly<{ ok: true; value: ExactRational; entry: NumericEntry; tag: string; end: string | null; column: Column }>;
+type PickedInput = Readonly<{ ok: true; value: ExactRational; entry: NumericEntry; tag: string; end: string | null }>;
 type ResolvedCellInput = PickedInput | Readonly<{ ok: false; reason: string }>;
 
-function picked(entry: NumericEntry | undefined, column: Column, end: string | null = entry && entry.kind !== "series" ? entry.period_end ?? null : null): PickedInput | null {
+function picked(entry: NumericEntry | undefined, end: string | null = entry && entry.kind !== "series" ? entry.period_end ?? null : null): PickedInput | null {
   const value = entry ? rational(entry.numeric_value) : null;
-  return entry && value !== null ? { ok: true, value, entry, tag: entry.id, end, column } : null;
+  return entry && value !== null ? { ok: true, value, entry, tag: entry.id, end } : null;
 }
 
 // The latest twelve months end at the later of the grid's quarter LTM and the fiscal year, as valuationSection takes them:
 // between a 10-K and the next 10-Q, the quarters on file can stop at Q3 while the fiscal year runs to Q4.
 function pickFrom(from: Column, dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {
-  const fy = picked(numericEntry(dossier, annualId(company, fyMetric)), "FY");
+  const fy = picked(numericEntry(dossier, annualId(company, fyMetric)));
   if (from === "FY") return fy ?? { ok: false, reason: `${fyMetric} is not on file` };
   const grid = ltmGridId(company, line, column);
-  const ltm = picked(numericEntry(dossier, grid.id), "LTM");
-  if (ltm?.end != null && fy?.end != null && fy.end > ltm.end) return { ...fy, column: "LTM" };
+  const ltm = picked(numericEntry(dossier, grid.id));
+  if (ltm?.end != null && fy?.end != null && fy.end > ltm.end) return fy;
   return ltm ?? { ok: false, reason: grid.reason ?? `${line} ${column} is not formed` };
 }
 
@@ -280,10 +282,10 @@ function pickRatio(dossier: TurnDossier, company: CompanyDossier, num: LineKey &
 
 function pickValuation(dossier: TurnDossier, company: CompanyDossier, ltmKey: ValuationMetric, fyFallback: ValuationMetric | null, ltmEnd: string | null): ResolvedCellInput {
   if (company.valuation.status !== "ok") return { ok: false, reason: "valuation section is not on file" };
-  const ltm = picked(numericEntry(dossier, company.valuation.data.values[ltmKey]), "LTM", ltmEnd);
+  const ltm = picked(numericEntry(dossier, company.valuation.data.values[ltmKey]), ltmEnd);
   if (ltm !== null) return ltm;
   const fyEnd = latestFyEnd(company);
-  const fy = fyFallback !== null && ltmEnd !== null && ltmEnd === fyEnd ? picked(numericEntry(dossier, company.valuation.data.values[fyFallback]), "LTM", fyEnd) : null;
+  const fy = fyFallback !== null && ltmEnd !== null && ltmEnd === fyEnd ? picked(numericEntry(dossier, company.valuation.data.values[fyFallback]), fyEnd) : null;
   return fy ?? { ok: false, reason: `${ltmKey.replaceAll("_", " ")} is not on file` };
 }
 
@@ -411,7 +413,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
     }
   }
 
-  type Extracted = Readonly<{ cell: MissingCell; raw: null }> | Readonly<{ cell: CellFigure; raw: ExactRational; column: Column; currency?: string }>;
+  type Extracted = Readonly<{ cell: MissingCell; raw: null }> | Readonly<{ cell: CellFigure; raw: ExactRational; currency?: string }>;
   const extractCell = (company: CompanyDossier, metricKey: PeerCompMetricKey, unit: DossierUnit): Extracted => {
     const ltmEnd = valuationLtmEnd(company);
     const base = { company: company.company, issuer_id: company.issuer_id };
@@ -430,7 +432,6 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
           period_end: input.end,
         },
         raw: input.value,
-        column: input.column,
         ...(unit === "currency" ? { currency } : {}),
       };
     };
@@ -462,7 +463,6 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
             formula: `${from} free cash flow / ${from} revenue (${fcf.entry.period})`,
           },
           raw: margin,
-          column: from,
         };
       }
       case "roic": {
@@ -471,7 +471,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
         if (returns.kind === "declined") return missing(returns.text);
         const entry = numericEntry(dossier, returns.roic);
         if (!entry) return missing("ROIC entry not found");
-        return fromExisting(picked(entry, "FY") ?? { ok: false, reason: "ROIC is not a valid decimal" });
+        return fromExisting(picked(entry) ?? { ok: false, reason: "ROIC is not a valid decimal" });
       }
       case "ev_to_ltm_revenue":
         return fromExisting(pickValuation(dossier, company, "ev_to_ltm_revenue", "ev_to_revenue", ltmEnd));
@@ -505,7 +505,6 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
             formula: `${fcf.entry.period} free cash flow / market cap`,
           },
           raw: yieldPct,
-          column: fcf.column,
         };
       }
     }
@@ -514,20 +513,15 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
   const metrics: PeerCompMetricRow[] = PEER_COMP_METRICS.map((spec) => {
     const extracted = selected.map((company) => extractCell(company, spec.key, spec.unit));
     const shown = extracted.filter((item): item is Extract<Extracted, { raw: ExactRational }> => item.raw !== null);
-    // Every statistic spans figures ending within 45 days of the target's own figure in the row, so a peer is compared
-    // with the period the target's figure covers. With no target figure, a figure is compared with the target's end of
-    // its own column: an LTM figure with its LTM end, a fiscal-year figure (ROIC) with its fiscal year's end.
+    // A row's statistics span figures ending within 45 days of one end: the target's own figure in the row, else the
+    // target's end of the row's column (the fiscal year's for ROIC, the latest twelve months' for every other row).
+    // One end per row, so a peer's fiscal-year fallback never joins another peer's later LTM.
     const subjectEnd = targetCompany ? shown.find((item) => item.cell.issuer_id === targetCompany!.issuer_id)?.cell.period_end : undefined;
-    const referenceOf = (item: (typeof shown)[number]) => subjectEnd !== undefined ? subjectEnd : item.column === "FY" ? fyReferenceEnd : referenceEnd;
-    const validAll = shown.filter((item) => endsNearReference(item.cell.period_end, referenceOf(item)));
-    const leftOut = new Map<string, string[]>();
-    for (const item of shown) {
-      if (endsNearReference(item.cell.period_end, referenceOf(item))) continue;
-      const reference = referenceOf(item) ?? "(none)";
-      leftOut.set(reference, [...leftOut.get(reference) ?? [], `${item.cell.company} ${item.cell.period_end ?? "undated"}`]);
-    }
-    const notes = leftOut.size === 0 ? [] : [
-      `${shown.length - validAll.length} of ${shown.length} figures left out of the statistics: their periods end more than ${CALENDAR_DAYS_APART} days from the reference end ${[...leftOut].map(([reference, figures]) => `${reference} (${figures.join(", ")})`).join("; ")}.`,
+    const rowReference = subjectEnd !== undefined ? subjectEnd : spec.key === "roic" ? fyReferenceEnd : referenceEnd;
+    const validAll = shown.filter((item) => endsNearReference(item.cell.period_end, rowReference));
+    const leftOut = shown.filter((item) => !validAll.includes(item)).map((item) => `${item.cell.company} ${item.cell.period_end ?? "undated"}`);
+    const notes = leftOut.length === 0 ? [] : [
+      `${leftOut.length} of ${shown.length} figures left out of the statistics: their periods end more than ${CALENDAR_DAYS_APART} days from the reference end ${rowReference ?? "(none)"} (${leftOut.join(", ")}).`,
     ];
 
     const currencies = spec.kind === "currency" ? new Set(validAll.map((item) => item.currency ?? "USD")) : new Set(["USD"]);
@@ -580,7 +574,8 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
       key: spec.key,
       label: spec.label,
       unit: spec.unit,
-      cells: extracted.map((item) => item.raw === null ? item.cell : { ...item.cell, in_statistics: endsNearReference(item.cell.period_end, referenceOf(item)), reference_end: referenceOf(item) }),
+      reference_end: rowReference,
+      cells: extracted.map((item) => item.raw === null ? item.cell : { ...item.cell, in_statistics: endsNearReference(item.cell.period_end, rowReference), reference_end: rowReference }),
       peer_median: peerMedian,
       all_group_median: allGroupMedian,
       peer_mean: peerMean,
@@ -663,7 +658,6 @@ export function tagPeerCompSheet(
   const entries: Array<Unnumbered<DerivedEntry>> = [];
   const groupLabel = sheet.companies.map((c) => c.company).join(" vs ");
   const groupIssuerId = sheet.companies.find((c) => c.company === sheet.target)?.issuer_id ?? sheet.companies[0]!.issuer_id;
-  const groupPeriod = sheet.reference_ltm_end_date ? `calendarized LTM (ref ${sheet.reference_ltm_end_date})` : `as of ${sheet.as_of.slice(0, 10)}`;
 
   const pushEntry = (
     company: string,
@@ -715,6 +709,8 @@ export function tagPeerCompSheet(
       );
     });
     const peerDesc = sheet.target ? `peers excluding ${sheet.target}` : "comp group";
+    // A row's statistics are dated to the end its figures were compared with: ROIC's is a fiscal year's.
+    const groupPeriod = row.reference_end ? `${row.key === "roic" ? "fiscal year" : "calendarized LTM"} (ref ${row.reference_end})` : `as of ${sheet.as_of.slice(0, 10)}`;
     const peerMedian = row.peer_median
       ? pushEntry(groupLabel, groupIssuerId, `${row.label} peer median (${peerDesc})`, groupPeriod, row.peer_median, `exact median of ${row.label} across ${peerDesc}`)
       : null;

@@ -201,4 +201,6 @@ test("the bars read are the longest range current at the cutoff, so a Symbol ove
   // Monday before the close, a range holding only Monday's forming bar has no completed session to read.
   await range("2026-08-31", "2026-08-31", "2026-09-01T04:00:00Z", "2026-08-31T15:00:00Z");
   assert.deepEqual(await dates("2026-08-31T16:00:00Z"), ["2024-09-02", "2026-08-28"]);
+  // After Monday's close that bar is still the 11:00 price it was fetched at, not Monday's close.
+  assert.deepEqual(await dates("2026-08-31T21:00:00Z"), ["2024-09-02", "2026-08-28"]);
 });

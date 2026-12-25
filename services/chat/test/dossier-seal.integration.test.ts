@@ -1097,6 +1097,15 @@ test("a dossier read at the cutoff seals its inline citations in strict mode, an
       false,
     );
     assert.equal(intradayOvernightRead.status, "not_on_file");
+    // So must a Monday bar stamped at New York midnight, as Polygon's are, fetched at the same hour.
+    await client.query(`update market_bars set ts = '2026-12-07T05:00:00Z' where bar_range_id = $1::uuid and ts = '2026-12-07T02:00:00Z'`, [overnightRange]);
+    const intradayMidnightRead = await loadLatestPrice(
+      client,
+      { issuer_id: NVDA, as_of: "2026-12-08T05:10:40.000Z", user_id: USER_ID, listing_id: overnightListing },
+      { id: overnightListing, label: "NVDO", timezone: "America/New_York" },
+      false,
+    );
+    assert.equal(intradayMidnightRead.status, "not_on_file");
   });
 
   await t.test("extraction_correction resolves through its correction chain and its superseded or not-yet-public ancestors", async () => {

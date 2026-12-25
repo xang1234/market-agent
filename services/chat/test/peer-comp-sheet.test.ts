@@ -345,6 +345,33 @@ test("buildPeerCompSheet: a fiscal-year figure is compared with the target's fis
   assert.equal(untargeted.metrics.find((m) => m.key === "roic")!.all_group_median?.numeric_value, "26", "ALPHA's 32% and BETA's 20%");
 });
 
+test("buildPeerCompSheet: a row compares every figure with one end, so an annual filer's year never joins a later LTM", () => {
+  // ALPHA and BETA close 2025-12-31 and have filed through 2026-06-30; GAMMA, an annual filer, has only its 2025 year.
+  const half = ["2026-03-31", "2026-06-30"];
+  const fy = ["2025-12-31", "2024-12-31"] as const;
+  const dossier = buildThreePeerDossier(
+    { ALPHA: fy, BETA: fy, GAMMA: fy },
+    { ALPHA: quartersTo(half, "100000000000"), BETA: quartersTo(half, "50000000000") },
+  );
+  const sheet = buildPeerCompSheet(dossier);
+  assert.equal(sheet.status, "ok");
+  const revenue = sheet.metrics.find((m) => m.key === "ltm_revenue")!;
+  assert.equal(revenue.reference_end, "2026-06-30");
+  assert.deepEqual(revenue.cells.map((c) => c.status === "ok" ? [c.company, c.period_end, c.in_statistics] : [c.company]), [
+    ["ALPHA", "2026-06-30", true], ["BETA", "2026-06-30", true], ["GAMMA", "2025-12-31", false],
+  ], "GAMMA's year to 2025-12-31 is 181 days before the LTM the others reach");
+  assert.match(revenue.note ?? "", /1 of 3 figures left out .*2026-06-30 \(GAMMA 2025-12-31\)/u);
+
+  // ROIC is every company's fiscal year, so its statistics are dated to the fiscal year, and a citation of that date seals.
+  const targeted = buildPeerCompSheet(dossier, { target: "ALPHA" });
+  assert.equal(targeted.status, "ok");
+  const tagged = tagPeerCompSheet(dossier, targeted);
+  const roic = tagged.sheet.metrics.find((m) => m.key === "roic")!;
+  assert.equal(roic.reference_end, "2025-12-31");
+  const resolved = resolveDossierCitations(`Peers' median ROIC is for the fiscal year ended 2025-12-31 [${roic.peer_median_tag}].`, tagged.dossier);
+  assert.ok(resolved.provenance_fact_refs.length > 0, "the median is dated to the fiscal year it covers");
+});
+
 test("buildPeerCompSheet: a fiscal year ending after the quarters on file is the latest twelve months, as the valuation takes it", () => {
   // Between a 10-K and the next 10-Q: quarters only through Q3 (2025-09-30) beside a fiscal year ending 2025-12-31.
   const q3 = ["2025-03-31", "2025-06-30", "2025-09-30"];
