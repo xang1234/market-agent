@@ -128,73 +128,35 @@ const ACRONYMS = new Set([
   "PEG", "QOQ", "QTD", "ROA", "ROCE", "ROE", "ROI", "ROIC", "ROIIC", "RPO", "SBC", "SEC", "SG", "SOC", "SSD", "TAM", "TTM", "UK", "US",
   "USA", "USD", "WACC", "YOY", "YTD", "NOT", "AND", "OR", "BUY", "SELL", "PASS", "HOLD", "MD", "NA",
 ]);
-// Explicit comparison boundaries and introductory comparative phrases ("Against AMD, ...").
-// Plain "and" or "," does not reset ownership in a single-company compound sentence.
-const EXPLICIT_COMPARISON = /\b(?:vs\.?|versus|compared (?:with|to)|against|relative to|unlike)\b(?:[^;\n|.!?]|\.(?!\s))*,|\b(?:vs\.?|versus|compared (?:with|to)|against|relative to|than|while|whereas|unlike)\b|[\n;|:]|[.!?](?=\s)/giu;
-const LOCAL_BREAK = /\b(?:and|or)\s|,/giu;
+const COMPARISON = /\b(?:vs\.?|versus|compared (?:with|to)|against|relative to|than|while|whereas|and|or)\s|[\n;|:,]|[.!?](?=\s)/giu;
 // A ticker the dossier does not hold owns a figure only as a possessive or a metric's subject ("AMD's", "AMD trailing net income").
 const UPPER_WORD = /\b[A-Z]{2,5}(?=['’]s\b|\s+(?:trailing|quarterly|annual|full-year|latest|total|net|gross|operating|revenue|sales|income|earnings|EPS|FCF|free|margin|stock|shares)\b)/gu;
 const NAME_SUFFIX = /[,.]?\s+(?:inc|corp|corporation|co|company|ltd|plc|holdings|group)\.?$/iu;
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
 
-type Named = Readonly<{ issuer_id: string; ticker: string; names: ReadonlyArray<RegExp>; startNames: ReadonlyArray<RegExp> }>;
+type Named = Readonly<{ issuer_id: string; ticker: string; names: ReadonlyArray<RegExp> }>;
 
 function companiesOf(dossier: TurnDossier): Named[] {
   return dossier.companies.map((company) => {
     const profile = company.profile.status === "ok" ? company.profile.data : null;
     const ticker = profile?.ticker ?? company.company;
     const legal = profile?.legal_name?.replace(NAME_SUFFIX, "").trim();
-    const parts: Array<readonly [string, string]> = [[ticker, "u"], [company.company, "u"], ...(legal ? [[legal, "iu"] as const] : [])];
-    return {
-      issuer_id: company.issuer_id,
-      ticker,
-      names: parts.map(([text, flags]) => new RegExp(`\\b${escape(text)}\\b`, `${flags}g`)),
-      startNames: parts.map(([text, flags]) => new RegExp(`^${escape(text)}\\b`, flags)),
-    };
+    const name = (text: string, flags: string) => new RegExp(`\\b${escape(text)}\\b`, flags);
+    return { issuer_id: company.issuer_id, ticker, names: [name(ticker, "gu"), name(company.company, "gu"), ...(legal ? [name(legal, "giu")] : [])] };
   });
 }
 
-function mentionsIn(words: string, companies: ReadonlyArray<Named>): Array<{ at: number; who: string }> {
+// The company the words right before a figure give it to: the last one named since the last
+// comparison or clause break, as a dossier issuer id or an unknown ticker; null when none is.
+function ownerNamed(phrase: string, companies: ReadonlyArray<Named>): string | null {
+  let since = 0;
+  for (const match of phrase.matchAll(COMPARISON)) since = match.index + match[0].length;
+  const words = phrase.slice(since);
   const named = companies.flatMap((company) => company.names.flatMap((name) => [...words.matchAll(name)].map((match) => ({ at: match.index, who: company.issuer_id }))));
   const tickers = [...words.matchAll(UPPER_WORD)]
     .filter((match) => !ACRONYMS.has(match[0]) && !named.some((mention) => mention.at === match.index))
     .map((match) => ({ at: match.index, who: match[0] }));
-  return [...named, ...tickers].sort((a, b) => a.at - b.at);
-}
-
-// After a figure and its tags, an immediate post-modifier ("5.34% [P3] for AAPL", "$178.40 [P2] at NVDA").
-const AFTER_FIGURE_OWNER = /^(?:[*_`]{0,2}(?:\s*\[\s*[FDCP]\d+(?:\s*,\s*[FDCP]\d+)*\s*\])+\s*|\s+)(?:for|at)\s+/iu;
-const START_UPPER_TICKER = /^[A-Z]{2,5}\b/u;
-
-function postOwnerNamed(markdown: string, figureEnd: number, companies: ReadonlyArray<Named>): string | null {
-  const after = markdown.slice(figureEnd);
-  const intro = AFTER_FIGURE_OWNER.exec(after);
-  if (!intro) return null;
-  const rest = after.slice(intro[0].length);
-  for (const company of companies) {
-    if (company.startNames.some((re) => re.test(rest))) return company.issuer_id;
-  }
-  const ticker = START_UPPER_TICKER.exec(rest)?.[0];
-  return ticker && !ACRONYMS.has(ticker) ? ticker : null;
-}
-
-// The company the sentence before a figure gives it to: the sole company named since the last
-// explicit comparison or sentence break, or (when multiple companies appear in the sentence)
-// the sole company named after the previous figure in the local clause.
-function ownerNamed(sentencePrefix: string, localOffset: number, companies: ReadonlyArray<Named>): string | null {
-  let since = 0;
-  for (const match of sentencePrefix.matchAll(EXPLICIT_COMPARISON)) since = match.index + match[0].length;
-  const all = mentionsIn(sentencePrefix.slice(since), companies);
-  if (all.length === 0) return null;
-  const distinct = new Set(all.map((mention) => mention.who));
-  if (distinct.size === 1) return all[0]!.who;
-  if (localOffset <= since) return null;
-  const local = sentencePrefix.slice(localOffset);
-  let localSince = 0;
-  for (const match of local.matchAll(LOCAL_BREAK)) localSince = match.index + match[0].length;
-  const localMentions = mentionsIn(local.slice(localSince), companies);
-  const localDistinct = new Set(localMentions.map((mention) => mention.who));
-  return localDistinct.size === 1 ? localMentions[0]!.who : null;
+  return [...named, ...tickers].sort((a, b) => a.at - b.at).at(-1)?.who ?? null;
 }
 
 // The words that say what period a figure covers; the last one before it says what it is.
@@ -278,9 +240,7 @@ export function auditAnswerProse({ markdown, dossier, resolved, known }: AuditIn
     previousStart = figure.start;
     const entry = dossier.entries.get(figure.id) as Numeric | undefined;
     const lineStart = markdown.lastIndexOf("\n", figure.start - 1) + 1;
-    const sentenceStart = Math.max(startBefore(sentences, figure.start), lineStart);
-    const sentencePrefix = markdown.slice(sentenceStart, figure.start).replace(TAGS, (match) => " ".repeat(match.length));
-    const localOffset = Math.max(0, afterLast - sentenceStart);
+    const phrase = markdown.slice(Math.max(afterLast, lineStart), figure.start).replace(TAGS, " ");
     previousEnd = Math.max(previousEnd, figure.end);
     const rawText = markdown.slice(figure.start, figure.end).trim();
     if (entry === undefined) continue;
@@ -297,7 +257,7 @@ export function auditAnswerProse({ markdown, dossier, resolved, known }: AuditIn
     }
     // A spread between two companies ("NVDA vs AMD") belongs to both parties, not to an unrelated third company.
     const spreadOwners = spreadOwnersOf(entry);
-    const owner = postOwnerNamed(markdown, figure.end, companies) ?? ownerNamed(sentencePrefix, localOffset, companies);
+    const owner = ownerNamed(phrase, companies);
     if (owner !== null && (spreadOwners ? !spreadOwners.has(owner) : owner !== entry.issuer_id)) {
       failures.push({ kind: "cross_company_tag", figure: text, detail: `${cited}, but the sentence gives it to ${tickerOf(owner)}.` });
     }
