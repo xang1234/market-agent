@@ -1041,9 +1041,10 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
         assert.equal(comp.status, "ok");
         assert.equal(driver.status, "ok");
         assert.match(comp.markdown, /Calendarized LTM Peer Comp Sheet/u);
-        const opMargin = comp.metrics.find((m) => m.key === "ltm_operating_margin")!;
+        // NVDA's revenue ends 2026-01-25 and AMD's 2026-06-27, so their margins share no peer median; FY growth to 2025-12 and 2026-01 does.
+        const growth = comp.metrics.find((m) => m.key === "ltm_revenue_growth_yoy")!;
         return {
-          text: `**Executive Verdict & Position Framing:** Under my driver-based base case, NVDA implies ${driver.value_per_share.value_text} [${driver.value_per_share_tag}] (${driver.price_gap.value_text} [${driver.price_gap_tag}] vs price), while peer median LTM operating margin sits at ${opMargin.peer_median!.value_text} [${opMargin.peer_median_tag}].`,
+          text: `**Executive Verdict & Position Framing:** Under my driver-based base case, NVDA implies ${driver.value_per_share.value_text} [${driver.value_per_share_tag}] (${driver.price_gap.value_text} [${driver.price_gap_tag}] vs price), while peer median revenue growth sits at ${growth.peer_median!.value_text} [${growth.peer_median_tag}].`,
         };
       },
     ]);

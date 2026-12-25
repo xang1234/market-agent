@@ -79,6 +79,8 @@ export type CompCell =
     // Existing dossier tag ([F#]/[D#]), or undefined when newly derived (tagged by tagPeerCompSheet).
     tag?: string;
     period: string;
+    // The end of the period the figure covers; a figure whose end is more than 45 days from the reference end stays out of the statistics.
+    period_end: string | null;
     formula?: string;
   }>
   | Readonly<{
@@ -213,54 +215,56 @@ function latestFyEnd(company: CompanyDossier): string | null {
   return company.annual_financials.status === "ok" ? company.annual_financials.data[0]?.period_end ?? null : null;
 }
 
-function ltmEndDateOf(company: CompanyDossier, dossier: TurnDossier): string | null {
+// The end the valuation's LTM multiples are taken to (dossier.ts valuationSection): the latest quarter, unless the fiscal year ends later.
+function valuationLtmEnd(company: CompanyDossier): string | null {
   const fyEnd = latestFyEnd(company);
   const qEnd = company.change_grid.status === "ok" ? company.change_grid.data.quarter?.end ?? null : null;
-  if (qEnd !== null && (fyEnd === null || qEnd >= fyEnd)) return qEnd;
-  const revId = ltmGridId(company, "revenue", "ltm").id;
-  const revEntry = numericEntry(dossier, revId);
-  if (revEntry && revEntry.kind !== "series" && revEntry.period_end) return revEntry.period_end;
-  return fyEnd;
+  return qEnd !== null && (fyEnd === null || qEnd >= fyEnd) ? qEnd : fyEnd;
 }
 
-type ResolvedCellInput =
-  | Readonly<{ ok: true; value: ExactRational; entry: NumericEntry; tag: string }>
-  | Readonly<{ ok: false; reason: string }>;
+type PickedInput = Readonly<{ ok: true; value: ExactRational; entry: NumericEntry; tag: string; end: string | null }>;
+type ResolvedCellInput = PickedInput | Readonly<{ ok: false; reason: string }>;
+
+function picked(entry: NumericEntry | undefined, end: string | null = entry && entry.kind !== "series" ? entry.period_end ?? null : null): PickedInput | null {
+  const value = entry ? rational(entry.numeric_value) : null;
+  return entry && value !== null ? { ok: true, value, entry, tag: entry.id, end } : null;
+}
+
+type Column = "LTM" | "FY";
+
+function pickFrom(from: Column, dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {
+  if (from === "FY") return picked(numericEntry(dossier, annualId(company, fyMetric))) ?? { ok: false, reason: `${fyMetric} is not on file` };
+  const grid = ltmGridId(company, line, column);
+  return picked(numericEntry(dossier, grid.id)) ?? { ok: false, reason: grid.reason ?? `${line} ${column} is not formed` };
+}
 
 function pickLtmOrFy(dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {
-  const grid = ltmGridId(company, line, column);
-  const gridEntry = numericEntry(dossier, grid.id);
-  if (gridEntry) {
-    const val = rational(gridEntry.numeric_value);
-    if (val !== null) return { ok: true, value: val, entry: gridEntry, tag: gridEntry.id };
+  const ltm = pickFrom("LTM", dossier, company, line, column, fyMetric);
+  if (ltm.ok) return ltm;
+  const fy = pickFrom("FY", dossier, company, line, column, fyMetric);
+  return fy.ok ? fy : ltm;
+}
+
+// A ratio's operands from one column and one end date: LTM over LTM, else FY over FY, never one over the other.
+function pickRatio(dossier: TurnDossier, company: CompanyDossier, num: LineKey & PeriodMetric, den: LineKey & PeriodMetric):
+  Readonly<{ ok: true; num: PickedInput; den: PickedInput; from: Column; end: string }> | Readonly<{ ok: false; reason: string }> {
+  const reasons: string[] = [];
+  for (const from of ["LTM", "FY"] as const) {
+    const n = pickFrom(from, dossier, company, num, "ltm", num);
+    const d = pickFrom(from, dossier, company, den, "ltm", den);
+    if (n.ok && d.ok && n.end !== null && n.end === d.end) return { ok: true, num: n, den: d, from, end: n.end };
+    reasons.push(!n.ok ? `${from}: ${n.reason}` : !d.ok ? `${from}: ${d.reason}` : `${from} ${num} ends ${n.end ?? "undated"} and ${den} ends ${d.end ?? "undated"}`);
   }
-  const fyId = annualId(company, fyMetric);
-  const fyEntry = numericEntry(dossier, fyId);
-  if (fyEntry) {
-    const val = rational(fyEntry.numeric_value);
-    if (val !== null) return { ok: true, value: val, entry: fyEntry, tag: fyEntry.id };
-  }
-  return { ok: false, reason: grid.reason ?? `${fyMetric} is not on file` };
+  return { ok: false, reason: `${num.replaceAll("_", " ")} and ${den.replaceAll("_", " ")} are not on file for one period (${reasons.join("; ")})` };
 }
 
 function pickValuation(dossier: TurnDossier, company: CompanyDossier, ltmKey: ValuationMetric, fyFallback: ValuationMetric | null, ltmEnd: string | null): ResolvedCellInput {
   if (company.valuation.status !== "ok") return { ok: false, reason: "valuation section is not on file" };
-  const ltmId = company.valuation.data.values[ltmKey];
-  const ltmEntry = numericEntry(dossier, ltmId);
-  if (ltmEntry) {
-    const val = rational(ltmEntry.numeric_value);
-    if (val !== null) return { ok: true, value: val, entry: ltmEntry, tag: ltmEntry.id };
-  }
+  const ltm = picked(numericEntry(dossier, company.valuation.data.values[ltmKey]), ltmEnd);
+  if (ltm !== null) return ltm;
   const fyEnd = latestFyEnd(company);
-  if (fyFallback !== null && ltmEnd !== null && fyEnd !== null && ltmEnd === fyEnd) {
-    const fyId = company.valuation.data.values[fyFallback];
-    const fyEntry = numericEntry(dossier, fyId);
-    if (fyEntry) {
-      const val = rational(fyEntry.numeric_value);
-      if (val !== null) return { ok: true, value: val, entry: fyEntry, tag: fyEntry.id };
-    }
-  }
-  return { ok: false, reason: `${ltmKey.replaceAll("_", " ")} is not on file` };
+  const fy = fyFallback !== null && ltmEnd !== null && ltmEnd === fyEnd ? picked(numericEntry(dossier, company.valuation.data.values[fyFallback]), fyEnd) : null;
+  return fy ?? { ok: false, reason: `${ltmKey.replaceAll("_", " ")} is not on file` };
 }
 
 function statValue(value: ExactRational, unit: DossierUnit, provenance: DerivedProvenance, currency = "USD"): CompStatValue {
@@ -350,7 +354,11 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
     }
   }
 
-  const endDates = new Map<string, string | null>(selected.map((company) => [company.issuer_id, ltmEndDateOf(company, dossier)]));
+  // A company's LTM end is the end of the revenue figure the sheet shows for it.
+  const endDates = new Map<string, string | null>(selected.map((company) => {
+    const revenue = pickLtmOrFy(dossier, company, "revenue", "ltm", "revenue");
+    return [company.issuer_id, revenue.ok ? revenue.end : null];
+  }));
   const availableEnds = [...endDates.values()].filter((date): date is string => date !== null).sort((a, b) => b.localeCompare(a));
   const referenceEnd = (targetCompany ? endDates.get(targetCompany.issuer_id) : null) ?? availableEnds[0] ?? null;
 
@@ -382,22 +390,23 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
   }
 
   const extractCell = (company: CompanyDossier, metricKey: PeerCompMetricKey, unit: DossierUnit): { cell: CompCell; raw: ExactRational | null; currency?: string } => {
-    const ltmEnd = endDates.get(company.issuer_id) ?? null;
+    const ltmEnd = valuationLtmEnd(company);
     const base = { company: company.company, issuer_id: company.issuer_id };
     const missing = (reason: string) => ({ cell: { ...base, status: "missing" as const, value: null, reason }, raw: null });
-    const fromExisting = (picked: ResolvedCellInput) => {
-      if (!picked.ok) return missing(picked.reason);
-      const currency = unit === "currency" ? entryCurrency(picked.entry) : "USD";
-      const prov = provenanceOfEntries([picked.entry]);
+    const fromExisting = (input: ResolvedCellInput) => {
+      if (!input.ok) return missing(input.reason);
+      const currency = unit === "currency" ? entryCurrency(input.entry) : "USD";
+      const prov = provenanceOfEntries([input.entry]);
       return {
         cell: {
           ...base,
           status: "ok" as const,
-          value: statValue(picked.value, unit, prov, currency),
-          tag: picked.tag,
-          period: picked.entry.period,
+          value: statValue(input.value, unit, prov, currency),
+          tag: input.tag,
+          period: input.entry.period,
+          period_end: input.end,
         },
-        raw: picked.value,
+        raw: input.value,
         ...(unit === "currency" ? { currency } : {}),
       };
     };
@@ -412,21 +421,21 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
       case "ltm_operating_margin":
         return fromExisting(pickLtmOrFy(dossier, company, "operating_margin", "ltm", "operating_margin"));
       case "ltm_fcf_margin": {
-        const fcf = pickLtmOrFy(dossier, company, "free_cash_flow", "ltm", "free_cash_flow");
-        const rev = pickLtmOrFy(dossier, company, "revenue", "ltm", "revenue");
-        if (!fcf.ok) return missing(`LTM FCF missing: ${fcf.reason}`);
-        if (!rev.ok) return missing(`LTM revenue missing: ${rev.reason}`);
-        if (entryCurrency(fcf.entry) !== entryCurrency(rev.entry)) return missing("LTM FCF and LTM revenue are in different currencies");
+        const pair = pickRatio(dossier, company, "free_cash_flow", "revenue");
+        if (!pair.ok) return missing(pair.reason);
+        const { num: fcf, den: rev, from, end } = pair;
+        if (entryCurrency(fcf.entry) !== entryCurrency(rev.entry)) return missing(`${from} FCF and ${from} revenue are in different currencies`);
         const margin = percentOf(fcf.value, rev.value);
-        if (margin === null) return missing("LTM revenue is not positive");
+        if (margin === null) return missing(`${from} revenue is not positive`);
         const prov = provenanceOfEntries([fcf.entry, rev.entry]);
         return {
           cell: {
             ...base,
             status: "ok",
             value: statValue(margin, "percent", prov),
-            period: ltmEnd ? `LTM to ${ltmEnd}` : fcf.entry.period,
-            formula: `LTM free cash flow / LTM revenue (${fcf.entry.period})`,
+            period: from === "LTM" ? `LTM to ${end}` : `FY ended ${end}`,
+            period_end: end,
+            formula: `${from} free cash flow / ${from} revenue (${fcf.entry.period})`,
           },
           raw: margin,
         };
@@ -437,9 +446,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
         if (returns.kind === "declined") return missing(returns.text);
         const entry = numericEntry(dossier, returns.roic);
         if (!entry) return missing("ROIC entry not found");
-        const val = rational(entry.numeric_value);
-        if (val === null) return missing("ROIC is not a valid decimal");
-        return fromExisting({ ok: true, value: val, entry, tag: entry.id });
+        return fromExisting(picked(entry) ?? { ok: false, reason: "ROIC is not a valid decimal" });
       }
       case "ev_to_ltm_revenue":
         return fromExisting(pickValuation(dossier, company, "ev_to_ltm_revenue", "ev_to_revenue", ltmEnd));
@@ -453,13 +460,13 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
         return fromExisting(pickValuation(dossier, company, "ltm_pe", "pe", ltmEnd));
       case "fcf_yield": {
         const fcf = pickLtmOrFy(dossier, company, "free_cash_flow", "ltm", "free_cash_flow");
-        if (!fcf.ok) return missing(`LTM FCF missing: ${fcf.reason}`);
+        if (!fcf.ok) return missing(`free cash flow is not on file: ${fcf.reason}`);
         if (company.valuation.status !== "ok") return missing("valuation section is not on file");
         const mcapEntry = numericEntry(dossier, company.valuation.data.values.market_cap);
         if (!mcapEntry) return missing("market cap is not on file");
         const mcapVal = rational(mcapEntry.numeric_value);
         if (mcapVal === null) return missing("market cap is not a valid decimal");
-        if (entryCurrency(fcf.entry) !== entryCurrency(mcapEntry)) return missing("LTM FCF and market cap are in different currencies");
+        if (entryCurrency(fcf.entry) !== entryCurrency(mcapEntry)) return missing("free cash flow and market cap are in different currencies");
         const yieldPct = percentOf(fcf.value, mcapVal);
         if (yieldPct === null) return missing("market cap is not positive");
         const prov = provenanceOfEntries([fcf.entry, mcapEntry]);
@@ -468,8 +475,9 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
             ...base,
             status: "ok",
             value: statValue(yieldPct, "percent", prov),
-            period: ltmEnd ? `LTM to ${ltmEnd} vs ${mcapEntry.period}` : mcapEntry.period,
-            formula: "LTM free cash flow / market cap",
+            period: `${fcf.entry.period}${fcf.end === null ? "" : ` (ended ${fcf.end})`} vs ${mcapEntry.period}`,
+            period_end: fcf.end,
+            formula: `${fcf.entry.period} free cash flow / market cap`,
           },
           raw: yieldPct,
         };
@@ -479,9 +487,16 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
 
   const metrics: PeerCompMetricRow[] = PEER_COMP_METRICS.map((spec) => {
     const extracted = selected.map((company) => extractCell(company, spec.key, spec.unit));
-    const validAll = extracted.filter((item): item is { cell: Extract<CompCell, { status: "ok" }>; raw: ExactRational; currency?: string } =>
+    const shown = extracted.filter((item): item is { cell: Extract<CompCell, { status: "ok" }>; raw: ExactRational; currency?: string } =>
       item.cell.status === "ok" && item.raw !== null,
     );
+    // Every statistic spans figures ending within 45 days of the reference end; the rest are shown but left out.
+    const atReference = (end: string | null) => end !== null && referenceEnd !== null && Math.abs(dayNumber(end) - dayNumber(referenceEnd)) <= CALENDAR_DAYS_APART;
+    const validAll = shown.filter((item) => atReference(item.cell.period_end));
+    const leftOut = shown.filter((item) => !atReference(item.cell.period_end));
+    const notes = leftOut.length === 0 ? [] : [
+      `${leftOut.length} of ${shown.length} figures left out of the statistics: their periods end more than ${CALENDAR_DAYS_APART} days from the reference end ${referenceEnd ?? "(none)"} (${leftOut.map((item) => `${item.cell.company} ${item.cell.period_end ?? "undated"}`).join(", ")}).`,
+    ];
 
     const currencies = spec.kind === "currency" ? new Set(validAll.map((item) => item.currency ?? "USD")) : new Set(["USD"]);
     const currencyCompatible = currencies.size <= 1;
@@ -500,10 +515,8 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
     let allGroupMean: CompStatValue | null = null;
     let subjectSpread: SubjectVsPeerSpread | null = null;
     let subjectPercentile: CompStatValue | null = null;
-    let note: string | undefined;
-
     if (!currencyCompatible) {
-      note = "Peer statistics omitted: companies report in different currencies.";
+      notes.push("Peer statistics omitted: companies report in different currencies.");
     } else {
       const peerProv = mergeProvenance(validPeers.map((i) => i.cell.value.provenance));
       const allProv = mergeProvenance(validAll.map((i) => i.cell.value.provenance));
@@ -542,7 +555,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
       all_group_mean: allGroupMean,
       subject_vs_peer_median: subjectSpread,
       subject_percentile_rank: subjectPercentile,
-      ...(note ? { note } : {}),
+      ...(notes.length > 0 ? { note: notes.join(" ") } : {}),
     };
   });
 
