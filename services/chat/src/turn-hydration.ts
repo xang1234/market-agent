@@ -16,12 +16,11 @@
 import { PUBLIC_SOURCE_SQL } from "../../evidence/src/financial-input-repo.ts";
 import { devProvidersBaseUrlFromEnv } from "../../fundamentals/src/dev-providers.ts";
 import { secFaceRetryDueSql } from "../../fundamentals/src/sec-balance-absence.ts";
-import { SHARE_COUNT_MAX_AGE_DAYS, splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
+import { splitHistoryCovers, splitReferenceDate } from "../../financial-core/src/split-adjustment.ts";
 import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.ts";
 import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, lastRegularSessionDate, sessionDate } from "../../market/src/ytd-window.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
-import { US_EQUITY_MICS } from "../../shared/src/identifiers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
 import { labelList, MAX_TURN_SUBJECTS, type ChatTurnEmit } from "./coordinator.ts";
 import { CONSENSUS_DAYS } from "./dossier-loaders.ts";
@@ -53,6 +52,8 @@ const COOLDOWN_MS = 60_000;
 // ponytail: an empty answer changes when the market next closes (prices) or
 // the company next files (filings) at the earliest; six hours stands in for either.
 const EMPTY_COOLDOWN_MS = 6 * 60 * 60_000;
+export const DEFAULT_HYDRATION_CACHE_MAX_ENTRIES = 2_048;
+export const SEC_FILINGS_MAX_AGE_DAYS = 95;
 const NONE: ReadonlySet<string> = new Set();
 
 // One fetch, shared by every key it covers. `outcomes` holds, once it
@@ -81,21 +82,54 @@ export function createTurnHydrator(deps: {
   // Records the listing's split history as checked now; none is fetched without it.
   fetchSplits?(listing: SplitListing): Promise<Outcome<unknown>>;
   budgetMs?: number;
+  maxCacheEntries?: number;
   now?: () => number;
   logger?: Pick<Console, "warn">;
 }): TurnHydrator {
   const now = deps.now ?? Date.now;
   const logger = deps.logger ?? console;
-  // Each fetch runs once at a time and, in this process, starts at most once
-  // a minute per key: a later turn waits on one still running,
-  // and one that finished or failed is not started again until the minute is
-  // up. The check and the start are synchronous, so concurrent turns start one.
-  // ponytail: per process and never pruned; one entry per company or comparison ever named.
+  const maxEntries = Math.max(1, deps.maxCacheEntries ?? DEFAULT_HYDRATION_CACHE_MAX_ENTRIES);
   const fetches = new Map<string, Fetch>();
-  // A listing the market had no bars for over a range, and when that answer
-  // came: it is not asked for that range again for EMPTY_COOLDOWN_MS (#665).
-  // ponytail: per process and never pruned, as `fetches` is.
   const noBarsAt = new Map<string, number>();
+
+  const pruneNoBars = () => {
+    const at = now();
+    for (const [k, ts] of noBarsAt) {
+      if (at - ts >= EMPTY_COOLDOWN_MS) noBarsAt.delete(k);
+    }
+    for (const k of noBarsAt.keys()) {
+      if (noBarsAt.size <= maxEntries) break;
+      noBarsAt.delete(k);
+    }
+  };
+  const setNoBars = (key: string, ts: number) => {
+    noBarsAt.delete(key);
+    noBarsAt.set(key, ts);
+    pruneNoBars();
+  };
+
+  const pruneFetches = () => {
+    const at = now();
+    for (const [k, entry] of fetches) {
+      if (state(entry) !== "running" && at - entry.at >= EMPTY_COOLDOWN_MS) {
+        fetches.delete(k);
+      }
+    }
+    if (fetches.size <= maxEntries) return;
+    const settledKeys = [...fetches.entries()]
+      .filter(([, entry]) => state(entry) !== "running")
+      .sort((a, b) => a[1].at - b[1].at);
+    for (const [k] of settledKeys) {
+      if (fetches.size <= maxEntries) break;
+      fetches.delete(k);
+    }
+  };
+  const setFetch = (key: string, entry: Fetch) => {
+    fetches.delete(key);
+    fetches.set(key, entry);
+    pruneFetches();
+  };
+
   // A fetch that rejects failed for each of its subjects.
   const start = (keys: ReadonlyArray<string>, subjects: ReadonlyArray<string>, fetch: () => Promise<ReadonlyMap<string, Outcome<unknown>>>): Fetch => {
     const entry: Fetch = { at: now(), settled: Promise.resolve() };
@@ -105,8 +139,9 @@ export function createTurnHydrator(deps: {
       if (causes.size > 0) logger.warn("[chat] a fetch for the turn's companies failed; the answer names the gap", ...causes);
       entry.outcomes = new Map([...outcomes].map(([id, outcome]) => [id, outcome.status]));
       entry.at = now();
+      pruneFetches();
     });
-    for (const key of keys) fetches.set(key, entry);
+    for (const key of keys) setFetch(key, entry);
     return entry;
   };
   // The fetch a turn reads for a key: one running, or one a minute ago.
@@ -129,6 +164,8 @@ export function createTurnHydrator(deps: {
   };
 
   return async (companies, turn) => {
+    pruneFetches();
+    pruneNoBars();
     const capped = companies.slice(0, MAX_TURN_SUBJECTS).map((company) => ({ ...company, issuer_id: company.issuer_id.toLowerCase() }));
     const origin = marketHydrationOrigin(deps.env);
     const live = !turn.pricesOnly && !frozenDataMode(deps.env);
@@ -151,7 +188,7 @@ export function createTurnHydrator(deps: {
       const range = barsRequestRange(cutoff, listing.timeZone);
       return `${listing.id}@${range.start}/${range.end}`;
     };
-    const ytdKey = (listings: ReadonlyArray<HydrationListing>) => `ytd:${listings.map(rangeKey).sort().join(",")}`;
+    const ytdKey = (listings: ReadonlyArray<HydrationListing>) => `ytd:${listings.map(rangeKey).sort((a, b) => a.localeCompare(b)).join(",")}`;
     const unpriced = listed.filter((listing) => !(now() - (noBarsAt.get(rangeKey(listing)) ?? -Infinity) < EMPTY_COOLDOWN_MS));
 
     // A company is fetched what it lacks on file; one with a fetch running is
@@ -188,11 +225,12 @@ export function createTurnHydrator(deps: {
       // comparison's next turn leaves them out, so it is the failed rest's
       // key that must still cool down for the minute.
       for (const listing of dueListings) {
-        if (noBars.includes(listing)) noBarsAt.set(rangeKey(listing), now());
+        if (noBars.includes(listing)) setNoBars(rangeKey(listing), now());
         else if (!anyFailed) noBarsAt.delete(rangeKey(listing));
       }
       if (anyFailed && turn.ytdCutoff !== undefined && noBars.length > 0) {
-        fetches.set(ytdKey(dueListings.filter((listing) => !noBars.includes(listing))), fetches.get(due[0]!.key)!);
+        const existing = fetches.get(due[0]!.key);
+        if (existing) setFetch(ytdKey(dueListings.filter((listing) => !noBars.includes(listing))), existing);
       }
       return outcomes;
     })];
@@ -361,7 +399,7 @@ export async function issuersWithoutFilings(
   cutoff: string,
 ): Promise<Set<string>> {
   if (issuerIds.length === 0) return new Set();
-  const staleCutoffDate = new Date(Date.parse(cutoff) - SHARE_COUNT_MAX_AGE_DAYS * 86_400_000).toISOString().slice(0, 10);
+  const staleCutoffDate = new Date(Date.parse(cutoff) - SEC_FILINGS_MAX_AGE_DAYS * 86_400_000).toISOString().slice(0, 10);
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
@@ -432,29 +470,19 @@ async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerId
 
 // The companies with no analyst consensus captured in the window the dossier
 // reads (loadIssuerConsensus): on a UTC day from CONSENSUS_DAYS before the
-// cutoff to the cutoff's, retrieved by it. Frozen golden issuers and dual-class
-// issuers with multiple active US listings (which hydrateIssuerConsensus never
-// captures) are skipped so turns do not emit misleading "No analyst consensus
-// found" steps for them.
+// cutoff to the cutoff's, retrieved by it. Frozen golden issuers are skipped.
 async function issuersWithoutConsensus(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
   const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
   if (live.length === 0) return new Set();
   const { rows } = await db.query<{ issuer_id: string }>(
     `select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
-      where (select count(*)
-               from listings l
-               join instruments ins on ins.instrument_id = l.instrument_id
-              where ins.issuer_id = any(issuer_family_ids(issuer.id))
-                and l.mic = any($4::text[])
-                and l.active_to is null
-                and ins.asset_type in ('common_stock', 'adr')) <= 1
-        and not exists (select 1 from consensus_captures c join sources s on s.source_id = c.source_id
+      where not exists (select 1 from consensus_captures c join sources s on s.source_id = c.source_id
                          where c.issuer_id = any(issuer_family_ids(issuer.id)) and s.user_id is null
                            and c.captured_on <= ($2::timestamptz at time zone 'UTC')::date
                            and c.captured_on >= ($2::timestamptz at time zone 'UTC')::date - $3::int
                            and c.retrieved_at <= $2::timestamptz)`,
-    [live, cutoff, CONSENSUS_DAYS, US_EQUITY_MICS],
+    [live, cutoff, CONSENSUS_DAYS],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }
