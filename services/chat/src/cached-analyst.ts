@@ -426,6 +426,9 @@ const INSTRUCTIONS = [
   "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
+// How a rerun's tag labels name the share change it applied (valuation-tool.ts, ShareChange).
+const SHARE_CHANGE_BASIS = { stated: "as stated", judgment: "last fiscal year's SBC / market cap, judgment", not_on_file: "SBC not on file" } as const;
+
 // One more call on the same cached prefix, the draft and what the audit found in it, for a draft
 // without those failures. Buffered completely so unverified repair tokens never stream to the reader.
 async function repairDraft(
@@ -469,7 +472,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
         tickers_or_issuers: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_DOSSIER_COMPANIES, description: "Companies in the dossier, by ticker." },
         exit_multiples: numbers("Year-5 exit multiples of FCF, e.g. [15, 20]."),
         required_return: { type: "number", description: "Annual hurdle rate as a fraction: 0.1 is 10%." },
-        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
+        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Omitted, it is last fiscal year's stock-based compensation / market cap at the price date (ADR 0006, judgment), or none when that is not on file; each run says the share change it applied and why. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
         growth_rates: numbers("Annual FCF growth rates as fractions for the grid, e.g. [0, 0.1, 0.2]."),
       },
       required: ["tickers_or_issuers"],
@@ -562,7 +565,7 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
     const ends = held.valuation.data.approximate?.end_labels;
     const suffix = certified || !ends ? "" : `, approximate (${company.basis === "approximate_conservative" ? ends.conservative : ends.optimistic})`;
     const period = `at the ${company.price_date} price`;
-    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
+    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change, ${SHARE_CHANGE_BASIS[company.share_change_from.basis]}`;
     const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
       kind: "derived", company: company.company, issuer_id: company.issuer_id, label: `${label}${suffix}`, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,

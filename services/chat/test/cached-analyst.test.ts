@@ -404,7 +404,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(taggedNvda.at_todays_multiple.base_rate_tag);
     const baseRateEntry = taggedResult.dossier.entries.get(taggedNvda.at_todays_multiple.base_rate_tag);
     assert.ok(baseRateEntry && baseRateEntry.kind === "derived");
-    assert.match(baseRateEntry.label, /exit at today's .*12\.00% required return, 0\.00% a year share change/u);
+    assert.match(baseRateEntry.label, /exit at today's .*12\.00% required return, \d+\.\d\d% a year share change, last fiscal year's SBC \/ market cap, judgment\)$/u);
     assert.ok(baseRateEntry.operand_fact_ids.includes(revenueFact.fact_id));
     assert.ok(baseRateEntry.source_ids.includes(revenueFact.source_id));
     assert.ok(baseRateEntry.bindings.some((binding) => binding.fact_id === revenueFact.fact_id));

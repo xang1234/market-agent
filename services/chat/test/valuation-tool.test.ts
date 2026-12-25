@@ -58,7 +58,7 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   assert.equal(solved.kind, "value");
   assert.equal(required_growth, `${(Number(roundRational(solved.required_growth, 3).coefficient) / 10).toFixed(1)}%`);
   const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
-  const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
+  const atSolved = valuePerShare(inputs, { share_change: solved.share_change.value, exit_multiple: solved.todays_multiple }, solved.required_growth);
   assert.equal(atSolved.kind, "value");
   assert.ok(Math.abs(Number(atSolved.text) - 178.4) < 0.05, atSolved.text);
   // The odds are the pinned table's own count for FY2026 revenue of $200B at that growth, with the table named and its archive after the cutoff said.
@@ -145,7 +145,8 @@ test("compute_valuation's output names the table each base rate read, and the wi
 });
 
 test("the sensitivity matrix values each growth and exit multiple exactly, with the margin of safety against the price", () => {
-  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["acme"], growth_rates: [0, 0.1, "0.2"], exit_multiples: [10, 20, 25] });
+  // Stated as no share change, so the hand-checked values below hold.
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["acme"], growth_rates: [0, 0.1, "0.2"], exit_multiples: [10, 20, 25], share_change: 0 });
   assert.equal(result.status, "ok");
   const acme = result.companies[0]!;
   assert.equal(acme.status, "ok");
@@ -272,7 +273,7 @@ test("at the growth solved for, the value splits into its three terms, and the e
   const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
   assert.ok(solved.kind === "value");
   const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
-  const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
+  const atSolved = valuePerShare(inputs, { share_change: solved.share_change.value, exit_multiple: solved.todays_multiple }, solved.required_growth);
   assert.ok(atSolved.kind === "value");
   const { cash_flows, exit, net_cash } = solved.parts;
   assert.deepEqual(addRationals(addRationals(cash_flows, exit)!, net_cash), atSolved.value, "the three terms are V at the required growth, exactly");
@@ -291,7 +292,7 @@ test("at the growth solved for, the value splits into its three terms, and the e
 test("the year-5 FCF margin the price requires grows revenue at the median five-year revenue growth of its base-rate bucket", () => {
   const valuation = FROZEN.companies[0]!.valuation;
   assert.ok(valuation.status === "ok");
-  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1", share_change: "0" });
   assert.ok(solved.kind === "value" && solved.implied_fcf_margin.kind === "value");
   const median = growthBaseRate(PINNED, "revenue", exact("200000000000"), exact("0"));
   assert.ok(median.kind === "value");
@@ -512,42 +513,46 @@ test("value_vs_price uses price as the denominator so overvalued and negative-eq
   assert.match(cell.value_vs_price, /^-\d+\.\d%$/u);
 });
 
-test("SBC-implied dilution (SBC / Market Cap per ADR 0006) is exposed alongside share_change without altering explicit 0% runs", () => {
+test("an omitted share_change defaults to last fiscal year's SBC / market cap at the Call date, basis judgment (ADR 0006)", () => {
   const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
   assert.equal(result.status, "ok");
   const acme = result.companies[0]!;
   assert.equal(acme.status, "ok");
-  // SBC = $4B, market cap = $178.40 * 24.3B = $4,335.12B -> 0.0922696488%
+  // SBC = $4B, market cap = $178.40 * 24.3B = $4,335.12B -> 0.0922696488% a year.
   const expectedDilution = divideRationals(exact("4000000000"), multiplyRationals(exact("178.4"), exact("24300000000"))!)!;
-  assert.equal(acme.share_change, "0.00%");
-  assert.equal(acme.sbc_implied_dilution, "0.09%");
-  assert.equal(acme.sbc_implied_dilution_exact, decimalText(multiplyRationals(expectedDilution, exact("100"))!));
-  assert.equal(acme.default_share_change, decimalText(expectedDilution));
+  assert.equal(acme.share_change, "0.09%");
+  assert.equal(acme.share_change_exact, decimalText(expectedDilution));
+  assert.equal(acme.share_change_from.basis, "judgment");
+  assert.ok(!("default_share_change" in acme), "the applied value is reported, not a separate suggestion");
 
-  // Passing default_share_change explicitly runs the solver with SBC-implied dilution.
-  const diluted = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change: acme.default_share_change });
-  assert.equal(diluted.status, "ok");
-  const dilutedAcme = diluted.companies[0]!;
-  assert.equal(dilutedAcme.status, "ok");
-  assert.equal(dilutedAcme.share_change, "0.09%");
-  const baseCell = acme.sensitivity.cells[0]![0]!;
-  const dilutedCell = dilutedAcme.sensitivity.cells[0]![0]!;
-  assert.ok(!("declined" in baseCell) && !("declined" in dilutedCell));
-  assert.ok(Number(dilutedCell.value_per_share_exact) < Number(baseCell.value_per_share_exact));
+  // A stated share_change, 0 included, is applied as stated.
+  const stated = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change: 0 });
+  assert.equal(stated.status, "ok");
+  const statedAcme = stated.companies[0]!;
+  assert.equal(statedAcme.status, "ok");
+  assert.equal(statedAcme.share_change, "0.00%");
+  assert.equal(statedAcme.share_change_from.basis, "stated");
+  const dilutedCell = acme.sensitivity.cells[0]![0]!;
+  const undilutedCell = statedAcme.sensitivity.cells[0]![0]!;
+  assert.ok(!("declined" in dilutedCell) && !("declined" in undilutedCell));
+  assert.ok(Number(dilutedCell.value_per_share_exact) < Number(undilutedCell.value_per_share_exact));
 
-  // reverseDcf also exposes sbc_implied_dilution and supports an explicit share_change.
+  // The dossier's reverse DCF applies the same default.
   const solved = reverseDcf(acme.inputs, { required_return: "0.1" });
   assert.equal(solved.kind, "value");
-  assert.deepEqual(solved.sbc_implied_dilution, expectedDilution);
-  const solvedDiluted = reverseDcf(acme.inputs, { required_return: "0.1", share_change: acme.default_share_change! });
-  assert.equal(solvedDiluted.kind, "value");
-  assert.equal(compareRationals(solvedDiluted.required_growth, solved.required_growth), 1);
+  assert.deepEqual([solved.share_change.value, solved.share_change.basis], [expectedDilution, "judgment"]);
+  const undiluted = reverseDcf(acme.inputs, { required_return: "0.1", share_change: "0" });
+  assert.equal(undiluted.kind, "value");
+  assert.equal(undiluted.share_change.basis, "stated");
+  assert.equal(compareRationals(solved.required_growth, undiluted.required_growth), 1);
 
-  // Without SBC on file, sbc_implied_dilution is omitted rather than fabricated as zero.
+  // Without SBC on file the default is no share change, and it says why.
   const noSbcDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(ROWS.filter((row) => row.metric_key !== "stock_based_compensation"), { price: PRICE, splits: SPLITS })] });
   const noSbc = computeValuation(noSbcDossier, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
   assert.equal(noSbc.status, "ok");
-  assert.equal(noSbc.companies[0]!.status, "ok");
-  assert.equal(noSbc.companies[0]!.sbc_implied_dilution, undefined);
-  assert.equal(noSbc.companies[0]!.default_share_change, undefined);
+  const noSbcAcme = noSbc.companies[0]!;
+  assert.equal(noSbcAcme.status, "ok");
+  assert.equal(noSbcAcme.share_change, "0.00%");
+  assert.equal(noSbcAcme.share_change_from.basis, "not_on_file");
+  assert.match(noSbcAcme.share_change_from.text, /stock-based compensation/u);
 });
