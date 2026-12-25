@@ -77,6 +77,8 @@ const HUNDRED = exactly(100n);
 // ponytail: a fixed floor; invested capital that grew less than this is within ordinary year-end swings, so a return on the change is noise.
 const MIN_CAPITAL_GROWTH = exactly(5n, 2);
 const CAPITAL = "stockholders' equity + total debt − cash and current investments";
+// Stockholders' equity is the parent's alone; consolidated operating income, debt and cash also fund the noncontrolling interest.
+const CAPITAL_WITH_NCI = "stockholders' equity + noncontrolling interest + total debt − cash and current investments";
 // Long-term securities are capital the business holds, not idle cash: netting them made AAPL's ROIC 275% (#911).
 // The marketable securities total is left out too: a filer of only the total declines, else its current line is summed.
 const NONCURRENT_CASH: ReadonlySet<string> = new Set(["marketable_securities", "marketable_securities_noncurrent", "available_for_sale_debt_securities_noncurrent", "available_for_sale_debt_securities_excluding_accrued_interest_noncurrent"]);
@@ -88,6 +90,8 @@ type Why = Readonly<{ ok: false; reason_code: DeclineCode; why: string }>;
 type Amount = Readonly<{ ok: true; value: ExactRational; rows: ReadonlyArray<FactRow> }>;
 type Nopat = Amount & Readonly<{ rate: ExactRational; rawRate: ExactRational; taxFloored: boolean; pretax: string }>;
 type Capital = Amount & Readonly<{ label: string; formula: string; sources: ReadonlyArray<string> }>;
+// Whether invested capital adds noncontrolling interest: the latest balance sheet's choice, held for every year.
+type CapitalBasis = Readonly<{ average: boolean; nci: boolean; words: string; at: (end: IsoDate) => Capital | Why }>;
 type Roic = Amount & Readonly<{ nopat: Nopat; capital: Capital }>;
 type Payout = Amount & Readonly<{ label: string; formula: string }>;
 type Window =
@@ -180,7 +184,7 @@ export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>
     status: "ok",
     data: {
       period: latest.label,
-      basis: `NOPAT is ${NOPAT}; invested capital is ${CAPITAL}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date${taxBasis}${scoped.length > 0 ? `; the reinvestment payout reads ${scoped.join(", ")}` : ""}`,
+      basis: `NOPAT is ${NOPAT}; invested capital is ${employed.words}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}${employed.nci ? "" : `, on parent stockholders' equity alone: noncontrolling interest at ${latest.end} is not on file`}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date${taxBasis}${scoped.length > 0 ? `; the reinvestment payout reads ${scoped.join(", ")}` : ""}`,
       nopat: nopatId,
       invested_capital: capitalId,
       returns: returnsSection,
@@ -209,11 +213,15 @@ function nopatOf(year: Period): Nopat | Why {
   return { ok: true, value, rate, rawRate, taxFloored, pretax: name, rows: [operating, tax, pretax] };
 }
 
-// Invested capital at a balance date, its debt and cash read as net cash reads them.
-function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate): (Amount & Readonly<{ sums: ReadonlyArray<BalanceSum> }>) | Why {
+// Invested capital at a balance date, its debt and cash read as net cash reads them, with noncontrolling interest when `nci`.
+function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate, nci: boolean): (Amount & Readonly<{ sums: ReadonlyArray<BalanceSum> }>) | Why {
   const balances = balancesAt(rows, end);
   const equity = balances.get("total_equity");
   if (equity === undefined) return fail("missing_input", `stockholders' equity at ${end} is not on file`);
+  const minority = balances.get("noncontrolling_interest");
+  // Unfiled is not zero: a year without it would put a different capital base under ROIIC's change.
+  if (nci && minority === undefined) return fail("missing_input", `noncontrolling interest at ${end} is not on file, so invested capital there is not on the latest year's basis`);
+  const equities = nci ? [equity, minority!] : [equity];
   const debtRow = balances.get("total_debt");
   if (balances.has("marketable_securities") && !balances.has("marketable_securities_current")) {
     return fail("missing_input", `marketable securities at ${end} are filed as one total, so their current part is not known`);
@@ -224,9 +232,10 @@ function capitalAt(read: CompanyRead, rows: ReadonlyArray<FactRow>, end: IsoDate
     : balanceSum(balances, "debt", rows, end, read.balance_presence, read.balance_faces);
   if (cash.status !== "ok") return sumFailure("cash", end, cash);
   if (debt.status !== "ok") return sumFailure("total debt", end, debt);
-  const used = [equity, ...debt.rows, ...cash.rows];
+  const used = [...equities, ...debt.rows, ...cash.rows];
   if (!oneCurrency(used)) return fail("incompatible_currency", `stockholders' equity, debt and cash at ${end} are not in one currency`);
-  return { ok: true, value: subtractRationals(addRationals(rational(equity.value)!, debt.value)!, cash.value)!, rows: used, sums: [cash, debt] };
+  const equityValue = equities.reduce((sum, row) => addRationals(sum, rational(row.value)!)!, ZERO);
+  return { ok: true, value: subtractRationals(addRationals(equityValue, debt.value)!, cash.value)!, rows: used, sums: [cash, debt] };
 }
 
 function sumFailure(side: string, end: IsoDate, sum: Exclude<BalanceSumResult, BalanceSum>): Why {
@@ -245,35 +254,40 @@ function sumFailure(side: string, end: IsoDate, sum: Exclude<BalanceSumResult, B
 
 /**
  * The invested capital a fiscal year employs: the average of its opening and closing balances when the
- * latest year's opening one is certified, else its closing balance. One basis for every year, so ROIIC
- * and ROIC compare exactly: ROIIC over a window below ROIC means ROIC fell over it.
+ * latest year's opening one is certified, else its closing balance, with noncontrolling interest when the
+ * latest balance sheet's is on file. One basis for every year, so ROIIC and ROIC compare exactly: ROIIC
+ * over a window below ROIC means ROIC fell over it.
  */
-function capitalBasis(read: CompanyRead, rows: ReadonlyArray<FactRow>, latestEnd: IsoDate): { average: boolean; at: (end: IsoDate) => Capital | Why } {
+function capitalBasis(read: CompanyRead, rows: ReadonlyArray<FactRow>, latestEnd: IsoDate): CapitalBasis {
+  // ponytail: no 10-K proof can show a face has no NCI line yet (balance_line_absences covers cash and debt
+  // components only), so an unfiled one is never read as zero; recording that proof is the upgrade.
+  const nci = balancesAt(rows, latestEnd).has("noncontrolling_interest");
+  const words = nci ? CAPITAL_WITH_NCI : CAPITAL;
   const balanceDates = [...new Set(rows.flatMap((row) =>
     (row.metric_key === "total_equity" && row.period_end !== null && (row.period_kind === "point" || row.period_kind === "fiscal_y") ? [row.period_end] : [])))]
     .sort((a, b) => b.localeCompare(a));
   const closing = (end: IsoDate): Capital | Why => {
-    const at = capitalAt(read, rows, end);
+    const at = capitalAt(read, rows, end, nci);
     if (!at.ok) return at;
-    const proven = provenAbsent(`${CAPITAL} at ${end}`, at.sums);
+    const proven = provenAbsent(`${words} at ${end}`, at.sums);
     return { ...at, label: `Invested capital at ${end}`, formula: proven.formula, sources: proven.sources };
   };
   const averaged = (end: IsoDate): Capital | Why => {
     const opening = balanceDates.find((date) => endsStepsApart(end, date, 12));
     if (opening === undefined) return fail("missing_input", `no balance sheet a year before ${end} is on file`);
-    const start = capitalAt(read, rows, opening);
+    const start = capitalAt(read, rows, opening, nci);
     if (!start.ok) return start;
-    const close = capitalAt(read, rows, end);
+    const close = capitalAt(read, rows, end, nci);
     if (!close.ok) return close;
     if (!oneCurrency([...start.rows, ...close.rows])) return fail("incompatible_currency", `the balances at ${opening} and at ${end} are not in one currency`);
-    const proven = provenAbsent(`(${CAPITAL}) at ${opening} and at ${end}, averaged`, [...start.sums, ...close.sums]);
+    const proven = provenAbsent(`(${words}) at ${opening} and at ${end}, averaged`, [...start.sums, ...close.sums]);
     return {
       ok: true, value: ratio(addRationals(start.value, close.value)!, TWO), rows: [...close.rows, ...start.rows],
       label: `Invested capital (average of ${opening} and ${end} balances)`, formula: proven.formula, sources: proven.sources,
     };
   };
   const average = averaged(latestEnd).ok;
-  return { average, at: average ? averaged : closing };
+  return { average, nci, words, at: average ? averaged : closing };
 }
 
 const roicFormula = (roic: Roic) => `NOPAT / invested capital; NOPAT = ${nopatFormula(roic.nopat)}; invested capital = ${roic.capital.formula}`;

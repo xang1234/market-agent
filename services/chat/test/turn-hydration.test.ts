@@ -21,8 +21,9 @@ import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { lastRegularSessionDate } from "../../market/src/ytd-window.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { failed, type Outcome } from "../../shared/src/outcome.ts";
-import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerEvents, loadIssuerFacts, loadIssuerSegments, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
+import { loadBalanceComponentPresence, loadBalanceFaceReads, loadIssuerEvents, loadIssuerFacts, loadIssuerSegments, loadMarketBars, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { buildTurnDossier, renderDossierMarkdown, type DossierEntry } from "../src/dossier.ts";
+import { marketStructure, reactionMarket } from "../src/market-structure-section.ts";
 import { createTurnHydrator, issuersWithoutFilings, type SplitListing } from "../src/turn-hydration.ts";
 import { barsRequestRange, hydrateYtdBars, type HydrationListing } from "../src/ytd-hydration.ts";
 import { NVDA, OTHER_USER, seedNvdaRows, USER_ID, type Db } from "./dossier-db-fixtures.ts";
@@ -322,6 +323,76 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     } finally {
       await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
     }
+  });
+
+  // SPY's listing as resolver discovery stores it (an ETF on NYSE Arca), removed when the subtest ends.
+  const listSpy = async (st: TestContext) => {
+    const { rows: [spy] } = await db.query<{ id: string; instrument_id: string; issuer_id: string }>(
+      `with i as (insert into issuers (legal_name) values ('SPDR S&P 500 ETF Trust') returning issuer_id),
+            n as (insert into instruments (issuer_id, asset_type) select issuer_id, 'etf' from i returning instrument_id, issuer_id)
+       insert into listings (instrument_id, mic, ticker, trading_currency, timezone) select instrument_id, 'ARCX', 'SPY', 'USD', 'America/New_York' from n
+       returning listing_id::text as id, instrument_id::text as instrument_id, (select issuer_id::text from n) as issuer_id`,
+    );
+    st.after(async () => {
+      await db.query(`delete from listings where listing_id = $1`, [spy!.id]);
+      await db.query(`delete from instruments where instrument_id = $1`, [spy!.instrument_id]);
+      await db.query(`delete from issuers where issuer_id = $1`, [spy!.issuer_id]);
+    });
+    return spy!.id;
+  };
+
+  await t.test("a turn pricing a company fetches SPY's bars once beside them, on its own step; a turn within the cooldown or a price read fetches none", async (st) => {
+    const spy = await listSpy(st);
+    let clock = 1_000_000;
+    const fetch = fakes();
+    const hydrate = createTurnHydrator({ db: pool, env: LIVE, ...fetch, now: () => clock });
+    const { events, turn } = recorder();
+    await hydrate([{ issuer_id: ZETA, label: "ZETA" }], turn);
+    assert.deepEqual(fetch.bars.map((call) => call.listings), [[{ id: LISTING, timeZone: "America/New_York" }], [{ id: spy, timeZone: "America/New_York" }]]);
+    assert.deepEqual(events.filter((event) => event.tool_name !== "fetch_filings"), [
+      { type: "tool.started", tool_call_id: "load_prices-t1", tool_name: "load_prices", label: "Loading prices for ZETA" },
+      { type: "tool.started", tool_call_id: "load_benchmark-t1", tool_name: "load_benchmark", label: "Loading SPY prices for beta" },
+      { type: "tool.completed", tool_call_id: "load_prices-t1", tool_name: "load_prices", label: "Loading prices for ZETA", status: "ok" },
+      { type: "tool.completed", tool_call_id: "load_benchmark-t1", tool_name: "load_benchmark", label: "Loading SPY prices for beta", status: "ok" },
+    ]);
+    clock += 30_000;
+    const later = recorder();
+    await hydrate([{ issuer_id: ZETA, label: "ZETA" }], later.turn);
+    assert.deepEqual([fetch.bars.length, fetch.sec, later.events], [2, [ZETA], []]);
+    const priceRead = fakes();
+    await createTurnHydrator({ db: pool, env: LIVE, ...priceRead })([{ issuer_id: ZETA, label: "ZETA" }], { ...recorder().turn, pricesOnly: true });
+    assert.deepEqual(priceRead.bars.map((call) => call.listings), [[{ id: LISTING, timeZone: "America/New_York" }]]);
+  });
+
+  await t.test("SPY's bars failing to fetch never fail the company's prices, and beta then declines by its reason, never as zero", async (st) => {
+    const spy = await listSpy(st);
+    // ZETA's own stored bars, which the market structure section reads.
+    const { rows: [range] } = await db.query<{ bar_range_id: string }>(
+      `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1, $2, 'polygon', '1d', 'split_adjusted', '2026-01-01', '2026-02-03', '2026-02-04', 'eod', 'USD', '2026-02-04', '2126-02-01')
+       returning bar_range_id::text as bar_range_id`,
+      [LISTING, IDS.sourceV1],
+    );
+    st.after(async () => { await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]); });
+    await db.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       values ($1, '2026-01-30T05:00:00Z', 100, 101, 99, 100, 1000), ($1, '2026-02-02T05:00:00Z', 100, 105, 99, 104, 1000)`,
+      [range!.bar_range_id],
+    );
+    const hydrate = createTurnHydrator({
+      db: pool,
+      env: { MARKET_ORIGIN: "http://market.test" },
+      fetchFilings: async () => EMPTY,
+      fetchBars: async (_origin, listings) => new Map(listings.map((listing) => [listing.id, listing.id === spy ? failed(new Error("the market could not answer for SPY (rate_limited) just now")) : STORED])),
+      logger: { warn: () => {} },
+    });
+    const { events, turn } = recorder();
+    await hydrate([{ issuer_id: ZETA, label: "ZETA" }], turn);
+    assert.deepEqual(events.filter((event) => event.type === "tool.completed").map((event) => [event.tool_name, event.status]), [["load_prices", "ok"], ["load_benchmark", "failed"]]);
+    const bars = await loadMarketBars(pool, { issuer_id: ZETA, as_of: "2026-02-10T00:00:00.000Z", user_id: null }, { id: LISTING, label: "ZETA", timezone: "America/New_York" });
+    assert.ok(bars.status === "ok");
+    assert.deepEqual(bars.data.benchmark, { ok: false, reason: "benchmark_not_on_file", detail: "no SPY split-adjusted daily bars are stored by the cutoff" });
+    assert.deepEqual(reactionMarket(marketStructure(bars)), { kind: "none", text: "beta to SPY is not computed (benchmark not on file): no SPY split-adjusted daily bars are stored by the cutoff" });
   });
 
   await t.test("a listing whose stored daily bars are older than the last completed session is refreshed on a non-YTD turn", async () => {
@@ -1350,6 +1421,8 @@ test("turn hydrator bounds in-memory fetches and noBarsAt maps with TTL eviction
         };
       }
       if (text.includes("market_bar_ranges")) return { rows: [] };
+      // No SPY listing on file (benchmarkListing).
+      if (text.includes("where l.ticker = $1")) return { rows: [] };
       throw new Error(`unexpected query: ${text}`);
     },
   } as unknown as Parameters<typeof createTurnHydrator>[0]["db"];

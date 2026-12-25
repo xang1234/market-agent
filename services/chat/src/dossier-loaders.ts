@@ -1125,17 +1125,23 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
   };
 }
 
-// The market structure section's bars: the listing's, and SPY's from stored bars only (chat never fetches
-// SPY), else why beta has no benchmark. Not on file when the listing has none.
-export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<MarketBarsRead>> {
-  const target = await storedDailyBars(db, read, listing);
-  if (target === null) return { status: "not_on_file" };
-  const { rows: [spy] } = await db.query<{ id: string; timezone: string }>(
+// SPY's listing active at the cutoff, if one is on file: resolver discovery stores it once SPY is resolved.
+export async function benchmarkListing(db: Pick<QueryExecutor, "query">, asOf: string): Promise<{ id: string; timezone: string } | undefined> {
+  const { rows } = await db.query<{ id: string; timezone: string }>(
     `select l.listing_id::text as id, l.timezone from listings l
       where l.ticker = $1 and (l.active_from is null or l.active_from <= $2::timestamptz) and (l.active_to is null or l.active_to > $2::timestamptz)
       order by l.mic, l.listing_id limit 1`,
-    [BENCHMARK_SYMBOL, read.as_of],
+    [BENCHMARK_SYMBOL, asOf],
   );
+  return rows[0];
+}
+
+// The market structure section's bars: the listing's, and SPY's from stored bars (turn hydration fetches
+// them with a company's own), else why beta has no benchmark. Not on file when the listing has none.
+export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<MarketBarsRead>> {
+  const target = await storedDailyBars(db, read, listing);
+  if (target === null) return { status: "not_on_file" };
+  const spy = await benchmarkListing(db, read.as_of);
   const bars = spy === undefined ? null : await storedDailyBars(db, read, { ...spy, label: BENCHMARK_SYMBOL });
   const benchmark = bars ?? {
     ok: false, reason: "benchmark_not_on_file",
