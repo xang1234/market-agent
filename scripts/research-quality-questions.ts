@@ -106,6 +106,8 @@ export type EvalSuite = Readonly<{
   // A pair's scorer tags each answer with these; operational_failure is set by the reveal.
   failureLabels: ReadonlyArray<FailureLabel>;
   regressionCriterionId: CriterionId;
+  // The mode every turn asks for, sent explicitly as the web sends it (ADR 0007); absent is factual.
+  mode?: "pod_ic";
 }>;
 
 /**
@@ -593,6 +595,7 @@ export const EVAL_SUITES: Readonly<Record<EvalSuiteId, EvalSuite>> = {
     questions: POD_QUESTIONS,
     failureLabels: POD_FAILURE_LABELS,
     regressionCriterionId: "fact_and_gap_integrity",
+    mode: "pod_ic",
   },
 };
 

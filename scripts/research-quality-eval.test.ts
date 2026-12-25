@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdir, mkdtemp, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,6 +43,7 @@ import {
   type RunRecord,
   type ScoresFile,
 } from "./research-quality-eval.ts";
+import { runTurn } from "../services/chat/scripts/golden-live-check.ts";
 import { ADVERSARIAL_QUESTIONS, LEGACY_QUESTIONS, LEGACY_RUBRIC, POD_FAILURE_LABELS, POD_QUESTIONS, POD_RUBRIC, QUESTIONS, RUBRIC, detectSuiteForScores, getEvalSuite } from "./research-quality-questions.ts";
 
 const LEGACY = getEvalSuite("legacy-v0");
@@ -103,6 +106,40 @@ test("analyst commentary renders under its label", () => {
     renderBlock({ kind: "rich_text", analyst_commentary: true, segments: [{ type: "text", text: "Scale funds research." }] }),
     "_Analyst commentary:_ Scale funds research.",
   );
+});
+
+test("a Pod IC memo renders under its label", () => {
+  assert.equal(
+    renderBlock({ kind: "rich_text", agent_opinion: true, segments: [{ type: "text", text: "Long NVDA, as opinion." }] }),
+    "_Agent opinion:_ Long NVDA, as opinion.",
+  );
+});
+
+test("pod-v1 asks every turn in Pod IC mode, explicitly; the other suites stay factual (ADR 0007)", async (t) => {
+  assert.equal(parseSuite("pod-v1").mode, "pod_ic");
+  for (const id of ["investor-v1", "legacy-v0", "adversarial-v1"]) assert.equal(parseSuite(id).mode, undefined, id);
+
+  // runTurn sends the mode on the message and on the stream, as the web does.
+  const seen: Array<{ method: string; url: string; body: string }> = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      seen.push({ method: request.method!, url: request.url!, body });
+      if (request.method === "POST") return response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ message: { message_id: "m1" } }));
+      response.writeHead(200, { "content-type": "text/event-stream" }).end("event: turn.completed\ndata: {}\n\n");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  assert.equal(await runTurn(base, "t1", "Pitch NVDA", 5_000, undefined, undefined, "pod_ic"), "turn.completed");
+  assert.equal(await runTurn(base, "t1", "What was NVDA's revenue?", 5_000), "turn.completed");
+  const [podPost, podStream, factualPost, factualStream] = seen;
+  assert.deepEqual(JSON.parse(podPost!.body), { content: "Pitch NVDA", mode: "pod_ic" });
+  assert.equal(new URL(podStream!.url, base).searchParams.get("mode"), "pod_ic");
+  assert.deepEqual(JSON.parse(factualPost!.body), { content: "What was NVDA's revenue?", mode: "factual" });
+  assert.equal(new URL(factualStream!.url, base).searchParams.get("mode"), "factual");
 });
 
 test("the report shows every turn, its expectation, and a failed turn as failed", () => {
