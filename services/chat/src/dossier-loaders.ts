@@ -50,6 +50,7 @@ import {
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf-block.ts";
 import { OWN_LOW_YEARS, type DailyClose } from "./floor-math.ts";
 import type { ReactionInputs } from "./lookback.ts";
+import { BENCHMARK_SYMBOL, type MarketBarsRead, type StoredDailyBars } from "./market-structure-section.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
@@ -258,7 +259,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const priceRead = Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
     ? { status: "not_on_file" } as const
     : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined))));
-  const [{ company, listing }, profile, facts, splits, price, window_closes, daily_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings] = await Promise.all([
+  const [{ company, listing }, profile, facts, splits, price, window_closes, daily_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings, market_bars] = await Promise.all([
     listingRead,
     profileRead,
     factsRead,
@@ -289,6 +290,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     listingRead.then(({ listing }) => (listing === null
       ? { status: "not_on_file" } as const
       : section(async (): Promise<SectionStatus<ReactionInputs>> => ({ status: "ok", data: await loadEarningsReactionInputs(db, read, listing) })))),
+    listingRead.then(({ listing }) => (listing === null ? { status: "not_on_file" } as const : section(() => loadMarketBars(db, read, listing)))),
   ] as const);
   return {
     issuer_id: read.issuer_id,
@@ -311,6 +313,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     window_closes,
     daily_closes,
     earnings,
+    market_bars,
   };
 }
 
@@ -1119,6 +1122,54 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
     }),
     captures: captures.rows,
   };
+}
+
+// The market structure section's bars: the listing's, and SPY's from stored bars only (chat never fetches
+// SPY), else why beta has no benchmark. Not on file when the listing has none.
+export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<MarketBarsRead>> {
+  const target = await storedDailyBars(db, read, listing);
+  if (target === null) return { status: "not_on_file" };
+  const { rows: [spy] } = await db.query<{ id: string; timezone: string }>(
+    `select l.listing_id::text as id, l.timezone from listings l
+      where l.ticker = $1 and (l.active_from is null or l.active_from <= $2::timestamptz) and (l.active_to is null or l.active_to > $2::timestamptz)
+      order by l.mic, l.listing_id limit 1`,
+    [BENCHMARK_SYMBOL, read.as_of],
+  );
+  const bars = spy === undefined ? null : await storedDailyBars(db, read, { ...spy, label: BENCHMARK_SYMBOL });
+  const benchmark = bars ?? {
+    ok: false, reason: "benchmark_not_on_file",
+    detail: spy === undefined ? `no ${BENCHMARK_SYMBOL} listing is on file` : `no ${BENCHMARK_SYMBOL} split-adjusted daily bars are stored by the cutoff`,
+  } as const;
+  return { status: "ok", data: { target, benchmark } };
+}
+
+// Every completed bar by the cutoff of one stored split-adjusted daily range, so all share one split basis:
+// the range reaching back a year and a quarter if any does, then the newest, then the one fetched last.
+// ponytail: one range, never stitched; a window longer than the newest range is the upgrade if beta needs it.
+async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<StoredDailyBars | null> {
+  const { rows } = await db.query<{ ts: Date | string; high: string; low: string; close: string; volume: string; source_id: string; currency: string; range_as_of: Date | string; fetched_at: Date | string }>(
+    `with picked as (
+       select r.bar_range_id, r.source_id, r.currency, r.as_of, r.fetched_at
+         from market_bar_ranges r join sources s on s.source_id = r.source_id
+        where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+          and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz
+          and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
+        order by r.range_start <= $2::timestamptz - interval '15 months' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
+        limit 1
+     )
+     select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
+            p.source_id::text as source_id, p.currency, p.as_of as range_as_of, p.fetched_at
+       from market_bars b join picked p using (bar_range_id)
+      where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '15 months'
+      order by b.ts`,
+    [listing.id, read.as_of, read.user_id],
+  );
+  const bars = rows.flatMap((row) => {
+    const bar = storedClose(row, read.as_of, listing.timezone);
+    return bar === null ? [] : [{ ts: iso(row.ts), date: bar.date, high: row.high, low: row.low, close: row.close, volume: row.volume }];
+  });
+  return bars.length === 0 ? null : { source_id: rows[0]!.source_id, timezone: listing.timezone, currency: rows[0]!.currency, bars };
 }
 
 // How far before the cutoff a stored range must start to hold a one-year

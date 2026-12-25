@@ -137,6 +137,8 @@ export type AccountingQualityData = Readonly<{
 export type MarketCapInput = Readonly<{
   value: string | ExactRational;
   currency: string;
+  // The price's session date: the cap is at that date, not at the balance sheet's.
+  price_date: IsoDate;
   source_ids?: ReadonlyArray<string>;
 }>;
 
@@ -496,12 +498,12 @@ function sumFailure(side: string, end: IsoDate, sum: Exclude<BalanceSumResult, B
   }
 }
 
-function resolveMarketCap(input: MarketCapInput | null | undefined): Readonly<{ value: ExactRational; currency: string }> | null {
+function resolveMarketCap(input: MarketCapInput | null | undefined): Readonly<{ value: ExactRational; currency: string; price_date: IsoDate }> | null {
   if (input == null) return null;
   const value = typeof input.value === "string" ? rational(input.value) : input.value;
   const currency = input.currency.trim().toUpperCase();
   if (value === null || currency === "") return null;
-  return { value, currency };
+  return { value, currency, price_date: input.price_date };
 }
 
 /**
@@ -656,7 +658,7 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
       display: formatQualityDisplay(yieldPct, "percent"),
       unit: "percent",
       formula: "(FCF − SBC) / market cap",
-      period: fyLabel,
+      period: `${fyLabel}, market cap at ${marketCap.price_date}`,
       operand_fact_ids: fcfLessSbc.operand_fact_ids,
     };
   })();
@@ -849,8 +851,8 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
 
     return {
       kind: "value",
-      enterprise_value: valueFigure(ev, "currency", `at ${fyEnd}`, proven.formula, allOperands, marketCap.currency),
-      market_cap: valueFigure(marketCap.value, "currency", `at ${fyEnd}`, "market cap input", [], marketCap.currency),
+      enterprise_value: valueFigure(ev, "currency", `balance sheet at ${fyEnd}, market cap at ${marketCap.price_date}`, proven.formula, allOperands, marketCap.currency),
+      market_cap: valueFigure(marketCap.value, "currency", `at ${marketCap.price_date}`, "market cap input", [], marketCap.currency),
       total_debt: valueFigure(debtSum.value, "currency", `at ${fyEnd}`, provenAbsent("certified total debt", [debtSum]).formula, debtSum.rows, marketCap.currency),
       cash_and_investments: valueFigure(cashSum.value, "currency", `at ${fyEnd}`, provenAbsent("certified cash and investments", [cashSum]).formula, cashSum.rows, marketCap.currency),
       preferred_stock: preferredFigure,

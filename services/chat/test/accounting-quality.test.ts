@@ -86,7 +86,7 @@ const expectDeclined = (figure: QualityFigure, reasonCode: string) => {
 test("computes exact-rational working capital, accrual quality, full EV bridge, credit metrics, and red flags", () => {
   const input: AccountingQualityInput = {
     rows: baseRows(),
-    market_cap: { value: M(5000), currency: "USD" },
+    market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" },
   };
   const result = computeAccountingQuality(input);
   assert.equal(result.status, "ok");
@@ -126,6 +126,10 @@ test("computes exact-rational working capital, accrual quality, full EV bridge, 
   // EV = 5000 + 1000 - 400 + 150 + 50 = 5800M
   assert.equal(result.data.credit_and_ev.full_ev_bridge.kind, "value");
   assert.equal(result.data.credit_and_ev.full_ev_bridge.enterprise_value.numeric_value, "5800000000");
+  // The balance sheet is at the fiscal year's end, the market cap at the price's date: the bridge names both.
+  assert.equal(result.data.credit_and_ev.full_ev_bridge.enterprise_value.period, "balance sheet at 2025-12-31, market cap at 2026-05-15");
+  assert.equal(result.data.credit_and_ev.full_ev_bridge.market_cap.period, "at 2026-05-15");
+  assert.match(expectValue(result.data.earnings_quality.fcf_less_sbc_yield).period, /, market cap at 2026-05-15$/);
   assert.equal(result.data.credit_and_ev.full_ev_bridge.preferred_stock?.numeric_value, "150000000");
   assert.equal(result.data.credit_and_ev.full_ev_bridge.noncontrolling_interest?.numeric_value, "50000000");
   assert.deepEqual(result.data.credit_and_ev.full_ev_bridge.unverified_lines, []);
@@ -209,7 +213,7 @@ test("missing balance-sheet lines are never treated as zero: CCC declines on mis
   const noInvOrMinority = without(without(without(baseRows(), "inventory", "2025-12-31"), "preferred_stock"), "noncontrolling_interest");
   const result = computeAccountingQuality({
     rows: noInvOrMinority,
-    market_cap: { value: M(5000), currency: "USD" },
+    market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" },
   });
   assert.equal(result.status, "ok");
   expectDeclined(result.data.working_capital.dio, "missing_input");
@@ -294,7 +298,7 @@ test("explicit decline reasons cover missing inputs, zero/nonpositive denominato
   };
   const withheld = computeAccountingQuality({
     rows: baseRows(),
-    market_cap: { value: M(5000), currency: "USD" },
+    market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" },
     balance_faces: ok([unreadFace]),
   });
   assert.equal(withheld.status, "ok");
@@ -308,7 +312,7 @@ test("matches prior periods by end date (not fiscal label) and is invariant to F
   const relabeled = baseRows().map((row) =>
     row.period_end === "2024-12-31" && row.period_kind === "fiscal_y" ? { ...row, fiscal_year: 2023 } : row,
   );
-  const relabeledRes = computeAccountingQuality({ rows: relabeled, market_cap: { value: M(5000), currency: "USD" } });
+  const relabeledRes = computeAccountingQuality({ rows: relabeled, market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" } });
   assert.equal(relabeledRes.status, "ok");
   assert.equal(expectValue(relabeledRes.data.earnings_quality.incremental_operating_margin).numeric_value, "25");
   assert.equal(expectValue(relabeledRes.data.working_capital.dso_yoy_days).numeric_value, "9.125");
@@ -316,7 +320,7 @@ test("matches prior periods by end date (not fiscal label) and is invariant to F
   // Arrival-order independence
   const original = baseRows();
   const baseline = accountingQualityMarkdown(
-    (computeAccountingQuality({ rows: original, market_cap: { value: M(5000), currency: "USD" } }) as { status: "ok"; data: never }).data,
+    (computeAccountingQuality({ rows: original, market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" } }) as { status: "ok"; data: never }).data,
   );
   const orders = [
     [...original].reverse(),
@@ -324,7 +328,7 @@ test("matches prior periods by end date (not fiscal label) and is invariant to F
     [...original].sort((a, b) => b.metric_key.localeCompare(a.metric_key) || a.fact_id.localeCompare(b.fact_id)),
   ];
   for (const rows of orders) {
-    const res = computeAccountingQuality({ rows, market_cap: { value: M(5000), currency: "USD" } });
+    const res = computeAccountingQuality({ rows, market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" } });
     assert.equal(res.status, "ok");
     assert.deepEqual(accountingQualityMarkdown(res.data), baseline);
   }

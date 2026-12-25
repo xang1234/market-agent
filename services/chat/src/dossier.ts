@@ -48,6 +48,7 @@ import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from ".
 import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 import { cashRange, debtRange, type CashRange, type DebtRange, type RangeLine } from "./debt-range.ts";
 import { accountingQualityMarkdown, computeAccountingQuality, type AccountingQualityData, type QualityUnit, type QualityValue } from "./accounting-quality.ts";
+import { marketStructure, marketStructureMarkdown, marketStructureSection, reactionMarket, type MarketBarsRead, type MarketStructureSection } from "./market-structure-section.ts";
 
 type IsoDate = string;
 
@@ -328,6 +329,8 @@ export type CompanyRead = Readonly<{
   daily_closes?: SectionStatus<ReadonlyArray<DailyClose>>;
   // Item 2.02 releases, daily bars and "EPS next Q" captures for the earnings-day reactions (lookback.ts).
   earnings?: SectionStatus<ReactionInputs>;
+  // One stored split-adjusted daily range of the listing and of SPY, for the market structure section.
+  market_bars?: SectionStatus<MarketBarsRead>;
 }>;
 
 // ---------------------------------------------------------------------------
@@ -430,6 +433,7 @@ export type CompanyDossier = Readonly<{
   margin_history: SectionStatus<MarginHistory>;
   earnings_reactions: SectionStatus<EarningsReactions>;
   accounting_quality: SectionStatus<AccountingQualitySection>;
+  market_structure: SectionStatus<MarketStructureSection>;
 }>;
 
 // The section as accounting-quality.ts computes it, with each figure's entry id by its path in the data ("working_capital.dso").
@@ -706,7 +710,8 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
   const reverse = valuation.status === "ok" ? valuation.data.reverse_dcf : null;
   const years = facts.status === "ok" ? periodsOf(facts.data, "fiscal_y") : [];
   const basis = splitBasis(read, asOf);
-  const sections: Omit<CompanyDossier, "reinvestment_profile" | "margin_history" | "earnings_reactions" | "accounting_quality"> = {
+  const structure = marketStructure(read.market_bars);
+  const sections: Omit<CompanyDossier, "reinvestment_profile" | "margin_history" | "earnings_reactions" | "accounting_quality" | "market_structure"> = {
     issuer_id: read.issuer_id,
     company: read.company,
     profile: read.profile,
@@ -758,9 +763,12 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
       quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book,
       non_gaap: read.non_gaap,
       shown: { quarters: sections.quarterly_financials, consensus: sections.consensus },
+      market: reactionMarket(structure),
     }),
     // After the lookback, so the ids the sections above were issued are the ones they had before this section.
     accounting_quality: facts.status === "ok" ? accountingQualitySection(read, facts.data, valuation, company, book) : passThrough(facts),
+    // Last of all, for the same reason.
+    market_structure: marketStructureSection(structure, company, book),
   };
 }
 
@@ -1879,7 +1887,7 @@ function accountingQualitySection(read: CompanyRead, rows: ReadonlyArray<FactRow
   const cap = capId === undefined ? undefined : book.entries.get(capId) as DerivedEntry;
   const computed = computeAccountingQuality({
     rows,
-    market_cap: cap && read.price.status === "ok" ? { value: cap.numeric_value, currency: read.price.data.currency } : null,
+    market_cap: cap && read.price.status === "ok" ? { value: cap.numeric_value, currency: read.price.data.currency, price_date: read.price.data.trade_date } : null,
     ...(read.balance_presence ? { balance_presence: read.balance_presence } : {}),
     ...(read.balance_faces ? { balance_faces: read.balance_faces } : {}),
   });
@@ -2327,6 +2335,7 @@ const SECTION_NAMES: ReadonlyArray<readonly [keyof CompanyDossier, string]> = [
   ["segments", "segments"], ["geographic_revenue", "geographic revenue"], ["price_performance", "price performance"], ["guidance_record", "guidance record"], ["non_gaap", "non-GAAP reconciliations"],
   ["insiders", "insider trades"], ["holders", "13F holders"], ["events", "8-K events"], ["filing_claims", "10-K claims and earnings-release commentary"], ["consensus", "analyst consensus"],
   ["price_move", "price move split"], ["floor_math", "floor math"], ["margin_history", "margin and ROIC history"], ["earnings_reactions", "earnings-day reactions"],
+  ["market_structure", "market structure"],
 ];
 
 export function renderComparisonMarkdown(dossier: TurnDossier): string | null {
@@ -2415,6 +2424,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       for (const id of [p.ytd_return, p.last_close, p.one_year_return]) if (id) out.push(`- ${named(id)}`);
       for (const note of p.notes) out.push(`- ${note}`);
     }
+    if (company.market_structure.status === "ok") out.push("", ...marketStructureMarkdown(company.market_structure.data, tagged));
     if (company.price_move.status === "ok") {
       const move = company.price_move.data;
       out.push("", "### Price move split: TTM diluted EPS and trailing P/E (price = EPS × P/E, so the log shares sum to 100%)");
