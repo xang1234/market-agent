@@ -266,3 +266,12 @@ test("extractFootnoteTopics reads a customer's share printed with a spaced perce
   assert.ok(hit.quote.includes("17 % of total revenue"));
   assert.equal(hit.quote, text.slice(hit.startOffset, hit.endOffset));
 });
+
+test("extractFootnoteTopics reads McDonald's revenue disaggregation from its franchise note, never from the deferred tax table's \"Deferred revenue\" row", () => {
+  // mcd.htm heads its notes without numbers, so every topic is read from all of Item 8.
+  const item8 = tenKAnalystSections(fixture("mcd"))["8"] as FilingSection<TenKAnalystItem>;
+  const revenue = extractFootnoteTopics(item8.text, { blockStarts: item8.edges, maxPassagesPerTopic: 3 }).filter((match) => match.topic === "revenue_disaggregation");
+  assert.ok(revenue.length > 0);
+  assert.match(revenue[0]!.quote, /This disaggregation and presentation of revenue/);
+  for (const match of revenue) assert.doesNotMatch(match.quote, /deferred tax (?:assets|liabilities)/i, match.quote.slice(0, 120));
+});
