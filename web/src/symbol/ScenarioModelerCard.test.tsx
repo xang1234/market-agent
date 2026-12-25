@@ -1,136 +1,123 @@
+import '../pages/installDomBeforeReact.ts'
+
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { JSDOM } from 'jsdom'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 
 import { ScenarioModelerCard } from './ScenarioModelerCard.tsx'
 
-function installDomGlobals(domWindow: Window): () => void {
-  const globals = globalThis as unknown as {
-    IS_REACT_ACT_ENVIRONMENT?: boolean
-    document?: Document
-    window?: Window
-    navigator?: Navigator
-  }
-  const hadAct = Object.prototype.hasOwnProperty.call(globals, 'IS_REACT_ACT_ENVIRONMENT')
-  const hadDoc = Object.prototype.hasOwnProperty.call(globals, 'document')
-  const hadWin = Object.prototype.hasOwnProperty.call(globals, 'window')
-  const prevAct = globals.IS_REACT_ACT_ENVIRONMENT
-  const prevDoc = globals.document
-  const prevWin = globals.window
+;(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-  globals.IS_REACT_ACT_ENVIRONMENT = true
-  globals.document = domWindow.document
-  globals.window = domWindow
+const BASELINE = {
+  currentPrice: 100,
+  dilutedSharesMillions: 100,
+  netCashMillions: null,
+  baseRevenueMillions: 2000,
+  currency: 'USD',
+}
+const SOURCES = { currentPrice: 'Quote', dilutedSharesMillions: 'Reported FY2027', baseRevenueMillions: 'Reported FY2027' }
 
-  return () => {
-    if (hadAct) globals.IS_REACT_ACT_ENVIRONMENT = prevAct
-    else delete globals.IS_REACT_ACT_ENVIRONMENT
-    if (hadDoc) globals.document = prevDoc
-    else delete globals.document
-    if (hadWin) globals.window = prevWin
-    else delete globals.window
+async function renderCard(sources: Record<string, string> = SOURCES) {
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  await act(async () => {
+    root.render(<ScenarioModelerCard subjectLabel="NVDA" initialBaseline={BASELINE} sources={sources} />)
+  })
+  const doc = document
+  const card = () => doc.querySelector('[data-testid="scenario-modeler-card"]')!
+  const byTestId = <T extends Element = HTMLElement>(id: string) => doc.querySelector<T & HTMLElement>(`[data-testid="${id}"]`)
+  return {
+    doc,
+    text: () => card().textContent ?? '',
+    byTestId,
+    sourceOf: (inputId: string) => doc.getElementById(inputId)?.closest('label')?.querySelector('span > span:last-child')?.textContent,
+    click: (id: string) => act(async () => byTestId(id)!.click()),
+    type: (inputId: string, value: string) =>
+      act(async () => {
+        const input = doc.getElementById(inputId) as HTMLInputElement
+        Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+        input.dispatchEvent(new window.Event('input', { bubbles: true }))
+      }),
+    cleanup: async () => {
+      await act(async () => root.unmount())
+      container.remove()
+    },
   }
 }
 
-test('ScenarioModelerCard labels assumptions distinctly, applies presets, and exports TSV/CSV', async () => {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
-  const restore = installDomGlobals(dom.window as unknown as Window)
+test('ScenarioModelerCard shows no value until the user enters or confirms assumptions', async () => {
+  const view = await renderCard()
+  try {
+    assert.equal(view.byTestId('scenario-outputs'), null)
+    assert.match(view.text(), /No value is shown until these assumptions are yours/)
+    assert.doesNotMatch(view.text(), /Value \/ Share|IRR|vs spot|EBITDA/)
 
+    await view.click('scenario-confirm')
+    // Net cash has no certified source, so it blocks the scenario until the user types one.
+    assert.match(view.text(), /Enter Net cash above/)
+    assert.equal(view.byTestId('scenario-outputs'), null)
+
+    await view.type('scenario-baseline-netcash', '1000')
+    const outputs = view.byTestId('scenario-outputs')
+    assert.ok(outputs)
+    assert.match(outputs.textContent ?? '', /Your scenario · not a forecast or price target/)
+    // Base preset: 2000 × 1.1^5 × 20% × 22 + 1000 = 15,172 / 100 shares = 151.72, PV at 10% = 94.21.
+    assert.equal(view.byTestId('scenario-pv-base')?.textContent, '$94.21')
+    assert.equal(view.byTestId('scenario-gap-base')?.textContent, '-5.8%')
+    assert.equal(view.doc.querySelector('.text-positive, .text-negative'), null)
+  } finally {
+    await view.cleanup()
+  }
+})
+
+test('ScenarioModelerCard labels each baseline value with its source, and net cash as not certified', async () => {
+  const view = await renderCard()
+  try {
+    assert.equal(view.sourceOf('scenario-baseline-price'), 'Quote')
+    assert.equal(view.sourceOf('scenario-baseline-shares'), 'Reported FY2027')
+    assert.equal(view.sourceOf('scenario-baseline-revenue'), 'Reported FY2027')
+    assert.equal(view.sourceOf('scenario-baseline-netcash'), 'Not certified · enter yours')
+    assert.equal((view.doc.getElementById('scenario-baseline-netcash') as HTMLInputElement).value, '')
+
+    await view.type('scenario-baseline-netcash', '-500')
+    await view.type('scenario-baseline-revenue', '2500')
+    assert.equal(view.sourceOf('scenario-baseline-netcash'), 'Your input')
+    assert.equal(view.sourceOf('scenario-baseline-revenue'), 'Your input')
+  } finally {
+    await view.cleanup()
+  }
+})
+
+test('ScenarioModelerCard computes after a preset pick and exports only the user-labelled scenario', async () => {
   const copied: string[] = []
   const origClipboard = Object.getOwnPropertyDescriptor(globalThis.navigator, 'clipboard')
   Object.defineProperty(globalThis.navigator, 'clipboard', {
     configurable: true,
     value: { writeText: async (text: string) => { copied.push(text) } },
   })
-
-  const root = createRoot(dom.window.document.getElementById('root')!)
+  const view = await renderCard()
+  const copy = () => act(async () => view.doc.querySelector<HTMLButtonElement>('button[aria-label^="Copy your scenario model"]')!.click())
   try {
-    await act(async () => {
-      root.render(
-        <ScenarioModelerCard
-          subjectLabel="NVDA"
-          initialBaseline={{
-            currentPrice: 100,
-            dilutedSharesMillions: 100,
-            netCashMillions: 1000,
-            baseRevenueMillions: 2000,
-            baseFcfMillions: 400,
-            ebitdaMarginPct: null,
-            currency: 'USD',
-          }}
-          reportedFields={new Set(['currentPrice', 'baseRevenueMillions'])}
-        />,
-      )
-    })
+    await copy()
+    assert.doesNotMatch(copied[0]!, /Outputs/)
 
-    const doc = dom.window.document
-    const card = doc.querySelector('[data-testid="scenario-modeler-card"]')
-    assert.ok(card, 'expected scenario modeler card')
-    const text = card.textContent ?? ''
-    assert.match(text, /User \/ Analyst Assumptions/)
-    assert.match(text, /Risk\/Reward Skew/i)
-    assert.match(text, /Implied 5Y IRR/i)
-    assert.ok(doc.querySelector('[data-testid="scenario-skew-value"]')?.textContent)
+    await view.type('scenario-baseline-netcash', '1000')
+    await view.click('scenario-preset-compounder')
+    assert.ok(view.byTestId('scenario-outputs'), 'picking a preset is the user choosing assumptions')
+    const compounderPv = view.byTestId('scenario-pv-base')?.textContent
+    await view.click('scenario-preset-base')
+    assert.notEqual(view.byTestId('scenario-pv-base')?.textContent, compounderPv)
 
-    const baseGapBefore = doc.querySelector('[data-testid="scenario-gap-base"]')?.textContent
-    const compounderBtn = doc.querySelector<HTMLButtonElement>('[data-testid="scenario-preset-compounder"]')
-    assert.ok(compounderBtn)
-    await act(async () => {
-      compounderBtn.click()
-    })
-    const baseGapAfter = doc.querySelector('[data-testid="scenario-gap-base"]')?.textContent
-    assert.notEqual(baseGapBefore, baseGapAfter, 'switching preset updates live conditional price gap')
-
-    const exportBtn = doc.querySelector<HTMLButtonElement>('[data-testid="scenario-export-csv"]')
-    assert.ok(exportBtn, 'expected Export CSV button')
-
-    const copyBtn = [...doc.querySelectorAll('button')].find((b) => b.textContent?.includes('Copy TSV'))
-    assert.ok(copyBtn, 'expected Copy TSV button')
-    await act(async () => {
-      copyBtn.click()
-    })
-    assert.equal(copied.length, 1)
-    assert.match(copied[0]!, /User \/ Analyst Assumptions/)
-    assert.match(copied[0]!, /\t/)
+    await copy()
+    assert.match(copied[1]!, /Your Assumptions/)
+    assert.match(copied[1]!, /Your Scenario Outputs/)
+    assert.match(copied[1]!, /Source\tQuote\tReported FY2027\tYour input\tReported FY2027/)
   } finally {
-    await act(async () => root.unmount())
+    await view.cleanup()
     if (origClipboard) Object.defineProperty(globalThis.navigator, 'clipboard', origClipboard)
     else delete (globalThis.navigator as { clipboard?: unknown }).clipboard
-    dom.window.close()
-    restore()
-  }
-})
-
-test('ScenarioModelerCard prompts cleanly when baseline inputs are missing', async () => {
-  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
-  const restore = installDomGlobals(dom.window as unknown as Window)
-  const root = createRoot(dom.window.document.getElementById('root')!)
-  try {
-    await act(async () => {
-      root.render(
-        <ScenarioModelerCard
-          subjectLabel="AMD"
-          initialBaseline={{
-            currentPrice: 150,
-            dilutedSharesMillions: null,
-            netCashMillions: null,
-            baseRevenueMillions: null,
-            baseFcfMillions: null,
-            ebitdaMarginPct: null,
-            currency: 'USD',
-          }}
-        />,
-      )
-    })
-    const text = dom.window.document.querySelector('[data-testid="scenario-modeler-card"]')?.textContent ?? ''
-    assert.match(text, /Enter baseline/i)
-    assert.doesNotMatch(text, /NaN|Infinity/)
-  } finally {
-    await act(async () => root.unmount())
-    dom.window.close()
-    restore()
   }
 })

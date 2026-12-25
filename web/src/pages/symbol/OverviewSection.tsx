@@ -57,37 +57,23 @@ export function OverviewSection() {
   // under Earnings), matching the reference design — same shared fetch.
   const consensus = useResource(analystConsensus, issuerId)
 
-  // Optional baseline financials for the interactive Pod Scenario Modeler.
-  // Silently falls back to manual inputs if unavailable so Overview emits no
-  // extra failure announcements.
-  const fyLookback = useMemo(() => recentFyPeriods(new Date().getUTCFullYear(), 4), [])
+  // The Scenario Modeler prefills revenue and diluted shares from the latest
+  // fiscal year's income statement. Fiscal years run ahead of the calendar
+  // (NVDA's FY2027 ends in Jan 2027), so the lookback starts a year on.
+  const fyLookback = useMemo(() => recentFyPeriods(new Date().getUTCFullYear() + 1, 4), [])
   const incomeRes = useResource(
     financialStatements,
     issuerId === null
       ? null
       : { subject_ref: { kind: 'issuer', id: issuerId }, statement: 'income', periods: fyLookback, basis: 'as_reported' },
   )
-  const balanceRes = useResource(
-    financialStatements,
-    issuerId === null
-      ? null
-      : { subject_ref: { kind: 'issuer', id: issuerId }, statement: 'balance', periods: fyLookback, basis: 'as_reported' },
-  )
-  const cashflowRes = useResource(
-    financialStatements,
-    issuerId === null
-      ? null
-      : { subject_ref: { kind: 'issuer', id: issuerId }, statement: 'cashflow', periods: fyLookback, basis: 'as_reported' },
-  )
   const scenarioBaseline = useMemo(
     () =>
       extractScenarioBaseline({
         quote,
         income: latestStatement(incomeRes.status === 'ready' ? incomeRes.data : null),
-        balance: latestStatement(balanceRes.status === 'ready' ? balanceRes.data : null),
-        cashflow: latestStatement(cashflowRes.status === 'ready' ? cashflowRes.data : null),
       }),
-    [quote, incomeRes, balanceRes, cashflowRes],
+    [quote, incomeRes],
   )
 
   // The dense stats grid renders from whatever's loaded — prev close/currency
@@ -191,18 +177,19 @@ export function OverviewSection() {
       <ScenarioModelerCard
         subjectLabel={subjectDisplayName(subject) ?? 'Symbol'}
         initialBaseline={scenarioBaseline.baseline}
-        reportedFields={scenarioBaseline.reportedFields}
+        sources={scenarioBaseline.sources}
       />
     </div>
   )
 }
 
 function latestStatement(response: GetStatementsResponse | null): NormalizedStatement | null {
-  if (!response) return null
-  for (const entry of response.results) {
-    if (entry.outcome.outcome === 'available') return entry.outcome.data
+  let latest: NormalizedStatement | null = null
+  for (const entry of response?.results ?? []) {
+    if (entry.outcome.outcome !== 'available') continue
+    if (latest === null || entry.outcome.data.period_end > latest.period_end) latest = entry.outcome.data
   }
-  return null
+  return latest
 }
 
 function ProfileBody({ profile }: { profile: IssuerProfile }) {

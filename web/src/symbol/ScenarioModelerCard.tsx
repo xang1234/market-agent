@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useState, type ReactNode } from 'react'
 import { Download } from 'lucide-react'
 
 import { CopyButton } from '../blocks/CopyButton.tsx'
@@ -12,27 +12,22 @@ import {
   SCENARIO_PRESETS,
   buildScenarioExportRows,
   computeScenarioModel,
-  type ExitMultipleKind,
   type ScenarioAssumptionsByCase,
   type ScenarioBaselineField,
   type ScenarioBaselineInputs,
+  type ScenarioBaselineSources,
   type ScenarioCaseAssumptions,
   type ScenarioCaseKey,
+  type ScenarioCaseResult,
   type ScenarioPresetId,
 } from './scenarioModelMath.ts'
-import { SegmentedToggle } from './SegmentedToggle.tsx'
 import { INSET_SURFACE_CLASS } from './surfaceStyles.ts'
 
 type ScenarioModelerCardProps = {
   subjectLabel: string
   initialBaseline: ScenarioBaselineInputs
-  reportedFields?: ReadonlySet<ScenarioBaselineField>
+  sources: ScenarioBaselineSources
 }
-
-const EXIT_MULTIPLE_OPTIONS: ReadonlyArray<{ value: ExitMultipleKind; label: string }> = [
-  { value: 'ev_fcf', label: 'EV/FCF' },
-  { value: 'ev_ebitda', label: 'EV/EBITDA' },
-]
 
 const PRESET_LIST = Object.values(SCENARIO_PRESETS)
 
@@ -47,7 +42,7 @@ const ASSUMPTION_ROWS: ReadonlyArray<{
   { key: 'revenueCagrPct', label: '5Y Revenue CAGR', step: 0.5, min: -40, max: 80, suffix: '%' },
   { key: 'year5FcfMarginPct', label: 'Year-5 FCF Margin', step: 0.5, min: -30, max: 75, suffix: '%' },
   { key: 'annualShareChangePct', label: 'Annual Share Change (+dil / -bb)', step: 0.25, min: -10, max: 15, suffix: '%' },
-  { key: 'exitMultiple', label: 'Exit Multiple', step: 0.5, min: 1, max: 100, suffix: '×' },
+  { key: 'exitMultiple', label: 'Exit EV/FCF Multiple', step: 0.5, min: 1, max: 100, suffix: '×' },
   { key: 'hurdleRatePct', label: 'Hurdle Rate', step: 0.5, min: 1, max: 40, suffix: '%' },
 ]
 
@@ -69,7 +64,7 @@ function clonePreset(id: ScenarioPresetId): ScenarioAssumptionsByCase {
 
 function csvFilename(subjectLabel: string): string {
   const slug = subjectLabel.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'symbol'
-  return `${slug}-pod-scenario-model.csv`
+  return `${slug}-scenario-model.csv`
 }
 
 function formatSignedPct(value: number | null): string {
@@ -78,20 +73,17 @@ function formatSignedPct(value: number | null): string {
   return `${sign}${value.toFixed(1)}%`
 }
 
-function pctToneClass(value: number | null): string {
-  if (value === null || value === 0) return 'text-muted'
-  return value > 0 ? 'text-positive' : 'text-negative'
-}
-
 export function ScenarioModelerCard({
   subjectLabel,
   initialBaseline,
-  reportedFields = new Set<ScenarioBaselineField>(),
+  sources,
 }: ScenarioModelerCardProps) {
   const [overrides, setOverrides] = useState<Partial<Record<ScenarioBaselineField, number | null>>>({})
   const [activePreset, setActivePreset] = useState<ScenarioPresetId | null>(DEFAULT_SCENARIO_PRESET)
   const [assumptions, setAssumptions] = useState<ScenarioAssumptionsByCase>(() => clonePreset(DEFAULT_SCENARIO_PRESET))
-  const [exitMultipleKind, setExitMultipleKind] = useState<ExitMultipleKind>('ev_fcf')
+  // Presets are starting points, not the user's view: nothing is computed until
+  // the user edits an assumption, picks a preset, or confirms the ones shown.
+  const [confirmed, setConfirmed] = useState(false)
 
   const baseline: ScenarioBaselineInputs = useMemo(
     () => ({
@@ -102,22 +94,22 @@ export function ScenarioModelerCard({
       netCashMillions: 'netCashMillions' in overrides ? (overrides.netCashMillions ?? null) : initialBaseline.netCashMillions,
       baseRevenueMillions:
         'baseRevenueMillions' in overrides ? (overrides.baseRevenueMillions ?? null) : initialBaseline.baseRevenueMillions,
-      baseFcfMillions: 'baseFcfMillions' in overrides ? (overrides.baseFcfMillions ?? null) : initialBaseline.baseFcfMillions,
     }),
     [initialBaseline, overrides],
   )
 
   const result = useMemo(
-    () => computeScenarioModel(baseline, assumptions, exitMultipleKind),
-    [baseline, assumptions, exitMultipleKind],
+    () => (confirmed ? computeScenarioModel(baseline, assumptions) : null),
+    [confirmed, baseline, assumptions],
   )
 
   const exportRows = () =>
-    buildScenarioExportRows({ subjectLabel, baseline, assumptions, exitMultipleKind, result })
+    buildScenarioExportRows({ subjectLabel, baseline, sources: currentSources(), assumptions, result })
 
   function applyPreset(presetId: ScenarioPresetId) {
     setActivePreset(presetId)
     setAssumptions(clonePreset(presetId))
+    setConfirmed(true)
   }
 
   function updateBaseline(field: ScenarioBaselineField, raw: string) {
@@ -128,15 +120,25 @@ export function ScenarioModelerCard({
     const parsed = parseOptionalNumber(raw)
     if (parsed === null) return
     setActivePreset(null)
+    setConfirmed(true)
     setAssumptions((prev) => ({
       ...prev,
       [caseKey]: { ...prev[caseKey], [field]: parsed },
     }))
   }
 
-  const fieldSource = (field: ScenarioBaselineField): 'Reported' | 'Override' | 'Input' => {
-    if (field in overrides) return 'Override'
-    return reportedFields.has(field) ? 'Reported' : 'Input'
+  const fieldSource = (field: ScenarioBaselineField): string => {
+    if (field in overrides) return 'Your input'
+    if (sources[field]) return sources[field]
+    return field === 'netCashMillions' ? 'Not certified · enter yours' : 'Enter yours'
+  }
+
+  function currentSources(): ScenarioBaselineSources {
+    const out: ScenarioBaselineSources = {}
+    for (const field of Object.keys(baseline) as ScenarioBaselineField[]) {
+      if (field in overrides || sources[field]) out[field] = fieldSource(field)
+    }
+    return out
   }
 
   const impliedMarketCapMillions =
@@ -148,19 +150,12 @@ export function ScenarioModelerCard({
     <Card
       testId="scenario-modeler-card"
       headingId="scenario-modeler-heading"
-      heading="Pod Scenario Modeler · 5Y Sensitivity"
+      heading="Your Scenario Modeler · 5Y"
       action={
         <div className="flex flex-wrap items-center gap-2">
-          <SegmentedToggle
-            options={EXIT_MULTIPLE_OPTIONS}
-            value={exitMultipleKind}
-            onChange={setExitMultipleKind}
-            ariaLabel="Exit multiple basis"
-            testIdPrefix="scenario-multiple"
-          />
           <CopyButton
             label="Copy TSV"
-            what="pod scenario model"
+            what="your scenario model"
             purpose="for a spreadsheet"
             text={() => toTsv(exportRows())}
           />
@@ -168,7 +163,7 @@ export function ScenarioModelerCard({
             type="button"
             data-testid="scenario-export-csv"
             onClick={() => downloadCsv(csvFilename(subjectLabel), exportRows())}
-            aria-label="Export pod scenario model as CSV"
+            aria-label="Export your scenario model as CSV"
             className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-hover hover:text-fg"
           >
             <Download aria-hidden="true" className="h-3 w-3" strokeWidth={1.8} />
@@ -177,11 +172,11 @@ export function ScenarioModelerCard({
         </div>
       }
     >
-      {/* Band 1: Reported Baseline Facts (editable overrides) */}
+      {/* Band 1: baseline, each value labelled with where it came from */}
       <div className="flex flex-col gap-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
-            Reported Baseline Facts
+            Baseline
           </span>
           {impliedMarketCapMillions !== null && (
             <span className="num text-[11px] text-faint">
@@ -189,7 +184,7 @@ export function ScenarioModelerCard({
             </span>
           )}
         </div>
-        <div className="grid grid-cols-2 gap-2 @lg:grid-cols-5">
+        <div className="grid grid-cols-2 gap-2 @lg:grid-cols-4">
           <BaselineInput
             id="scenario-baseline-price"
             label={`Price (${baseline.currency})`}
@@ -208,7 +203,7 @@ export function ScenarioModelerCard({
           />
           <BaselineInput
             id="scenario-baseline-netcash"
-            label="Net Cash / Debt ($M)"
+            label="Net Cash ($M, debt negative)"
             source={fieldSource('netCashMillions')}
             value={baseline.netCashMillions}
             step={10}
@@ -222,25 +217,17 @@ export function ScenarioModelerCard({
             step={10}
             onChange={(raw) => updateBaseline('baseRevenueMillions', raw)}
           />
-          <BaselineInput
-            id="scenario-baseline-fcf"
-            label="Base FCF ($M, ref)"
-            source={fieldSource('baseFcfMillions')}
-            value={baseline.baseFcfMillions}
-            step={10}
-            onChange={(raw) => updateBaseline('baseFcfMillions', raw)}
-          />
         </div>
       </div>
 
-      {/* Band 2: Explicitly labelled User / Analyst Assumptions */}
+      {/* Band 2: the user's assumptions */}
       <div className={`flex flex-col gap-3 ${INSET_SURFACE_CLASS} p-3`}>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <span className="rounded bg-accent-soft px-2 py-0.5 text-[10.5px] font-semibold uppercase tracking-wide text-accent-ink">
               {ASSUMPTIONS_LABEL}
             </span>
-            <span className="text-[11px] text-faint">Interactive · Not reported facts</span>
+            <span className="text-[11px] text-faint">Not reported facts · presets are starting points</span>
           </div>
           <div className="flex flex-wrap gap-1">
             {PRESET_LIST.map((preset) => {
@@ -305,50 +292,49 @@ export function ScenarioModelerCard({
         </div>
       </div>
 
-      {/* Band 3: Live 3-Case Outputs + Risk/Reward Skew */}
-      {!result.valid ? (
+      {/* Band 3: outputs of the user's scenario, shown only once they are the user's */}
+      {result === null ? (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-xs text-muted">
+            No value is shown until these assumptions are yours. Edit any assumption, pick a preset, or use the ones shown.
+          </p>
+          <button
+            type="button"
+            data-testid="scenario-confirm"
+            onClick={() => setConfirmed(true)}
+            className="rounded border border-accent-border bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent-ink"
+          >
+            Use these assumptions
+          </button>
+        </div>
+      ) : !result.valid ? (
         <p className="text-xs text-muted">
-          Enter baseline inputs ({result.missingInputs.join(', ')}) above to compute live Bear / Base / Bull sensitivity, implied 5Y IRR, and Risk/Reward Skew.
+          Enter {result.missingInputs.join(', ')} above to compute your scenario.
         </p>
       ) : (
-        <div className="flex flex-col gap-3">
+        <div data-testid="scenario-outputs" className="flex flex-col gap-3">
+          <span className="text-[11px] font-semibold uppercase tracking-wide text-muted">
+            Your scenario · not a forecast or price target
+          </span>
           <div className="grid grid-cols-1 gap-2 @sm:grid-cols-3">
-            <div className={`${INSET_SURFACE_CLASS} flex flex-col gap-0.5 p-2.5`}>
-              <span className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
-                Risk/Reward Skew
+            <OutputTile label="Base case value / share (PV)">
+              {formatCurrency2(result.cases.base.pvValuePerShare, baseline.currency)}
+            </OutputTile>
+            <OutputTile label={`Base case 5Y IRR · hurdle ${assumptions.base.hurdleRatePct.toFixed(1)}%`}>
+              {result.cases.base.impliedIrrPct === null ? '—' : `${result.cases.base.impliedIrrPct.toFixed(2)}%`}
+            </OutputTile>
+            <OutputTile label="(Bull − P) / (P − Bear)">
+              <span data-testid="scenario-skew-value">
+                {result.riskRewardSkew === null ? '—' : `${result.riskRewardSkew.toFixed(2)}×`}
               </span>
-              <span data-testid="scenario-skew-value" className="num text-base font-semibold text-fg">
-                {result.riskRewardSkew === null ? 'N/A' : `${result.riskRewardSkew.toFixed(2)}×`}
-              </span>
-              <span className="text-[11px] text-faint">{result.skewLabel} · (Bull − P) / (P − Bear)</span>
-            </div>
-            <div className={`${INSET_SURFACE_CLASS} flex flex-col gap-0.5 p-2.5`}>
-              <span className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
-                Base Implied Value (PV)
-              </span>
-              <span className="num text-base font-semibold text-fg">
-                {formatCurrency2(result.cases.base.pvValuePerShare, baseline.currency)}
-              </span>
-              <span className={`num text-[11px] ${pctToneClass(result.cases.base.conditionalPriceGapPct)}`}>
-                {formatSignedPct(result.cases.base.conditionalPriceGapPct)} vs spot
-              </span>
-            </div>
-            <div className={`${INSET_SURFACE_CLASS} flex flex-col gap-0.5 p-2.5`}>
-              <span className="text-[10.5px] font-medium uppercase tracking-wide text-muted">
-                Base Implied 5Y IRR
-              </span>
-              <span className="num text-base font-semibold text-fg">
-                {result.cases.base.impliedIrrPct === null ? '—' : `${result.cases.base.impliedIrrPct.toFixed(2)}%`}
-              </span>
-              <span className="text-[11px] text-faint">Bisection · hurdle {assumptions.base.hurdleRatePct.toFixed(1)}%</span>
-            </div>
+            </OutputTile>
           </div>
 
           <div className="-mx-2 overflow-x-auto px-2">
             <table className="w-full min-w-[460px] text-xs">
               <thead>
                 <tr className="border-b border-line text-muted">
-                  <th className="py-1.5 pr-3 text-left font-medium">Metric</th>
+                  <th className="py-1.5 pr-3 text-left font-medium">Your scenario</th>
                   {result.ordered.map((c) => (
                     <th key={c.key} className="px-2 py-1.5 text-right font-medium">
                       {c.label}
@@ -357,69 +343,54 @@ export function ScenarioModelerCard({
                 </tr>
               </thead>
               <tbody>
-                <tr className="border-b border-line/60">
-                  <td className="py-1.5 pr-3 text-fg-soft">Year-5 Revenue ($M)</td>
-                  {result.ordered.map((c) => (
-                    <td key={c.key} className="num px-2 py-1.5 text-right text-fg">
-                      {c.year5RevenueMillions.toLocaleString('en-US', { maximumFractionDigits: 1 })}
-                    </td>
-                  ))}
-                </tr>
-                <tr className="border-b border-line/60">
-                  <td className="py-1.5 pr-3 text-fg-soft">Year-5 FCF ($M)</td>
-                  {result.ordered.map((c) => (
-                    <td key={c.key} className="num px-2 py-1.5 text-right text-fg">
-                      {c.year5FcfMillions.toLocaleString('en-US', { maximumFractionDigits: 1 })}
-                    </td>
-                  ))}
-                </tr>
-                <tr className="border-b border-line/60">
-                  <td className="py-1.5 pr-3 text-fg-soft">Year-5 Exit Value / Share</td>
-                  {result.ordered.map((c) => (
-                    <td key={c.key} className="num px-2 py-1.5 text-right text-fg">
-                      {formatCurrency2(c.exitValuePerShare, baseline.currency)}
-                    </td>
-                  ))}
-                </tr>
-                <tr className="border-b border-line/60">
-                  <td className="py-1.5 pr-3 text-fg-soft">Implied Value / Share (PV)</td>
-                  {result.ordered.map((c) => (
-                    <td key={c.key} className="num px-2 py-1.5 text-right font-medium text-fg">
-                      {formatCurrency2(c.pvValuePerShare, baseline.currency)}
-                    </td>
-                  ))}
-                </tr>
-                <tr className="border-b border-line/60">
-                  <td className="py-1.5 pr-3 text-fg-soft">Conditional Price Gap (V − P) / P</td>
-                  {result.ordered.map((c) => (
-                    <td
-                      key={c.key}
-                      data-testid={`scenario-gap-${c.key}`}
-                      className={`num px-2 py-1.5 text-right font-medium ${pctToneClass(c.conditionalPriceGapPct)}`}
-                    >
-                      {formatSignedPct(c.conditionalPriceGapPct)}
-                    </td>
-                  ))}
-                </tr>
-                <tr>
-                  <td className="py-1.5 pr-3 text-fg-soft">Implied 5Y IRR</td>
-                  {result.ordered.map((c) => (
-                    <td key={c.key} className="num px-2 py-1.5 text-right font-medium text-fg">
-                      {c.impliedIrrPct === null ? '—' : `${c.impliedIrrPct.toFixed(2)}%`}
-                    </td>
-                  ))}
-                </tr>
+                {OUTPUT_ROWS.map((row) => (
+                  <tr key={row.label} className="border-b border-line/60 last:border-b-0">
+                    <td className="py-1.5 pr-3 text-fg-soft">{row.label}</td>
+                    {result.ordered.map((c) => (
+                      <td
+                        key={c.key}
+                        data-testid={row.testId ? `${row.testId}-${c.key}` : undefined}
+                        className="num px-2 py-1.5 text-right text-fg"
+                      >
+                        {row.format(c, baseline.currency)}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>
 
           <p className="text-[11px] text-faint">
-            Terminal exit-multiple model (EV₅ + baseline net cash); outputs depend on {ASSUMPTIONS_LABEL.toLowerCase()} and do not double-count interim FCF buybacks.
-            {result.cases.base.evToFcfNote ? ` ${result.cases.base.evToFcfNote}` : ''}
+            Year-5 FCF × your exit EV/FCF multiple, plus net cash, over year-5 shares, discounted at your hurdle rate. Interim FCF is not added.
           </p>
         </div>
       )}
     </Card>
+  )
+}
+
+const millions = (value: number) => value.toLocaleString('en-US', { maximumFractionDigits: 1 })
+
+const OUTPUT_ROWS: ReadonlyArray<{
+  label: string
+  testId?: string
+  format: (c: ScenarioCaseResult, currency: string) => string
+}> = [
+  { label: 'Year-5 Revenue ($M)', format: (c) => millions(c.year5RevenueMillions) },
+  { label: 'Year-5 FCF ($M)', format: (c) => millions(c.year5FcfMillions) },
+  { label: 'Year-5 Exit Value / Share', format: (c, cur) => formatCurrency2(c.exitValuePerShare, cur) },
+  { label: 'Value / Share (PV)', testId: 'scenario-pv', format: (c, cur) => formatCurrency2(c.pvValuePerShare, cur) },
+  { label: '(V − P) / P', testId: 'scenario-gap', format: (c) => formatSignedPct(c.conditionalPriceGapPct) },
+  { label: '5Y IRR', format: (c) => (c.impliedIrrPct === null ? '—' : `${c.impliedIrrPct.toFixed(2)}%`) },
+]
+
+function OutputTile({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div className={`${INSET_SURFACE_CLASS} flex flex-col gap-0.5 p-2.5`}>
+      <span className="text-[10.5px] font-medium uppercase tracking-wide text-muted">{label}</span>
+      <span className="num text-base font-semibold text-fg">{children}</span>
+    </div>
   )
 }
 
@@ -433,7 +404,7 @@ function BaselineInput({
 }: {
   id: string
   label: string
-  source: 'Reported' | 'Override' | 'Input'
+  source: string
   value: number | null
   step: number
   onChange: (raw: string) => void
@@ -442,7 +413,7 @@ function BaselineInput({
     <label htmlFor={id} className="flex flex-col gap-1">
       <span className="flex items-center justify-between gap-1 text-[10.5px] text-muted">
         <span className="truncate">{label}</span>
-        <span className={source === 'Reported' ? 'text-positive' : 'text-faint'}>{source}</span>
+        <span className="text-faint">{source}</span>
       </span>
       <input
         id={id}

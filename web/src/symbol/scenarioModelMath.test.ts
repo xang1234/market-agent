@@ -18,8 +18,6 @@ const BASELINE: ScenarioBaselineInputs = {
   dilutedSharesMillions: 100, // $10B market cap
   netCashMillions: 1_000,     // $1B net cash
   baseRevenueMillions: 2_000, // $2B revenue
-  baseFcfMillions: 400,       // $400M FCF
-  ebitdaMarginPct: 28,
   currency: 'USD',
 }
 
@@ -43,7 +41,7 @@ test('solveImpliedIrrBisection converges to the exact 5-year annualized return',
 
 test('computeScenarioModel computes Year-5 revenue, FCF, PV, conditional price gap, IRR, and skew', () => {
   const assumptions = SCENARIO_PRESETS.base.cases
-  const result = computeScenarioModel(BASELINE, assumptions, 'ev_fcf')
+  const result = computeScenarioModel(BASELINE, assumptions)
 
   assert.equal(result.valid, true)
   if (!result.valid) return
@@ -77,98 +75,86 @@ test('computeScenarioModel computes Year-5 revenue, FCF, PV, conditional price g
 test('computeScenarioModel handles missing baseline, zero bear downside, and negative skew cleanly', () => {
   const missing = computeScenarioModel(
     { ...BASELINE, baseRevenueMillions: null, dilutedSharesMillions: null },
-    SCENARIO_PRESETS[DEFAULT_SCENARIO_PRESET].cases,
-    'ev_fcf',
+    SCENARIO_PRESETS[DEFAULT_SCENARIO_PRESET].cases
   )
   assert.equal(missing.valid, false)
   assert.deepEqual(missing.missingInputs, ['Diluted shares', 'Base revenue'])
   assert.equal(missing.riskRewardSkew, null)
 
+  // A blank net cash is missing, never zero debt.
+  const noNetCash = computeScenarioModel({ ...BASELINE, netCashMillions: null }, SCENARIO_PRESETS.base.cases)
+  assert.equal(noNetCash.valid, false)
+  assert.deepEqual(noNetCash.missingInputs, ['Net cash'])
+
   // High bear case above current price: P - Bear <= 0 -> null skew (no divide-by-zero / Infinity)
   const cheap = computeScenarioModel(
     { ...BASELINE, currentPrice: 20 },
-    SCENARIO_PRESETS.compounder.cases,
-    'ev_fcf',
+    SCENARIO_PRESETS.compounder.cases
   )
   assert.equal(cheap.valid, true)
   assert.equal(cheap.riskRewardSkew, null)
-  assert.equal(cheap.skewLabel, 'No Bear downside')
 
   // Very expensive current price above bull PV: negative skew reported honestly
   const expensive = computeScenarioModel(
     { ...BASELINE, currentPrice: 500 },
-    SCENARIO_PRESETS.short_derate.cases,
-    'ev_fcf',
+    SCENARIO_PRESETS.short_derate.cases
   )
   assert.equal(expensive.valid, true)
   assert.ok(expensive.riskRewardSkew !== null && expensive.riskRewardSkew < 0)
-  assert.match(expensive.skewLabel, /Negative/)
 })
 
-test('computeScenarioModel uses EV/EBITDA margin when selected and labels proxy fallback', () => {
-  const withEbitda = computeScenarioModel(BASELINE, SCENARIO_PRESETS.base.cases, 'ev_ebitda')
-  const withFcf = computeScenarioModel(BASELINE, SCENARIO_PRESETS.base.cases, 'ev_fcf')
-  assert.equal(withEbitda.valid, true)
-  assert.equal(withFcf.valid, true)
-  if (!withEbitda.valid || !withFcf.valid) return
-  assert.equal(withEbitda.cases.base.evToFcfNote, null)
-  assert.ok(withEbitda.cases.base.year5EvMillions > withFcf.cases.base.year5EvMillions)
+const INCOME: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency'> = {
+  fiscal_year: 2027,
+  reporting_currency: 'USD',
+  lines: [
+    { metric_key: 'revenue', value_num: 100, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
+    { metric_key: 'net_income', value_num: 20, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
+    { metric_key: 'eps_diluted', value_num: 10, unit: 'per_share', scale: 1, coverage_level: 'full' },
+    { metric_key: 'weighted_average_diluted_shares', value_num: 2_500, unit: 'shares', scale: 1_000_000, coverage_level: 'full' },
+  ],
+}
 
-  const withoutEbitda = computeScenarioModel({ ...BASELINE, ebitdaMarginPct: null }, SCENARIO_PRESETS.base.cases, 'ev_ebitda')
-  assert.equal(withoutEbitda.valid, true)
-  if (!withoutEbitda.valid) return
-  assert.match(withoutEbitda.cases.base.evToFcfNote ?? '', /FCF margin proxy/i)
-})
-
-test('extractScenarioBaseline reads reported price, revenue, FCF, net cash, and derived shares', () => {
+test('extractScenarioBaseline prefills only sourced figures, each labelled with its fiscal year', () => {
   const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency'> = { latest_price: 150, currency: 'USD' }
-  const income: Pick<NormalizedStatement, 'lines'> = {
-    lines: [
-      { metric_key: 'revenue', value_num: 100, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-      { metric_key: 'net_income', value_num: 20, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-      { metric_key: 'eps_diluted', value_num: 10, unit: 'per_share', scale: 1, coverage_level: 'full' },
-    ],
-  }
-  const balance: Pick<NormalizedStatement, 'lines'> = {
-    lines: [
-      { metric_key: 'cash_and_equivalents', value_num: 30, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-      { metric_key: 'short_term_investments', value_num: 10, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-      { metric_key: 'long_term_debt_noncurrent', value_num: 15, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-    ],
-  }
-  const cashflow: Pick<NormalizedStatement, 'lines'> = {
-    lines: [
-      { metric_key: 'operating_cash_flow', value_num: 28, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-      { metric_key: 'capex', value_num: -4, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
-    ],
-  }
+  const { baseline, sources } = extractScenarioBaseline({ quote, income: INCOME })
+  assert.deepEqual(baseline, {
+    currentPrice: 150,
+    baseRevenueMillions: 100_000,
+    dilutedSharesMillions: 2_500, // the reported line, not net income / EPS
+    netCashMillions: null, // no certified net cash reaches the web
+    currency: 'USD',
+  })
+  assert.deepEqual(sources, {
+    currentPrice: 'Quote',
+    baseRevenueMillions: 'Reported FY2027',
+    dilutedSharesMillions: 'Reported FY2027',
+  })
 
-  const { baseline, reportedFields } = extractScenarioBaseline({ quote, income, balance, cashflow })
-  assert.equal(baseline.currentPrice, 150)
-  assert.equal(baseline.baseRevenueMillions, 100_000)
-  assert.equal(baseline.baseFcfMillions, 24_000)
-  assert.equal(baseline.netCashMillions, 25_000)
-  assert.equal(baseline.dilutedSharesMillions, 2_000)
-  assert.deepEqual(
-    [...reportedFields].sort(),
-    ['baseFcfMillions', 'baseRevenueMillions', 'currentPrice', 'dilutedSharesMillions', 'netCashMillions'],
-  )
+  // Without the reported shares line, shares are left for the user rather than derived.
+  const noShares = extractScenarioBaseline({
+    quote,
+    income: { ...INCOME, lines: INCOME.lines.filter((l) => l.metric_key !== 'weighted_average_diluted_shares') },
+  })
+  assert.equal(noShares.baseline.dilutedSharesMillions, null)
+  assert.equal(noShares.sources.dilutedSharesMillions, undefined)
+
+  // Revenue in another currency than the price is not prefilled.
+  const eur = extractScenarioBaseline({ quote, income: { ...INCOME, reporting_currency: 'EUR' } })
+  assert.equal(eur.baseline.baseRevenueMillions, null)
+  assert.deepEqual(eur.sources, { currentPrice: 'Quote' })
 })
 
-test('buildScenarioExportRows separates Reported Baseline from User / Analyst Assumptions', () => {
+test('buildScenarioExportRows labels each baseline source and the scenario as the user\'s', () => {
   const assumptions = SCENARIO_PRESETS.base.cases
-  const result = computeScenarioModel(BASELINE, assumptions, 'ev_fcf')
-  const rows = buildScenarioExportRows({
-    subjectLabel: 'NVDA',
-    baseline: BASELINE,
-    assumptions,
-    exitMultipleKind: 'ev_fcf',
-    result,
-  })
+  const result = computeScenarioModel(BASELINE, assumptions)
+  const sources = { currentPrice: 'Quote', netCashMillions: 'Your input' }
+  const rows = buildScenarioExportRows({ subjectLabel: 'NVDA', baseline: BASELINE, sources, assumptions, result })
   const flat = rows.map((r) => r.join(' | ')).join('\n')
-  assert.match(flat, /User \/ Analyst Assumptions/)
-  assert.match(flat, /Reported Baseline/)
-  assert.match(flat, /Risk\/Reward Skew/)
-  assert.match(flat, /Implied 5Y IRR/)
-  assert.match(flat, /Bear.*Base.*Bull/)
+  assert.match(flat, /Source \| Quote \| User input \| Your input \| User input/)
+  assert.match(flat, /Your Assumptions/)
+  assert.match(flat, /Your Scenario Outputs/)
+  assert.doesNotMatch(flat, /Reported|EBITDA/)
+
+  const unconfirmed = buildScenarioExportRows({ subjectLabel: 'NVDA', baseline: BASELINE, sources, assumptions, result: null })
+  assert.doesNotMatch(unconfirmed.map((r) => r.join(' | ')).join('\n'), /Outputs|Value \/ Share/)
 })
