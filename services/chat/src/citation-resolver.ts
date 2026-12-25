@@ -29,7 +29,15 @@ export type CitationWarning = Readonly<{
 
 // A figure in the writer's Markdown that a tag bound to its entry, at its offsets there.
 // "unit_changed": the writer's unit was not the entry's, so the corrected chip changed what the sentence states.
-export type BoundFigure = Readonly<{ start: number; end: number; id: string; correction: "none" | "same_unit" | "unit_changed" }>;
+// "same_unit" with material=true: the written figure drifted materially from the dossier (>5% relative, >1 pp, >1x multiple, or opposite sign).
+export type BoundFigure = Readonly<{
+  start: number;
+  end: number;
+  id: string;
+  correction: "none" | "same_unit" | "unit_changed";
+  material?: boolean;
+  expected?: string;
+}>;
 
 export type ResolvedCitations = Readonly<{
   segments: ReadonlyArray<CitationSegment>;
@@ -186,6 +194,8 @@ function exact(text: string): ExactRational | null {
 }
 
 const HUNDRED = exact("100")!;
+const ONE = exact("1")!;
+const TWENTY = exact("20")!;
 
 type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
@@ -262,14 +272,33 @@ function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: st
     writtenMatches(written, figure) && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true));
 }
 
-function labelReplacement(entry: Numeric, written: Written, lead: string, rest: string): string | null {
+function labelTarget(entry: Numeric, written: Written, lead: string, rest: string): { value_text: string; numeric_value: string; unit: DossierUnit } | null {
   if (entry.kind !== "derived") return null;
   const hit = (entry.label_figures ?? []).find((figure) =>
     figure.value_text !== undefined &&
     !(figure.unit === "shares" && written.dollar) &&
     LABEL_CONTEXT[figure.unit]?.(lead, rest) === true);
   if (!hit?.value_text) return null;
-  return hit.unit === "shares" && SHARE_WORD.test(rest) ? hit.value_text.replace(/\s+shares$/iu, "") : hit.value_text;
+  const value_text = hit.unit === "shares" && SHARE_WORD.test(rest) ? hit.value_text.replace(/\s+shares$/iu, "") : hit.value_text;
+  return { value_text, numeric_value: hit.numeric_value, unit: hit.unit };
+}
+
+function isMaterialMismatch(written: ExactRational, actual: ExactRational, unit: DossierUnit): boolean {
+  const wSign = rationalSign(written);
+  const aSign = rationalSign(actual);
+  if (wSign !== 0 && aSign !== 0 && wSign !== aSign) return true;
+  const diff = abs(subtractRationals(written, actual)!);
+  const mag = abs(actual);
+  if (unit === "percent" || unit === "percentage_points") {
+    return compareRationals(diff, ONE) > 0;
+  }
+  if (unit === "multiple" && compareRationals(diff, ONE) > 0) return true;
+  return aSign === 0 ? wSign !== 0 : compareRationals(multiplyRationals(diff, TWENTY)!, mag) > 0;
+}
+
+function sameUnitMaterial(written: Written, target: Readonly<{ numeric_value: string; unit: DossierUnit }>): boolean {
+  const actual = exact(target.numeric_value);
+  return actual !== null && isMaterialMismatch(written.value, actual, target.unit);
 }
 
 function leadOf(before: string, written: Written): string {
@@ -447,11 +476,14 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // is corrected in place rather than surviving unchecked or being duplicated at the tag.
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
-        if (!COMPATIBLE[owner.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
-        figures.push({ start: at + wrong.start, end: at + wrong.end, id: owner.id, correction: incompatibleNumericCorrection ? "unit_changed" : "same_unit" });
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
-        const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
+        const target = labelTarget(owner, wrong.written, prefix, tail) ?? owner;
+        if (!COMPATIBLE[target.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
+        const correction = incompatibleNumericCorrection ? "unit_changed" : "same_unit";
+        const material = correction === "same_unit" && sameUnitMaterial(wrong.written, target);
+        const expected = target.value_text;
+        figures.push({ start: at + wrong.start, end: at + wrong.end, id: owner.id, correction, ...(material ? { material: true, expected } : {}) });
         warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
         before = prefix;
@@ -486,17 +518,20 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
         const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
         const holds = matchesAtTag(owner);
+        const lead = written ? leadOf(before, written) : before;
+        const target = written && !holds ? (labelTarget(owner, written, lead, "") ?? owner) : owner;
+        const expected = target.value_text;
         if (written) {
-          const start = at + leadOf(before, written).length;
-          const correction = holds ? "none" : COMPATIBLE[owner.unit].includes(written.kind) ? "same_unit" : "unit_changed";
-          figures.push({ start, end: start + written.token.length, id: owner.id, correction });
-          before = leadOf(before, written);
+          const start = at + lead.length;
+          const correction = holds ? "none" : COMPATIBLE[target.unit].includes(written.kind) ? "same_unit" : "unit_changed";
+          const material = correction === "same_unit" && sameUnitMaterial(written, target);
+          figures.push({ start, end: start + written.token.length, id: owner.id, correction, ...(material ? { material: true, expected } : {}) });
+          before = lead;
         } else {
           figures.push({ start: match.index, end: after, id: owner.id, correction: "none" });
         }
-        const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
-          if (!COMPATIBLE[owner.unit].includes(written.kind)) incompatibleNumericCorrection = written;
+          if (!COMPATIBLE[target.unit].includes(written.kind)) incompatibleNumericCorrection = written;
           warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         }
         out.push(numericSegment(owner, holds ? written!.token.trim() : expected));

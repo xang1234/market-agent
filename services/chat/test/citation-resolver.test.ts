@@ -583,3 +583,25 @@ test("scaled non-dollar counts match expanded plain counts in inline claim check
   assert.deepEqual(resolveDossierCitations("It serves 10.4 million customers [C26].", extended).warnings, []);
   assert.deepEqual(resolveDossierCitations("It serves 10,400,000 customers [C20].", extended).warnings.map((w) => [w.kind, w.id]), [["unsealable", "C20"]]);
 });
+
+test("same_unit corrections mark material drift separately from tiny rounding slips", () => {
+  const multiple: DossierEntry = {
+    kind: "derived", id: "D9", ...base, label: "EV / FCF", period: "FY2026",
+    value_text: "20.00x", numeric_value: "20", unit: "multiple", formula: "EV / FCF",
+    primary_fact_id: null, operand_fact_ids: [], source_ids: [SRC], bindings: [],
+  };
+  const custom: TurnDossier = { ...DOSSIER, entries: new Map([...DOSSIER.entries, [multiple.id, multiple]]) };
+  const fig = (markdown: string) => resolveDossierCitations(markdown, custom).figures[0]!;
+
+  // Tiny rounding slips stay benign (same_unit, material not true).
+  assert.deepEqual([fig("Revenue was $62.5B [F1].").correction, Boolean(fig("Revenue was $62.5B [F1].").material)], ["same_unit", false]);
+  assert.deepEqual([fig("Gross margin was 74.9% [D1].").correction, Boolean(fig("Gross margin was 74.9% [D1].").material)], ["same_unit", false]);
+  assert.deepEqual([fig("Multiple was 20.5x [D9].").correction, Boolean(fig("Multiple was 20.5x [D9].").material)], ["same_unit", false]);
+
+  // Material same_unit drift (>5% amount, >1 pp percent, >1x or >5% multiple, or sign flip) is marked material.
+  assert.deepEqual([fig("Revenue was $71.4B [F1].").correction, fig("Revenue was $71.4B [F1].").material], ["same_unit", true]);
+  assert.deepEqual([fig("Gross margin was 45% [D1].").correction, fig("Gross margin was 45% [D1].").material], ["same_unit", true]);
+  assert.deepEqual([fig("Multiple was 25.0x [D9].").correction, fig("Multiple was 25.0x [D9].").material], ["same_unit", true]);
+  assert.deepEqual([fig("Loss was $134M [D3].").correction, fig("Loss was $134M [D3].").material], ["same_unit", true]);
+  assert.deepEqual([fig("Revenue was $71.4B in Q4 FY2026 [F1].").correction, fig("Revenue was $71.4B in Q4 FY2026 [F1].").material], ["same_unit", true]);
+});
