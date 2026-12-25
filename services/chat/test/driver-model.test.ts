@@ -14,7 +14,8 @@ import {
   type DriverValue,
   type Given,
 } from "../src/driver-model.ts";
-import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, year } from "./dossier-fixtures.ts";
+import { buildPeerCompSheet } from "../src/peer-comp-sheet.ts";
+import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
 
 const filed = (value: string): Given => ({ value, kind: "reported_fact" });
 const observed = (value: string): Given => ({ value, kind: "market_observation" });
@@ -337,7 +338,7 @@ test("computeRiskRewardSkew: computes exact upside/downside and skew ratio acros
 // EV/EBIT 20x, no D&A so no EV/EBITDA.
 // `currency` is the filings' currency and `priceCurrency` the price's, both USD unless given.
 type IssuerFigures = Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex?: string; shares: string; cash: string; debt: string; price: string; currency?: string; priceCurrency?: string }>;
-function issuer(ticker: string, o: IssuerFigures, segments: ReadonlyArray<SegmentFactRow> = [], more: Partial<CompanyRead> = {}): CompanyRead {
+function issuer(ticker: string, o: IssuerFigures, segments: ReadonlyArray<SegmentFactRow> = [], more: Partial<CompanyRead> = {}, extra: ReadonlyArray<FactRow> = []): CompanyRead {
   const listingId = stableUuid(`driver-test:listing:${ticker}`);
   const rows: FactRow[] = [
     ...year(o.fyEnd, 2026, {
@@ -348,6 +349,7 @@ function issuer(ticker: string, o: IssuerFigures, segments: ReadonlyArray<Segmen
     fact("cash_and_equivalents", "point", o.fyEnd, o.cash, { fiscal_year: 2026, fiscal_period: "FY" }),
     fact("total_debt", "point", o.fyEnd, o.debt, { fiscal_year: 2026, fiscal_period: "FY" }),
     fact("shares_outstanding", "point", "2026-07-01", o.shares, { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-15T00:00:00.000Z" }),
+    ...extra,
   ].map((row) => ({ ...row, ...(o.currency && row.currency !== null ? { currency: o.currency } : {}), fact_id: stableUuid(`driver-test:fact:${ticker}:${row.metric_key}:${row.period_kind}:${row.period_end}`), source_id: stableUuid(`driver-test:source:${ticker}`) }));
   return companyRead(rows, {
     issuer_id: stableUuid(`driver-test:${ticker}`),
@@ -428,6 +430,63 @@ test("runDriverModelTool: anchors only to peers the sheet calendarizes with the 
   assert.equal(run.status, "declined", JSON.stringify(run));
   assert.equal((run as { reason_code: string }).reason_code, "no_peer_anchor");
   assert.match((run as { text: string }).text, /GAMMA ends 2025-12-31, more than 45 days from 2026-06-30/u);
+});
+
+test("runDriverModelTool: anchors when the quarters on file stop before a later fiscal year, as between a 10-K and the next 10-Q", () => {
+  // Quarters only through Q3 (2025-09-30) beside a fiscal year ending 2025-12-31: the multiples are the fiscal year's, and so
+  // is the sheet's latest twelve months.
+  const throughQ3 = (revenue: string): FactRow[] => [
+    ...year("2024-12-31", 2025, { revenue }),
+    ...["03-31", "06-30", "09-30"].flatMap((day, index) => [
+      ...quarter(`2025-${day}`, 2026, `Q${index + 1}`, { revenue: String(BigInt(revenue) / 4n) }),
+      ...quarter(`2024-${day}`, 2025, `Q${index + 1}`, { revenue: String(BigInt(revenue) / 4n) }),
+    ]),
+  ];
+  const fyEnd = "2025-12-31";
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      issuer("ALPHA", { fyEnd, revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" }, [], {}, throughQ3("100000000000")),
+      issuer("BETA", { ...BETA, fyEnd }, [], {}, throughQ3(BETA.revenue)),
+      issuer("GAMMA", { ...GAMMA, fyEnd }, [], {}, throughQ3(GAMMA.revenue)),
+    ],
+  });
+  const run = runDriverModelTool(dossier, drivers());
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  assert.equal(run.result.inputs.find((item) => item.label === "Exit multiple (ev_to_fcf)")!.basis, "anchored to the peer EV / LTM FCF 20.00x (GAMMA) to 25.00x (BETA) across 2 peers");
+});
+
+test("runDriverModelTool: anchors to the peers the sheet's statistics count, though the target's revenue LTM ends earlier", () => {
+  // All three close 2025-12-31 and have filed through 2026-06-30. ALPHA's year-ago revenue quarters are not on file, so its
+  // revenue, and the sheet's reference end, stay at the fiscal year; its operating income forms an LTM to 2026-06-30, as
+  // the peers' do, so its EV / LTM EBIT and theirs cover one period and the row's statistics count both peers.
+  const halves = (values: Readonly<Record<string, string>>, yearAgo: Readonly<Record<string, string>>): FactRow[] => ["03-31", "06-30"].flatMap((day, index) => [
+    ...quarter(`2026-${day}`, 2026, `Q${index + 1}`, values),
+    ...quarter(`2025-${day}`, 2025, `Q${index + 1}`, yearAgo),
+  ]);
+  const quarterOf = (o: Readonly<{ revenue: string; operatingIncome: string }>) => ({ revenue: String(BigInt(o.revenue) / 4n), operating_income: String(BigInt(o.operatingIncome) / 4n) });
+  const fyEnd = "2025-12-31";
+  const alpha = { fyEnd, revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" };
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      issuer("ALPHA", alpha, [], {}, halves(quarterOf(alpha), { operating_income: quarterOf(alpha).operating_income })),
+      issuer("BETA", { ...BETA, fyEnd }, [], {}, halves(quarterOf(BETA), quarterOf(BETA))),
+      issuer("GAMMA", { ...GAMMA, fyEnd }, [], {}, halves(quarterOf(GAMMA), quarterOf(GAMMA))),
+    ],
+  });
+  const sheet = buildPeerCompSheet(dossier, { target: "ALPHA" });
+  assert.equal(sheet.status, "ok");
+  assert.equal(sheet.reference_ltm_end_date, fyEnd);
+  const ebit = sheet.metrics.find((m) => m.key === "ev_to_ltm_ebit")!;
+  assert.deepEqual(ebit.cells.map((cell) => cell.status === "ok" ? [cell.company, cell.period_end, cell.in_statistics] : [cell.company]), [
+    ["ALPHA", "2026-06-30", true], ["BETA", "2026-06-30", true], ["GAMMA", "2026-06-30", true],
+  ]);
+  assert.ok(ebit.peer_median !== null);
+
+  const run = runDriverModelTool(dossier, drivers({ exit_metric: "ev_to_ebit", exit_multiple: "20" }));
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  assert.equal(run.anchors[0]!.peers, 2);
 });
 
 test("runDriverModelTool: an override is the agent's assumption and binds no fact", () => {

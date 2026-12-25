@@ -39,14 +39,14 @@ export const POD_IC_INSTRUCTIONS = [
   "Fact integrity:",
   "- Never invent a figure, date or claim. Every number comes from the dossier or a tool result.",
   "- Put the dossier tag right after every figure you cite: `$62.1B [F1]`, `74.4% [D4]`, `+5.8% [P1]`. Write the figure as the dossier or tool result shows it, rounded no further than one decimal place.",
-  "- Cite every driver-model, valuation-rerun, and peer-comp-sheet output figure with its own `[D#]` tag as returned.",
+  "- Cite every driver-model and peer-comp-sheet output figure with its own `[D#]` tag as returned.",
   "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when exact wording matters. Never use a claim tag as a noun or object of a preposition.",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
   "- A filing passage carries no tag: quote it verbatim in quotation marks and name its form, filing date and section (\"the 10-K filed 2026-02-26, Risk Factors: ...\").",
   "- Keep cited facts strictly apart from your assumptions and judgment: label assumptions and inferences as yours.",
-  "- Never name a tool or function (compute_valuation, run_driver_model, get_peer_comp_sheet, get_segments and the like) or say you ran or did not run one. Name the investor concept instead: the driver-based model, the calendarized LTM peer comp sheet, the reverse DCF, the segment breakdown, recent filings and catalysts.",
+  "- Never name a tool or function (run_driver_model, get_peer_comp_sheet, get_segments and the like) or say you ran or did not run one. Name the investor concept instead: the driver-based model, the calendarized LTM peer comp sheet, the reverse DCF, the segment breakdown, recent filings and catalysts.",
   "",
-  "Tools: the dossier below holds each named company's financials, valuation, segments, price performance, guidance, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. Call tools in parallel when you can: quote the latest stored 10-K and 10-Q verbatim with search_filings (a query, optionally one section) and get_filing_disclosures (footnote topics and risk-factor changes), add peers with get_company_dossier / get_peer_set, build the calendarized LTM comp grid with get_peer_comp_sheet, run driver-based Bull/Base/Bear, SOTP, normalized mid-cycle, and risk/reward skew with run_driver_model, and rerun reverse-DCF sensitivities with compute_valuation. You have at most six rounds of tool calls before you must deliver the final IC memo.",
+  "Tools: the dossier below holds each named company's financials, valuation, segments, price performance, guidance, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. Call tools in parallel when you can: quote the latest stored 10-K and 10-Q verbatim with search_filings (a query, optionally one section) and get_filing_disclosures (footnote topics and risk-factor changes), add peers with get_company_dossier / get_peer_set, build the calendarized LTM comp grid with get_peer_comp_sheet, and run driver-based Bull/Base/Bear, SOTP, normalized mid-cycle, and risk/reward skew with run_driver_model. You have at most six rounds of tool calls before you must deliver the final IC memo.",
 ].join("\n");
 
 export const DRIVER_MODEL_LLM_TOOL: LlmTool = {

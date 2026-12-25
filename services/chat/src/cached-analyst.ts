@@ -205,7 +205,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   ]));
 
   checkSignal(signal);
-  const turn = turnTools(deps, db, { podIc, dossier: initial, read, notes, emit: context.emit, turnId }, signal);
+  const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "medium";
@@ -563,19 +563,14 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
 ];
 
-// Pod IC's tools: the factual ones, with the valuation rerun taking no required return, since the
-// hurdle is the owner's fixed setting (ADR 0007), then the driver model and the peer comp sheet.
+// Pod IC's tools: the factual ones but the valuation rerun, whose grid capitalizes at multiples nothing anchors
+// (ADR 0007), then the driver model and the peer comp sheet.
 export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [
-  ...TOOLS.map((tool) => {
-    if (tool.name !== VALUATION_TOOL) return tool;
-    const { required_return: _, ...properties } = tool.parameters.properties as JsonObject;
-    return { ...tool, parameters: { ...tool.parameters, properties } };
-  }),
+  ...TOOLS.filter((tool) => tool.name !== VALUATION_TOOL),
   ...POD_IC_TOOLS_EXTRA,
 ];
 
 type TurnState = Readonly<{
-  podIc: boolean;
   dossier: TurnDossier;
   read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>;
   notes: ReadonlyArray<string>;
@@ -759,7 +754,6 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
 
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
     [VALUATION_TOOL]: async (args) => {
-      if (state.podIc && args.required_return !== undefined) return invalid("in Pod IC the required return is the owner's fixed setting; leave required_return out");
       const result = computeValuation(live, args as unknown as ValuationRequest);
       if (result.status !== "ok") return json(result.status, result as unknown as JsonObject);
       const tagged = tagValuation(live, result);

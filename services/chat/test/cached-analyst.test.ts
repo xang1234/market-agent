@@ -1035,6 +1035,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       () => ({
         toolCalls: [
           call("get_peer_comp_sheet", { target: "NVDA" }),
+          // Not offered in Pod IC: its value grid capitalizes at multiples nothing anchors.
+          call("compute_valuation", { tickers_or_issuers: ["NVDA"], exit_multiples: [40] }),
           // One peer loaded, so an EV/EBIT exit has no range to sit in.
           call("run_driver_model", {
             company: "NVDA", mode: "operating_drivers", horizon_years: 3, revenue_growth: 0.2, target_operating_margin: 0.6,
@@ -1048,6 +1050,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
         const [drivers, skew] = results(request, "run_driver_model") as [{ status: string; reason_code: string }, { status: string; bull_vs_price: { value_text: string }; bull_vs_price_tag: string }];
         assert.equal(comp.status, "ok");
         assert.deepEqual([drivers.status, drivers.reason_code], ["declined", "no_peer_anchor"]);
+        const valuation = request.messages.filter((message) => message.role === "toolResult" && message.toolName === "compute_valuation").map((message) => String(message.content));
+        assert.deepEqual(valuation, ['refused (unknown_tool) no tool named "compute_valuation"'], "no unanchored value grid in Pod IC");
         assert.equal(skew.status, "ok");
         // NVDA's revenue ends 2026-01-25 and AMD's 2026-06-27, so their margins share no peer median; FY growth to 2025-12 and 2026-01 does.
         const growth = comp.metrics.find((m) => m.key === "ltm_revenue_growth_yoy")!;
@@ -1106,15 +1110,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
   });
 });
 
-test("factual TOOLS stays untouched while POD_IC_TOOLS appends run_driver_model and get_peer_comp_sheet, and its valuation takes no required return", () => {
+test("factual TOOLS stays untouched while POD_IC_TOOLS drops compute_valuation and appends run_driver_model and get_peer_comp_sheet", () => {
   assert.ok(!TOOLS.some((t) => t.name === "run_driver_model" || t.name === "get_peer_comp_sheet"));
   const properties = (tool: (typeof TOOLS)[number]) => Object.keys((tool.parameters as { properties: object }).properties);
   assert.ok(properties(TOOLS.find((t) => t.name === "compute_valuation")!).includes("required_return"));
-  POD_IC_TOOLS.slice(0, TOOLS.length).forEach((tool, i) => {
-    if (tool.name !== "compute_valuation") return assert.deepEqual(tool, TOOLS[i]);
-    assert.deepEqual(properties(tool), properties(TOOLS[i]!).filter((name) => name !== "required_return"));
-  });
-  assert.deepEqual(POD_IC_TOOLS.slice(TOOLS.length).map((t) => t.name), ["run_driver_model", "get_peer_comp_sheet"]);
+  // compute_valuation's grid capitalizes at multiples nothing anchors, so Pod IC does not offer it (ADR 0007).
+  const factual = TOOLS.filter((t) => t.name !== "compute_valuation");
+  assert.deepEqual(POD_IC_TOOLS.slice(0, factual.length), factual);
+  assert.deepEqual(POD_IC_TOOLS.slice(factual.length).map((t) => t.name), ["run_driver_model", "get_peer_comp_sheet"]);
 });
 
 test("compute_valuation's schema offers no negative share change and excludes netting buybacks against issuance (#916)", () => {

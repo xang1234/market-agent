@@ -39,9 +39,9 @@ export const PEER_COMP_SHEET_VERSION = "peer_comp_sheet.v1";
 
 export const CALENDAR_DAYS_APART = 45;
 
-// A figure ending within 45 days of the sheet's reference end is calendarized with it. The statistics keep to those
-// figures, and so do the driver model's peer anchors (ADR 0007).
-export function endsNearReference(end: string | null, referenceEnd: string | null): boolean {
+// A figure ending within 45 days of the end it is compared with is calendarized with it. The statistics keep to those
+// figures, and the driver model's peer anchors keep to the cells marked in_statistics (ADR 0007).
+function endsNearReference(end: string | null, referenceEnd: string | null): boolean {
   return end !== null && referenceEnd !== null && Math.abs(dayNumber(end) - dayNumber(referenceEnd)) <= CALENDAR_DAYS_APART;
 }
 const ZERO = rational("0")!;
@@ -76,26 +76,34 @@ export type CompStatValue = Readonly<{
   provenance: DerivedProvenance;
 }>;
 
+type CellFigure = Readonly<{
+  company: string;
+  issuer_id: string;
+  status: "ok";
+  value: CompStatValue;
+  // Existing dossier tag ([F#]/[D#]), or undefined when newly derived (tagged by tagPeerCompSheet).
+  tag?: string;
+  period: string;
+  // The end of the period the figure covers.
+  period_end: string | null;
+  formula?: string;
+}>;
+
+type MissingCell = Readonly<{
+  company: string;
+  issuer_id: string;
+  status: "missing";
+  value: null;
+  reason: string;
+}>;
+
 export type CompCell =
-  | Readonly<{
-    company: string;
-    issuer_id: string;
-    status: "ok";
-    value: CompStatValue;
-    // Existing dossier tag ([F#]/[D#]), or undefined when newly derived (tagged by tagPeerCompSheet).
-    tag?: string;
-    period: string;
-    // The end of the period the figure covers; a figure whose end is more than 45 days from the reference end stays out of the statistics.
-    period_end: string | null;
-    formula?: string;
-  }>
-  | Readonly<{
-    company: string;
-    issuer_id: string;
-    status: "missing";
-    value: null;
-    reason: string;
-  }>;
+  | (CellFigure & Readonly<{
+    // Whether the row's statistics count the figure: it ends within 45 days of reference_end, the end it is compared with.
+    in_statistics: boolean;
+    reference_end: string | null;
+  }>)
+  | MissingCell;
 
 export type SubjectVsPeerSpread = Readonly<{
   spread_pp?: CompStatValue;
@@ -228,20 +236,26 @@ function valuationLtmEnd(company: CompanyDossier): string | null {
   return qEnd !== null && (fyEnd === null || qEnd >= fyEnd) ? qEnd : fyEnd;
 }
 
-type PickedInput = Readonly<{ ok: true; value: ExactRational; entry: NumericEntry; tag: string; end: string | null }>;
-type ResolvedCellInput = PickedInput | Readonly<{ ok: false; reason: string }>;
-
-function picked(entry: NumericEntry | undefined, end: string | null = entry && entry.kind !== "series" ? entry.period_end ?? null : null): PickedInput | null {
-  const value = entry ? rational(entry.numeric_value) : null;
-  return entry && value !== null ? { ok: true, value, entry, tag: entry.id, end } : null;
-}
-
+// A figure's column: the latest twelve months, or a fiscal year. Each is compared with the target's end of the same column.
 type Column = "LTM" | "FY";
 
+type PickedInput = Readonly<{ ok: true; value: ExactRational; entry: NumericEntry; tag: string; end: string | null; column: Column }>;
+type ResolvedCellInput = PickedInput | Readonly<{ ok: false; reason: string }>;
+
+function picked(entry: NumericEntry | undefined, column: Column, end: string | null = entry && entry.kind !== "series" ? entry.period_end ?? null : null): PickedInput | null {
+  const value = entry ? rational(entry.numeric_value) : null;
+  return entry && value !== null ? { ok: true, value, entry, tag: entry.id, end, column } : null;
+}
+
+// The latest twelve months end at the later of the grid's quarter LTM and the fiscal year, as valuationSection takes them:
+// between a 10-K and the next 10-Q, the quarters on file can stop at Q3 while the fiscal year runs to Q4.
 function pickFrom(from: Column, dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {
-  if (from === "FY") return picked(numericEntry(dossier, annualId(company, fyMetric))) ?? { ok: false, reason: `${fyMetric} is not on file` };
+  const fy = picked(numericEntry(dossier, annualId(company, fyMetric)), "FY");
+  if (from === "FY") return fy ?? { ok: false, reason: `${fyMetric} is not on file` };
   const grid = ltmGridId(company, line, column);
-  return picked(numericEntry(dossier, grid.id)) ?? { ok: false, reason: grid.reason ?? `${line} ${column} is not formed` };
+  const ltm = picked(numericEntry(dossier, grid.id), "LTM");
+  if (ltm?.end != null && fy?.end != null && fy.end > ltm.end) return { ...fy, column: "LTM" };
+  return ltm ?? { ok: false, reason: grid.reason ?? `${line} ${column} is not formed` };
 }
 
 function pickLtmOrFy(dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {
@@ -266,10 +280,10 @@ function pickRatio(dossier: TurnDossier, company: CompanyDossier, num: LineKey &
 
 function pickValuation(dossier: TurnDossier, company: CompanyDossier, ltmKey: ValuationMetric, fyFallback: ValuationMetric | null, ltmEnd: string | null): ResolvedCellInput {
   if (company.valuation.status !== "ok") return { ok: false, reason: "valuation section is not on file" };
-  const ltm = picked(numericEntry(dossier, company.valuation.data.values[ltmKey]), ltmEnd);
+  const ltm = picked(numericEntry(dossier, company.valuation.data.values[ltmKey]), "LTM", ltmEnd);
   if (ltm !== null) return ltm;
   const fyEnd = latestFyEnd(company);
-  const fy = fyFallback !== null && ltmEnd !== null && ltmEnd === fyEnd ? picked(numericEntry(dossier, company.valuation.data.values[fyFallback]), fyEnd) : null;
+  const fy = fyFallback !== null && ltmEnd !== null && ltmEnd === fyEnd ? picked(numericEntry(dossier, company.valuation.data.values[fyFallback]), "LTM", fyEnd) : null;
   return fy ?? { ok: false, reason: `${ltmKey.replaceAll("_", " ")} is not on file` };
 }
 
@@ -367,6 +381,8 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
   }));
   const availableEnds = [...endDates.values()].filter((date): date is string => date !== null).sort((a, b) => b.localeCompare(a));
   const referenceEnd = (targetCompany ? endDates.get(targetCompany.issuer_id) : null) ?? availableEnds[0] ?? null;
+  const fyEnds = selected.map(latestFyEnd).filter((date): date is string => date !== null).sort((a, b) => b.localeCompare(a));
+  const fyReferenceEnd = (targetCompany ? latestFyEnd(targetCompany) : null) ?? fyEnds[0] ?? null;
 
   const companies: PeerCompanyMeta[] = selected.map((company) => {
     const end = endDates.get(company.issuer_id) ?? null;
@@ -395,11 +411,12 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
     }
   }
 
-  const extractCell = (company: CompanyDossier, metricKey: PeerCompMetricKey, unit: DossierUnit): { cell: CompCell; raw: ExactRational | null; currency?: string } => {
+  type Extracted = Readonly<{ cell: MissingCell; raw: null }> | Readonly<{ cell: CellFigure; raw: ExactRational; column: Column; currency?: string }>;
+  const extractCell = (company: CompanyDossier, metricKey: PeerCompMetricKey, unit: DossierUnit): Extracted => {
     const ltmEnd = valuationLtmEnd(company);
     const base = { company: company.company, issuer_id: company.issuer_id };
-    const missing = (reason: string) => ({ cell: { ...base, status: "missing" as const, value: null, reason }, raw: null });
-    const fromExisting = (input: ResolvedCellInput) => {
+    const missing = (reason: string): Extracted => ({ cell: { ...base, status: "missing", value: null, reason }, raw: null });
+    const fromExisting = (input: ResolvedCellInput): Extracted => {
       if (!input.ok) return missing(input.reason);
       const currency = unit === "currency" ? entryCurrency(input.entry) : "USD";
       const prov = provenanceOfEntries([input.entry]);
@@ -413,6 +430,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
           period_end: input.end,
         },
         raw: input.value,
+        column: input.column,
         ...(unit === "currency" ? { currency } : {}),
       };
     };
@@ -444,6 +462,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
             formula: `${from} free cash flow / ${from} revenue (${fcf.entry.period})`,
           },
           raw: margin,
+          column: from,
         };
       }
       case "roic": {
@@ -452,7 +471,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
         if (returns.kind === "declined") return missing(returns.text);
         const entry = numericEntry(dossier, returns.roic);
         if (!entry) return missing("ROIC entry not found");
-        return fromExisting(picked(entry) ?? { ok: false, reason: "ROIC is not a valid decimal" });
+        return fromExisting(picked(entry, "FY") ?? { ok: false, reason: "ROIC is not a valid decimal" });
       }
       case "ev_to_ltm_revenue":
         return fromExisting(pickValuation(dossier, company, "ev_to_ltm_revenue", "ev_to_revenue", ltmEnd));
@@ -486,6 +505,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
             formula: `${fcf.entry.period} free cash flow / market cap`,
           },
           raw: yieldPct,
+          column: fcf.column,
         };
       }
     }
@@ -493,15 +513,21 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
 
   const metrics: PeerCompMetricRow[] = PEER_COMP_METRICS.map((spec) => {
     const extracted = selected.map((company) => extractCell(company, spec.key, spec.unit));
-    const shown = extracted.filter((item): item is { cell: Extract<CompCell, { status: "ok" }>; raw: ExactRational; currency?: string } =>
-      item.cell.status === "ok" && item.raw !== null,
-    );
-    // Every statistic spans figures ending within 45 days of the reference end; the rest are shown but left out.
-    const atReference = (end: string | null) => endsNearReference(end, referenceEnd);
-    const validAll = shown.filter((item) => atReference(item.cell.period_end));
-    const leftOut = shown.filter((item) => !atReference(item.cell.period_end));
-    const notes = leftOut.length === 0 ? [] : [
-      `${leftOut.length} of ${shown.length} figures left out of the statistics: their periods end more than ${CALENDAR_DAYS_APART} days from the reference end ${referenceEnd ?? "(none)"} (${leftOut.map((item) => `${item.cell.company} ${item.cell.period_end ?? "undated"}`).join(", ")}).`,
+    const shown = extracted.filter((item): item is Extract<Extracted, { raw: ExactRational }> => item.raw !== null);
+    // Every statistic spans figures ending within 45 days of the target's own figure in the row, so a peer is compared
+    // with the period the target's figure covers. With no target figure, a figure is compared with the target's end of
+    // its own column: an LTM figure with its LTM end, a fiscal-year figure (ROIC) with its fiscal year's end.
+    const subjectEnd = targetCompany ? shown.find((item) => item.cell.issuer_id === targetCompany!.issuer_id)?.cell.period_end : undefined;
+    const referenceOf = (item: (typeof shown)[number]) => subjectEnd !== undefined ? subjectEnd : item.column === "FY" ? fyReferenceEnd : referenceEnd;
+    const validAll = shown.filter((item) => endsNearReference(item.cell.period_end, referenceOf(item)));
+    const leftOut = new Map<string, string[]>();
+    for (const item of shown) {
+      if (endsNearReference(item.cell.period_end, referenceOf(item))) continue;
+      const reference = referenceOf(item) ?? "(none)";
+      leftOut.set(reference, [...leftOut.get(reference) ?? [], `${item.cell.company} ${item.cell.period_end ?? "undated"}`]);
+    }
+    const notes = leftOut.size === 0 ? [] : [
+      `${shown.length - validAll.length} of ${shown.length} figures left out of the statistics: their periods end more than ${CALENDAR_DAYS_APART} days from the reference end ${[...leftOut].map(([reference, figures]) => `${reference} (${figures.join(", ")})`).join("; ")}.`,
     ];
 
     const currencies = spec.kind === "currency" ? new Set(validAll.map((item) => item.currency ?? "USD")) : new Set(["USD"]);
@@ -554,7 +580,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
       key: spec.key,
       label: spec.label,
       unit: spec.unit,
-      cells: extracted.map((item) => item.cell),
+      cells: extracted.map((item) => item.raw === null ? item.cell : { ...item.cell, in_statistics: endsNearReference(item.cell.period_end, referenceOf(item)), reference_end: referenceOf(item) }),
       peer_median: peerMedian,
       all_group_median: allGroupMedian,
       peer_mean: peerMean,
