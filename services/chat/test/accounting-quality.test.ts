@@ -8,8 +8,8 @@ import {
   type QualityFigure,
 } from "../src/accounting-quality.ts";
 import { stableUuid } from "../src/chat-ids.ts";
-import type { BalanceFaceRead, FactRow } from "../src/dossier.ts";
-import { fact, ok, quarter, year } from "./dossier-fixtures.ts";
+import { buildTurnDossier, type BalanceFaceRead, type FactRow } from "../src/dossier.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
 
 const M = (millions: number) => `${millions}000000`;
 
@@ -321,6 +321,42 @@ test("explicit decline reasons cover missing inputs, zero/nonpositive denominato
   assert.equal(withheld.data.credit_and_ev.full_ev_bridge.kind, "declined");
   assert.equal(withheld.data.credit_and_ev.full_ev_bridge.reason_code, "absence_unverified");
   expectDeclined(withheld.data.credit_and_ev.net_debt_to_ebitda, "absence_unverified");
+});
+
+test("the full EV bridge takes the balance sheet the valuation's LTM EV takes, and names it and the market cap's date", () => {
+  // A December filer read after its first quarter: the valuation's LTM EV is on the 2026-03-31 balance sheet.
+  const rows = [
+    ...baseRows(),
+    ...quarter("2026-03-31", 2026, "Q1", { revenue: M(300) }),
+    ...quarter("2025-03-31", 2025, "Q1", { revenue: M(250) }),
+    fact("cash_and_equivalents", "point", "2026-03-31", M(500), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("long_term_debt_noncurrent", "point", "2026-03-31", M(900), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("preferred_stock", "point", "2026-03-31", M(150), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("noncontrolling_interest", "point", "2026-03-31", M(60), { fiscal_year: 2026, fiscal_period: "Q1" }),
+    fact("shares_outstanding", "point", "2026-07-20", "100000000", { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-25T00:00:00.000Z" }),
+  ];
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(rows, {
+      price: ok({ value: "50", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: "USD" }),
+      splits: { status: "ok", listing_id: LISTING, timezone: "America/New_York", checked_at: AS_OF, splits: [] },
+    })],
+  });
+  const [company] = dossier.companies;
+  assert.equal(company!.valuation.status, "ok");
+  if (company!.valuation.status !== "ok") return;
+  const evToLtmRevenue = dossier.entries.get(company!.valuation.data.values.ev_to_ltm_revenue!);
+  assert.match(evToLtmRevenue && evToLtmRevenue.kind !== "claim" ? evToLtmRevenue.label : "", /to 2026-03-31; balance sheet 2026-03-31\)/u);
+  assert.equal(company!.valuation.data.ltm_ev_balance_date, "2026-03-31");
+  assert.equal(company!.accounting_quality.status, "ok");
+  if (company!.accounting_quality.status !== "ok") return;
+  const bridge = company!.accounting_quality.data.data.credit_and_ev.full_ev_bridge;
+  assert.equal(bridge.kind, "value");
+  if (bridge.kind !== "value") return;
+  // 5,000M market cap + 900M debt - 500M cash + 150M preferred + 60M NCI, all at 2026-03-31.
+  assert.equal(bridge.enterprise_value.numeric_value, "5610000000");
+  assert.equal(bridge.enterprise_value.period, "balance sheet at 2026-03-31, market cap at 2026-08-31");
+  assert.equal(bridge.total_debt.period, "at 2026-03-31");
 });
 
 test("matches prior periods by end date (not fiscal label) and is invariant to FactRow arrival order", () => {

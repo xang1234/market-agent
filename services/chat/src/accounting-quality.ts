@@ -150,6 +150,8 @@ export type AccountingQualityInput = Readonly<{
   market_cap?: MarketCapInput | null;
   balance_presence?: SectionStatus<BalanceComponentPresence>;
   balance_faces?: SectionStatus<ReadonlyArray<BalanceFaceRead>>;
+  // The balance sheet the valuation's LTM enterprise value takes (ValuationData.ltm_ev_balance_date); the fiscal year's when absent.
+  ev_balance_date?: IsoDate;
 }>;
 
 type PeriodSnapshot = Readonly<{
@@ -792,21 +794,31 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
   };
 
   // --- Credit & Full Enterprise Value Bridge ---
-  const cashSum = balanceSum(fyBalances, "cash", rows, fyEnd, input.balance_presence);
-  const debtRow = fyBalances.get("total_debt");
-  const debtSum: BalanceSumResult = debtRow !== undefined
-    ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [], leases: [] }
-    : balanceSum(fyBalances, "debt", rows, fyEnd, input.balance_presence, input.balance_faces);
+  const sumsAt = (end: IsoDate, balances: ReadonlyMap<string, FactRow>): Readonly<{ cash: BalanceSumResult; debt: BalanceSumResult }> => {
+    const debtRow = balances.get("total_debt");
+    return {
+      cash: balanceSum(balances, "cash", rows, end, input.balance_presence),
+      debt: debtRow !== undefined
+        ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [], leases: [] }
+        : balanceSum(balances, "debt", rows, end, input.balance_presence, input.balance_faces),
+    };
+  };
+  const { cash: cashSum, debt: debtSum } = sumsAt(fyEnd, fyBalances);
+  // The bridge sits beside the valuation's LTM EV, so it takes that EV's balance sheet, not the fiscal year's.
+  const bridgeEnd = input.ev_balance_date ?? fyEnd;
+  const bridgeBalances = bridgeEnd === fyEnd ? fyBalances : balancesAt(rows, bridgeEnd);
+  const bridgeSums = bridgeEnd === fyEnd ? { cash: cashSum, debt: debtSum } : sumsAt(bridgeEnd, bridgeBalances);
 
   const fullEvBridge: FullEvBridge = (() => {
+    const { cash: cashSum, debt: debtSum } = bridgeSums;
     if (marketCap === null) return decline("missing_input", "Full enterprise value bridge", "market cap is not on file");
     if (rationalSign(marketCap.value) <= 0) return decline("nonpositive_denominator", "Full enterprise value bridge", "market cap is not positive");
     if (debtSum.status !== "ok") {
-      const f = sumFailure("total debt", fyEnd, debtSum);
+      const f = sumFailure("total debt", bridgeEnd, debtSum);
       return decline(f.code, "Full enterprise value bridge", f.why);
     }
     if (cashSum.status !== "ok") {
-      const f = sumFailure("cash and investments", fyEnd, cashSum);
+      const f = sumFailure("cash and investments", bridgeEnd, cashSum);
       return decline(f.code, "Full enterprise value bridge", f.why);
     }
     const baseBalanceRows = [...debtSum.rows, ...cashSum.rows];
@@ -814,8 +826,8 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
       return decline("incompatible_currency", "Full enterprise value bridge", `market cap (${marketCap.currency}) and balance-sheet debt/cash lines are not in one currency`);
     }
 
-    const prefRow = fyBalances.get("preferred_stock");
-    const nciRow = fyBalances.get("noncontrolling_interest");
+    const prefRow = bridgeBalances.get("preferred_stock");
+    const nciRow = bridgeBalances.get("noncontrolling_interest");
     const extraRows = [prefRow, nciRow].filter((row): row is FactRow => row !== undefined);
     if (extraRows.length > 0 && !oneCurrency(extraRows, marketCap.currency)) {
       return decline("incompatible_currency", "Full enterprise value bridge", `preferred stock or noncontrolling interest is not in ${marketCap.currency}`);
@@ -831,10 +843,10 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
       const val = rational(prefRow.value)!;
       ev = add(ev, val);
       formulaParts.push("+ preferred stock");
-      preferredFigure = valueFigure(val, "currency", `at ${fyEnd}`, "preferred stock on balance sheet", [prefRow], marketCap.currency);
+      preferredFigure = valueFigure(val, "currency", `at ${bridgeEnd}`, "preferred stock on balance sheet", [prefRow], marketCap.currency);
     } else {
       unverified.push("preferred_stock");
-      notes.push(`Preferred stock at ${fyEnd} is not on file (excluded from EV, not assumed zero).`);
+      notes.push(`Preferred stock at ${bridgeEnd} is not on file (excluded from EV, not assumed zero).`);
     }
 
     let nciFigure: QualityValue | null = null;
@@ -842,10 +854,10 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
       const val = rational(nciRow.value)!;
       ev = add(ev, val);
       formulaParts.push("+ noncontrolling interest");
-      nciFigure = valueFigure(val, "currency", `at ${fyEnd}`, "noncontrolling interest on balance sheet", [nciRow], marketCap.currency);
+      nciFigure = valueFigure(val, "currency", `at ${bridgeEnd}`, "noncontrolling interest on balance sheet", [nciRow], marketCap.currency);
     } else {
       unverified.push("noncontrolling_interest");
-      notes.push(`Noncontrolling interest at ${fyEnd} is not on file (excluded from EV, not assumed zero).`);
+      notes.push(`Noncontrolling interest at ${bridgeEnd} is not on file (excluded from EV, not assumed zero).`);
     }
 
     const proven = provenAbsent(formulaParts.join(" "), [cashSum, debtSum]);
@@ -854,10 +866,10 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
 
     return {
       kind: "value",
-      enterprise_value: valueFigure(ev, "currency", `balance sheet at ${fyEnd}, market cap at ${marketCap.price_date}`, proven.formula, allOperands, marketCap.currency),
+      enterprise_value: valueFigure(ev, "currency", `balance sheet at ${bridgeEnd}, market cap at ${marketCap.price_date}`, proven.formula, allOperands, marketCap.currency),
       market_cap: valueFigure(marketCap.value, "currency", `at ${marketCap.price_date}`, "market cap input", [], marketCap.currency),
-      total_debt: valueFigure(debtSum.value, "currency", `at ${fyEnd}`, provenAbsent("certified total debt", [debtSum]).formula, debtSum.rows, marketCap.currency),
-      cash_and_investments: valueFigure(cashSum.value, "currency", `at ${fyEnd}`, provenAbsent("certified cash and investments", [cashSum]).formula, cashSum.rows, marketCap.currency),
+      total_debt: valueFigure(debtSum.value, "currency", `at ${bridgeEnd}`, provenAbsent("certified total debt", [debtSum]).formula, debtSum.rows, marketCap.currency),
+      cash_and_investments: valueFigure(cashSum.value, "currency", `at ${bridgeEnd}`, provenAbsent("certified cash and investments", [cashSum]).formula, cashSum.rows, marketCap.currency),
       preferred_stock: preferredFigure,
       noncontrolling_interest: nciFigure,
       unverified_lines: unverified,

@@ -368,6 +368,8 @@ export type ValuationData = Readonly<{
   // Net cash, EV and the reverse DCF at both ends of the debt and cash ranges when the certified sums are withheld
   // (spec 2026-12-21). Conservative: debt at its widest and cash at its floor. Never certified, never a fact ref.
   approximate?: ApproximateValuation;
+  // The balance sheet the LTM multiples' enterprise value takes: the latest quarter's, else the fiscal year's; absent with no such EV.
+  ltm_ev_balance_date?: IsoDate;
 }>;
 
 type Ends<T> = Readonly<{ conservative: T; optimistic: T }>;
@@ -1390,6 +1392,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   }
 
   const ltmEnd = quarters[0] && (!latest || quarters[0].end >= latest.end) ? quarters[0].end : latest?.end ?? null;
+  let ltmEvBalanceDate: Readonly<{ ltm_ev_balance_date?: IsoDate }> = {};
   if (ltmEnd !== null) {
     const uniqueRows = (items: ReadonlyArray<FactRow>) => [...new Map(items.map((row) => [row.fact_id, row])).values()];
     const ltmEps = ltmFlowAt(rows, "eps_diluted", ltmEnd, basis, priceCurrency);
@@ -1401,7 +1404,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       );
     }
     if (shareRow !== null && marketCapValue !== null) {
-      let ltmEv: Readonly<{ value: ExactRational; balanceRows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string>; balanceNote: string }> | null = null;
+      let ltmEv: Readonly<{ value: ExactRational; balanceRows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string>; balanceNote: string; balanceDate: IsoDate }> | null = null;
       if (ltmEnd !== latest?.end) {
         const qBalances = balancesAt(rows, ltmEnd);
         const qDebtRow = qBalances.get("total_debt");
@@ -1424,6 +1427,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
                 balanceRows: qRows,
                 sources: [...priceSource, ...proven.sources],
                 balanceNote: `balance sheet ${ltmEnd}`,
+                balanceDate: ltmEnd,
               };
             }
           }
@@ -1435,9 +1439,11 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
           balanceRows,
           sources: evSources,
           balanceNote: ltmEnd === latest.end ? `balance sheet ${latest.end}` : `FY balance sheet ${latest.end}`,
+          balanceDate: latest.end,
         };
       }
       if (ltmEv !== null) {
+        ltmEvBalanceDate = { ltm_ev_balance_date: ltmEv.balanceDate };
         const ltmOcf = ltmFlowAt(rows, "operating_cash_flow", ltmEnd, basis, priceCurrency);
         const ltmCapex = ltmFlowAt(rows, "capex", ltmEnd, basis, priceCurrency);
         if (ltmOcf !== null && ltmCapex !== null) {
@@ -1498,7 +1504,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
 
   if (shareDecline !== null || shareRow === null || shares === null) {
     const decline = shareDecline ?? { reason: "missing_input", text: "No share count is on file." };
-    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), flags, notes } };
+    return { status: "ok", data: { values, inputs: null, reverse_dcf: declined(decline.reason, decline.text), flags, notes, ...ltmEvBalanceDate } };
   }
 
   const reportingCurrency = ocf?.currency?.trim().toUpperCase() ?? "";
@@ -1522,13 +1528,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     : null;
   if (inputs === null) {
     if (latest && ocf && capex && revenue && balanceRows.length > 0 && !fcfOperandsMatch) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes, ...(approximate && { approximate }) } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("incompatible_currency", "The reverse DCF is not computed: filing operands are in different currencies."), flags, notes, ...(approximate && { approximate }), ...ltmEvBalanceDate } };
     }
     if (debtWithheld !== null) {
-      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${debtWithheld}.`), flags, notes, ...(approximate && { approximate }) } };
+      return { status: "ok", data: { values, inputs, reverse_dcf: declined("absence_unverified", `The reverse DCF is not computed: ${debtWithheld}.`), flags, notes, ...(approximate && { approximate }), ...ltmEvBalanceDate } };
     }
     const missing = [!latest && "a fiscal year", latest && !(ocf && capex) && `${latest.label} operating cash flow and capex`, netCash === null && "net cash", latest && !revenue && "revenue"].filter(Boolean);
-    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes, ...(approximate && { approximate }) } };
+    return { status: "ok", data: { values, inputs, reverse_dcf: declined("missing_input", `The reverse DCF is not computed: ${missing.join(", ")} not on file.`), flags, notes, ...(approximate && { approximate }), ...ltmEvBalanceDate } };
   }
   const operands = [shareRow, ocf!, capex!, ...cash!.rows, ...debt!.rows];
   return {
@@ -1541,6 +1547,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       reverse_dcf: reverseDcfSection(reverseDcf(inputs, { required_return: REQUIRED_RETURN }), years, company, book, operands, evSources),
       flags,
       notes,
+      ...ltmEvBalanceDate,
     },
   };
 }
@@ -1893,6 +1900,7 @@ function accountingQualitySection(read: CompanyRead, rows: ReadonlyArray<FactRow
   const computed = computeAccountingQuality({
     rows,
     market_cap: cap && read.price.status === "ok" ? { value: cap.numeric_value, currency: read.price.data.currency, price_date: read.price.data.trade_date } : null,
+    ...(valuation.status === "ok" && valuation.data.ltm_ev_balance_date ? { ev_balance_date: valuation.data.ltm_ev_balance_date } : {}),
     ...(read.balance_presence ? { balance_presence: read.balance_presence } : {}),
     ...(read.balance_faces ? { balance_faces: read.balance_faces } : {}),
   });
