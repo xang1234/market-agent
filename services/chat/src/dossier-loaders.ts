@@ -1162,14 +1162,18 @@ export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listin
 }
 
 // Every completed bar in the BAR_HISTORY_YEARS to the cutoff of one stored split-adjusted daily range, so
-// all share one split basis: of the ranges whose bars end in that window, the one ending on the latest day,
-// then the one starting first, then the one fetched last. A range stored before a split executed by the
-// cutoff is on another basis than the cutoff's (splitFactor), so none is read.
+// all share one split basis. A range is judged by its completed bars in that window, never by its end or
+// fetch time, which a short range fetched later outruns: of the ranges whose last completed session is the
+// last regular one by the cutoff (staleListings' rule), the one whose bars start first, then the one fetched
+// last; with none that current, the one ending latest, then starting first. A range stored before a split
+// executed by the cutoff is on another basis than the cutoff's (splitFactor), so none is read.
 // ponytail: one range, never stitched; a window longer than the newest range is the upgrade if beta needs it.
 async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<StoredDailyBars | null> {
-  const { rows } = await db.query<{ ts: Date | string; high: string; low: string; close: string; volume: string; source_id: string; currency: string; range_as_of: Date | string; fetched_at: Date | string }>(
-    `with picked as (
-       select r.bar_range_id, r.source_id, r.currency, r.as_of, r.fetched_at
+  const barWindow = `b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'`;
+  // Each candidate range's first bar before the completed sessions' end, and its last two, as staleListings reads them.
+  const { rows: tails } = await db.query<{ bar_range_id: string; ts: Date | string; first_ts: Date | string; range_as_of: Date | string; fetched_at: Date | string }>(
+    `with ranges as (
+       select r.bar_range_id, r.as_of, r.fetched_at
          from market_bar_ranges r join sources s on s.source_id = r.source_id
         where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
@@ -1179,15 +1183,42 @@ async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Lis
           and not exists (select 1 from listing_splits sp where sp.listing_id = r.listing_id
                             and sp.execution_date > (greatest(r.as_of, r.fetched_at) at time zone $4)::date
                             and sp.execution_date <= ($2::timestamptz at time zone $4)::date)
-        order by (least(r.range_end, r.fetched_at) at time zone $4)::date desc, r.range_start, r.fetched_at desc, r.bar_range_id
-        limit 1
+     ),
+     bars as (
+       select b.bar_range_id, b.ts, min(b.ts) over w as first_ts, row_number() over (w order by b.ts desc) as rn
+         from market_bars b join ranges using (bar_range_id)
+        where ${barWindow} and b.ts < $5::timestamptz
+       window w as (partition by b.bar_range_id)
      )
-     select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
-            p.source_id::text as source_id, p.currency, p.as_of as range_as_of, p.fetched_at
-       from market_bars b join picked p using (bar_range_id)
-      where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'
+     select b.bar_range_id::text as bar_range_id, b.ts, b.first_ts, r.as_of as range_as_of, r.fetched_at
+       from bars b join ranges r using (bar_range_id)
+      where b.rn <= 2`,
+    [listing.id, read.as_of, read.user_id, listing.timezone, completedSessionsEnd(read.as_of, listing.timezone)],
+  );
+  const ranges = new Map<string, { id: string; first: string; last: string; fetched_at: string }>();
+  for (const row of tails) {
+    const last = storedClose(row, read.as_of, listing.timezone)?.date;
+    const prev = ranges.get(row.bar_range_id);
+    if (last !== undefined && (prev === undefined || last > prev.last)) {
+      ranges.set(row.bar_range_id, { id: row.bar_range_id, first: iso(row.first_ts), last, fetched_at: iso(row.fetched_at) });
+    }
+  }
+  const lastSession = lastRegularSessionDate(read.as_of, listing.timezone);
+  const current = (range: { last: string }) => range.last >= lastSession;
+  const [picked] = [...ranges.values()].sort((a, b) =>
+    Number(current(b)) - Number(current(a))
+    || (current(a) ? 0 : b.last.localeCompare(a.last))
+    || a.first.localeCompare(b.first)
+    || b.fetched_at.localeCompare(a.fetched_at)
+    || a.id.localeCompare(b.id));
+  if (picked === undefined) return null;
+  const { rows } = await db.query<{ ts: Date | string; high: string; low: string; close: string; volume: string; source_id: string; currency: string; range_as_of: Date | string; fetched_at: Date | string }>(
+    `select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
+            r.source_id::text as source_id, r.currency, r.as_of as range_as_of, r.fetched_at
+       from market_bars b join market_bar_ranges r using (bar_range_id)
+      where b.bar_range_id = $1::uuid and ${barWindow}
       order by b.ts`,
-    [listing.id, read.as_of, read.user_id, listing.timezone],
+    [picked.id, read.as_of],
   );
   const bars = rows.flatMap((row) => {
     const bar = storedClose(row, read.as_of, listing.timezone);
