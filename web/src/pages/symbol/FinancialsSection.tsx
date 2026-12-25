@@ -1,4 +1,7 @@
 import { useState } from 'react'
+import { Download } from 'lucide-react'
+import { CopyButton } from '../../blocks/CopyButton.tsx'
+import { downloadCsv, toTsv, type TableRows } from '../../blocks/tableCopy.ts'
 import { pluralize } from '../../format/pluralize.ts'
 import { useSubjectDetailContext } from '../../shell/subjectDetailOutletContext.ts'
 import { Card } from '../../symbol/Card.tsx'
@@ -14,6 +17,8 @@ import {
   type GetStatementsResponse,
   type NormalizedStatement,
   type StatementBasis,
+  type StatementFamily,
+  type StatementResultEntry,
 } from '../../symbol/statements.ts'
 import { formatCompactDollars } from '../../symbol/format.ts'
 import { formatSignedPercent } from '../../symbol/quote.ts'
@@ -29,20 +34,23 @@ import { signedDirection } from '../../symbol/signedColor.ts'
 import { seriesHexAt } from '../../symbol/seriesPalette.ts'
 import { SECTION_STACK_CLASS } from '../../symbol/surfaceStyles.ts'
 
-const STATEMENT_FAMILY = 'income' as const
 type PeriodMode = 'annual' | 'quarterly'
+
+type StatementLineSpec = {
+  metric_key: string
+  label: string
+  emphasis?: 'subtotal' | 'eps'
+}
 
 const PERIOD_COUNT = 5
 const QUARTER_PERIOD_COUNT = 4
+// Request a lookback window up to the current UTC year so live FY25/FY26
+// issuers and older fixtures both populate the latest N available periods.
+const ANNUAL_LOOKBACK_COUNT = 8
+const QUARTER_LOOKBACK_COUNT = 12
 const LATEST_FISCAL_QUARTER = 'Q4' as const
-// Apple, MSFT, NVDA, etc. each have a different fiscal year end (Sep, Jun,
-// Jan…), so a calendar-year heuristic is wrong in general. The current
-// fixture caps at FY2024 for every issuer; a real backend would expose a
-// "latest period" hint we'd consume here instead.
-const LATEST_FISCAL_YEAR = 2024
-const SEGMENT_PERIOD = recentFyPeriods(LATEST_FISCAL_YEAR, 1)[0]
 
-const INCOME_LINE_ORDER: ReadonlyArray<{ metric_key: string; label: string; emphasis?: 'subtotal' | 'eps' }> = [
+const INCOME_LINE_ORDER: ReadonlyArray<StatementLineSpec> = [
   { metric_key: 'revenue', label: 'Revenue' },
   { metric_key: 'cost_of_revenue', label: 'Cost of revenue' },
   { metric_key: 'gross_profit', label: 'Gross profit', emphasis: 'subtotal' },
@@ -52,6 +60,47 @@ const INCOME_LINE_ORDER: ReadonlyArray<{ metric_key: string; label: string; emph
   { metric_key: 'eps_basic', label: 'EPS (basic)', emphasis: 'eps' },
   { metric_key: 'eps_diluted', label: 'EPS (diluted)', emphasis: 'eps' },
 ]
+
+const BALANCE_LINE_ORDER: ReadonlyArray<StatementLineSpec> = [
+  { metric_key: 'cash_and_equivalents', label: 'Cash and equivalents' },
+  { metric_key: 'short_term_investments', label: 'Short-term investments' },
+  { metric_key: 'marketable_securities_current', label: 'Marketable securities (current)' },
+  { metric_key: 'marketable_securities_noncurrent', label: 'Marketable securities (non-current)' },
+  { metric_key: 'total_assets', label: 'Total assets', emphasis: 'subtotal' },
+  { metric_key: 'short_term_borrowings', label: 'Short-term borrowings' },
+  { metric_key: 'commercial_paper', label: 'Commercial paper' },
+  { metric_key: 'long_term_debt_current', label: 'Long-term debt (current)' },
+  { metric_key: 'long_term_debt_noncurrent', label: 'Long-term debt (non-current)' },
+  { metric_key: 'total_liabilities', label: 'Total liabilities', emphasis: 'subtotal' },
+  { metric_key: 'total_equity', label: 'Total equity', emphasis: 'subtotal' },
+]
+
+const CASHFLOW_LINE_ORDER: ReadonlyArray<StatementLineSpec> = [
+  { metric_key: 'operating_cash_flow', label: 'Operating cash flow', emphasis: 'subtotal' },
+  { metric_key: 'depreciation_and_amortization', label: 'Depreciation & amortization' },
+  { metric_key: 'stock_based_compensation', label: 'Stock-based compensation' },
+  { metric_key: 'capex', label: 'Capital expenditures' },
+  { metric_key: 'dividends_paid', label: 'Dividends paid' },
+  { metric_key: 'share_repurchases', label: 'Share repurchases' },
+]
+
+const CANONICAL_LINES_BY_FAMILY: Readonly<Record<StatementFamily, ReadonlyArray<StatementLineSpec>>> = {
+  income: INCOME_LINE_ORDER,
+  balance: BALANCE_LINE_ORDER,
+  cashflow: CASHFLOW_LINE_ORDER,
+}
+
+const STATEMENT_FAMILY_OPTIONS: ReadonlyArray<{ value: StatementFamily; label: string }> = [
+  { value: 'income', label: 'Income Statement' },
+  { value: 'balance', label: 'Balance Sheet' },
+  { value: 'cashflow', label: 'Cash Flow' },
+]
+
+const STATEMENT_FAMILY_LABELS: Readonly<Record<StatementFamily, string>> = {
+  income: 'Income statement',
+  balance: 'Balance sheet',
+  cashflow: 'Cash flow',
+}
 
 const BASIS_OPTIONS: ReadonlyArray<{ value: StatementBasis; label: string }> = [
   { value: 'as_reported', label: 'As reported' },
@@ -71,9 +120,17 @@ const AXIS_OPTIONS: ReadonlyArray<{ value: SegmentAxis; label: string }> = [
 export function FinancialsSection() {
   const { subject } = useSubjectDetailContext()
   const issuerId = issuerIdFromSubject(subject)
+  const [statementFamily, setStatementFamily] = useState<StatementFamily>('income')
   const [periodMode, setPeriodMode] = useState<PeriodMode>('annual')
   const [basis, setBasis] = useState<StatementBasis>('as_reported')
   const [axis, setAxis] = useState<SegmentAxis>('business')
+
+  const currentYear = new Date().getUTCFullYear()
+  const displayCount = periodMode === 'annual' ? PERIOD_COUNT : QUARTER_PERIOD_COUNT
+  const requestedPeriods =
+    periodMode === 'annual'
+      ? recentFyPeriods(currentYear, ANNUAL_LOOKBACK_COUNT)
+      : recentFiscalQuarterPeriods(currentYear, LATEST_FISCAL_QUARTER, QUARTER_LOOKBACK_COUNT)
 
   const periodSpan =
     periodMode === 'annual' ? `last ${PERIOD_COUNT} FY` : `last ${QUARTER_PERIOD_COUNT} quarters`
@@ -84,14 +141,27 @@ export function FinancialsSection() {
       ? null
       : {
           subject_ref: { kind: 'issuer', id: issuerId },
-          statement: STATEMENT_FAMILY,
-          periods:
-            periodMode === 'annual'
-              ? recentFyPeriods(LATEST_FISCAL_YEAR, PERIOD_COUNT)
-              : recentFiscalQuarterPeriods(LATEST_FISCAL_YEAR, LATEST_FISCAL_QUARTER, QUARTER_PERIOD_COUNT),
+          statement: statementFamily,
+          periods: requestedPeriods,
           basis,
         },
   )
+
+  // Shares the same resource key as `statements` when Income Statement is selected.
+  const incomeStatements = useResource(
+    financialStatements,
+    issuerId === null
+      ? null
+      : {
+          subject_ref: { kind: 'issuer', id: issuerId },
+          statement: 'income',
+          periods: requestedPeriods,
+          basis,
+        },
+  )
+
+  const segmentPeriod = latestAvailableFyPeriod(incomeStatements.status === 'ready' ? incomeStatements.data : null)
+    ?? recentFyPeriods(currentYear - 1, 1)[0]
 
   const segments = useResource(
     segmentFacts,
@@ -100,7 +170,7 @@ export function FinancialsSection() {
       : {
           subject_ref: { kind: 'issuer', id: issuerId },
           axis,
-          period: SEGMENT_PERIOD,
+          period: segmentPeriod,
           basis: 'as_reported',
         },
   )
@@ -122,17 +192,21 @@ export function FinancialsSection() {
         }
       >
         <FetchStateView
-          state={statements}
+          state={incomeStatements}
           noun="revenue history"
           skeletonClassName="h-40"
         >
-          {(data) => <RevenueBars response={data} />}
+          {(data) => (
+            <RevenueBars
+              response={{ ...data, results: selectDisplayPeriods(data.results, displayCount) }}
+            />
+          )}
         </FetchStateView>
       </Card>
       <Card
         testId="financials-segments"
         headingId="financials-segments-heading"
-        heading={`Segments · ${SEGMENT_PERIOD} · revenue share`}
+        heading={`Segments · ${segmentPeriod} · revenue share`}
         action={
           <SegmentedToggle
             options={AXIS_OPTIONS}
@@ -151,32 +225,105 @@ export function FinancialsSection() {
           {(envelope) => <SegmentsView envelope={envelope} />}
         </FetchStateView>
       </Card>
-      {/* Income-statement grid is the detail layer — kept last so the section
+      {/* Statement grid is the detail layer — kept last so the section
           reads charts-first (revenue trend, then segment mix, then the table). */}
       <Card
         testId="financials-statements"
         headingId="financials-statements-heading"
-        heading={`Income statement · ${periodSpan}`}
+        heading={`${STATEMENT_FAMILY_LABELS[statementFamily]} · ${periodSpan}`}
         action={
-          <SegmentedToggle
-            options={BASIS_OPTIONS}
-            value={basis}
-            onChange={setBasis}
-            ariaLabel="Statement basis"
-            testIdPrefix="basis"
-          />
+          <div className="flex flex-wrap items-center gap-2">
+            <SegmentedToggle
+              options={STATEMENT_FAMILY_OPTIONS}
+              value={statementFamily}
+              onChange={setStatementFamily}
+              ariaLabel="Statement family"
+              testIdPrefix="statement-family"
+            />
+            <SegmentedToggle
+              options={BASIS_OPTIONS}
+              value={basis}
+              onChange={setBasis}
+              ariaLabel="Statement basis"
+              testIdPrefix="basis"
+            />
+          </div>
         }
       >
         <FetchStateView
           state={statements}
-          noun="income statement"
+          noun={STATEMENT_FAMILY_LABELS[statementFamily].toLowerCase()}
           skeletonClassName="h-40"
         >
-          {(data) => <StatementsTable response={data} />}
+          {(data) => (
+            <StatementsTable
+              family={statementFamily}
+              periods={selectDisplayPeriods(data.results, displayCount)}
+              subjectLabel={subject.display_label ?? subject.display_name ?? issuerId ?? 'financials'}
+            />
+          )}
         </FetchStateView>
       </Card>
     </div>
   )
+}
+
+function selectDisplayPeriods(
+  results: ReadonlyArray<StatementResultEntry>,
+  count: number,
+): ReadonlyArray<StatementResultEntry> {
+  const available = results.filter((entry) => entry.outcome.outcome === 'available')
+  if (available.length > 0) return available.slice(0, count)
+  return results.slice(0, count)
+}
+
+function latestAvailableFyPeriod(response: GetStatementsResponse | null): string | null {
+  if (!response) return null
+  for (const entry of response.results) {
+    if (entry.outcome.outcome === 'available' && entry.period.endsWith('-FY')) {
+      return entry.period
+    }
+  }
+  return null
+}
+
+function buildStatementRows(
+  family: StatementFamily,
+  periods: ReadonlyArray<StatementResultEntry>,
+): ReadonlyArray<StatementLineSpec> {
+  const canonical = CANONICAL_LINES_BY_FAMILY[family]
+  const canonicalKeys = new Set(canonical.map((row) => row.metric_key))
+  const presentKeys = new Set<string>()
+  const extraRows: StatementLineSpec[] = []
+  const extraSeen = new Set<string>()
+
+  for (const entry of periods) {
+    if (entry.outcome.outcome !== 'available') continue
+    for (const line of entry.outcome.data.lines) {
+      presentKeys.add(line.metric_key)
+      if (!canonicalKeys.has(line.metric_key) && !extraSeen.has(line.metric_key)) {
+        extraSeen.add(line.metric_key)
+        extraRows.push({
+          metric_key: line.metric_key,
+          label: humanizeMetricKey(line.metric_key),
+        })
+      }
+    }
+  }
+
+  const keepCanonical =
+    family === 'income' || presentKeys.size === 0
+      ? canonical
+      : canonical.filter((row) => presentKeys.has(row.metric_key))
+
+  return [...keepCanonical, ...extraRows]
+}
+
+function humanizeMetricKey(key: string): string {
+  const words = key.split('_').filter((w) => w.length > 0)
+  if (words.length === 0) return key
+  const joined = words.join(' ')
+  return joined.charAt(0).toUpperCase() + joined.slice(1)
 }
 
 // Revenue trend as labelled bars with period-over-period deltas — the
@@ -200,61 +347,111 @@ function RevenueBars({ response }: { response: GetStatementsResponse }) {
   return <MetricBars bars={bars} testId="revenue-bars" ariaLabel="Revenue by period" />
 }
 
-function StatementsTable({ response }: { response: GetStatementsResponse }) {
-  const periods = response.results
+function buildExportRows(
+  rows: ReadonlyArray<StatementLineSpec>,
+  periods: ReadonlyArray<StatementResultEntry>,
+): TableRows {
+  const header = ['Line item', ...periods.map((entry) => entry.period)]
+  const body = rows.map((row) => [
+    row.label,
+    ...periods.map((entry) =>
+      formatLineCell(entry.outcome.outcome === 'available' ? entry.outcome.data : null, row),
+    ),
+  ])
+  return [header, ...body]
+}
+
+function statementCsvFilename(subjectLabel: string, family: StatementFamily): string {
+  const slug = subjectLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return `${slug || 'financials'}-${family}.csv`
+}
+
+function StatementsTable({
+  family,
+  periods,
+  subjectLabel,
+}: {
+  family: StatementFamily
+  periods: ReadonlyArray<StatementResultEntry>
+  subjectLabel: string
+}) {
   const reportingCurrency = firstAvailableCurrency(periods)
+  const rows = buildStatementRows(family, periods)
+  const label = STATEMENT_FAMILY_LABELS[family].toLowerCase()
+  const exportRows = () => buildExportRows(rows, periods)
+
   return (
-    <div className="-mx-2 overflow-x-auto">
-      <table className="w-full min-w-[480px] text-sm">
-        <thead>
-          <tr className="border-b border-line">
-            <th className="px-2 py-2 text-left font-medium text-muted">
-              Line item
-              {reportingCurrency && (
-                <span className="ml-1 text-xs font-normal text-faint">
-                  ({reportingCurrency})
-                </span>
-              )}
-            </th>
-            {periods.map((entry) => (
-              <th
-                key={entry.period}
-                className="px-2 py-2 text-right font-medium text-muted"
-                scope="col"
-              >
-                {entry.period}
+    <div className="flex flex-col gap-2">
+      <div className="flex justify-end gap-1">
+        <CopyButton
+          label="Copy TSV"
+          what={label}
+          purpose="for a spreadsheet"
+          text={() => toTsv(exportRows())}
+        />
+        <button
+          type="button"
+          data-testid="financials-export-csv"
+          onClick={() => downloadCsv(statementCsvFilename(subjectLabel, family), exportRows())}
+          aria-label={`Export ${label} as CSV`}
+          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-hover hover:text-fg"
+        >
+          <Download aria-hidden="true" className="h-3 w-3" strokeWidth={1.8} />
+          Export CSV
+        </button>
+      </div>
+      <div className="-mx-2 overflow-x-auto">
+        <table className="w-full min-w-[480px] text-sm">
+          <thead>
+            <tr className="border-b border-line">
+              <th className="px-2 py-2 text-left font-medium text-muted">
+                Line item
+                {reportingCurrency && (
+                  <span className="ml-1 text-xs font-normal text-faint">
+                    ({reportingCurrency})
+                  </span>
+                )}
               </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {INCOME_LINE_ORDER.map((row) => (
-            <tr
-              key={row.metric_key}
-              className={
-                row.emphasis === 'subtotal'
-                  ? 'border-t border-line font-medium'
-                  : 'border-t border-transparent'
-              }
-            >
-              <td className="px-2 py-1.5 text-fg">{row.label}</td>
               {periods.map((entry) => (
-                <td
-                  key={`${row.metric_key}-${entry.period}`}
-                  className="px-2 py-1.5 text-right num text-fg"
+                <th
+                  key={entry.period}
+                  className="px-2 py-2 text-right font-medium text-muted"
+                  scope="col"
                 >
-                  {formatLineCell(entry.outcome.outcome === 'available' ? entry.outcome.data : null, row)}
-                </td>
+                  {entry.period}
+                </th>
               ))}
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            {rows.map((row) => (
+              <tr
+                key={row.metric_key}
+                className={
+                  row.emphasis === 'subtotal'
+                    ? 'border-t border-line font-medium'
+                    : 'border-t border-transparent'
+                }
+              >
+                <td className="px-2 py-1.5 text-fg">{row.label}</td>
+                {periods.map((entry) => (
+                  <td
+                    key={`${row.metric_key}-${entry.period}`}
+                    className="px-2 py-1.5 text-right num text-fg"
+                  >
+                    {formatLineCell(entry.outcome.outcome === 'available' ? entry.outcome.data : null, row)}
+                  </td>
+                ))}
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   )
 }
 
-function firstAvailableCurrency(periods: GetStatementsResponse['results']): string | null {
+function firstAvailableCurrency(periods: ReadonlyArray<StatementResultEntry>): string | null {
   for (const entry of periods) {
     if (entry.outcome.outcome === 'available') return entry.outcome.data.reporting_currency
   }

@@ -1,9 +1,24 @@
 import { useMemo } from 'react'
+import { webDevFlags } from '../../devFlags.ts'
+import { useResource } from '../../fetch/resource.ts'
 import { useSubjectDetailContext } from '../../shell/subjectDetailOutletContext.ts'
 import { Card } from '../../symbol/Card.tsx'
-import { ISSUER_NOT_LINKED_MESSAGE } from '../../symbol/FetchStateView.tsx'
-import { CARD_CLASS, SECTION_STACK_CLASS } from '../../symbol/surfaceStyles.ts'
-import { formatCompactNumber } from '../../symbol/format.ts'
+import { FetchStateView, ISSUER_NOT_LINKED_MESSAGE } from '../../symbol/FetchStateView.tsx'
+import {
+  formatCompactCurrency,
+  formatCompactDollars,
+  formatCompactNumber,
+  formatCurrency2,
+} from '../../symbol/format.ts'
+import {
+  insiderHolders,
+  insiderTransactionLabel,
+  institutionalHolders,
+  type InsiderTransaction,
+  type InsiderTransactionType,
+  type InstitutionalHolder,
+} from '../../symbol/holders.ts'
+import { isFilingKind, recentIssuerNews, type IssuerNewsItem } from '../../symbol/issuerNews.ts'
 import { issuerIdFromSubject } from '../../symbol/profile.ts'
 import {
   EVIDENCE_SOURCE_KINDS,
@@ -23,15 +38,19 @@ import {
   NEUTRAL_CLASS,
   POSITIVE_CLASS,
   signedDirection,
+  signedTextClass,
   type SignedDirection,
 } from '../../symbol/signedColor.ts'
 import { Sparkline } from '../../symbol/Sparkline.tsx'
+import { CARD_CLASS, SECTION_STACK_CLASS } from '../../symbol/surfaceStyles.ts'
 import { VerticalBars } from '../../symbol/VerticalBars.tsx'
+import { formatRelativeTime } from '../../ui/relativeTime.ts'
 
 const PLACEHOLDER_CLASS = 'text-sm text-muted'
 
 // Sentiment scores in (-NEUTRAL_BAND, +NEUTRAL_BAND) read as effectively flat.
 const NEUTRAL_BAND = 0.05
+const MAX_LIVE_ITEMS = 6
 
 const SCORE_TEXT_CLASS: Readonly<Record<SignedDirection, string>> = {
   positive: POSITIVE_CLASS,
@@ -52,12 +71,9 @@ const SCORE_FILL_CLASS: Readonly<Record<SignedDirection, string>> = {
 }
 
 const STANCE_BADGE_CLASS: Readonly<Record<ClaimStance, string>> = {
-  bullish:
-    'bg-positive-soft text-positive border-positive/40',
-  bearish:
-    'bg-negative-soft text-negative border-negative/40',
-  neutral:
-    'bg-surface-2 text-fg border-line',
+  bullish: 'bg-positive-soft text-positive border-positive/40',
+  bearish: 'bg-negative-soft text-negative border-negative/40',
+  neutral: 'bg-surface-2 text-fg border-line',
 }
 
 const SOURCE_KIND_DOT_CLASS: Readonly<Record<EvidenceSourceKind, string>> = {
@@ -66,9 +82,208 @@ const SOURCE_KIND_DOT_CLASS: Readonly<Record<EvidenceSourceKind, string>> = {
   filing: 'bg-warning',
 }
 
-export function SignalsSection() {
+const INSIDER_DIRECTION_CLASS: Readonly<Record<InsiderTransactionType, string>> = {
+  buy: POSITIVE_CLASS,
+  sell: NEGATIVE_CLASS,
+  option_exercise: NEUTRAL_CLASS,
+  gift: NEUTRAL_CLASS,
+  other: NEUTRAL_CLASS,
+}
+
+export function SignalsSection({ demoMode = webDevFlags.demo }: { demoMode?: boolean }) {
   const { subject } = useSubjectDetailContext()
   const issuerId = issuerIdFromSubject(subject)
+
+  if (demoMode) {
+    return <FixtureSignalsView issuerId={issuerId} />
+  }
+  return <LiveSignalsView issuerId={issuerId} />
+}
+
+function LiveSignalsView({ issuerId }: { issuerId: string | null }) {
+  const news = useResource(recentIssuerNews, issuerId)
+  const insider = useResource(insiderHolders, issuerId)
+  const institutional = useResource(institutionalHolders, issuerId)
+
+  return (
+    <div data-testid="section-signals" className={SECTION_STACK_CLASS}>
+      <Card
+        testId="signals-recent-documents"
+        headingId="signals-recent-documents-heading"
+        heading="Recent filings & news"
+      >
+        <FetchStateView
+          state={news}
+          noun="recent filings and news"
+          skeletonClassName="h-32"
+        >
+          {(items) => <LiveDocumentsBody items={items} />}
+        </FetchStateView>
+      </Card>
+      <Card
+        testId="signals-insider-activity"
+        headingId="signals-insider-activity-heading"
+        heading="Recent insider activity (Form 4)"
+      >
+        <FetchStateView
+          state={insider}
+          noun="insider transactions"
+          skeletonClassName="h-32"
+        >
+          {(envelope) => (
+            <LiveInsiderBody
+              transactions={envelope.holders}
+              currency={envelope.currency}
+            />
+          )}
+        </FetchStateView>
+      </Card>
+      <Card
+        testId="signals-institutional-positioning"
+        headingId="signals-institutional-positioning-heading"
+        heading="Institutional positioning (13F)"
+      >
+        <FetchStateView
+          state={institutional}
+          noun="institutional holders"
+          skeletonClassName="h-32"
+        >
+          {(envelope) => (
+            <LiveInstitutionalBody
+              holders={envelope.holders}
+              currency={envelope.currency}
+            />
+          )}
+        </FetchStateView>
+      </Card>
+    </div>
+  )
+}
+
+function LiveDocumentsBody({ items }: { items: ReadonlyArray<IssuerNewsItem> }) {
+  if (items.length === 0) {
+    return (
+      <p className={PLACEHOLDER_CLASS} data-testid="signals-documents-empty">
+        No recent filings, transcripts, or news signals on file for this issuer.
+      </p>
+    )
+  }
+  return (
+    <ul className="flex flex-col gap-2" data-testid="signals-documents-list">
+      {items.slice(0, MAX_LIVE_ITEMS).map((item) => {
+        const filing = isFilingKind(item.kind)
+        return (
+          <li
+            key={item.document_id}
+            data-testid={`signal-doc-${item.document_id}`}
+            className={`flex flex-col gap-1 ${CARD_CLASS} p-3`}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <p className="text-sm text-fg">{item.title ?? 'Untitled document'}</p>
+              <span
+                className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide ${
+                  filing ? 'bg-warning-soft text-warning' : 'bg-accent-soft text-accent-ink'
+                }`}
+              >
+                {item.kind.replaceAll('_', ' ')}
+              </span>
+            </div>
+            <div className={`flex items-center gap-2 text-xs num ${NEUTRAL_CLASS}`}>
+              <span>{item.provider}</span>
+              <span aria-hidden="true">·</span>
+              <span>{formatRelativeTime(item.published_at)}</span>
+            </div>
+          </li>
+        )
+      })}
+    </ul>
+  )
+}
+
+function LiveInsiderBody({
+  transactions,
+  currency,
+}: {
+  transactions: ReadonlyArray<InsiderTransaction>
+  currency: string
+}) {
+  if (transactions.length === 0) {
+    return (
+      <p className={PLACEHOLDER_CLASS} data-testid="signals-insider-empty">
+        No recent Form 4 insider transactions on file for this issuer.
+      </p>
+    )
+  }
+  return (
+    <ul className="flex flex-col gap-2" data-testid="signals-insider-list">
+      {transactions.slice(0, MAX_LIVE_ITEMS).map((tx, i) => (
+        <li
+          key={`${tx.insider_name}-${tx.transaction_date}-${i}`}
+          className={`flex flex-wrap items-center justify-between gap-2 ${CARD_CLASS} p-3 text-sm`}
+        >
+          <div className="min-w-0">
+            <div className="truncate font-medium text-fg">{tx.insider_name}</div>
+            <div className={`text-xs ${NEUTRAL_CLASS}`}>{tx.insider_role}</div>
+          </div>
+          <div className="flex items-center gap-3 text-xs num">
+            <span className={`font-medium ${INSIDER_DIRECTION_CLASS[tx.transaction_type]}`}>
+              {insiderTransactionLabel(tx.transaction_type)}
+            </span>
+            <span className="text-fg">{formatCompactDollars(tx.shares)} sh</span>
+            <span className={NEUTRAL_CLASS}>
+              {tx.value !== null
+                ? formatCompactCurrency(tx.value, currency)
+                : tx.price !== null
+                  ? formatCurrency2(tx.price, currency)
+                  : '—'}
+            </span>
+            <span className={NEUTRAL_CLASS}>{tx.transaction_date}</span>
+          </div>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function LiveInstitutionalBody({
+  holders,
+  currency,
+}: {
+  holders: ReadonlyArray<InstitutionalHolder>
+  currency: string
+}) {
+  if (holders.length === 0) {
+    return (
+      <p className={PLACEHOLDER_CLASS} data-testid="signals-institutional-empty">
+        No recent institutional 13F holder signals on file for this issuer.
+      </p>
+    )
+  }
+  return (
+    <ul className="flex flex-col gap-2" data-testid="signals-institutional-list">
+      {holders.slice(0, MAX_LIVE_ITEMS).map((holder) => (
+        <li
+          key={`${holder.holder_name}-${holder.filing_date}`}
+          className={`flex flex-wrap items-center justify-between gap-2 ${CARD_CLASS} p-3 text-sm`}
+        >
+          <div className="min-w-0">
+            <div className="truncate font-medium text-fg">{holder.holder_name}</div>
+            <div className={`text-xs num ${NEUTRAL_CLASS}`}>Filed {holder.filing_date}</div>
+          </div>
+          <div className="flex items-center gap-3 text-xs num">
+            <span className="text-fg">{formatCompactCurrency(holder.market_value, currency)}</span>
+            <span className={signedTextClass(holder.shares_change)}>
+              {holder.shares_change > 0 ? '+' : holder.shares_change < 0 ? '-' : ''}
+              {formatCompactDollars(Math.abs(holder.shares_change))} sh
+            </span>
+          </div>
+        </li>
+      ))}
+    </ul>
+  )
+}
+
+function FixtureSignalsView({ issuerId }: { issuerId: string | null }) {
   const envelope = useMemo(
     () => (issuerId === null ? null : loadSignalsFixture(issuerId)),
     [issuerId],

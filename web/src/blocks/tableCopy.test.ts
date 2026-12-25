@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 
-import { toTsv } from './tableCopy.ts'
+import { toCsv, toTsv } from './tableCopy.ts'
 
 test('cells are tab-separated, quoted only when they hold a tab, quote, or line break', () => {
   assert.equal(
@@ -15,5 +15,24 @@ test('only a plain number may start with a minus; anything a spreadsheet would r
   assert.equal(
     toTsv([['=SUM(A1)', '+1', '@cmd', '-cmd', '-1+HYPERLINK("x")', '-0.05', '-12', '391035000000']]),
     "'=SUM(A1)\t'+1\t'@cmd\t'-cmd\t\"'-1+HYPERLINK(\"\"x\"\")\"\t-0.05\t-12\t391035000000",
+  )
+})
+
+test('toCsv quotes commas, quotes, and line breaks and neutralises formula cells', () => {
+  assert.equal(
+    toCsv([
+      ['Line item', 'FY24', 'Note'],
+      ['Revenue, net', '391.0B', 'say "hi"'],
+      ['Formula', '=SUM(A1)', '+1'],
+      ['Negative', '-0.05', '-cmd'],
+      ['Multiline', 'line1\nline2', 'ok'],
+    ]),
+    [
+      'Line item,FY24,Note',
+      '"Revenue, net",391.0B,"say ""hi"""',
+      "Formula,'=SUM(A1),'+1",
+      "Negative,-0.05,'-cmd",
+      'Multiline,"line1\nline2",ok',
+    ].join('\r\n'),
   )
 })

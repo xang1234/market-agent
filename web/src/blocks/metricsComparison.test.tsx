@@ -205,3 +205,68 @@ test('clicking a metric sorts rows by its figures, highest then lowest first, ga
     restoreGlobals()
   }
 })
+
+test('MetricsComparison exports current sorted rows as TSV via Copy TSV and provides Export CSV', async () => {
+  const subject = (n: number): SubjectRef => ({ kind: 'issuer', id: `99999999-9999-4999-9999-99999999999${n}` })
+  const cell = (format: string) => ({ value_ref: '22222222-2222-4222-9222-000000000001', format })
+  const block: MetricsComparisonBlock = {
+    id: 'mc-export',
+    kind: 'metrics_comparison',
+    title: 'Peer comps',
+    snapshot_id: '11111111-1111-4111-9111-111111111111',
+    data_ref: { kind: 'metrics_comparison', id: 'mc-export' },
+    source_refs: [],
+    as_of: '2024-09-30T00:00:00.000Z',
+    subjects: [subject(1), subject(2)],
+    subject_labels: ['AAPL', 'NVDA'],
+    metrics: ['Revenue', 'P/E'],
+    cells: [
+      [cell('$385.7B'), cell('30.0×')],
+      [cell('$130.5B'), null],
+    ],
+  }
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  const originalClipboard = navigator.clipboard
+  let copiedText = ''
+  Object.defineProperty(navigator, 'clipboard', {
+    configurable: true,
+    value: {
+      writeText: async (text: string) => {
+        copiedText = text
+      },
+    },
+  })
+  try {
+    const root = createRoot(dom.window.document.getElementById('root')!)
+    await act(async () => root.render(<MetricsComparison block={block} />))
+    const doc = dom.window.document
+    const copyButton = doc.querySelector<HTMLButtonElement>('[aria-label="Copy Peer comps for a spreadsheet"]')
+    const csvButton = doc.querySelector<HTMLButtonElement>('[data-testid="metrics-comparison-export-csv"]')
+    assert.ok(copyButton)
+    assert.ok(csvButton)
+    assert.equal(copyButton.textContent?.trim(), 'Copy TSV')
+    assert.equal(csvButton.textContent?.trim(), 'Export CSV')
+
+    await act(async () => {
+      copyButton.click()
+      await Promise.resolve()
+    })
+    assert.equal(
+      copiedText,
+      [
+        'Subject\tRevenue\tP/E',
+        'AAPL\t$385.7B\t30.0×',
+        'NVDA\t$130.5B\t—',
+        'As of 2024-09-30T00:00:00.000Z\tSnapshot 11111111-1111-4111-9111-111111111111',
+      ].join('\r\n'),
+    )
+    await act(async () => root.unmount())
+  } finally {
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: originalClipboard,
+    })
+    restoreGlobals()
+  }
+})
