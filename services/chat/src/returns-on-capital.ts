@@ -40,7 +40,8 @@ export type DeclineCode =
   | "nonpositive_denominator"
   | "tax_rate_out_of_range"
   | "small_capital_change"
-  | "capital_light_expansion";
+  | "capital_light_expansion"
+  | "incompatible_basis";
 
 export type ReturnsDecline = Readonly<{ kind: "declined"; reason_code: DeclineCode; text: string }>;
 export type ReturnFigure = Readonly<{ kind: "value"; id: string }> | ReturnsDecline;
@@ -163,6 +164,9 @@ export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>
     }
     const fcf = subtractRationals(rational(ocf.value)!, rational(capex.value)!)!;
     const reinvestmentRate = subtractRationals(ONE, ratio(fcf, roic.nopat.value))!;
+    if (rationalSign(reinvestmentRate) <= 0) {
+      return declined("Sustainable growth", fail("incompatible_basis", `${latest.label} free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope`));
+    }
     const value = multiplyRationals(roic.value, reinvestmentRate)!;
     return {
       kind: "value",
