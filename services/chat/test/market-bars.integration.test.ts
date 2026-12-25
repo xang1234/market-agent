@@ -76,7 +76,7 @@ test("market structure reads one split-adjusted range, so a 10-for-1 split is no
   assert.equal(withSpy.data.benchmark.bars.at(-1)!.date, "2026-08-31");
 });
 
-test("the bars read are the range with the latest end in the window, the longest of those, never one on a basis before a split executed by the cutoff", { timeout: 300_000 }, async (t) => {
+test("the bars read are the range with the latest end in two years, the longest of those, never one on a basis before a split executed by the cutoff", { timeout: 300_000 }, async (t) => {
   if (!dockerAvailable()) {
     t.skip("Docker is required for market bar coverage");
     return;
@@ -112,6 +112,21 @@ test("the bars read are the range with the latest end in the window, the longest
   await range(NVDA.listing_id, "2023-05-01", "2025-05-01", "2025-05-02T00:00:00Z");
   await range(NVDA.listing_id, "2025-08-31", "2026-08-31", "2026-08-31T22:00:00Z");
   assert.deepEqual(await dates(NVDA.listing_id, "NVDA"), ["2025-09-01", "2026-08-31"]);
+  // As current, and two years long: it is read whole, as SPY's are for reactions up to two years back.
+  await range(NVDA.listing_id, "2024-08-23", "2026-08-31", "2026-08-31T21:00:00Z");
+  assert.deepEqual(await dates(NVDA.listing_id, "NVDA"), ["2024-09-02", "2026-08-31"]);
+  const { rows: [spy] } = await client.query<{ id: string }>(
+    `with i as (insert into issuers (legal_name) values ('SPDR S&P 500 ETF Trust') returning issuer_id),
+          n as (insert into instruments (issuer_id, asset_type) select issuer_id, 'etf' from i returning instrument_id)
+     insert into listings (instrument_id, mic, ticker, trading_currency, timezone) select instrument_id, 'ARCX', 'SPY', 'USD', $1 from n
+     returning listing_id::text as id`,
+    [NY],
+  );
+  await range(spy!.id, "2024-08-23", "2026-08-31", "2026-08-31T22:00:00Z");
+  const withSpy = await loadMarketBars(db, { issuer_id: NVDA.issuer_id, as_of: AS_OF, user_id: null }, { id: NVDA.listing_id, label: "NVDA", timezone: NY });
+  assert.ok(withSpy.status === "ok" && !("ok" in withSpy.data.benchmark));
+  assert.equal(withSpy.data.benchmark.bars[0]!.date, "2024-09-02", "SPY's closes reach an earnings reaction 23 months back");
+
   // A range stored before a 4-for-1 split that executed by the cutoff is on another basis.
   const { rows: [splitter] } = await client.query<{ id: string }>(
     `with i as (insert into issuers (legal_name) values ('Splitter Inc.') returning issuer_id),

@@ -53,6 +53,7 @@ import type { ReactionInputs } from "./lookback.ts";
 import { BENCHMARK_SYMBOL, type MarketBarsRead, type StoredDailyBars } from "./market-structure-section.ts";
 import type { FilingForm, StoredFiling } from "./filing-text.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
+import { BAR_HISTORY_YEARS } from "./ytd-hydration.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
 
@@ -1150,7 +1151,7 @@ export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listin
   return { status: "ok", data: { target, benchmark } };
 }
 
-// Every completed bar in the 15 months to the cutoff of one stored split-adjusted daily range, so
+// Every completed bar in the BAR_HISTORY_YEARS to the cutoff of one stored split-adjusted daily range, so
 // all share one split basis: of the ranges whose bars end in that window, the one ending on the latest day,
 // then the one starting first, then the one fetched last. A range stored before a split executed by the
 // cutoff is on another basis than the cutoff's (splitFactor), so none is read.
@@ -1164,7 +1165,7 @@ async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Lis
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
           and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz
           and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-          and least(r.range_end, r.fetched_at) > $2::timestamptz - interval '15 months'
+          and least(r.range_end, r.fetched_at) > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'
           and not exists (select 1 from listing_splits sp where sp.listing_id = r.listing_id
                             and sp.execution_date > (greatest(r.as_of, r.fetched_at) at time zone $4)::date
                             and sp.execution_date <= ($2::timestamptz at time zone $4)::date)
@@ -1174,7 +1175,7 @@ async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Lis
      select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
             p.source_id::text as source_id, p.currency, p.as_of as range_as_of, p.fetched_at
        from market_bars b join picked p using (bar_range_id)
-      where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '15 months'
+      where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'
       order by b.ts`,
     [listing.id, read.as_of, read.user_id, listing.timezone],
   );
