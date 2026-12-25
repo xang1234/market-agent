@@ -95,7 +95,7 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
     "- Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope.",
     "",
   ].join("\n"));
-  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
+  assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances, on parent stockholders' equity alone: noncontrolling interest at 2025-12-31 is not on file; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
 });
 
 test("a payout line filed for every class of equity computes, and the basis names its scope (#910)", () => {
@@ -158,7 +158,7 @@ test("without a certified opening balance, every year reads invested capital at 
   assert.equal(three.kind, "value");
   assert.equal(value(three.id).numeric_value, "16");
   assert.deepEqual(declinedText(ROIIC(data, 1)), ["missing_input", "ROIIC over 1 year is not computed: stockholders' equity at 2024-12-31 is not on file."]);
-  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and current investments, the closing balance;/u);
+  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and current investments, the closing balance, on parent stockholders' equity alone/u);
 });
 
 test("an opening balance sheet in another currency is not averaged with the closing one: every year reads its close", () => {
@@ -199,6 +199,54 @@ test("ROIC declines with its reason, never as zero: the latest year's NOPAT or i
     assert.ok(markdown.includes(`- ROIC, ROIIC and the ROIC trajectory are not computed: ${why}.\n`), name);
     assert.doesNotMatch(markdown, /- ROIC, FY2025:/u, name);
   }
+});
+
+// Noncontrolling interest in $M at each year end; consolidated operating income, debt and cash fund it too.
+const withNci = (nci: Readonly<Record<string, number>>, capex = 500) =>
+  replaced([...rows(), ...Object.entries(nci).map(([end, value]) => fact("noncontrolling_interest", "point", end, M(value)))], "capex", "2025-12-31", M(capex));
+
+test("noncontrolling interest filed at every balance date is in invested capital, and ROIIC and sustainable growth read the same capital", () => {
+  const nci = Object.fromEntries(Object.keys(CAPITAL).map((end) => [end, end === "2025-12-31" ? 600 : 200]));
+  const facts = withNci(nci);
+  const { data, value, markdown } = returnsOf(facts);
+  // (4,100 + 600 + 3,900 + 200) / 2
+  assert.equal(value(data.invested_capital).numeric_value, "4400000000");
+  assert.ok(value(data.invested_capital).operand_fact_ids.includes(facts.find((row) => row.metric_key === "noncontrolling_interest" && row.period_end === "2025-12-31")!.fact_id));
+  assert.equal(data.returns.kind, "value");
+  // 800 / 4,400
+  assert.equal(value(data.returns.roic).numeric_value, "18.1818181818");
+  assert.match(value(data.returns.roic).formula, /invested capital = \(stockholders' equity \+ noncontrolling interest \+ total debt − cash and current investments\) at 2024-12-31 and at 2025-12-31, averaged$/u);
+  // (800 − 480) / (4,400 − (1,900 + 2,100) / 2 − 200)
+  const three = ROIIC(data, 3);
+  assert.equal(three.kind, "value");
+  assert.equal(value(three.id).numeric_value, "14.5454545455");
+  // FCF 900 − 500 is half of NOPAT 800: ROIC × 50%.
+  assert.equal(data.sustainable_growth.kind, "value");
+  assert.equal(value(data.sustainable_growth.id).numeric_value, "9.0909090909");
+  assert.match(markdown, /invested capital is stockholders' equity \+ noncontrolling interest \+ total debt − cash and current investments, the average of opening and closing balances; ROIIC/u);
+  assert.doesNotMatch(markdown, /noncontrolling interest at \d{4}-\d{2}-\d{2} is not on file/u);
+});
+
+test("noncontrolling interest not filed is never read as zero: invested capital is parent equity alone, and the basis says so", () => {
+  const { data, value, markdown } = returnsOf(withNci({}));
+  assert.equal(value(data.invested_capital).numeric_value, "4000000000");
+  assert.equal(data.returns.kind, "value");
+  assert.equal(value(data.returns.roic).numeric_value, "20");
+  assert.equal(data.sustainable_growth.kind, "value");
+  assert.equal(value(data.sustainable_growth.id).numeric_value, "10");
+  assert.match(markdown, /invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances, on parent stockholders' equity alone: noncontrolling interest at 2025-12-31 is not on file; ROIIC/u);
+});
+
+test("noncontrolling interest filed only at the latest year end holds every year to that basis: an earlier year without it declines", () => {
+  const { data, value } = returnsOf(withNci({ "2025-12-31": 600 }));
+  // No opening noncontrolling interest, so no average: the close, 4,100 + 600.
+  assert.equal(value(data.invested_capital).label, "Invested capital at 2025-12-31");
+  assert.equal(value(data.invested_capital).numeric_value, "4700000000");
+  assert.equal(data.returns.kind, "value");
+  assert.equal(value(data.returns.roic).numeric_value, "17.0212765957");
+  assert.deepEqual(declinedText(ROIIC(data, 3)), ["missing_input", "ROIIC over 3 years is not computed: noncontrolling interest at 2022-12-31 is not on file, so invested capital there is not on the latest year's basis."]);
+  assert.equal(data.sustainable_growth.kind, "value");
+  assert.equal(value(data.sustainable_growth.id).numeric_value, "8.5106382979");
 });
 
 test("invested capital subtracts cash and current investments only: long-term securities stay in it", () => {
@@ -332,6 +380,6 @@ test("with no fiscal year on file, returns on capital are not on file", () => {
 });
 
 test("the dossier loader reads every metric returns on capital uses", () => {
-  const used = new Set(rows().map((row) => row.metric_key));
+  const used = new Set(withNci({ "2025-12-31": 1 }).map((row) => row.metric_key));
   assert.deepEqual([...used].filter((metric) => !DOSSIER_METRICS.includes(metric)), []);
 });
