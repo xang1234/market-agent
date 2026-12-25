@@ -218,3 +218,35 @@ test("the writer reads each flag beside the multiples it warns about, every figu
   assert.ok(valuation.findIndex((line) => line.startsWith("- P/E on")) < valuation.indexOf(flagged[0]!));
   assert.ok(valuation.findIndex((line) => line.startsWith("- Reverse DCF") || line.startsWith("- Today's EV / FCF")) < valuation.indexOf(flagged[0]!));
 });
+
+test("mid-cycle P/E uses the latest quarter's diluted shares matching the TTM window when on file, and discloses FY fallback when absent", () => {
+  // With Q2 FY2027 diluted shares at 20B (vs FY2026's 25B), mid-cycle P/E = 178.40 / (32.5% * $209.911B / 20B) = 52.30x.
+  const withQuarterShares = build([
+    ...BASE,
+    ...quarter("2026-07-26", 2027, "Q2", { weighted_average_diluted_shares: B(20) }),
+    ...marginYears(RISING),
+  ]);
+  const qFlag = flagsOf(withQuarterShares).flag("peak_margin");
+  assert.equal(qFlag.status, "present");
+  assert.equal(cited(withQuarterShares, qFlag).at(-1), "Mid-cycle P/E, at the 2026-08-31 price: 52.30x");
+  const qEntry = withQuarterShares.entries.get(qFlag.refs.at(-1)!) as Extract<DossierEntry, { kind: "derived" }>;
+  assert.match(qEntry.formula, /Q2 FY2027 diluted shares, split-restated/u);
+
+  // Without Q2 FY2027 diluted shares, falls back to FY2026 (25B -> 65.38x) and explicitly discloses the fallback in the formula.
+  const fallbackDossier = build([...BASE, ...marginYears(RISING)]);
+  const fbFlag = flagsOf(fallbackDossier).flag("peak_margin");
+  assert.equal(fbFlag.status, "present");
+  const fbEntry = fallbackDossier.entries.get(fbFlag.refs.at(-1)!) as Extract<DossierEntry, { kind: "derived" }>;
+  assert.equal(fbEntry.value_text, "65.38x");
+  assert.match(fbEntry.formula, /FY2026 diluted shares, split-restated; fallback because Q2 FY2027 diluted shares are not on file/u);
+
+  // A zero diluted share count on the latest quarter declines rather than silently falling back to a stale fiscal year.
+  const zeroQuarterShares = build([
+    ...BASE,
+    ...quarter("2026-07-26", 2027, "Q2", { weighted_average_diluted_shares: "0" }),
+    ...marginYears(RISING),
+  ]);
+  const zeroFlag = flagsOf(zeroQuarterShares).flag("peak_margin");
+  assert.equal(zeroFlag.status, "present");
+  assert.match(zeroFlag.text, /The mid-cycle P\/E is not computed: the latest quarter's diluted share count is zero or less/u);
+});

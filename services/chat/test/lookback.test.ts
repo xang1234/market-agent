@@ -229,9 +229,9 @@ test("each release's move brackets its filing date, beside its quarter's EPS and
   assert.ok(second.figures.kind === "value" && typeof second.figures.eps === "string" && second.call?.kind === "beat");
   assert.deepEqual(section("### Earnings-day reactions"), [
     "### Earnings-day reactions (8-K Item 2.02 releases, newest first; each move runs from the close before the filing date to the close of the first session after it, as the release's time of day is not on file; a beat or miss only against a consensus captured before the release)",
-    "- Consensus is Finviz's \"EPS next Q\", whose EPS basis Finviz does not state (often adjusted); the reported figure is GAAP diluted EPS.",
-    `- 8-K filed 2026-07-30, Q2 FY2026 (ended 2026-06-28): move 12.00% [${ids[0]}] (close 2026-07-29 to close 2026-07-31); diluted EPS $1.23 [${first.figures.eps}]; revenue growth 20.00% [${first.figures.revenue_growth}]; in line vs consensus $1.23 [${first.call.consensus}].`,
-    `- 8-K filed 2026-04-30, Q1 FY2026 (ended 2026-03-29): move -5.00% [${ids[1]}] (close 2026-04-29 to close 2026-05-01); diluted EPS $1.00 [${second.figures.eps}]; revenue growth: no quarter ending a year earlier is on file; beat vs consensus $0.95 [${second.call.consensus}].`,
+    "- Consensus is Finviz's \"EPS next Q\" (basis unstated, typically adjusted); compared against reported non-GAAP diluted EPS where reconciled, else GAAP diluted EPS with basis noted.",
+    `- 8-K filed 2026-07-30, Q2 FY2026 (ended 2026-06-28): move 12.00% [${ids[0]}] (close 2026-07-29 to close 2026-07-31); diluted EPS $1.23 [${first.figures.eps}]; revenue growth 20.00% [${first.figures.revenue_growth}]; in line vs consensus $1.23 [${first.call.consensus}] (GAAP EPS vs Street consensus; basis may differ from non-GAAP).`,
+    `- 8-K filed 2026-04-30, Q1 FY2026 (ended 2026-03-29): move -5.00% [${ids[1]}] (close 2026-04-29 to close 2026-05-01); diluted EPS $1.00 [${second.figures.eps}]; revenue growth: no quarter ending a year earlier is on file; beat vs consensus $0.95 [${second.call.consensus}] (GAAP EPS vs Street consensus; basis may differ from non-GAAP).`,
     `- 8-K filed 2026-02-05, the period ended 2025-12-28: move 10.00% [${ids[2]}] (close 2026-02-04 to close 2026-02-06); the quarter ended 2025-12-28 is not on file as a quarter, only as a fiscal year.`,
     `- 8-K filed 2025-11-06: move 0.00% [${ids[3]}] (close 2025-11-05 to close 2025-11-07); no fiscal quarter on file ends in the 84 days before the filing.`,
     "- Not measured: 2 earlier releases filed 2025-05-01 to 2025-08-01, since stored daily bars start 2025-11-05; this Polygon key serves at most the last two years.",
@@ -250,14 +250,68 @@ test("a quarter's revenue growth keeps the quarterly row's entry, and a capture 
   assertNoTwins(dossier);
 });
 
-test("a reported figure below the capture at its printed decimals is a miss; with no call, no consensus caveat", () => {
+test("GAAP EPS below Street consensus without non-GAAP reconciliation labels the basis instead of blindly calling a miss; with no call, no consensus caveat", () => {
   const { company, markdown } = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] });
   assert.equal(company.earnings_reactions.status, "ok");
-  assert.equal(company.earnings_reactions.data.rows[0]!.call?.kind, "miss");
+  const call = company.earnings_reactions.data.rows[0]!.call;
+  assert.ok(call !== null && call.kind === "gaap_below_consensus");
+  assert.equal(call.basis, "gaap_vs_street");
+  assert.equal(call.basis_note, "GAAP EPS vs Street consensus; basis may differ from non-GAAP");
+  assert.match(markdown, /; GAAP EPS below consensus \$1\.24 \[D\d+\] \(GAAP EPS vs Street consensus; basis may differ from non-GAAP\)\./u);
+  assert.doesNotMatch(markdown, /; miss vs consensus/u);
   // No capture for Q1 predates its release, so nothing is called.
   assert.equal(company.earnings_reactions.data.rows[1]!.call, null);
   assert.doesNotMatch(reactions({ captures: [] }).markdown, /Finviz/u);
   assert.match(markdown, /^- Consensus is Finviz's "EPS next Q"/mu);
+});
+
+test("when reported non-GAAP diluted EPS is on file for the quarter, beat/miss compares non-GAAP EPS against Street consensus", () => {
+  const nonGaapSource = stableUuid("lookback-test:nongaap-8k");
+  const nonGaapHistory = (q2NonGaap: number) => ok({
+    quarters: [{
+      document_id: stableUuid("lookback-test:nongaap-doc"),
+      source_id: nonGaapSource,
+      accession: "0000000000-26-260730",
+      form: "8-K",
+      filed_on: "2026-07-30",
+      quarter_end: "2026-06-28",
+      superseded: [],
+      eps: { gaap: 0.8, non_gaap: q2NonGaap, spread: Number((q2NonGaap - 0.8).toFixed(4)) },
+      operating_income: null,
+      operating_margin: null,
+      sbc: null,
+      categories: [],
+      reconciled: true,
+    }],
+    categories: [],
+    undated: 0,
+  });
+  const lowGaapFacts = QUARTERS.map((row) => (row.metric_key === "eps_diluted" && row.period_end === "2026-06-28" ? { ...row, value: "0.80" } : row));
+
+  // High-SBC company: GAAP $0.80 < Street $1.24, but non-GAAP $1.30 > $1.24 -> Street beat!
+  const beat = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] }, { non_gaap: nonGaapHistory(1.3) }, lowGaapFacts);
+  assert.equal(beat.company.earnings_reactions.status, "ok");
+  const beatCall = beat.company.earnings_reactions.data.rows[0]!.call;
+  assert.ok(beatCall !== null && beatCall.kind === "beat" && beatCall.basis === "non_gaap_vs_street");
+  assert.equal(beat.entry(beatCall.reported_eps).value_text, "$1.30");
+  assert.match(beat.markdown, /; beat vs consensus \$1\.24 \[D\d+\] \(non-GAAP diluted EPS \$1\.30 \[D\d+\]\)\./u);
+  assertNoTwins(beat.dossier);
+
+  // Non-GAAP $1.20 < Street $1.24 -> genuine non-GAAP miss!
+  const miss = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] }, { non_gaap: nonGaapHistory(1.2) }, lowGaapFacts);
+  assert.equal(miss.company.earnings_reactions.status, "ok");
+  const missCall = miss.company.earnings_reactions.data.rows[0]!.call;
+  assert.ok(missCall !== null && missCall.kind === "miss" && missCall.basis === "non_gaap_vs_street");
+  assert.match(miss.markdown, /; miss vs consensus \$1\.24 \[D\d+\] \(non-GAAP diluted EPS \$1\.20 \[D\d+\]\)\./u);
+
+  // A stock split between capture and the non-GAAP release declines the call rather than comparing across split bases.
+  const split = reactions(
+    { captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] },
+    { non_gaap: nonGaapHistory(1.3), splits: { ...SPLITS, splits: [{ execution_date: "2026-07-25", split_from: "1", split_to: "2", provider_ref: null }] } },
+    lowGaapFacts,
+  );
+  assert.equal(split.company.earnings_reactions.status, "ok");
+  assert.deepEqual(split.company.earnings_reactions.data.rows[0]!.call, { kind: "declined", text: "a stock split executed from 2026-07-20 to 2026-07-30" });
 });
 
 test("a split between the capture and the EPS filing, EPS not as filed, or a split history not verified through the filing, calls nothing", () => {

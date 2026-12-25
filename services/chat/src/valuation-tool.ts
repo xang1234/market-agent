@@ -39,6 +39,8 @@ export type ValuationInputsText = Readonly<{
   price_date: string;
   currency: string;
   reporting_currency: string;
+  // The same fiscal year's stock-based compensation in the price's currency, when on file and non-negative (ADR 0006 default dilution).
+  stock_based_compensation?: string;
   // A frozen data mode's turn (the golden dataset): its base rates may read the pinned table, though newer than call_date.
   frozen: boolean;
 }>;
@@ -94,6 +96,8 @@ export type ReverseDcf =
     implied_fcf_margin: ImpliedFcfMargin;
     // At today's multiple.
     terminal_growth: TerminalGrowth;
+    // Last fiscal year's SBC / Market Cap (ADR 0006 default annual dilution), when SBC is on file in the price's currency.
+    sbc_implied_dilution?: ExactRational;
   }>
   | Readonly<{ kind: "declined"; outcome: string; reason_code: string | null; text: string }>;
 
@@ -220,29 +224,45 @@ export function fcfBaseRate(revenue: ExactRational, growth: ExactRational, sourc
   return { kind: "value", bucket: rate.bucket.id, n: rate.n, at_or_above: rate.at_or_above, growth: percent(rounded, 2), ...provenance(source, rate) };
 }
 
+function sbcImpliedDilution(text: ValuationInputsText, inputs: ValuationInputs): ExactRational | undefined {
+  if (text.stock_based_compensation === undefined) return undefined;
+  if (text.reporting_currency.trim().toUpperCase() !== text.currency.trim().toUpperCase()) return undefined;
+  const sbc = exact(text.stock_based_compensation);
+  if (sbc === null || rationalSign(sbc) < 0) return undefined;
+  const marketCap = multiplyRationals(inputs.price, inputs.shares);
+  if (marketCap === null || rationalSign(marketCap) <= 0) return undefined;
+  return divideRationals(sbc, marketCap) ?? undefined;
+}
+
 /** Today's multiple and the five-year FCF growth the price requires when the exit is at it. */
-export function reverseDcf(text: ValuationInputsText, options: Readonly<{ required_return: string }>): ReverseDcf {
+export function reverseDcf(text: ValuationInputsText, options: Readonly<{ required_return: string; share_change?: string }>): ReverseDcf {
   const inputs = modelInputs(text, exact(options.required_return)!);
   if (inputs === null) return { kind: "declined", outcome: "missing_inputs", reason_code: "missing_input", text: "An input is not an exact decimal." };
+  const shareChange = options.share_change === undefined ? ZERO : exact(options.share_change);
+  if (shareChange === null || rationalSign(shareChange) < 0) {
+    return { kind: "declined", outcome: "invalid_inputs", reason_code: "ineligible_input", text: "Share change must be a non-negative exact decimal." };
+  }
   const today = todaysMultiple(inputs);
   if (today.kind === "outcome") return { kind: "declined", outcome: today.outcome, reason_code: today.reason_code, text: today.text };
-  const growth = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: today.value });
+  const growth = requiredGrowth(inputs, { share_change: shareChange, exit_multiple: today.value });
   if (growth.kind === "outcome") return { kind: "declined", outcome: growth.outcome, reason_code: growth.reason_code, text: growth.text };
-  const atSolved = valuePerShare(inputs, { share_change: ZERO, exit_multiple: today.value }, growth.growth);
+  const atSolved = valuePerShare(inputs, { share_change: shareChange, exit_multiple: today.value }, growth.growth);
   if (atSolved.kind === "outcome") return { kind: "declined", outcome: atSolved.outcome, reason_code: atSolved.reason_code, text: atSolved.text };
   const exitSensitivity = EXIT_SCALES.map((scale): ExitSensitivity => {
     const exit = multiplyRationals(today.value, exact(scale)!)!;
-    const moved = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: exit });
+    const moved = requiredGrowth(inputs, { share_change: shareChange, exit_multiple: exit });
     return moved.kind === "outcome"
       ? { kind: "declined", scale, exit_multiple: exit, outcome: moved.outcome, reason_code: moved.reason_code, text: moved.text }
       : { kind: "value", scale, exit_multiple: exit, required_growth: moved.growth };
   });
   const revenue = exact(text.revenue)!;
   const table = baseRateTableAsOf(text);
+  const sbcDilution = sbcImpliedDilution(text, inputs);
   return {
     kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(revenue, growth.growth, table),
     parts: atSolved.parts, exit_sensitivity: exitSensitivity, implied_fcf_margin: impliedFcfMargin(inputs.free_cash_flow, revenue, growth.growth, table),
     terminal_growth: impliedTerminalGrowth(today.value, inputs.required_return),
+    ...(sbcDilution === undefined ? {} : { sbc_implied_dilution: sbcDilution }),
   };
 }
 
@@ -300,7 +320,15 @@ export type Scenario = Readonly<{
   required_growth: string; required_growth_exact: string; base_rate: ScenarioBaseRate;
 }> & ScenarioTerminalGrowth;
 export type Cell =
-  | Readonly<{ value_per_share: string; value_per_share_exact: string; margin_of_safety: string | null; margin_of_safety_exact: string | null }>
+  | Readonly<{
+    value_per_share: string;
+    value_per_share_exact: string;
+    margin_of_safety: string | null;
+    margin_of_safety_exact: string | null;
+    // Conditional difference vs current price: (V - P) / P, bounded even when V < P or V <= 0.
+    value_vs_price: string;
+    value_vs_price_exact: string;
+  }>
   | Readonly<{ declined: string }>;
 
 export type CompanyValuation =
@@ -315,6 +343,10 @@ export type CompanyValuation =
     required_return: string;
     share_change: string;
     share_change_basis: "annual";
+    // ADR 0006 SBC / Market Cap annual dilution reference when SBC is on file in the price's currency.
+    sbc_implied_dilution?: string;
+    sbc_implied_dilution_exact?: string;
+    default_share_change?: string;
     todays_multiple: string;
     at_todays_multiple: Scenario | DeclinedScenario;
     at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string }> & (Scenario | DeclinedScenario)>;
@@ -455,13 +487,19 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
     if (value.kind === "outcome") return { declined: value.text };
     // Margin of safety: how far the price sits below the value, as a share of the value.
     const margin = rationalSign(value.value) > 0 ? multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, value.value)!, HUNDRED) : null;
+    // Conditional difference vs current price: (V - P) / P, bounded for overvalued and negative-equity-value cells.
+    const priceGap = multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, inputs.price)!, HUNDRED)!;
     return {
       value_per_share: fmtMoney(value.text),
       value_per_share_exact: exactText(value.value),
       margin_of_safety: margin === null ? null : percent(margin, 1, true),
       margin_of_safety_exact: margin === null ? null : exactText(margin),
+      value_vs_price: percent(priceGap, 1, true),
+      value_vs_price_exact: exactText(priceGap),
     };
   }));
+  const sbcDilution = sbcImpliedDilution(text, inputs);
+  const sbcDilutionPct = sbcDilution === undefined ? undefined : multiplyRationals(sbcDilution, HUNDRED)!;
   return {
     ...named,
     status: "ok",
@@ -471,6 +509,11 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
     required_return: returnText,
     share_change: percent(multiplyRationals(settings.shareChange, HUNDRED)!, 2, true),
     share_change_basis: "annual",
+    ...(sbcDilution === undefined || sbcDilutionPct === undefined ? {} : {
+      sbc_implied_dilution: percent(sbcDilutionPct, 2, true),
+      sbc_implied_dilution_exact: exactText(sbcDilutionPct),
+      default_share_change: exactText(sbcDilution),
+    }),
     todays_multiple: today.text,
     at_todays_multiple: solve(today.value),
     at_exit_multiples: settings.exits.map((exit) => ({ exit_multiple: `${fixed(roundRational(exit, 2), 2)}x`, ...solve(exit) })),
