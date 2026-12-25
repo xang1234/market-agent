@@ -409,6 +409,13 @@ test("an Item 8 that points to statements printed under Item 15 is read from the
   assert.ok(!item8.text.includes("Exhibit Index"));
 });
 
+test("NVIDIA's Item 8, printed under Item 15, starts at the auditor's report past Item 15's index of the statements", () => {
+  // The index row reads "Report of Independent Registered Public Accounting Firm (PCAOB ID: 238 )" with its page, 49, in the next block.
+  const item8 = tenKAnalystSections(fixture("nvda"))["8"];
+  assert.ok(!("error" in item8));
+  assert.match(item8.text.slice(0, 120), /^Report of Independent Registered Public Accounting Firm To the Board of Directors/);
+});
+
 test("tenQSections tells Part I Items 1 and 2 from Part II Items 1, 1A and 2, past a contents table", () => {
   const html = [
     "<div>FORM 10-Q TABLE OF CONTENTS</div><table>",

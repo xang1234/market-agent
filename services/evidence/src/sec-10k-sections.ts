@@ -290,17 +290,19 @@ export function tenQSections(html: string): { [Item in TenQItem]: FilingSection<
 
 // Statements printed after Item 8 (NVIDIA prints them under Item 15) start at
 // the auditor's report or the notes' heading in a block of their own, and end
-// at the exhibit index, Item 16 or the signatures.
+// at the exhibit index, Item 16 or the signatures. An index of the statements
+// prints their titles too, each with its page in the same block or the next
+// ("Report of Independent Registered Public Accounting Firm (PCAOB ID: 238 )" then "49").
 // ponytail: statements printed before the Item 8 heading are not found.
 const STATEMENTS_START = /^(?:Report of Independent Registered Public Accounting Firm|Notes to (?:the )?Consolidated Financial Statements)/i;
 const STATEMENTS_END = /^(?:Exhibit Index|Index to Exhibits|(?:Part\s+IV\s+)?[il]tems?\s*16\b|Signatures?\b)/i;
 function financialStatementsSpan({ text, edges, headings }: HeadedText): Span | null {
   const after = headings.find((heading) => heading.labeled && heading.item === "8")?.at ?? 0;
-  const blocks = edges.map((start, n) => ({ start, block: text.slice(start, edges[n + 1] ?? text.length).trim() }));
-  const start = blocks.find(({ start, block }) => {
+  const blocks = edges.map((start, n) => ({ start, block: text.slice(start, edges[n + 1] ?? text.length).trim() })).filter(({ block }) => block !== "");
+  const start = blocks.find(({ start, block }, n) => {
     if (start <= after || block.length > 140) return false;
     const title = STATEMENTS_START.exec(block);
-    return title !== null && !CONTENTS_PAGE.test(block.slice(title[0].length).replace(HEADING_NOTE, ""));
+    return title !== null && !CONTENTS_PAGE.test(block.slice(title[0].length).replace(HEADING_NOTE, "")) && !CONTENTS_PAGE.test(blocks[n + 1]?.block ?? "");
   })?.start;
   if (start === undefined) return null;
   const end = blocks.find((entry) => entry.start > start + MIN_ITEM_BODY_CHARS && entry.block.length <= 80 && STATEMENTS_END.test(entry.block))?.start ?? text.length;
