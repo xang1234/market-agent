@@ -315,7 +315,7 @@ test("the accounting quality section reads market cap from the valuation, with i
   const valuation = dossier.companies[0]!.valuation;
   assert.ok(valuation.status === "ok" && valuation.data.values.market_cap);
   // (90B OCF − 10B capex − 4B SBC) over the valuation's market cap.
-  const match = /\n- FCF less SBC yield \(FY2026\): (\d+\.\d{2})% \[(D\d+)\]\n/u.exec(markdown);
+  const match = /\n- FCF less SBC yield \(FY2026, market cap at 2026-08-31\): (\d+\.\d{2})% \[(D\d+)\]\n/u.exec(markdown);
   assert.ok(match, markdown);
   const yieldEntry = derived(dossier, match[2]);
   assert.ok(yieldEntry.source_ids.includes(PRICE_SOURCE) && yieldEntry.source_ids.includes(SOURCE), JSON.stringify(yieldEntry.source_ids));

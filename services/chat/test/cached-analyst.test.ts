@@ -321,7 +321,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok((padded?.documents?.length ?? 0) > 0);
   });
 
-  await t.test("search_filings searches the latest stored 10-K's text, each passage a verbatim slice with its document and source ids; unread or unstored text says so plainly", async () => {
+  await t.test("search_filings searches the latest stored 10-K's text, each passage a verbatim slice with its document and source ids; unread or unstored text says so plainly", async (st) => {
     type Passage = { document_id: string; source_id: string; form: string; filed_on: string; section: string; start_offset: number; end_offset: number; quote: string };
     type Searched = { status: string; reason?: string; passages?: Passage[]; full_text_notes?: string[] };
     const { rows: [tenK] } = await client.query<{ document_id: string; source_id: string; filed_on: string }>(
@@ -335,7 +335,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const { blob } = await store.put(new TextEncoder().encode(html));
     const { rows: [{ previous }] } = await client.query<{ previous: string }>(`select raw_blob_id as previous from documents where document_id = $1::uuid`, [tenK!.document_id]);
     await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, blob.raw_blob_id]);
-    t.after(() => client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, previous]));
+    st.after(() => client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, previous]));
 
     const results: Record<string, Searched> = {};
     const asked = {
