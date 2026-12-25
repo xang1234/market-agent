@@ -52,7 +52,7 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import type { ObjectStore } from "../../evidence/src/object-store.ts";
-import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText } from "./filing-text.ts";
+import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText, type StoredFiling } from "./filing-text.ts";
 import { liveProse } from "./live-prose.ts";
 import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
@@ -679,6 +679,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   const charts: Block[] = [];
   const adding = new Map<string, Promise<ToolAnswer>>();
   const lateLoading = new Set<string>();
+  // One read of a filing a turn, shared by every call that needs it. readFilingText never rejects: a failed read is its answer.
+  const filingTexts = new Map<string, Promise<FilingText>>();
+  const readText = (filing: StoredFiling): Promise<FilingText> => {
+    if (!filingTexts.has(filing.raw_blob_id)) filingTexts.set(filing.raw_blob_id, readFilingText(deps.objectStore ?? null, filing));
+    return filingTexts.get(filing.raw_blob_id)!;
+  };
   const advanceAsOf = () => {
     const next = deps.asOf();
     if (Date.parse(next) > Date.parse(currentAsOf)) currentAsOf = next;
@@ -867,7 +873,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
           Promise.all(forms.map((form) => loadStoredFilings(db, read, form, 1))),
         ]);
         const filings = stored.flat();
-        const texts = await Promise.all(filings.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
+        const texts = await Promise.all(filings.map(readText));
         const { passages, notes } = searchFilingTexts(texts, query, args.section as FilingSectionName | undefined);
         const fullText = filings.length === 0
           ? [`no ${forms.join(" or ")} of ${found.label} is stored, so no full text was searched; filings are not fetched from SEC here`]
@@ -906,7 +912,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     get_filing_disclosures: forCompany(async (found) => {
       const tenKs = await loadStoredFilings(db, issuerRead(found.issuer_id), "10-K", 2);
       if (tenKs.length === 0) return json("not_on_file", { company: found.label, reason: `no 10-K of ${found.label} is stored; filings are not fetched from SEC here` });
-      const texts = await Promise.all(tenKs.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
+      const texts = await Promise.all(tenKs.map(readText));
       const disclosures = filingDisclosures(texts);
       const failed = readFailures(texts);
       if (failed.length > 0 && "unavailable" in disclosures.footnotes && "unavailable" in disclosures.risk_factors) {

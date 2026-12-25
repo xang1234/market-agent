@@ -354,7 +354,14 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
         return { text: "Its 10-K names foundry capacity as a supply risk." };
       },
     ]);
-    await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    const gets = new Map<string, number>();
+    const counting: ObjectStore = { put: (bytes) => store.put(bytes), has: (id) => store.has(id), delete: (id) => store.delete(id), get: (id) => {
+      gets.set(id, (gets.get(id) ?? 0) + 1);
+      return store.get(id);
+    } };
+    await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: counting });
+    assert.equal(gets.get(blob.raw_blob_id), 1, "two tools reading one filing in a turn read it from the store once");
+    assert.ok([...gets.values()].every((count) => count === 1), JSON.stringify([...gets]));
     assert.equal(results.sectionOnly!.status, "invalid_arguments", "a section filters a full-text query, so it needs one");
     assert.equal(results.formOnly!.status, "invalid_arguments", "a form filters a full-text query, so it needs one");
     const section = tenKAnalystSections(html)["1A"];
@@ -375,7 +382,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.doesNotMatch(results["risks:none"]!.reason!, /no passage/u, "no text was read, so none is said to lack a query word");
 
     // The store fails: the read failed, and neither tool answers that the filing holds nothing.
-    const down: ObjectStore = { put: (bytes) => store.put(bytes), has: (id) => store.has(id), delete: (id) => store.delete(id), get: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:9000"); } };
+    const down: ObjectStore = { ...counting, get: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:9000"); } };
     await ask(router(":down"), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: down });
     for (const key of ["risks:down", "nvdaNotes:down"]) {
       const failed = results[key] as Searched & { filings?: Array<{ form: string; filed_on: string; reason: string }> };
