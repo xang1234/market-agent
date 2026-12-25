@@ -83,6 +83,8 @@ const MIN_CONTEXT_CHARS = 120;
 const DEFAULT_FOOTNOTE_CONTEXT_CHARS = 750;
 const DEFAULT_RISK_MATCH_THRESHOLD = 0.28;
 const DEFAULT_RISK_UNCHANGED_THRESHOLD = 0.95;
+// A size a caller left out or gave as NaN or Infinity reads as its default.
+const finiteOr = (value: number | undefined, fallback: number) => (value !== undefined && Number.isFinite(value) ? value : fallback);
 
 const STOP_WORDS = new Set([
   "a", "an", "and", "are", "as", "at", "be", "been", "being", "but", "by",
@@ -315,10 +317,10 @@ function minCoveringTokenSpan(
 export function searchFilingPassages(
   input: SearchFilingPassagesInput,
 ): FilingPassageMatch[] {
-  const maxResults = input.maxResults ?? DEFAULT_MAX_RESULTS;
+  const maxResults = finiteOr(input.maxResults, DEFAULT_MAX_RESULTS);
   if (maxResults <= 0 || input.text.length === 0) return [];
 
-  const targetChars = Math.max(MIN_CONTEXT_CHARS, input.contextChars ?? DEFAULT_CONTEXT_CHARS);
+  const targetChars = Math.max(MIN_CONTEXT_CHARS, finiteOr(input.contextChars, DEFAULT_CONTEXT_CHARS));
   const queryTerms = parseQueryTerms(input.query);
   if (queryTerms.length === 0) return [];
 
@@ -460,6 +462,10 @@ type TopicRule = Readonly<{
   topic: FootnoteTopic;
   headingRe: RegExp;
   anchorRes: ReadonlyArray<RegExp>;
+  // Anchors that tell the topic only inside a note its heading names: a line
+  // item other notes and the balance sheet also print ("Deferred revenue" in a
+  // deferred tax table).
+  noteAnchorRes?: ReadonlyArray<RegExp>;
   query: string;
 }>;
 
@@ -484,9 +490,11 @@ const FOOTNOTE_TOPIC_RULES: ReadonlyArray<TopicRule> = [
     topic: "revenue_disaggregation",
     headingRe: /\b(?:revenues?|net\s+sales|segment\s+information)\b/i,
     anchorRes: [
-      /\b(?:disaggregat(?:ed|ion)|remaining\s+performance\s+obligations?|deferred\s+revenues?|contract\s+liabilit(?:y|ies)|unearned\s+revenue|revenue\s+recognition|(?:revenues?|net\s+sales)\s+by)\b/i,
+      /\b(?:disaggregat(?:ed|ion)|remaining\s+performance\s+obligations?|contract\s+liabilit(?:y|ies)|revenue\s+recognition|(?:revenues?|net\s+sales)\s+by)\b/i,
     ],
-    query: "disaggregated revenue remaining performance obligations deferred revenue contract liabilities geography category",
+    noteAnchorRes: [/\b(?:deferred\s+revenues?|unearned\s+revenue)\b/i],
+    // "disaggregated" and "disaggregation" stem apart.
+    query: "disaggregated disaggregation revenue remaining performance obligations deferred revenue contract liabilities geography category",
   },
   {
     topic: "customer_concentration",
@@ -562,8 +570,8 @@ export function extractFootnoteTopics(
 ): FootnoteTopicMatch[] {
   if (item8Text.trim().length === 0) return [];
 
-  const maxPerTopic = Math.max(1, options?.maxPassagesPerTopic ?? 1);
-  const contextChars = Math.max(MIN_CONTEXT_CHARS, options?.contextChars ?? DEFAULT_FOOTNOTE_CONTEXT_CHARS);
+  const maxPerTopic = Math.max(1, finiteOr(options?.maxPassagesPerTopic, 1));
+  const contextChars = Math.max(MIN_CONTEXT_CHARS, finiteOr(options?.contextChars, DEFAULT_FOOTNOTE_CONTEXT_CHARS));
   const noteSpans = parseNoteSpans(item8Text, options?.blockStarts ?? lineStarts(item8Text));
   const notesStart = noteSpans[0]?.start ?? 0;
 
@@ -583,7 +591,7 @@ export function extractFootnoteTopics(
         contextChars,
       });
       for (const hit of hits) {
-        if (!rule.anchorRes.some((re) => re.test(hit.quote))) continue;
+        if (![...rule.anchorRes, ...(rule.noteAnchorRes ?? [])].some((re) => re.test(hit.quote))) continue;
         const absStart = note.start + hit.startOffset;
         const absEnd = note.start + hit.endOffset;
         candidates.push({

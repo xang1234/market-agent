@@ -409,6 +409,13 @@ test("an Item 8 that points to statements printed under Item 15 is read from the
   assert.ok(!item8.text.includes("Exhibit Index"));
 });
 
+test("NVIDIA's Item 8, printed under Item 15, starts at the auditor's report past Item 15's index of the statements", () => {
+  // The index row reads "Report of Independent Registered Public Accounting Firm (PCAOB ID: 238 )" with its page, 49, in the next block.
+  const item8 = tenKAnalystSections(fixture("nvda"))["8"];
+  assert.ok(!("error" in item8));
+  assert.match(item8.text.slice(0, 120), /^Report of Independent Registered Public Accounting Firm To the Board of Directors/);
+});
+
 test("tenQSections tells Part I Items 1 and 2 from Part II Items 1, 1A and 2, past a contents table", () => {
   const html = [
     "<div>FORM 10-Q TABLE OF CONTENTS</div><table>",
@@ -438,6 +445,16 @@ test("tenQSections tells Part I Items 1 and 2 from Part II Items 1, 1A and 2, pa
   assert.match(legal.text, /^Item 1\. Legal Proceedings We are involved in various patent and commercial legal proceedings arising in the ordinary course of business\.$/);
   assert.match(risks.text, /^Item 1A\. Risk Factors export control risk paragraph 0: .* paragraph 9: [^:]*\.$/);
   assert.equal(risks.title, "Part II, Item 1A. Risk Factors");
+});
+
+test("tenQSections ends Part II Item 1A at Item 2 and Item 6 printed in their long titles", () => {
+  // Filers print Item 2's title with commas, and Item 6's as Form 10-K's Item 15.
+  for (const next of ["Item 2. Unregistered Sales of Equity Securities, Use of Proceeds, and Issuer Purchases of Equity Securities", "Item 6. Exhibits and Financial Statement Schedules"]) {
+    const risks = tenQSections(`<div>PART II - OTHER INFORMATION</div><div>Item 1A. Risk Factors</div>${paragraphs("export control risk", 4)}<div>${next}</div>${paragraphs("next item", 4)}`)["part2_item1a"];
+    assert.ok(!("error" in risks));
+    assert.match(risks.text, /^Item 1A\. Risk Factors export control risk paragraph 0: /, next);
+    assert.doesNotMatch(risks.text, /next item/, next);
+  }
 });
 
 test("tenQSections finds no Part II Item 1 that reads only \"None.\", and no Item 1A the 10-Q omits", () => {

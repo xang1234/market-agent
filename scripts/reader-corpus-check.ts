@@ -26,6 +26,15 @@ export const READER_CORPUS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "services/evidence/test/reader-corpus/ten-k-sentences.txt",
     "services/evidence/test/reader-corpus/answer-lines.txt",
   ]])),
+  // The analyst's 10-K text readers: the section locator, and the footnote topics and risk-factor diff read from its sections.
+  "services/evidence/src/sec-10k-sections.ts": [
+    "services/evidence/test/reader-corpus/ten-k-section-readings.txt",
+    "services/evidence/test/fixtures/sec-10k/",
+  ],
+  "services/evidence/src/filing-text-search.ts": [
+    "services/evidence/test/reader-corpus/filing-text-search-readings.txt",
+    "services/evidence/test/fixtures/sec-10k/",
+  ],
   // The chat answer's figure audit (#915): what it flags in every saved cached-analyst answer.
   "services/chat/src/prose-audit.ts": [
     "services/chat/test/prose-audit-corpus.txt",
