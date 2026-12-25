@@ -215,8 +215,10 @@ export function liabilitiesCeiling(face: SecBalanceSheetFace, facts: SecCompanyF
   return represented?.exact ? { value: canonicalDecimalString(represented.value), subtracted } : null;
 }
 
-// Unmapped us-gaap lines that hold no standalone cash or debt component, as the
-// reviewed 10-Ks' balance sheets present them. Includes standard Reg S-X Rule
+// us-gaap lines that hold no standalone cash or debt component, as the reviewed
+// 10-Ks' balance sheets present them. A balance concept mapped to a metric that is
+// not a cash or debt component is listed here too (a test holds it), so mapping a
+// line for another use never decides what it holds. Includes standard Reg S-X Rule
 // 5-02 catch-all buckets (OtherAssets*, OtherLiabilities*, AccruedLiabilitiesCurrent,
 // PrepaidExpenseAndOtherAssetsCurrent), so the proof rules out a separate face
 // line (material balances), not an immaterial balance folded into a catch-all bucket.
@@ -269,7 +271,7 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   "IntangibleAssetsNetExcludingGoodwill", "OtherIntangibleAssetsNet", "IndefiniteLivedIntangibleAssetsExcludingGoodwill", "IndefiniteLivedTrademarks",
   "IndefiniteLivedLicenseAgreements", "IndefiniteLivedFranchiseRights",
   // Debit: Reg S-X 5-02 catch-alls and subtotals whose parts are face lines of their own, treasury stock and other contra-equity.
-  "OtherAssetsCurrent", "PrepaidExpenseAndOtherAssetsCurrent", "OtherAssetsNoncurrent", "AssetsCurrent", "AssetsNoncurrent",
+  "OtherAssetsCurrent", "PrepaidExpenseAndOtherAssetsCurrent", "OtherAssetsNoncurrent", "Assets", "AssetsCurrent", "AssetsNoncurrent",
   "AssetsNoncurrentOtherThanNoncurrentInvestmentsAndPropertyPlantAndEquipment", "TreasuryStockValue", "TreasuryStockCommonValue",
   "DeferredCompensationEquity", "CommonStockSharesHeldInEmployeeTrust",
   // Credit: contra-assets.
@@ -282,7 +284,11 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   "AccrualForTaxesOtherThanIncomeTaxesCurrent", "SalesAndExciseTaxPayableCurrent", "InterestPayableCurrent", "DividendsPayableCurrent",
   "DividendsPayableCurrentAndNoncurrent", "DerivativeLiabilitiesCurrent", "LitigationReserveCurrent", "LitigationReserveNoncurrent",
   "ContractWithCustomerLiabilityCurrent", "ContractWithCustomerLiabilityNoncurrent", "DeferredRevenueCurrent", "DeferredRevenueNoncurrent",
-  "GovernmentAssistanceLiabilityNoncurrent", "OperatingLeaseLiabilityCurrent", "OperatingLeaseLiabilityNoncurrent", "AccruedIncomeTaxesNoncurrent",
+  "GovernmentAssistanceLiabilityNoncurrent", "AccruedIncomeTaxesNoncurrent",
+  // Operating leases are not debt (owner policy, #952: finance leases are debt, operating leases are not); a finance lease has concepts of its own.
+  "OperatingLeaseLiability", "OperatingLeaseLiabilityCurrent", "OperatingLeaseLiabilityNoncurrent",
+  // Contract backlog, a disclosure rather than a borrowing.
+  "RevenueRemainingPerformanceObligation",
   "LiabilityForUncertainTaxPositionsNoncurrent", "DeferredIncomeTaxLiabilitiesNet", "PensionAndOtherPostretirementDefinedBenefitPlansLiabilitiesNoncurrent",
   "DefinedBenefitPensionPlanLiabilitiesNoncurrent", "OtherPostretirementDefinedBenefitPlanLiabilitiesNoncurrent",
   "PensionAndOtherPostretirementAndPostemploymentBenefitPlansLiabilitiesNoncurrent", "PostemploymentBenefitsLiabilityNoncurrent",
@@ -293,7 +299,7 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   // Credit: catch-alls and subtotals whose parts are face lines of their own.
   "OtherLiabilitiesCurrent", "OtherLiabilitiesNoncurrent", "DeferredIncomeTaxesAndOtherLiabilitiesNoncurrent", "DeferredTaxAndOtherLiabilitiesNoncurrent",
   "DeferredCreditsAndOtherLiabilities", "DeferredCreditsAndOtherLiabilitiesNoncurrent", "LiabilitiesOtherThanLongtermDebtNoncurrent", "LiabilitiesCurrent",
-  "LiabilitiesNoncurrent", "CommitmentsAndContingencies",
+  "LiabilitiesNoncurrent", "CommitmentsAndContingencies", "Liabilities",
   // Credit: equity, temporary equity and noncontrolling interests.
   "PreferredStockValue", "PreferredStockValueOutstanding", "CommonStockValue", "CommonStockValueOutstanding", "AdditionalPaidInCapital",
   "AdditionalPaidInCapitalCommonStock", "CommonStocksIncludingAdditionalPaidInCapital", "OtherAdditionalCapital", "RetainedEarningsAccumulatedDeficit",
@@ -301,7 +307,7 @@ export const HOLDS_NO_COMPONENT: ReadonlySet<string> = new Set([
   "RedeemableNoncontrollingInterestEquityCarryingAmount", "RedeemableNoncontrollingInterestEquityCommonCarryingAmount",
   "TemporaryEquityCarryingAmountAttributableToParent", "TemporaryEquityCarryingAmountIncludingPortionAttributableToNoncontrollingInterests",
   "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest", "LiabilitiesAndStockholdersEquity",
-  "NonredeemableNoncontrollingInterest", "CompensationAndBenefitsTrust",
+  "NonredeemableNoncontrollingInterest", "CompensationAndBenefitsTrust", "StockholdersEquity", "StockholdersEquityAttributableToNoncontrollingInterest",
 ]);
 // Known asset-side unmapped concepts that may hold cash/investments without
 // holding debt. Any other unmapped concept fails closed on BOTH sides, because
