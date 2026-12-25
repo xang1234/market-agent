@@ -9,7 +9,8 @@ import type { NormalizedBar } from "./bar.ts";
 import { dailyBarSessionDate } from "./ytd-window.ts";
 
 export type DailyBar = Pick<NormalizedBar, "ts" | "high" | "low" | "close" | "volume">;
-export type DailySeries = Readonly<{ timeZone: string; bars: ReadonlyArray<DailyBar> }>;
+// `currency` is the listing's trading currency, the unit of its closes and so of its ADV.
+export type DailySeries = Readonly<{ timeZone: string; currency: string; bars: ReadonlyArray<DailyBar> }>;
 
 export type Declined<Reason extends string> = Readonly<{ ok: false; reason: Reason; detail: string }>;
 export type Metric<Reason extends string> = Readonly<{ ok: true; value: number }> | Declined<Reason>;
@@ -20,10 +21,12 @@ export type LiquidityResult =
   | Readonly<{
       ok: true;
       as_of_date: string;
-      adv_20d_usd: number;
-      adv_60d_usd: Metric<"insufficient_bars" | "zero_or_missing_volume">;
+      // ADV is in `currency`, the listing's own; days to exit a dollar position needs USD.
+      currency: string;
+      adv_20d: number;
+      adv_60d: Metric<"insufficient_bars" | "zero_or_missing_volume">;
       avg_share_volume_20d: number;
-      days_to_exit_50m_at_10pct: number;
+      days_to_exit_50m_at_10pct: Metric<"non_usd_listing">;
     }>
   | Declined<SeriesReason | "insufficient_bars" | "zero_or_missing_volume">;
 
@@ -115,10 +118,11 @@ export function daysToExit(positionUsd: number, advUsd: number, participation = 
   return positionUsd / (advUsd * participation);
 }
 
-// Average daily dollar volume (mean of close x volume) over the last 20 and 60
-// sessions, average share volume over 20, and days to exit a $50M position at
-// 10% of 20-day ADV. A session without volume in the last 20 declines it all;
-// one in the 60-session window declines only the 60-day ADV.
+// Average daily traded value (mean of close x volume, in the listing's
+// currency) over the last 20 and 60 sessions, average share volume over 20, and
+// days to exit a $50M position at 10% of 20-day ADV, declined off a USD listing
+// since no FX rate is on file. A session without volume in the last 20 declines
+// it all; one in the 60-session window declines only the 60-day ADV.
 export function computeLiquidity(series: DailySeries): LiquidityResult {
   const prepared = sessionBars(series);
   if (!prepared.ok) return prepared;
@@ -140,10 +144,13 @@ export function computeLiquidity(series: DailySeries): LiquidityResult {
   return {
     ok: true,
     as_of_date: bars.at(-1)!.date,
-    adv_20d_usd: adv20,
-    adv_60d_usd: adv60,
+    currency: series.currency,
+    adv_20d: adv20,
+    adv_60d: adv60,
     avg_share_volume_20d: mean(last20.map((bar) => bar.volume)),
-    days_to_exit_50m_at_10pct: daysToExit(POD_POSITION_USD, adv20)!,
+    days_to_exit_50m_at_10pct: series.currency === "USD"
+      ? { ok: true, value: daysToExit(POD_POSITION_USD, adv20)! }
+      : declined("non_usd_listing", `the listing trades in ${series.currency} and no ${series.currency}/USD rate is on file, so a $50M position cannot be sized against its ADV`),
   };
 }
 

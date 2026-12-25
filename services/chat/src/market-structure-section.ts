@@ -43,6 +43,7 @@ export type MarketStructure = Readonly<{
 
 const series = (stored: StoredDailyBars): DailySeries => ({
   timeZone: stored.timezone,
+  currency: stored.currency,
   bars: stored.bars.map((bar) => ({ ts: bar.ts, high: Number(bar.high), low: Number(bar.low), close: Number(bar.close), volume: Number(bar.volume) })),
 });
 
@@ -117,9 +118,10 @@ export function marketStructureSection(structure: SectionStatus<MarketStructure>
 
   const liquidityFigures = liquidity.ok
     ? {
-      adv_20d: entry({ label: "20-day average daily dollar volume", period: `20 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value: liquidity.adv_20d_usd, unit: "currency", formula: "mean of close × volume over the last 20 sessions of split-adjusted daily bars", sources }),
-      adv_60d: metric(liquidity.adv_60d_usd, (value) => entry({ label: "60-day average daily dollar volume", period: `60 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value, unit: "currency", formula: "mean of close × volume over the last 60 sessions of split-adjusted daily bars", sources })),
-      days_to_exit: entry({ label: "Sessions to exit $50M trading 10% of 20-day ADV", period: `20-day ADV to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value: liquidity.days_to_exit_50m_at_10pct, unit: "number", formula: "$50,000,000 / (20-day average daily dollar volume × 10%)", sources }),
+      // Traded value in the listing's own currency (the entry's currency), not dollars.
+      adv_20d: entry({ label: "20-day average daily traded value", period: `20 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value: liquidity.adv_20d, unit: "currency", formula: "mean of close × volume over the last 20 sessions of split-adjusted daily bars", sources }),
+      adv_60d: metric(liquidity.adv_60d, (value) => entry({ label: "60-day average daily traded value", period: `60 sessions to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value, unit: "currency", formula: "mean of close × volume over the last 60 sessions of split-adjusted daily bars", sources })),
+      days_to_exit: metric(liquidity.days_to_exit_50m_at_10pct, (value) => entry({ label: "Sessions to exit $50M trading 10% of 20-day ADV", period: `20-day ADV to ${liquidity.as_of_date}`, end: liquidity.as_of_date, value, unit: "number", formula: "$50,000,000 / (20-day average daily traded value in USD × 10%)", sources })),
     }
     : { adv_20d: all(liquidity), adv_60d: all(liquidity), days_to_exit: all(liquidity) };
 

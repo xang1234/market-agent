@@ -76,3 +76,20 @@ test("too few bars decline each measure with its own sentence, and no bars read 
   const none = buildTurnDossier({ as_of: AS_OF, companies: [companyRead([], {})] });
   assert.equal(none.companies[0]!.market_structure.status, "not_on_file");
 });
+
+test("a non-USD listing's ADV is traded value in its own currency, and days to exit a dollar position says no FX rate is on file", () => {
+  // 3,000 yen × 10M shares a session: 30B yen, about $200M, never "$30B" or 0.02 sessions to exit $50M.
+  const read = marketBars(DATES, DATES);
+  const yen = { ...read, target: { ...read.target, currency: "JPY", bars: read.target.bars.map((bar) => ({ ...bar, high: "3000", low: "3000", close: "3000", volume: "10000000" })) } };
+  const { company, section, entry } = built(yen);
+  assert.ok(company.market_structure.status === "ok");
+  const { liquidity } = company.market_structure.data;
+  assert.ok(liquidity.adv_20d.kind === "value");
+  assert.equal(entry(liquidity.adv_20d.id).label, "20-day average daily traded value");
+  assert.equal(entry(liquidity.adv_20d.id).value_text, "30.00B JPY");
+  assert.deepEqual(liquidity.days_to_exit, {
+    kind: "declined",
+    text: "not computed (non usd listing): the listing trades in JPY and no JPY/USD rate is on file, so a $50M position cannot be sized against its ADV",
+  });
+  assert.match(section[1]!, /^- Liquidity: 20-day ADV 30\.00B JPY \[D\d+\]; 60-day ADV 30\.00B JPY \[D\d+\]; sessions to exit \$50M at 10% of 20-day ADV not computed \(non usd listing\): the listing trades in JPY and no JPY\/USD rate is on file, so a \$50M position cannot be sized against its ADV\.$/);
+});
