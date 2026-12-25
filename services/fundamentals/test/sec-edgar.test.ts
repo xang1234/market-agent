@@ -1586,8 +1586,9 @@ test("extractStatement extracts expanded opex, working capital, EV-bridge, opera
   assert.equal(bal("preferred_stock"), 300_000);
   assert.equal(bal("noncontrolling_interest"), 180_000);
   assert.equal(bal("operating_lease_liabilities"), 640_000);
+  assert.equal(balance.tokens.get("operating_lease_liabilities")?.concept, "OperatingLeaseLiability");
 
-  // When OperatingLeaseLiability total is absent, current + noncurrent sum exactly; a lone part is never summed with a missing part.
+  // Current + noncurrent parts without the reported total store no total: a sum of tags is not a reported figure (#594).
   const splitLeaseFacts: SecCompanyFacts = {
     ...facts,
     facts: {
@@ -1599,7 +1600,7 @@ test("extractStatement extracts expanded opex, working capital, EV-bridge, opera
     },
   };
   const splitBalance = extractStatementWithTokens({ ...base, facts: splitLeaseFacts, family: "balance" });
-  assert.equal(splitBalance.statement.lines.find((l) => l.metric_key === "operating_lease_liabilities")?.value_num, 640_000);
+  assert.equal(splitBalance.statement.lines.find((l) => l.metric_key === "operating_lease_liabilities"), undefined);
 
   const partialLeaseFacts: SecCompanyFacts = {
     ...facts,

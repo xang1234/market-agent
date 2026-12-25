@@ -618,14 +618,6 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
     sums.set("pretax_income", parts);
     seenKeys.add("pretax_income");
   }
-  if (input.family === "balance" && !seenKeys.has("operating_lease_liabilities")) {
-    const leaseSum = operatingLeaseFromParts(usGaap, selection, resolvedPeriodEnd);
-    if (leaseSum !== null) {
-      lines.push({ metric_key: "operating_lease_liabilities", value_num: Number(leaseSum.total), unit: "currency", currency: leaseSum.currency, scale: 1, coverage_level: "full" });
-      observedCurrencies.add(leaseSum.currency);
-      seenKeys.add("operating_lease_liabilities");
-    }
-  }
   if (observedCurrencies.size > 1) {
     throw new Error(
       `extractStatement: matched values use multiple currencies (${[...observedCurrencies].join(", ")}); single-currency reporting is required`,
@@ -714,29 +706,6 @@ function exactSum(tokens: ReadonlyArray<string>): string | null {
   }
   const represented = sum && rationalToValue(sum);
   return represented?.exact ? canonicalDecimalString(represented.value) : null;
-}
-
-const OPERATING_LEASE_PARTS = ["OperatingLeaseLiabilityCurrent", "OperatingLeaseLiabilityNoncurrent"] as const;
-
-// Operating lease liabilities when a filing tags current and noncurrent parts without the undivided total.
-// Requires both parts on the balance date in the same currency so a missing part is never treated as zero.
-function operatingLeaseFromParts(
-  usGaap: Record<string, SecConcept>,
-  selection: SecStatementValueSelection,
-  periodEnd: string,
-): Readonly<{ total: string; currency: string }> | null {
-  for (const [unitCode, lineUnit] of Object.entries(UNIT_TO_LINE_UNIT)) {
-    if (lineUnit.unit !== "currency" || lineUnit.currency === undefined) continue;
-    const matched = OPERATING_LEASE_PARTS.map((concept) => {
-      const values = (usGaap[concept]?.units?.[unitCode] ?? []).filter((value) => value.end === periodEnd);
-      return selectBalanceConceptValue(values, selection);
-    });
-    if (matched.some((value) => value === undefined)) continue;
-    const tokens = matched.map((value) => value!.val_token ?? String(value!.val));
-    const total = exactSum(tokens);
-    if (total !== null) return { total, currency: lineUnit.currency };
-  }
-  return null;
 }
 
 /**
