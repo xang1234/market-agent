@@ -1907,6 +1907,7 @@ function accountingQualitySection(read: CompanyRead, rows: ReadonlyArray<FactRow
   });
   if (computed.status !== "ok") return computed;
   const data = computed.data;
+  const bridge = data.credit_and_ev.full_ev_bridge;
   const byId = new Map(rows.map((row) => [row.fact_id, row]));
   const ids: Record<string, string> = {};
   for (const [path, figure] of qualityFigures(data)) {
@@ -1919,7 +1920,9 @@ function accountingQualitySection(read: CompanyRead, rows: ReadonlyArray<FactRow
     const onCap = cap !== undefined && (key === "fcf_less_sbc_yield" || key === "enterprise_value");
     ids[path] = book.derivedEntry({
       kind: "derived", company: company.label, issuer_id: company.issuer_id, label: figure.label ?? QUALITY_LABELS[key] ?? key, period: figure.period,
-      period_end: path.startsWith("working_capital.") ? data.working_capital.period_end : data.period_end,
+      period_end: path.startsWith("working_capital.") ? data.working_capital.period_end
+        : path.startsWith("credit_and_ev.full_ev_bridge.") && bridge.kind === "value" ? bridge.balance_date
+        : data.period_end,
       value_text: figure.display, numeric_value: decimalText(figure.value), unit: QUALITY_UNITS[figure.unit], formula: figure.formula, primary_fact_id: null,
       ...own,
       ...(onCap ? {

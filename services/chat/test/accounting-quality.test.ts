@@ -8,6 +8,7 @@ import {
   type QualityFigure,
 } from "../src/accounting-quality.ts";
 import { stableUuid } from "../src/chat-ids.ts";
+import { resolveDossierCitations } from "../src/citation-resolver.ts";
 import { buildTurnDossier, type BalanceFaceRead, type FactRow } from "../src/dossier.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
 
@@ -372,6 +373,53 @@ test("the full EV bridge takes the balance sheet the valuation's LTM EV takes, a
   assert.equal(bridge.enterprise_value.numeric_value, "5610000000");
   assert.equal(bridge.enterprise_value.period, "balance sheet at 2026-03-31, market cap at 2026-08-31");
   assert.equal(bridge.total_debt.period, "at 2026-03-31");
+});
+
+test("the full EV bridge's entries are sealed on the bridge's balance sheet, so citing them at the fiscal year's end attaches nothing", () => {
+  // A January filer read after its second quarter: the fiscal year ends 2026-01-25, the LTM EV's balance sheet is 2026-07-26.
+  const ends: Record<string, string> = { "2025-12-31": "2026-01-25", "2024-12-31": "2025-01-26" };
+  const fiscalYear = (rows: FactRow[]) => rows.map((row) => ({
+    ...row,
+    period_end: ends[row.period_end!]!,
+    period_start: row.period_start === null ? null : new Date(Date.parse(`${ends[row.period_end!]!}T00:00:00Z`) - 363 * 86_400_000).toISOString().slice(0, 10),
+    fiscal_year: row.fiscal_year === null ? null : row.fiscal_year + 1,
+  }));
+  const q2 = { fiscal_year: 2027, fiscal_period: "Q2" };
+  const rows = [
+    ...fiscalYear(baseRows()),
+    ...quarter("2026-04-26", 2027, "Q1", { revenue: M(280) }),
+    ...quarter("2026-07-26", 2027, "Q2", { revenue: M(300) }),
+    ...quarter("2025-04-27", 2026, "Q1", { revenue: M(230) }),
+    ...quarter("2025-07-27", 2026, "Q2", { revenue: M(250) }),
+    fact("cash_and_equivalents", "point", "2026-07-26", M(500), q2),
+    fact("long_term_debt_noncurrent", "point", "2026-07-26", M(900), q2),
+    fact("preferred_stock", "point", "2026-07-26", M(150), q2),
+    fact("noncontrolling_interest", "point", "2026-07-26", M(60), q2),
+    fact("shares_outstanding", "point", "2026-08-20", "100000000", { ...q2, reported_at: "2026-08-26T00:00:00.000Z" }),
+  ];
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [companyRead(rows, {
+      price: ok({ value: "50", trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: "USD" }),
+      splits: { status: "ok", listing_id: LISTING, timezone: "America/New_York", checked_at: AS_OF, splits: [] },
+    })],
+  });
+  const [company] = dossier.companies;
+  assert.ok(company!.valuation.status === "ok" && company!.accounting_quality.status === "ok");
+  assert.equal(company!.valuation.data.ltm_ev_balance_date, "2026-07-26");
+  const { data, ids } = company!.accounting_quality.data;
+  assert.equal(data.period_end, "2026-01-25");
+  const bridge = data.credit_and_ev.full_ev_bridge;
+  assert.ok(bridge.kind === "value", bridge.kind === "declined" ? bridge.text : "");
+  assert.equal(bridge.total_debt.period, "at 2026-07-26");
+  assert.equal(ids["credit_and_ev.full_ev_bridge.market_cap"], company!.valuation.data.values.market_cap, "market cap is the valuation's, at its price date");
+  for (const line of ["enterprise_value", "total_debt", "cash_and_investments", "preferred_stock", "noncontrolling_interest"]) {
+    const tag = ids[`credit_and_ev.full_ev_bridge.${line}`]!;
+    const entry = dossier.entries.get(tag);
+    assert.equal(entry?.kind === "derived" ? entry.period_end : undefined, "2026-07-26", line);
+    assert.deepEqual(resolveDossierCitations(`As of 2026-01-25 [${tag}].`, dossier).provenance_fact_refs, [], `${line} is not as of the fiscal year's end`);
+    assert.notDeepEqual(resolveDossierCitations(`As of 2026-07-26 [${tag}].`, dossier).provenance_fact_refs, [], `${line} is as of the bridge's balance sheet`);
+  }
 });
 
 test("matches prior periods by end date (not fiscal label) and is invariant to FactRow arrival order", () => {
