@@ -10,49 +10,25 @@ import {
   POD_IC_MAX_STEPS,
   POD_IC_TOOLS_EXTRA,
   POD_IC_TURN_MS,
-  resolveAnalystMode,
-  stripPodIcPrefix,
+  modedQuestion,
 } from "../src/pod-ic-mode.ts";
 
-test("resolveAnalystMode: defaults to factual for ordinary investment, comparison, and factual prompts", () => {
+test("modedQuestion: no word in the question switches mode; only /ic or the mode sent", () => {
   for (const question of [
-    "How does NVDA look on valuation?",
-    "Should I buy NVDA or AMD?",
-    "What was NVDA's Q4 FY2026 revenue?",
-    "Give me the bull and bear case for AAPL.",
-    "Compare MSFT and GOOGL on margins and multiples.",
-    "Run NVDA at 12% required return, 10% growth and a 20x exit.",
-    "What is the short-term risk for NVDA?",
-  ]) {
-    assert.equal(resolveAnalystMode({ question }), "factual", `expected factual for: ${question}`);
-  }
-});
-
-test("resolveAnalystMode: activates pod_ic on explicitMode, /ic prefix, or explicit institutional IC phrasing", () => {
-  assert.equal(resolveAnalystMode({ explicitMode: "pod_ic", question: "NVDA valuation" }), "pod_ic");
-  assert.equal(resolveAnalystMode({ explicitMode: "factual", question: "/ic write an IC memo on NVDA" }), "factual", "explicit factual overrides auto-detection");
-
-  for (const question of [
-    "/ic NVDA",
-    "/IC write a pitch on NVDA vs AMD",
-    "  /ic  AAPL",
+    "What did AMD's 10-K say about the short thesis risk from export controls?",
+    "Is the NVDA/AMD pair trade crowded? Just the facts",
     "Write an IC memo on NVDA",
-    "Prepare an investment committee memo for MSFT",
     "Give me a pod pitch on AMD",
-    "Build a hedge fund pitch for META",
-    "What is the short thesis on ACME?",
     "Evaluate NVDA long vs AMD short as a pair trade",
+    "/icon NVDA",
   ]) {
-    assert.equal(resolveAnalystMode({ question }), "pod_ic", `expected pod_ic for: ${question}`);
+    assert.deepEqual(modedQuestion(question), { mode: "factual", text: question }, question);
+    assert.deepEqual(modedQuestion(question, "factual"), { mode: "factual", text: question }, question);
+    assert.deepEqual(modedQuestion(question, "pod_ic"), { mode: "pod_ic", text: question }, question);
   }
-});
-
-test("stripPodIcPrefix: strips leading /ic cleanly without altering non-/ic text", () => {
-  assert.equal(stripPodIcPrefix("/ic NVDA"), "NVDA");
-  assert.equal(stripPodIcPrefix("  /IC   Compare NVDA and AMD  "), "Compare NVDA and AMD");
-  assert.equal(stripPodIcPrefix("/ic"), "");
-  assert.equal(stripPodIcPrefix("How does NVDA look on valuation?"), "How does NVDA look on valuation?");
-  assert.equal(stripPodIcPrefix("/icon NVDA"), "/icon NVDA");
+  assert.deepEqual(modedQuestion("/ic NVDA"), { mode: "pod_ic", text: "NVDA" });
+  assert.deepEqual(modedQuestion("  /IC   Compare NVDA and AMD  ", "factual"), { mode: "pod_ic", text: "Compare NVDA and AMD" });
+  assert.deepEqual(modedQuestion("/ic"), { mode: "pod_ic", text: "" });
 });
 
 test("isAnalystMode: validates boundary mode strings", () => {
@@ -88,7 +64,7 @@ test("POD_IC_INSTRUCTIONS and constants: enforce institutional sections, citatio
   }
 });
 
-test("http + coordinator thread optional mode param and strip /ic during subject resolution", async (t) => {
+test("http reads the mode sent, or a leading /ic, and resolves the question without the prefix", async (t) => {
   const seen: ChatTurnRunContext[] = [];
   const server = createChatServer({
     runner: async (context) => {
@@ -133,6 +109,28 @@ test("http + coordinator thread optional mode param and strip /ic during subject
   });
   const h = coordinator.getOrCreateTurn({ threadId: "t2", runId: "r3", userIntent: "NVDA", mode: "pod_ic" });
   await h.completed;
+  for (const [runId, query] of [
+    ["r4", `user_intent=${encodeURIComponent("/ic NVDA")}`],
+    ["r5", `user_intent=${encodeURIComponent("Is the NVDA/AMD pair trade crowded? Just the facts")}&mode=factual`],
+    ["r6", `user_intent=${encodeURIComponent("What did AMD's 10-K say about the short thesis risk from export controls?")}`],
+  ] as const) {
+    const res = await fetch(`http://127.0.0.1:${port}/v1/chat/threads/t1/stream?run_id=${runId}&${query}`);
+    assert.equal(res.status, 200);
+    await res.body?.cancel();
+  }
+  await waitFor(() => ["r2", "r4", "r5", "r6"].every((runId) => seen.some((ctx) => ctx.runId === runId)));
+  const byRun = (runId: string) => seen.find((ctx) => ctx.runId === runId)!;
   assert.ok(seen.some((ctx) => ctx.runId === "r3" && ctx.mode === "pod_ic"));
-  assert.ok(seen.some((ctx) => ctx.runId === "r2" && ctx.mode === "pod_ic" && ctx.subjectPreResolution?.display_label === "NVDA"));
+  assert.equal(byRun("r2").mode, "pod_ic");
+  assert.equal(byRun("r2").userIntent, "NVDA");
+  assert.equal(byRun("r2").subjectPreResolution?.display_label, "NVDA");
+  assert.equal(byRun("r4").mode, "pod_ic");
+  assert.equal(byRun("r4").userIntent, "NVDA");
+  assert.equal(byRun("r5").mode, undefined);
+  assert.equal(byRun("r6").mode, undefined);
 });
+
+async function waitFor(ready: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !ready(); i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.ok(ready(), "runner never saw every turn");
+}

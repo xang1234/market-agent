@@ -64,7 +64,7 @@ import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
 import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 import { DRIVER_MODEL_TOOL, runDriverModelTool, tagDriverModel, type DossierDriverModelRequest } from "./driver-model.ts";
 import { buildPeerCompSheet, PEER_COMP_SHEET_TOOL, renderPeerCompSheetMarkdown, tagPeerCompSheet, type PeerCompSheetOptions } from "./peer-comp-sheet.ts";
-import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS, resolveAnalystMode, stripPodIcPrefix } from "./pod-ic-mode.ts";
+import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS } from "./pod-ic-mode.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -135,8 +135,7 @@ function checkSignal(signal: AbortSignal): void {
 
 export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
   return (context) => {
-    const mode = resolveAnalystMode({ explicitMode: context.mode, question: context.userIntent ?? "" });
-    const deadlineMs = deps.turnMs ?? (mode === "pod_ic" ? POD_IC_TURN_MS : TURN_MS);
+    const deadlineMs = deps.turnMs ?? (context.mode === "pod_ic" ? POD_IC_TURN_MS : TURN_MS);
     return withTurnDeadline(deadlineMs, (signal) => analystTurn(deps, context, signal));
   };
 }
@@ -156,9 +155,9 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext,
 async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
   if (!context.userId || !isUuid(context.threadId)) return null;
   checkSignal(signal);
-  const rawQuestion = context.userIntent ?? "";
-  const mode = resolveAnalystMode({ explicitMode: context.mode, question: rawQuestion });
-  const question = mode === "pod_ic" ? stripPodIcPrefix(rawQuestion) || rawQuestion : rawQuestion;
+  // The turn's mode is what the user asked for (ADR 0007): the question's words never switch it.
+  const podIc = context.mode === "pod_ic";
+  const question = context.userIntent ?? "";
   const routing = deps.router();
   void routing.catch(() => {});
   const companies = await raceSignal(signal, turnCompanies(deps, context));
@@ -212,13 +211,13 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);
-  const instructions = mode === "pod_ic" ? POD_IC_INSTRUCTIONS : INSTRUCTIONS;
-  const tools = mode === "pod_ic" ? POD_IC_TOOLS : TOOLS;
-  const maxSteps = mode === "pod_ic" ? POD_IC_MAX_STEPS : MAX_STEPS;
+  const instructions = podIc ? POD_IC_INSTRUCTIONS : INSTRUCTIONS;
+  const tools = podIc ? POD_IC_TOOLS : TOOLS;
+  const maxSteps = podIc ? POD_IC_MAX_STEPS : MAX_STEPS;
   const request = {
     messages: [
       { role: "system", content: `${instructions}\n\n${dossierText}` },
-      ...history(earlier, rawQuestion),
+      ...history(earlier, question),
       { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
     ],
     tools,
@@ -304,7 +303,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     if (dropped === undefined && built.warnings.length > 0) {
       console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
     }
-    const prose = built.block;
+    // A Pod IC memo is the agent's opinion (ADR 0007): its own block, never labelled verified.
+    const prose = podIc ? { ...built.block, agent_opinion: true } : built.block;
     // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
     const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
       const s = segment as Record<string, unknown>;

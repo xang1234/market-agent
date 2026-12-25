@@ -24,6 +24,7 @@ import {
   type RequestAuthConfig,
 } from "../../shared/src/request-auth.ts";
 import { readBody, RequestBodyTooLargeError, respondJson } from "../../shared/src/http.ts";
+import { isAnalystMode, modedQuestion, type AnalystMode } from "./pod-ic-mode.ts";
 
 const MAX_REQUEST_BODY_BYTES = 16 * 1024;
 const ROUTE_PREFIX = "/v1/chat/threads";
@@ -114,6 +115,7 @@ export async function tryHandleThreadsRequest(
           thread_id: route.threadId,
           user_id: userId,
           content: input.value.content,
+          ...(input.value.mode === "pod_ic" ? { analyst_mode: "pod_ic" as const } : {}),
         });
         if (message === null) {
           respondJson(res, 404, { error: "chat thread not found" });
@@ -296,12 +298,14 @@ function parseCreateInput(body: unknown): CreateThreadInput {
 }
 
 type UserMessageInputParseResult =
-  | { kind: "ok"; value: { content: string } }
+  | { kind: "ok"; value: { content: string; mode: AnalystMode } }
   | { kind: "error"; message: string };
 
+// The question and its mode (ADR 0007): a leading /ic is saved as the mode, never as the question's words.
 function parseUserMessageInput(body: object): UserMessageInputParseResult {
   const candidate = body as Record<string, unknown>;
-  const content = typeof candidate.content === "string" ? candidate.content.trim() : "";
-  if (content.length === 0) return { kind: "error", message: "'content' is required" };
-  return { kind: "ok", value: { content } };
+  if (candidate.mode !== undefined && !isAnalystMode(candidate.mode)) return { kind: "error", message: "'mode' must be 'factual' or 'pod_ic'" };
+  const asked = modedQuestion(typeof candidate.content === "string" ? candidate.content.trim() : "", candidate.mode);
+  if (asked.text.length === 0) return { kind: "error", message: "'content' is required" };
+  return { kind: "ok", value: { content: asked.text, mode: asked.mode } };
 }

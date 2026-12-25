@@ -28,7 +28,7 @@ import {
 import { workSummaryRecorder, type ChatWorkSummarySave } from "./work-summary.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import { ChatTurnStoppedError, claimAnswerSave, TurnStop } from "./turn-stop.ts";
-import { stripPodIcPrefix, type AnalystMode } from "./pod-ic-mode.ts";
+import type { AnalystMode } from "./pod-ic-mode.ts";
 
 // The claims an answer quoted that its seal left out, by claim id (#557):
 // withdrawn, no longer citable; unchecked, being changed by another session,
@@ -43,6 +43,7 @@ export type ChatTurnInput = {
   userIntent?: string;
   userId?: string;
   liveProse?: boolean;
+  // Pod IC only on explicit request (ADR 0007); absent is factual.
   mode?: AnalystMode;
 };
 
@@ -887,7 +888,7 @@ function normalizeTurnInput(input: ChatTurnInput): NormalizedChatTurnInput {
     ...(userIntent ? { userIntent } : {}),
     ...(input.userId ? { userId: input.userId } : {}),
     ...(input.liveProse ? { liveProse: true } : {}),
-    ...(input.mode ? { mode: input.mode } : {}),
+    ...(input.mode === "pod_ic" ? { mode: "pod_ic" as const } : {}),
   };
 }
 
@@ -1093,7 +1094,7 @@ async function resolveTurnSubjects(
   preResolve: ChatSubjectPreResolver,
   loadPriorSubjects: ChatPriorSubjectsLoader | undefined,
 ): Promise<TurnSubjects> {
-  const text = nonEmptySubjectText(context.userIntent ? stripPodIcPrefix(context.userIntent) : undefined);
+  const text = nonEmptySubjectText(context.userIntent);
   const loadingPrior = loadPriorSubjects
     ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) })
     : Promise.resolve({ subjects: [], askedForCompanies: false });

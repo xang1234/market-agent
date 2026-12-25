@@ -13,6 +13,7 @@ import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 import { cachedAnalystRunner, POD_IC_TOOLS, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { AGENT_OPINION, conversationText } from "../src/thread-context.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import { buildTurnDossier } from "../src/dossier.ts";
@@ -1004,7 +1005,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.match(prose, /Filings for AMD are still loading; ask again in a minute\./u);
   });
 
-  await t.test("pod_ic mode strips /ic prefix, exposes driver-model and peer-comp tools, allows 7 steps, and seals [D#] citations", async () => {
+  await t.test("pod_ic mode, sent explicitly, exposes driver-model and peer-comp tools, allows 7 steps, seals [D#] citations, and marks its answer as opinion that a factual follow-up reads as such", async () => {
     const router = scripted([
       () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
       () => ({
@@ -1052,7 +1053,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       runId: randomUUID(),
       turnId: randomUUID(),
       userId: USER_ID,
-      userIntent: "/ic Pitch NVDA vs peers",
+      userIntent: "Pitch NVDA vs peers",
+      mode: "pod_ic",
       subjectPreResolutions: await resolvedIn("NVDA"),
       emit: () => ({ type: "noop" }) as never,
     };
@@ -1061,9 +1063,20 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(result.verification.ok, true, JSON.stringify(result.verification));
     assert.deepEqual(router.sent[0]!.tools!.map((t) => t.name), POD_IC_TOOLS.map((t) => t.name));
     assert.match(system(router.sent[0]!), /Executive Verdict & Position Framing/u);
-    assert.equal(router.sent[0]!.messages.at(-1)!.content, "Pitch NVDA vs peers", "/ic prefix is stripped");
+    assert.equal(router.sent[0]!.messages.at(-1)!.content, "Pitch NVDA vs peers");
+    assert.equal(result.blocks[0]!.agent_opinion, true, "the memo is the agent's opinion");
     assert.ok(logged.some((entry) => entry.tool_name === "get_peer_comp_sheet" && entry.status === "ok"));
     assert.ok(logged.some((entry) => entry.tool_name === "run_driver_model" && entry.status === "ok"));
+
+    // The next turn, factual, reads that memo as opinion and answers with the factual prompt and tools.
+    const followUp = "What was NVDA's latest quarterly revenue?";
+    const factual = scripted([() => ({ text: "Not on file in this test." })]);
+    await agentOf(factual, {
+      conversation: async () => [{ role: "user", text: "Pitch NVDA vs peers" }, { role: "assistant", text: conversationText(result.blocks) }, { role: "user", text: followUp }],
+    })({ ...context, runId: randomUUID(), turnId: randomUUID(), userIntent: followUp, mode: undefined });
+    assert.doesNotMatch(system(factual.sent[0]!), /Executive Verdict/u);
+    assert.deepEqual(factual.sent[0]!.tools!.map((t) => t.name), TOOLS.map((t) => t.name));
+    assert.ok(String(factual.sent[0]!.messages[2]!.content).startsWith(AGENT_OPINION), "the earlier memo reads as the agent's opinion");
 
     // Verify 7-step budget in pod_ic mode (6 tool rounds + 1 answer step succeeds, whereas factual stops at 5).
     const sixToolCalls = Array.from({ length: 6 }, () => () => ({ toolCalls: [call("get_insider_trades", { company: "NVDA" })] }));

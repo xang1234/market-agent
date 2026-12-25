@@ -3,7 +3,7 @@ import test from "node:test";
 
 import type { HydratedSubjectHandoff } from "../../resolver/src/flow.ts";
 import { noteBlock, scopeClarificationBlockId } from "../src/chat-ids.ts";
-import { lastAnswerAskedForCompanies, loadPriorScope, loadPriorSubjects, loadRecentConversation } from "../src/thread-context.ts";
+import { AGENT_OPINION, lastAnswerAskedForCompanies, loadPriorScope, loadPriorSubjects, loadRecentConversation } from "../src/thread-context.ts";
 import { fakeQuery } from "./fake-query.ts";
 
 const THREAD_ID = "11111111-1111-4111-a111-111111111111";
@@ -177,6 +177,22 @@ test("an answer's cited figures and quotes read as they show when includeRefs is
   ]);
   assert.deepEqual(await loadRecentConversation(db, { threadId: THREAD_ID, limit: 6 }), [
     { role: "assistant", text: "Revenue was   . Its 10-K says:" },
+  ]);
+});
+
+test("a later turn reads a Pod IC answer as the agent's opinion, and a factual answer as it was", async () => {
+  const answer = (text: string, opinion: boolean) => [{ kind: "rich_text", segments: [{ type: "text", text }], ...(opinion ? { agent_opinion: true } : {}) }];
+  const db = {
+    query: fakeQuery(() => ({
+      rows: [
+        { role: "assistant", blocks: answer("Revenue was $10B.", false) },
+        { role: "assistant", blocks: answer("Long NVDA; implied IRR 18%.", true) },
+      ],
+    })),
+  };
+  assert.deepEqual(await loadRecentConversation(db, { threadId: THREAD_ID, limit: 6, includeRefs: true }), [
+    { role: "assistant", text: `${AGENT_OPINION} Long NVDA; implied IRR 18%.` },
+    { role: "assistant", text: "Revenue was $10B." },
   ]);
 });
 

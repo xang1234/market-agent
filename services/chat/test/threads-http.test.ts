@@ -371,6 +371,49 @@ test("POST /v1/chat/threads/:id/messages persists a durable user message", async
   assert.ok(queries.some((query) => query.text.includes("insert into chat_messages")));
 });
 
+test("POST /v1/chat/threads/:id/messages stores the Pod IC mode on the question, not as /ic in its text", async (t) => {
+  const stored: unknown[] = [];
+  const { db } = fakeDb(({ text, values }) => {
+    if (text === "begin" || text === "commit" || text === "rollback") return [];
+    if (text.includes("from chat_threads")) return [{ owned: true }];
+    if (text.includes("insert into snapshots")) return [];
+    if (text.includes("insert into chat_messages")) {
+      const blocks = JSON.parse(String(values?.[3]));
+      stored.push(blocks[0]);
+      return [{ message_id: "66666666-6666-4666-a666-666666666666", thread_id: THREAD_ID, role: "user", snapshot_id: "77777777-7777-4777-a777-777777777777", blocks, content_hash: values?.[4], created_at: "2026-05-06T00:00:00.000Z" }];
+    }
+    if (text.includes("update chat_threads")) return [];
+    throw new Error(`unexpected query: ${text}`);
+  });
+  const base = await startServer(t, db);
+  const post = (body: unknown) =>
+    fetch(`${base}/v1/chat/threads/${THREAD_ID}/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-user-id": USER_ID },
+      body: JSON.stringify(body),
+    });
+
+  for (const body of [
+    { content: "Pitch NVDA", mode: "pod_ic" },
+    { content: "/ic Pitch NVDA" },
+    { content: "/ic Pitch NVDA", mode: "factual" },
+    { content: "Is the NVDA/AMD pair trade crowded? Just the facts", mode: "factual" },
+    { content: "What did AMD's 10-K say about the short thesis risk from export controls?" },
+  ]) {
+    assert.equal((await post(body)).status, 201, JSON.stringify(body));
+  }
+  const question = (block: unknown) => block as { analyst_mode?: string; segments: Array<{ text: string }> };
+  for (const block of stored.slice(0, 3)) {
+    assert.equal(question(block).analyst_mode, "pod_ic");
+    assert.equal(question(block).segments[0].text, "Pitch NVDA");
+  }
+  for (const block of stored.slice(3)) assert.equal("analyst_mode" in question(block), false);
+
+  const bad = await post({ content: "Pitch NVDA", mode: "ic" });
+  assert.equal(bad.status, 400);
+  assert.equal((await post({ content: "/ic" })).status, 400);
+});
+
 test("GET /v1/chat/threads/:id/messages returns an empty history for owned threads without messages", async (t) => {
   const { db } = fakeDb(({ text }) => {
     if (text.includes("from chat_threads")) return [{ owned: true }];

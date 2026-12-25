@@ -1,7 +1,6 @@
-// Explicit Pod IC Mode: institutional hedge-fund investment-committee memo workflow
-// alongside the untouched default factual mode. Pure mode resolution, prefix stripping,
-// institutional prompt instructions, and bounded local tool schemas for driver-based
-// valuation and calendarized LTM peer comps.
+// Pod IC mode (ADR 0007): the hedge-fund investment-committee memo, an opinion layer beside the
+// default factual mode. A turn runs in it only on explicit request: a leading /ic, or the mode the
+// client sent. Also its prompt and the two tools only it offers.
 
 import type { LlmTool } from "../../llm/src/router.ts";
 import { DRIVER_MODEL_TOOL } from "./driver-model.ts";
@@ -13,22 +12,17 @@ export const POD_IC_MAX_STEPS = 7;
 export const POD_IC_TURN_MS = 120_000;
 
 const LEADING_IC_PREFIX = /^\s*\/ic(?:\s+|$)/iu;
-const EXPLICIT_POD_IC_PHRASE = /\b(?:ic\s+memo|investment\s+committee\s+memo|pod\s+pitch|pod\s+ic|hedge\s+fund\s+pitch|short\s+thesis|pair\s+trade)\b/iu;
 
 export function isAnalystMode(value: unknown): value is AnalystMode {
   return value === "factual" || value === "pod_ic";
 }
 
-export function resolveAnalystMode(input: Readonly<{ explicitMode?: AnalystMode; question: string }>): AnalystMode {
-  if (input.explicitMode === "pod_ic") return "pod_ic";
-  if (input.explicitMode === "factual") return "factual";
-  if (LEADING_IC_PREFIX.test(input.question) || EXPLICIT_POD_IC_PHRASE.test(input.question)) return "pod_ic";
-  return "factual";
-}
-
-export function stripPodIcPrefix(question: string): string {
-  if (!LEADING_IC_PREFIX.test(question)) return question;
-  return question.replace(LEADING_IC_PREFIX, "").trim();
+// A question's mode and text: a leading /ic asks for Pod IC whatever mode was sent, and is no part of
+// the question; otherwise the mode sent, else factual. No word in the question switches it.
+export function modedQuestion(text: string, sent?: AnalystMode): Readonly<{ mode: AnalystMode; text: string }> {
+  const prefix = LEADING_IC_PREFIX.exec(text);
+  if (prefix) return { mode: "pod_ic", text: text.slice(prefix[0].length).trim() };
+  return { mode: sent ?? "factual", text };
 }
 
 export const POD_IC_INSTRUCTIONS = [
