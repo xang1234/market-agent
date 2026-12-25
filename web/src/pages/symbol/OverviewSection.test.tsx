@@ -168,6 +168,7 @@ test('Overview price card toggles 1M to 6M and back, rendering the cached 1M cha
     })
     const doc = dom.window.document
     assert.ok(doc.querySelector('[data-testid="overview-hero-chart"]'), 'cached 1M chart renders on return')
+    assert.ok(doc.querySelector('[data-testid="scenario-modeler-card"]'), 'pod scenario modeler renders on overview')
     assert.doesNotMatch(doc.body.textContent ?? '', /Loading price history/)
 
     await act(async () => {

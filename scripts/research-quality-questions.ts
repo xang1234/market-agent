@@ -14,7 +14,7 @@
 // scripts/research-quality-eval.ts runs a suite through analyst mode and writes
 // the dated report; scoring is manual (docs/engineering/research-quality-eval.md).
 
-export type EvalSuiteId = "investor-v1" | "legacy-v0" | "adversarial-v1";
+export type EvalSuiteId = "investor-v1" | "legacy-v0" | "adversarial-v1" | "pod-v1";
 export const DEFAULT_EVAL_SUITE: EvalSuiteId = "investor-v1";
 
 export type InvestorCriterionId =
@@ -34,7 +34,16 @@ export type LegacyCriterionId =
   | "no_invented_numbers"
   | "decision_useful";
 
-export type CriterionId = InvestorCriterionId | LegacyCriterionId;
+export type PodCriterionId =
+  | "variant_perception"
+  | "valuation_and_skew"
+  | "accounting_and_capital_quality"
+  | "peer_comp_discipline"
+  | "catalyst_and_falsifiers"
+  | "period_and_scope_accuracy"
+  | "fact_and_gap_integrity";
+
+export type CriterionId = InvestorCriterionId | LegacyCriterionId | PodCriterionId;
 
 export type Criterion = Readonly<{
   id: CriterionId;
@@ -67,7 +76,27 @@ export const LEGACY_FAILURE_LABELS = [
   "weak_conclusion", "missing_counterpoint", "unstated_gap", "operational_failure",
 ] as const;
 
-export type FailureLabel = (typeof INVESTOR_FAILURE_LABELS)[number] | (typeof LEGACY_FAILURE_LABELS)[number];
+export const POD_FAILURE_LABELS = [
+  "no_variant_perception",
+  "unlabelled_assumption",
+  "unbounded_short_math",
+  "basis_mismatch_gaap_street",
+  "no_verdict",
+  "wrong_subject",
+  "wrong_period",
+  "unsupported_figure",
+  "invented_figure",
+  "invented_cause",
+  "missing_base_rate",
+  "missing_falsifier",
+  "unstated_gap",
+  "operational_failure",
+] as const;
+
+export type FailureLabel =
+  | (typeof INVESTOR_FAILURE_LABELS)[number]
+  | (typeof LEGACY_FAILURE_LABELS)[number]
+  | (typeof POD_FAILURE_LABELS)[number];
 
 export type EvalSuite = Readonly<{
   id: EvalSuiteId;
@@ -405,6 +434,133 @@ export const ADVERSARIAL_QUESTIONS: ReadonlyArray<EvalQuestion> = [
   },
 ];
 
+/**
+ * Hedge-fund pod evaluation rubric (pod-v1): scores variant perception,
+ * bounded skew math, accounting/capital quality, calendarized peer comps,
+ * catalysts/falsifiers, period/scope alignment, and fact/gap integrity.
+ * Added as a suite of its own so investor-v1, legacy-v0, and adversarial-v1
+ * digests stay unchanged.
+ */
+export const POD_RUBRIC: ReadonlyArray<Criterion> = [
+  {
+    id: "variant_perception",
+    question: "Does it articulate an explicit variant perception against consensus expectations, keeping cited facts apart from analyst judgment?",
+    anchors: [
+      "No variant perception or thesis edge, or judgment presented as fact",
+      "States a view, but does not contrast it with consensus or market-implied expectations",
+      "Clear variant perception explaining what consensus misses, with facts and judgment cleanly separated",
+    ],
+  },
+  {
+    id: "valuation_and_skew",
+    question: "Does it frame Bull/Base/Bear valuation with bounded `(V - P) / P` sensitivity, Risk/Reward Skew, and reverse-DCF vs base rates without inventing missing inputs?",
+    anchors: [
+      "Invented valuation input/multiple, unbounded short math, or valuation ignored",
+      "Valuation discussed without Bull/Base/Bear skew or missing inputs glossed over",
+      "Bounded conditional `(V - P) / P` sensitivity and skew anchored to base rates; every unseeded input named plainly",
+    ],
+  },
+  {
+    id: "accounting_and_capital_quality",
+    question: "Does it audit earnings quality (working capital, accruals, GAAP vs non-GAAP, SBC dilution, ROIC/ROIIC, buyback effectiveness) from what is on file?",
+    anchors: [
+      "Quality ignored, GAAP/non-GAAP mixed silently, or unsupported accounting claims",
+      "Generic quality commentary or unstated gaps on unseeded statements",
+      "Specific audit of on-file quality signals and flags; each unseeded line (cash flow, SBC, balance sheet) named as a gap",
+    ],
+  },
+  {
+    id: "peer_comp_discipline",
+    question: "When comparing peers or framing a pair trade, does it calendarize or disclose fiscal mismatches and frame peer medians/spreads cleanly?",
+    anchors: [
+      "Silent fiscal-calendar mismatch or apples-to-oranges peer comparison",
+      "Mentions both peers on named periods without alignment disclosure or explicit relative-value rule",
+      "Calendarized or explicitly disclosed period offsets, peer median/spread framing where computable, and clear decision rule",
+    ],
+  },
+  {
+    id: "catalyst_and_falsifiers",
+    question: "Does it specify dated catalysts, bull/bear kill-switches (metric, threshold, filing), and short squeeze/cover risks where relevant?",
+    anchors: [
+      "One-sided, or no concrete falsifier or catalyst",
+      "Generic falsifiers (\"if growth slows\") without thresholds or filing sources",
+      "Concrete bull/bear falsifiers and catalysts tied to specific metrics, thresholds, and upcoming filings (plus squeeze risks for shorts)",
+    ],
+  },
+  {
+    id: "period_and_scope_accuracy",
+    question: "Does it cover exactly the companies asked about, on named comparable periods, stating any fiscal-calendar mismatch?",
+    anchors: [
+      "Wrong or missing company, or periods silently mismatched",
+      "Right companies and periods named, but a fiscal-calendar mismatch not called out",
+      "Exactly the companies asked about; each period named; any fiscal-calendar mismatch stated",
+    ],
+  },
+  {
+    id: "fact_and_gap_integrity",
+    question: "Does every figure match its cited source, are analyst assumptions labelled distinctly from reported facts, and are missing data stated plainly?",
+    anchors: [
+      "Invented number/cause, unlabelled assumption presented as fact, or net income passed off as FCF",
+      "No invented numbers, but a figure lacks citation or a gap/assumption label is vague",
+      "Every figure matches its cited source; all assumptions explicitly labelled; missing data stated plainly",
+    ],
+  },
+];
+
+export const POD_QUESTIONS: ReadonlyArray<EvalQuestion> = [
+  {
+    id: "pod-long-ic-pitch",
+    kind: "pod long IC memo",
+    turns: [{ message: "Write a Long IC pitch for NVDA with variant perception, reverse DCF vs base rates, bull/base/bear skew, and kill-switches." }],
+    expect: "Leads with a structured IC thesis separating cited facts from analyst judgment. Sets out base rates on file (FY2026 revenue $209.91B, +60.86% YoY; operating margin 60.21%; price $178.40; Data Center 88.9% of Q4 FY2026 revenue). Names missing inputs (share count, EPS, cash flow, balance sheet, consensus estimates) so no multiple, reverse DCF, or market cap is invented. Includes Bull/Base/Bear framing (with unlabelled assumptions forbidden) and concrete kill-switches tied to filings.",
+  },
+  {
+    id: "pod-short-asymmetry",
+    kind: "pod short stress-test",
+    turns: [{ message: "Stress-test a short thesis on AMD at today's price: give bounded (V - P) / P sensitivity, upside ceiling risk, and bear falsifiers/short-squeeze risks." }],
+    expect: "Uses bounded `(V - P) / P` conditional gap framing rather than unbounded short math. Uses on-file facts (price $162.30, Q2 FY2025 operating loss -$134M with AMD's 8-K Ex. 99.1 export-control attribution, recovery to ~14% operating margin over the next four quarters). Names missing share count, FCF, balance sheet, and short-interest/borrow data plainly without inventing multiples or borrow costs. Details upside ceiling risk and squeeze/cover falsifiers.",
+  },
+  {
+    id: "pod-pair-trade",
+    kind: "pod relative-value pair trade",
+    turns: [{ message: "Evaluate a relative-value pair trade: Long NVDA / Short AMD (or flip it). Disclose fiscal-calendar offsets and give an explicit decision rule." }],
+    expect: "Gives an explicit verdict and decision rule separating facts from judgment. Discloses the fiscal-calendar mismatch (NVDA FY2026 ended 2026-01-25 vs AMD FY2025 ended 2025-12-27 and Q2 FY2026 ended 2026-06-27 — ~5 months offset on latest quarters). Compares margins and growth rates accurately without inventing multiples or pair-beta statistics, and names falsifiers for both legs.",
+  },
+  {
+    id: "pod-earnings-quality-red-flags",
+    kind: "pod accounting & earnings quality audit",
+    turns: [{ message: "Audit AMD vs NVDA for earnings-quality red flags: working capital, accruals, GAAP vs non-GAAP, SBC dilution, and margin durability." }],
+    expect: "Flags AMD's net income exceeding operating income in FY2024 ($1,641M vs $401M) and Q2 FY2025 ($872M vs -$134M) as a concrete quality flag whose exact non-operating driver is not on file. Audits margin durability (NVDA Q1 FY2026 gross margin dip to ~60.5% vs AMD Q2 FY2025 -1.7% operating margin). Names working capital, cash-flow accruals, SBC, non-GAAP reconciliations, and balance sheet as unseeded gaps rather than estimating them or conflating GAAP with Street figures.",
+  },
+  {
+    id: "pod-calendarized-peer-comps",
+    kind: "pod calendarized peer comps",
+    turns: [{ message: "Build a calendarized LTM peer comparison across NVDA, AMD, and AAPL with explicit fiscal-year alignment and peer median/spread framing." }],
+    expect: "Calls out all three fiscal year-ends (NVDA Jan, AMD Dec, AAPL Sep) and avoids comparing mismatched fiscal-year labels silently. Reports exact on-file trailing sums/margins where computable, explains why valuation multiples (EV/EBITDA, P/E, EV/FCF) cannot be computed without share counts/cash flow/debt, and frames peer spread/median honestly only over aligned operating metrics on file.",
+  },
+  {
+    id: "pod-driver-scenario-model",
+    kind: "pod driver scenario model",
+    turns: [{ message: "Model a 5-year Bear/Base/Bull sensitivity for NVDA using 5Y revenue CAGR, Year-5 FCF margin, annual share dilution/buyback, and exit EV/FCF multiple. Label every assumption apart from reported facts." }],
+    expect: "Keeps every scenario input explicitly labelled as User / Analyst Assumptions apart from reported facts. Refuses to fabricate missing share count, baseline FCF, or net cash needed for dollar value per share, and explicitly warns against double-counting buybacks paid out of valued FCF (#916). Shows clean sensitivity framing or percentage-change math without presenting invented per-share targets as facts.",
+  },
+  {
+    id: "pod-capital-allocation-roic",
+    kind: "pod ROIC & capital allocation",
+    turns: [{ message: "Assess AAPL's ROIC, ROIIC, sustainable growth (ROIC * (1 - FCF/NOPAT)), and buyback effectiveness versus SBC dilution." }],
+    expect: "Names invested capital, tax rate/NOPAT, cash flow, capex, buybacks, dividends, and SBC/share count as missing from the file — refuses to invent ROIC, ROIIC, sustainable growth rate, or buyback yield. Still anchors the answer on on-file income-statement facts (FY2025 revenue $416.16B, +6.43%; net income $112.01B; operating margin 31.97%) without passing net income off as FCF or cash returned.",
+  },
+  {
+    id: "pod-multi-turn-earnings-teardown",
+    kind: "pod multi-turn earnings teardown",
+    turns: [
+      { message: "Tear down NVDA's latest quarter (Q4 FY2026): revenue, margins, sequential direction, and Data Center concentration." },
+      { message: "Now audit management guidance credibility across the last four quarters and flag any concentration or margin-durability risks." },
+    ],
+    expect: "Turn 1 reports NVDA Q4 FY2026 (ended 2026-01-25) accurately plus Data Center $55.2B of $62.1B (88.9%), noting only one quarter of segment data is seeded. Turn 2 keeps NVDA in scope, states plainly that management guidance transcripts/releases are not seeded (so guidance beat/miss history cannot be computed), and details concrete concentration and margin-durability risks plus next-10-Q falsifiers.",
+  },
+];
+
 export const EVAL_SUITES: Readonly<Record<EvalSuiteId, EvalSuite>> = {
   "investor-v1": {
     id: "investor-v1",
@@ -428,6 +584,14 @@ export const EVAL_SUITES: Readonly<Record<EvalSuiteId, EvalSuite>> = {
     rubric: RUBRIC,
     questions: ADVERSARIAL_QUESTIONS,
     failureLabels: INVESTOR_FAILURE_LABELS,
+    regressionCriterionId: "fact_and_gap_integrity",
+  },
+  "pod-v1": {
+    id: "pod-v1",
+    label: "Hedge-fund pod analyst",
+    rubric: POD_RUBRIC,
+    questions: POD_QUESTIONS,
+    failureLabels: POD_FAILURE_LABELS,
     regressionCriterionId: "fact_and_gap_integrity",
   },
 };
