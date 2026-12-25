@@ -270,8 +270,6 @@ export type ChatPriorSubjectsLoader = (input: {
 
 export type ChatPriorSubjects = {
   subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>;
-  // Optional subset of `subjects` explicitly requested by the user (excluding mid-turn auto-fetched peers).
-  primarySubjects?: ReadonlyArray<ChatResolvedSubjectPreResolution>;
   askedForCompanies: boolean;
 };
 
@@ -1092,23 +1090,19 @@ async function resolveTurnSubjects(
   loadPriorSubjects: ChatPriorSubjectsLoader | undefined,
 ): Promise<TurnSubjects> {
   const text = nonEmptySubjectText(context.userIntent);
-  const loadingPrior: Promise<ChatPriorSubjects> = loadPriorSubjects
+  const loadingPrior = loadPriorSubjects
     ? loadPriorSubjects({ threadId: context.threadId, ...(context.userId ? { userId: context.userId } : {}) })
     : Promise.resolve({ subjects: [], askedForCompanies: false });
   // A reply to the question of which companies to look at names them; it refers back to none.
   const referable = loadingPrior.then((prior) => (prior.askedForCompanies ? [] : prior.subjects));
-  const [named, { subjects, primarySubjects, askedForCompanies }] = await Promise.all([
+  const [named, { subjects, askedForCompanies }] = await Promise.all([
     text ? resolveNamedSubjects(text, preResolve, referable) : namesOf([]),
     loadingPrior,
   ]);
   if (askedForCompanies && named.resolved.length + named.ambiguous.length > 0) return listed([], named);
   // A peer the analyst added rides in the saved answer's companies after the
   // ones the turn named; carrying them all past the cap would ask on every turn.
-  const allPrior = distinctCompanies(subjects).slice(0, MAX_TURN_SUBJECTS);
-  const hasNamedCompany = named.resolved.length + named.ambiguous.length > 0;
-  const prior = hasNamedCompany && primarySubjects !== undefined
-    ? distinctCompanies(primarySubjects).slice(0, MAX_TURN_SUBJECTS)
-    : allPrior;
+  const prior = distinctCompanies(subjects).slice(0, MAX_TURN_SUBJECTS);
   return listed(prior, newNames(named, prior).length > 0 ? named : { ...named, resolved: [] });
 }
 
