@@ -80,6 +80,7 @@ test("disclosures quote the latest 10-K's footnote topics and diff its risk fact
   assert.deepEqual(risks.added.map((paragraph) => paragraph.text), [RISKS_2026[2]]);
   assert.deepEqual(risks.materially_changed.map((change) => [change.prior_text, change.current_text]), [[RISKS_2025[1], RISKS_2026[1]]]);
   assert.equal(risks.removed.length, 0);
+  assert.equal(risks.shown, "at most 6 of each kind; added and materially changed paragraphs in the order the current 10-K prints them, removed ones in the order the prior 10-K printed them");
 
   const alone = filingDisclosures([latest]);
   assert.deepEqual(alone.risk_factors, { unavailable: "only one 10-K is stored (filed 2026-02-26), so there is no earlier risk factors section to compare" });

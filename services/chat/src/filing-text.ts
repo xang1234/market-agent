@@ -156,7 +156,7 @@ export function filingDisclosures(tenKs: ReadonlyArray<FilingText>): FilingDiscl
         materially_changed: diff.materiallyChanged.slice(0, RISK_ITEMS_SHOWN).map((change) => ({
           prior_text: change.prior.text, current_text: change.current.text, similarity: change.similarity, added_terms: change.addedTerms, removed_terms: change.removedTerms,
         })),
-        shown: `at most ${RISK_ITEMS_SHOWN} of each kind, in the order the current 10-K prints them`,
+        shown: `at most ${RISK_ITEMS_SHOWN} of each kind; added and materially changed paragraphs in the order the current 10-K prints them, removed ones in the order the prior 10-K printed them`,
       };
     })();
   return { footnotes, risk_factors };
