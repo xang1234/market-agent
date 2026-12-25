@@ -1437,3 +1437,35 @@ test("turn hydrator bounds in-memory fetches and noBarsAt maps with TTL eviction
   await ttlHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
   assert.equal(ttlCalls.filter((x) => x === l2).length, 1, "TTL sweep evicted expired l1 rather than fresh l2");
 });
+
+test("a fetch that failed is retried after the hydrator's six-hour sweep, though what it stored leaves nothing lacking", async () => {
+  const issuer = "5f000000-0000-4000-8000-0000000000aa";
+  let lacking = true;
+  const fakeDb = {
+    async query(text: string, values?: unknown[]) {
+      if (text.includes("from facts")) return { rows: lacking ? ((values?.[0] as string[]) ?? []).map((issuer_id) => ({ issuer_id })) : [] };
+      throw new Error(`unexpected query: ${text}`);
+    },
+  } as unknown as Parameters<typeof createTurnHydrator>[0]["db"];
+  let clock = 1_000_000;
+  const calls: string[] = [];
+  const hydrator = createTurnHydrator({
+    db: fakeDb,
+    env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+    now: () => clock,
+    budgetMs: 10,
+    // The first fetch stores part of the filings and then fails.
+    fetchFilings: async (id) => {
+      calls.push(id);
+      return calls.length === 1 ? failed(new Error("SEC 503 after the first filing")) : EMPTY;
+    },
+    fetchBars: async () => new Map(),
+    logger: { warn: () => {} },
+  });
+  await hydrator([{ issuer_id: issuer, label: "PART" }], recorder().turn);
+  await new Promise((resolve) => setImmediate(resolve));
+  lacking = false;
+  clock += 7 * 60 * 60_000;
+  await hydrator([{ issuer_id: issuer, label: "PART" }], recorder().turn);
+  assert.deepEqual(calls, [issuer, issuer], "the failed fetch is fetched again, not forgotten by age");
+});
