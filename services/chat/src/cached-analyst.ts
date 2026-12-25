@@ -80,7 +80,7 @@ export const ANALYST_REASONING_LEVELS: ReadonlyArray<LlmReasoningLevel> = Object
 
 export function resolveAnalystReasoning(env: Record<string, string | undefined> = process.env): LlmReasoningLevel {
   const raw = env.CHAT_ANALYST_REASONING?.trim().toLowerCase();
-  if (!raw) return "low";
+  if (!raw) return "medium";
   if ((ANALYST_REASONING_LEVELS as ReadonlyArray<string>).includes(raw)) return raw as LlmReasoningLevel;
   throw new Error(`CHAT_ANALYST_REASONING must be one of ${ANALYST_REASONING_LEVELS.join(", ")} (got ${JSON.stringify(env.CHAT_ANALYST_REASONING)})`);
 }
@@ -195,7 +195,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
-  const reasoning = deps.reasoning?.() ?? "low";
+  const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);
   const request = {
@@ -232,9 +232,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   checkSignal(signal);
   const dossier = turn.live();
   // A figure the model restates from what it read this turn is not made up: its dossier, the
-  // conversation, the tools and each call's arguments and result.
+  // conversation, and each tool call's arguments and result.
   const known = knownFigures([
-    dossierText, JSON.stringify(TOOLS), question, ...earlier.map((message) => message.text),
+    dossierText, question, ...earlier.map((message) => message.text),
     ...loop.steps.flatMap((taken) => [
       JSON.stringify((taken.reply.toolCalls ?? []).map((item) => ({ name: item.name, arguments: item.arguments }))),
       ...taken.results.map((result) => result.content),
@@ -245,13 +245,20 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const draft = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
   let answer = { written: draft, truncated: loop.stop === "truncated", failures: audit(draft), by: loop.steps.at(-1)?.reply.deployment, steps: loop.steps };
   if (answer.failures.length > 0) {
-    const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, prose, signal);
+    // Clear the failed draft from the live stream immediately, buffer the repair response,
+    // and only emit repaired prose once auditAnswerProse passes with zero failures.
+    prose?.onTextReset();
+    const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, signal);
     if (reply !== null) {
       const steps = [...loop.steps, { reply, results: [] }];
       const text = reply.text.trim();
-      answer = text && !reply.truncated && !reply.toolCalls?.length
-        ? { written: text, truncated: false, failures: audit(text), by: reply.deployment, steps }
-        : { ...answer, steps };
+      if (text && !reply.truncated && !reply.toolCalls?.length) {
+        const failures = audit(text);
+        answer = { written: text, truncated: false, failures, by: reply.deployment, steps };
+        if (failures.length === 0) prose?.onTextDelta(text);
+      } else {
+        answer = { ...answer, steps };
+      }
     }
   }
 
@@ -270,8 +277,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   const charted = chartSeriesRefs(charts);
   const namedIssuerIds = new Set(companies.named.map((company) => company.issuer_id));
+  const primarySubjectRefs = companies.named.map((company) => ({ kind: "issuer", id: company.issuer_id }));
   const blocksOf = (dropped?: DroppedClaims) => {
-    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
+    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, subject_refs: primarySubjectRefs, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
     if (dropped === undefined && built.warnings.length > 0) {
       console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
     }
@@ -289,7 +297,6 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   if (deps.logToolCalls) await raceSignal(signal, deps.logToolCalls(context.threadId, toolCalls));
 
   checkSignal(signal);
-  const named = new Map(companies.named.map((company) => [company.issuer_id, company.label]));
   const scope = scoping
     ? await raceSignal(signal, scoping)
       .catch((reason: unknown) => {
@@ -310,8 +317,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     ...(prose?.began() ? { streamed_block_id: answerBlockId } : {}),
     ...(last ? { answered_by: `${last.channel}/${last.model}` } : {}),
     answer_usage: answerUsage(answer.steps),
-    // A peer the model read is carried as an auto-selected one, with no label (research-scope.ts).
-    ...(scope ? { research_scope: { ...scope, companies: dossier.companies.map((company) => (named.has(company.issuer_id) ? { issuer_id: company.issuer_id, label: named.get(company.issuer_id)! } : { issuer_id: company.issuer_id })) } } : {}),
+    // Keep research_scope.companies focused on the primary companies the user asked about,
+    // so mid-turn auto-fetched peers do not leak into subsequent turns.
+    ...(scope ? { research_scope: { ...scope, companies: companies.named.map((company) => ({ issuer_id: company.issuer_id, label: company.label })) } } : {}),
   };
 }
 
@@ -419,23 +427,20 @@ const INSTRUCTIONS = [
 ].join("\n");
 
 // One more call on the same cached prefix, the draft and what the audit found in it, for a draft
-// without those failures. A failed call leaves the draft and its failures as they are.
+// without those failures. Buffered completely so unverified repair tokens never stream to the reader.
 async function repairDraft(
   router: ControlledRouter,
   request: LlmChatRequest,
   failures: ReadonlyArray<AuditFailure>,
-  prose: ReturnType<typeof liveProse> | null,
   signal: AbortSignal,
 ): Promise<LlmRouterResult | null> {
-  // The reader stops seeing the draft the audit failed.
-  prose?.onTextReset();
   const note = [
     "Your answer states figures that no tag or source backs:",
     ...failures.map((failure) => `- ${failure.detail}`),
-    "Rewrite the whole answer. Give each figure the tag of the entry it comes from, with that entry's company and period, or say it is your own estimate, or leave it out. Call no tools.",
+    "Rewrite the whole answer. Give each figure the exact value and tag of the entry it comes from, with that entry's company, period, and matching prose, or say it is your own estimate, or leave it out. Call no tools.",
   ].join("\n");
   try {
-    return await raceSignal(signal, router.complete({ ...request, messages: [...request.messages, { role: "user", content: note }] }, prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : undefined));
+    return await raceSignal(signal, router.complete({ ...request, messages: [...request.messages, { role: "user", content: note }] }));
   } catch (reason) {
     if (!(reason instanceof LlmRouterError || reason instanceof LlmProviderError)) throw reason;
     console.warn("[chat] the analyst's repair call failed; the draft keeps its audit failures", reason);

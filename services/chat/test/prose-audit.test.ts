@@ -10,13 +10,12 @@ import test from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { enumerateNumerals } from "../../financial-core/src/figure-numerals.ts";
-import { TOOLS } from "../src/cached-analyst.ts";
 import { resolveDossierCitations } from "../src/citation-resolver.ts";
 import { buildTurnDossier, extendTurnDossier, renderDossierMarkdown, type DossierEntry, type TurnDossier } from "../src/dossier.ts";
 import { loadIssuerEvents, loadRecentCatalysts, loadTurnDossier } from "../src/dossier-loaders.ts";
 import { auditAnswerProse, knownFigures } from "../src/prose-audit.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
-import { AS_OF, companyRead, QUARTERS, YEARS, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, quarter, QUARTERS, YEARS, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 const UPDATE = process.env.UPDATE_READER_CORPUS === "1";
@@ -110,12 +109,76 @@ test("the #915 reproduction fails on its company, its period and its untagged fi
   ]);
 });
 
-test("a figure beside a tag the dossier does not hold fails; a corrected figure in its entry's unit passes, one in another unit fails", () => {
+test("a figure beside a tag the dossier does not hold fails; minor rounding passes, material same-unit drift and unit changes fail", () => {
+  const grossMargin = entry((held) => held.kind === "derived" && held.label === "Gross margin" && held.period === quarterRevenue.period);
   assert.deepEqual(kinds("Revenue was $62.1B [F999]."), [["unknown_tag", "$62.1B"]]);
   assert.deepEqual(kinds("Revenue was $91.3B [F999]. Net income was $91.3B."), [["unknown_tag", "$91.3B"], ["untagged_figure", "$91.3B"]], "an unknown tag does not suppress a separate untagged occurrence of the same number");
   assert.deepEqual(kinds("Revenue was strong [F999]."), [], "a dropped tag with no figure before it states nothing");
-  assert.deepEqual(kinds(`Revenue was $71.4B [${quarterRevenue.id}].`), [], "the resolver shows the dossier's value in its place");
+  assert.deepEqual(kinds(`Revenue was $62.5B [${quarterRevenue.id}].`), [], "a tiny rounding slip is fixed in place without failing audit");
+  assert.deepEqual(kinds(`Gross margin was 74.9% [${grossMargin.id}].`), [], "a sub-1pp rounding slip passes");
+  assert.deepEqual(kinds(`Revenue was $71.4B [${quarterRevenue.id}].`), [["material_figure_mismatch", "$71.4B"]], "a >5% same-unit error fails audit so repair fixes the prose");
+  assert.deepEqual(kinds(`Rapid 45% gross margin [${grossMargin.id}].`), [["material_figure_mismatch", "45%"]], "a >1pp same-unit error fails audit");
+  assert.deepEqual(kinds(`Revenue was -$62.1B [${quarterRevenue.id}].`), [["material_figure_mismatch", "-$62.1B"]], "a sign flip fails audit");
   assert.deepEqual(kinds(`Revenue was 71.4% [${quarterRevenue.id}].`), [["unit_changed", "71.4%"]]);
+});
+
+test("single-company compound sentences with 'and' or ',' keep company ownership, while explicit comparisons and second companies reset it", () => {
+  const amdQuarters = quarter("2026-06-27", 2026, "Q2", { revenue: "7500000000", gross_profit: "3900000000", operating_income: "1365000000" })
+    .map((row) => ({ ...row, fact_id: randomUUID() }));
+  const amd = companyRead(amdQuarters, {
+    issuer_id: "b2222222-2222-4222-8222-222222222222",
+    company: "AMD",
+    profile: { status: "ok", data: { ticker: "AMD", legal_name: "Advanced Micro Devices", cik: "2488", sector: "Technology", industry: "Semiconductors", listing_id: null, exchange: "XNAS", listing_timezone: "America/New_York" } } as never,
+  });
+  const nvdaRead = companyRead([...QUARTERS, ...YEARS], {
+    company: "NVDA",
+    profile: { status: "ok", data: { ticker: "NVDA", legal_name: "NVIDIA Corp", cik: "1045810", sector: "Technology", industry: "Semiconductors", listing_id: null, exchange: "XNAS", listing_timezone: "America/New_York" } } as never,
+  });
+  const both = buildTurnDossier({ as_of: "2026-09-01T00:00:00.000Z", companies: [nvdaRead, amd] });
+  const findEntry = (company: string, label: string) => {
+    const found = [...both.entries.values()].find((held) => held.kind !== "claim" && held.company === company && held.label === label);
+    assert.ok(found && found.kind !== "claim");
+    return found;
+  };
+  const nvdaRev = findEntry("NVDA", "Revenue");
+  const nvdaGm = findEntry("NVDA", "Gross margin");
+  const amdOm = findEntry("AMD", "Operating margin");
+  const amdRev = findEntry("AMD", "Revenue");
+  const bothKnown = knownFigures([renderDossierMarkdown(both)]);
+  const bothKinds = (markdown: string) => auditAnswerProse({ markdown, dossier: both, resolved: resolveDossierCitations(markdown, both), known: bothKnown }).map((failure) => [failure.kind, failure.figure]);
+
+  assert.deepEqual(
+    bothKinds(`NVDA's revenue was ${nvdaRev.value_text} [${nvdaRev.id}] and operating margin was ${amdOm.value_text} [${amdOm.id}].`),
+    [["cross_company_tag", amdOm.value_text]],
+    "plain 'and' without a second company keeps NVDA as owner",
+  );
+  assert.deepEqual(
+    bothKinds(`NVDA reported revenue of ${nvdaRev.value_text} [${nvdaRev.id}], gross margin of ${nvdaGm.value_text} [${nvdaGm.id}], and operating margin of ${amdOm.value_text} [${amdOm.id}].`),
+    [["cross_company_tag", amdOm.value_text]],
+    "commas and 'and' in a single-company sentence keep NVDA as owner",
+  );
+  assert.deepEqual(
+    bothKinds(`NVDA's revenue was ${nvdaRev.value_text} [${nvdaRev.id}] and AMD's operating margin was ${amdOm.value_text} [${amdOm.id}].`),
+    [],
+    "naming a second company transfers ownership to it",
+  );
+  for (const comparison of [
+    `NVDA's revenue was ${nvdaRev.value_text} [${nvdaRev.id}] vs ${amdRev.value_text} [${amdRev.id}].`,
+    `NVDA's revenue was ${nvdaRev.value_text} [${nvdaRev.id}] compared to ${amdRev.value_text} [${amdRev.id}].`,
+    `NVDA's revenue was ${nvdaRev.value_text} [${nvdaRev.id}], whereas operating margin was ${amdOm.value_text} [${amdOm.id}].`,
+    `NVDA's revenue was ${nvdaRev.value_text} [${nvdaRev.id}], while operating margin was ${amdOm.value_text} [${amdOm.id}].`,
+    `Against AMD, revenue of ${nvdaRev.value_text} [${nvdaRev.id}] leads.`,
+    `NVDA and AMD posted revenue of ${nvdaRev.value_text} [${nvdaRev.id}] and ${amdRev.value_text} [${amdRev.id}].`,
+    `Quarterly revenue was ${nvdaRev.value_text} [${nvdaRev.id}] for NVDA and ${amdRev.value_text} [${amdRev.id}] for AMD.`,
+    `Its gross margin was ${nvdaGm.value_text} [${nvdaGm.id}], against AMD's ${amdOm.value_text} [${amdOm.id}] operating margin, and its revenue was ${nvdaRev.value_text} [${nvdaRev.id}].`,
+  ]) {
+    assert.deepEqual(bothKinds(comparison), [], comparison);
+  }
+  assert.deepEqual(
+    bothKinds(`Quarterly revenue was ${nvdaRev.value_text} [${nvdaRev.id}] for NVDA and ${amdRev.value_text} [${amdRev.id}] for NVDA.`),
+    [["cross_company_tag", amdRev.value_text]],
+    "post-positioned owner catches a misattributed tag",
+  );
 });
 
 test("bare tags, derived quarterly/annual figures, and two-company spreads are audited accurately", () => {
@@ -219,7 +282,7 @@ test("the audit flags no figure in a saved cached-analyst answer but those prose
       dossier = extendTurnDossier(dossier, { claims: claims.map((row) => ({ row, company: { issuer_id: issuer, label }, category: row.predicate })) }).dossier;
       results.push(JSON.stringify(recent));
     }
-    const known = knownFigures([renderDossierMarkdown(dossier), ...results, JSON.stringify(TOOLS), ...answer.turns.map((turn) => turn.question)]);
+    const known = knownFigures([renderDossierMarkdown(dossier), ...results, ...answer.turns.map((turn) => turn.question)]);
     for (const [index, turn] of answer.turns.entries()) {
       const markdown = turn.prose.replace(/(?:\*\*([^*]+)\*\*)?\[(\d+)\]/gu, (chip, value: string | undefined, n: string) => {
         const cited = answer.cited.get(n);

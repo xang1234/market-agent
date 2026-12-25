@@ -439,3 +439,15 @@ test("a message's opening word, a metric's name, a day, or a capitalized word th
   assert.deepEqual((await subjectsForTurn("What happened to NVDA on Monday?", fresh)).tickers, ["NVDA"], "a day is a date");
   assert.deepEqual((await subjectsForTurn("Drop AMD", { ...byName, loadPriorSubjects: priorOf("NVDA", "AMD") })).tickers, ["NVDA", "AMD"]);
 });
+
+test("auto-fetched peers in prior subjects do not stick or trigger the 5-company cap when primarySubjects is separated", async () => {
+  const withPeers = async () => ({
+    subjects: ["NVDA", "AMD", "MSFT", "GOOG", "META"].map(resolved),
+    primarySubjects: ["NVDA"].map(resolved),
+    askedForCompanies: false,
+  });
+  assert.deepEqual((await subjectsForTurn("What about AAPL?", { loadPriorSubjects: withPeers })).tickers, ["NVDA", "AAPL"], "a new ticker carries only the primary company, not stale peers or a cap wall");
+  assert.deepEqual((await subjectsForTurn("Compare it with AAPL", { loadPriorSubjects: withPeers })).tickers, ["NVDA", "AAPL"]);
+  assert.deepEqual((await subjectsForTurn("What about NVDA's margins?", { loadPriorSubjects: withPeers })).tickers, ["NVDA"], "re-asking the primary company drops auto-fetched peers");
+  assert.deepEqual((await subjectsForTurn("Why?", { loadPriorSubjects: withPeers })).tickers, ["NVDA", "AMD", "MSFT", "GOOG", "META"], "naming no company still keeps prior context");
+});

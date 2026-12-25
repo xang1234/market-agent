@@ -66,9 +66,9 @@ type RerunCell = { value_per_share: string; value_per_share_tag: string; margin_
 type RerunScenario = { required_growth_tag: string; base_rate: { kind: string; share?: string }; base_rate_tag?: string; terminal_growth: string; terminal_growth_tag: string };
 type Rerun = { companies: Array<{ todays_multiple: string; at_todays_multiple: RerunScenario; at_exit_multiples: Array<RerunScenario>; sensitivity: { cells: RerunCell[][] } }> };
 const rerunCell = (result: unknown) => (result as Rerun).companies[0]!.sensitivity.cells[0]![0]!;
-const misstatedRerun = (args: Record<string, unknown> = RERUN) => scripted([
+const misstatedRerun = (args: Record<string, unknown> = RERUN, written = "$93.50") => scripted([
   () => ({ toolCalls: [call("compute_valuation", args)] }),
-  (request) => ({ text: `${RERUN_LEAD} $999.99 per share [${rerunCell(JSON.parse(toolResult(request, "compute_valuation"))).value_per_share_tag}].` }),
+  (request) => ({ text: `${RERUN_LEAD} ${written} per share [${rerunCell(JSON.parse(toolResult(request, "compute_valuation"))).value_per_share_tag}].` }),
 ]);
 // Every figure the tool computed in a result: the paths to its shown and exact values.
 const figurePaths = (value: unknown, path: ReadonlyArray<string> = []): string[][] =>
@@ -152,7 +152,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(router.sent.length, 1);
     const [request] = router.sent;
     assert.equal(request!.cacheRetention, "short");
-    assert.equal(request!.maxTokens, 8192);
+    assert.equal(request!.reasoning, "medium");
+    assert.equal(request!.maxTokens, 16384);
     assert.deepEqual(request!.tools!.map((tool) => tool.name), TOOLS.map((tool) => tool.name));
     assert.match(system(request!), /Verdict \/ Trade-off[\s\S]*# Company dossier, as of/u, "the instructions lead, then the dossier");
     const instructions = system(request!).split("# Company dossier")[0]!;
@@ -707,24 +708,101 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const note = repair.messages.at(-1)!;
     assert.equal(note.role, "user");
     for (const said of ["999%", "gives it to AMD", "a trailing figure"]) assert.ok(note.content.includes(said), `the note names ${said}: ${note.content}`);
-    const streamed = events.filter((event) => event.type === "block.delta").map((event) => event.delta as { reset?: true });
-    assert.ok(streamed.some((delta) => delta.reset), "the failed draft is cleared from the stream before the repair");
+    const streamed = events.filter((event) => event.type === "block.delta").map((event) => event.delta as { reset?: true; segment?: { text?: string } });
+    const resetIndex = streamed.findIndex((delta) => delta.reset);
+    assert.ok(resetIndex !== -1, "the failed draft is cleared from the stream before the repair");
+    assert.deepEqual(streamed.slice(resetIndex + 1), [], "a failed repair emits zero unverified deltas after reset");
+    const blockId = events.find((event) => event.type === "block.began")?.block_id;
+    assert.equal(shownLive(events, blockId), "", "no unverified repair text remains shown");
   });
 
-  await t.test("a repair that fixes the #915 answer seals, and the saved answer is the repaired one", async (st) => {
-    const router = scripted([
-      (request) => ({ text: mislabelled(request).text }),
+  await t.test("a repair that fixes the #915 answer buffers unverified tokens, emits once verified, and seals the repaired answer", async (st) => {
+    const repairControls: Array<unknown> = [];
+    const baseRouter = scripted([
+      (request) => ({ chunks: [mislabelled(request).text] }),
       (request) => {
         const { revenue } = mislabelled(request);
-        return { text: `**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenue.value} [${revenue.tag}].` };
+        return { chunks: [`**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenue.value} [${revenue.tag}].`] };
       },
     ]);
+    const router: ControlledRouter & { sent: LlmChatRequest[] } = {
+      sent: baseRouter.sent,
+      complete: async (request, controls) => {
+        if (baseRouter.sent.length === 1) repairControls.push(controls);
+        return baseRouter.complete(request, controls);
+      },
+    };
     const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
     assert.deepEqual(events.filter((event) => event.type === "turn.error"), []);
     assert.equal((events.find((event) => event.type === "snapshot.sealed")?.verification as { ok?: boolean } | undefined)?.ok, true);
     assert.ok(saved);
     assert.match(prose(saved.blocks[0]!), /^\*\*Verdict \/ Trade-off:\*\* NVDA's latest quarterly revenue was \$[\d.]+B\.$/u);
     assert.equal((events.find((event) => event.type === "turn.completed")?.answer_usage as { llm_calls?: number } | undefined)?.llm_calls, 2);
+    assert.deepEqual(repairControls, [undefined], "repairDraft does not stream unverified tokens to onTextDelta");
+    const blockId = events.find((event) => event.type === "block.began")?.block_id;
+    assert.match(shownLive(events, blockId), /^\*\*Verdict \/ Trade-off:\*\* NVDA's latest quarterly revenue was \$[\d.]+B\.$/u, "verified repaired text is emitted after audit passes");
+  });
+
+  await t.test("a material same_unit figure mismatch triggers repairDraft and fails strict mode if unrepaired", async (st) => {
+    const bad = (request: LlmChatRequest) => {
+      const revenue = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+      return { text: `**Verdict / Trade-off:** NVDA exploded to $999.99B [${revenue.tag}] in quarterly revenue.` };
+    };
+    const router = scripted([bad, bad]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    assert.deepEqual(refused(events), [["material_figure_mismatch", "$999.99B"]]);
+    assert.equal(saved, undefined);
+    assert.equal(router.sent.length, 2);
+  });
+
+  await t.test("tool schema numbers (such as 2.4% or 17% from TOOLS) are never whitelisted as known figures", async (st) => {
+    const draft = () => ({ text: "**Verdict / Trade-off:** NVDA revenue grew 2.4% and operating margin rose 17%." });
+    const router = scripted([draft, draft]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    assert.deepEqual(refused(events), [["untagged_figure", "2.4%"], ["untagged_figure", "17%"]]);
+    assert.equal(saved, undefined);
+  });
+
+  await t.test("mid-turn peer lookups stay out of research_scope.companies and subject_refs so follow-up turns do not inherit stale peers", async (st) => {
+    const previous = process.env.CHAT_DATABASE_URL;
+    process.env.CHAT_DATABASE_URL = databaseUrl;
+    const runtime = await import("../src/local-runtime.ts");
+    st.after(async () => {
+      await runtime.closeLocalRuntimePoolForTests();
+      if (previous === undefined) delete process.env.CHAT_DATABASE_URL;
+      else process.env.CHAT_DATABASE_URL = previous;
+    });
+    const threadId = randomUUID();
+    await client.query(`insert into chat_threads (thread_id, user_id, title) values ($1::uuid, $2::uuid, 'Peer scope')`, [threadId, USER_ID]);
+    const turn1Router = scripted([
+      () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
+      (request) => {
+        const nvda = tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+        const amd = tagged(toolResult(request, "get_company_dossier"), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+        return { text: `NVDA revenue was ${nvda.value} [${nvda.tag}] versus AMD revenue of ${amd.value} [${amd.tag}].` };
+      },
+    ]);
+    const coordinator1 = createChatCoordinator({
+      analystAgent: agentOf(turn1Router, { researchScope: runtime.researchScope, logToolCalls: runtime.writeLocalToolCallLogs }),
+      persistAssistantMessage: runtime.persistAssistantMessage,
+      preResolveSubject: runtime.preResolveSubject,
+      loadPriorSubjects: runtime.loadPriorSubjects,
+    });
+    const turn1Id = randomUUID();
+    const h1 = coordinator1.getOrCreateTurn({ threadId, userId: USER_ID, runId: turn1Id, turnId: turn1Id, userIntent: "Is NVDA a better buy than its peers?" });
+    await h1.completed;
+    assert.deepEqual(h1.events.filter((event) => event.type === "turn.error"), []);
+
+    const { rows: [saved] } = await client.query<{
+      blocks: Array<Record<string, unknown>>;
+      research_scope: { companies: Array<{ issuer_id: string; label?: string }> } | null;
+    }>(`select blocks, research_scope from chat_messages where thread_id = $1::uuid and role = 'assistant'`, [threadId]);
+    assert.ok(saved);
+    assert.deepEqual(saved.research_scope?.companies.map((company) => company.issuer_id.toLowerCase()), [NVDA.toLowerCase()], "mid-turn peer AMD is not saved into research_scope.companies");
+    assert.deepEqual(saved.blocks[0]!.subject_refs, [{ kind: "issuer", id: NVDA }], "mid-turn peer AMD is not saved into prose subject_refs");
+
+    const prior = await runtime.loadPriorSubjects({ threadId, userId: USER_ID });
+    assert.deepEqual(prior.subjects.map((subject) => subject.input_text), ["NVDA"], "follow-up inherits only primary company NVDA, not auto-fetched peer AMD");
   });
 
   await t.test("an untagged value per share beside a valuation rerun is refused in strict mode, even when the repair call fails (#918)", async (st) => {
@@ -775,7 +853,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(Date.now() - started < 2_000, "aborted promptly on turn deadline");
   });
 
-  await t.test("medium reasoning forwards reasoning='medium' and expands maxTokens to 16384", async () => {
+  await t.test("medium reasoning is the default with maxTokens=16384, and explicit low override uses maxTokens=8192", async () => {
     let seen: LlmChatRequest | undefined;
     const router = scripted([(request) => {
       seen = request;
@@ -787,6 +865,18 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     });
     assert.equal(seen?.reasoning, "medium");
     assert.equal(seen?.maxTokens, 16384);
+
+    let seenLow: LlmChatRequest | undefined;
+    const lowRouter = scripted([(request) => {
+      seenLow = request;
+      return { text: "NVDA has strong margins." };
+    }]);
+    await agentOf(lowRouter, { reasoning: () => "low" })({
+      threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: "How does NVDA look?", subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" } as never),
+    });
+    assert.equal(seenLow?.reasoning, "low");
+    assert.equal(seenLow?.maxTokens, 8192);
   });
 
   await t.test("a truncated reply with empty text reports the length limit instead of the step cap", async () => {
@@ -859,9 +949,10 @@ test("compute_valuation's schema offers no negative share change and excludes ne
   assert.match(shareChange.description, /before subtracting any buybacks/iu);
 });
 
-test("resolveAnalystReasoning defaults to low, accepts valid levels, and rejects unknown values", () => {
-  assert.equal(resolveAnalystReasoning({}), "low");
-  assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "  " }), "low");
+test("resolveAnalystReasoning defaults to medium, preserves explicit env overrides, and rejects unknown values", () => {
+  assert.equal(resolveAnalystReasoning({}), "medium");
+  assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "  " }), "medium");
+  assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "low" }), "low");
   assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "Medium" }), "medium");
   assert.equal(resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "high" }), "high");
   assert.throws(() => resolveAnalystReasoning({ CHAT_ANALYST_REASONING: "med" }), /CHAT_ANALYST_REASONING/u);

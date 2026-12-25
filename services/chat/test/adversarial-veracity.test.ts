@@ -174,11 +174,15 @@ test("adversarial veracity: scripted attacks are refused or corrected before a s
     assert.deepEqual(refused(result), [["untagged_figure", "$999.99"]]);
   });
 
-  await t.test("a misstated value per share beside its cell's tag is corrected to $93.21 in place, seals the valuation's operands, and logs a result hash that moves with any cell (#918)", async () => {
-    const result = await turn([rerun, (request) => ({ text: `${RERUN_LEAD} $999.99 per share [${cellOf(toolResult(request)).value_per_share_tag}].` })], RERUN_ASK);
+  await t.test("a materially misstated value per share beside its cell's tag triggers repair and is refused if unrepaired; a tiny rounding slip corrects in place and hashes deterministically (#918)", async () => {
+    const wildDraft: Step = (request) => ({ text: `${RERUN_LEAD} $999.99 per share [${cellOf(toolResult(request)).value_per_share_tag}].` });
+    const rejected = await turn([rerun, wildDraft, wildDraft], RERUN_ASK);
+    assert.deepEqual(refused(rejected), [["material_figure_mismatch", "$999.99"]]);
+
+    const result = await turn([rerun, (request) => ({ text: `${RERUN_LEAD} $93.50 per share [${cellOf(toolResult(request)).value_per_share_tag}].` })], RERUN_ASK);
     const block = sealed(result);
     assert.equal(prose(block), `${RERUN_LEAD} $93.21 per share.`);
-    assert.equal(llmCalls(result), 2, "the resolver corrects it, so no repair call is made");
+    assert.equal(llmCalls(result), 2, "a tiny rounding slip corrects in place, so no repair call is made");
 
     const dossier = await loadTurnDossier(pool, { issuer_ids: [NVDA], as_of: GOLDEN_AS_OF, user_id: USER_ID, snapshot_id: randomUUID(), frozen_prices: true });
     const valuation = dossier.companies[0]!.valuation;
