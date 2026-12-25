@@ -364,6 +364,46 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     assert.deepEqual(priceRead.bars.map((call) => call.listings), [[{ id: LISTING, timeZone: "America/New_York" }]]);
   });
 
+  await t.test("with no SPY listing on file, a turn pricing a company resolves SPY once, as chat resolves a named ticker; a failed resolve is retried after a minute, an unresolved one after six hours, and a price read or a listed SPY resolves none", async (st) => {
+    let clock = 1_000_000;
+    const answers: Array<() => Promise<Readonly<{ status: string }>>> = [];
+    let calls = 0;
+    const hydrate = createTurnHydrator({
+      db: pool, env: LIVE, ...fakes(), now: () => clock, logger: { warn: () => {} },
+      resolveBenchmark: async () => { calls += 1; return answers.shift()!(); },
+    });
+    const turn = async () => {
+      const { events, turn } = recorder();
+      await hydrate([{ issuer_id: ZETA, label: "ZETA" }], turn);
+      await new Promise((resolve) => setImmediate(resolve));
+      return events.filter((event) => event.tool_name === "load_benchmark");
+    };
+    answers.push(async () => { throw new Error("discovery is down"); });
+    assert.deepEqual([await turn(), calls], [[], 1], "resolved off the stream: SPY's bars are fetched on a later turn");
+    clock += 30_000;
+    await turn();
+    assert.equal(calls, 1, "a failed resolve waits a minute");
+    clock += 31_000;
+    answers.push(async () => ({ status: "not_found" }));
+    await turn();
+    assert.equal(calls, 2);
+    clock += 6 * 60 * 60_000 - 1;
+    await turn();
+    assert.equal(calls, 2, "an unresolved SPY waits six hours");
+    clock += 1;
+    answers.push(async () => ({ status: "not_found" }));
+    await turn();
+    assert.equal(calls, 3);
+
+    let priceRead = 0;
+    await createTurnHydrator({ db: pool, env: LIVE, ...fakes(), resolveBenchmark: async () => { priceRead += 1; return { status: "resolved" }; } })(
+      [{ issuer_id: ZETA, label: "ZETA" }], { ...recorder().turn, pricesOnly: true });
+    await listSpy(st);
+    let listed = 0;
+    await createTurnHydrator({ db: pool, env: LIVE, ...fakes(), resolveBenchmark: async () => { listed += 1; return { status: "resolved" }; } })([{ issuer_id: ZETA, label: "ZETA" }], recorder().turn);
+    assert.deepEqual([priceRead, listed], [0, 0]);
+  });
+
   await t.test("SPY's bars failing to fetch never fail the company's prices, and beta then declines by its reason, never as zero", async (st) => {
     const spy = await listSpy(st);
     // ZETA's own stored bars, which the market structure section reads.

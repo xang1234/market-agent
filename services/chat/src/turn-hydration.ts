@@ -11,7 +11,7 @@
 // one still running past it keeps running and stores what it gets, and the turn
 // answers from what is stored by then. With a company's prices, SPY's are fetched
 // the same way when stale, for beta and the market-adjusted earnings reactions
-// (loadMarketBars). A frozen data mode fetches nothing
+// (loadMarketBars), and SPY is resolved first when no listing of it is on file. A frozen data mode fetches nothing
 // (ytd-hydration.ts), SEC is fetched only with a user agent, splits only
 // with a Polygon key, and consensus only with the dev-providers sidecar.
 
@@ -84,6 +84,9 @@ export function createTurnHydrator(deps: {
   fetchBars(origin: string, listings: ReadonlyArray<HydrationListing>, cutoff: string): Promise<ReadonlyMap<string, Outcome<unknown>>>;
   // Records the listing's split history as checked now; none is fetched without it.
   fetchSplits?(listing: SplitListing): Promise<Outcome<unknown>>;
+  // Resolves SPY as chat resolves a ticker it names (preResolveSubject, under its discovery cooldown),
+  // so resolver discovery stores its listing; SPY only, for beta. None is resolved without it.
+  resolveBenchmark?(): Promise<Readonly<{ status: string }>>;
   budgetMs?: number;
   maxCacheEntries?: number;
   now?: () => number;
@@ -188,6 +191,15 @@ export function createTurnHydrator(deps: {
       fetchSplits ? listingsWithoutSplits(deps.db, capped, cutoff) : [],
       origin === null || turn.pricesOnly ? [] : benchmarkToPrice(deps.db, cutoff),
     ]);
+    // No SPY listing on file: SPY is resolved off the stream, so a later turn fetches its bars.
+    const resolveBenchmark = deps.resolveBenchmark;
+    if (benchmark === null && resolveBenchmark) {
+      single(`resolve:${BENCHMARK_SYMBOL}`, BENCHMARK_SYMBOL, true, async () => {
+        const resolution = await resolveBenchmark();
+        return resolution.status === "resolved" ? { status: "stored", rows: [resolution] } : { status: "empty", reason: resolution.status };
+      });
+    }
+    const benchmarks = benchmark ?? [];
     // The range a listing is requested over (barsRequestRange).
     const rangeKey = (listing: HydrationListing) => {
       const range = barsRequestRange(cutoff, listing.timeZone);
@@ -246,12 +258,12 @@ export function createTurnHydrator(deps: {
     const priced = toPrice(units);
     const batch = fetchUnits(priced.filter(({ entry }) => !entry));
     // SPY's own fetch, so one that fails never fails a company's prices. SPY named as a company is fetched as one.
-    const benchmarked = toPrice(benchmark.filter((spy) => !held(spy) && !unpriced.some((listing) => listing.id === spy.id)).map((spy) => ({ key: `bars:${spy.id}`, listings: [spy] })));
+    const benchmarked = toPrice(benchmarks.filter((spy) => !held(spy) && !unpriced.some((listing) => listing.id === spy.id)).map((spy) => ({ key: `bars:${spy.id}`, listings: [spy] })));
     const benchmarkBatch = fetchUnits(benchmarked.filter(({ entry }) => !entry));
     const listingLabel = new Map([...unsplit.map((listing) => [listing.issuer_id, listing.ticker] as const), ...unpriced.map((listing) => [listing.issuer_id, listing.label] as const)]);
     const labelOf = new Map([
       ...capped.map((company) => [company.issuer_id, company.label ?? listingLabel.get(company.issuer_id) ?? company.issuer_id] as const),
-      ...benchmark.map((spy) => [spy.issuer_id, BENCHMARK_SYMBOL] as const),
+      ...benchmarks.map((spy) => [spy.issuer_id, BENCHMARK_SYMBOL] as const),
     ]);
     const splitting = splits.filter(({ entry }) => state(entry) === "running");
 
@@ -340,10 +352,10 @@ async function listingsToPrice(
   return staleOnly ? staleListings(db, withZones, cutoff) : withZones;
 }
 
-// SPY's listing when its bars are stale as a company's are (staleListings), labelled by its own id.
-async function benchmarkToPrice(db: QueryExecutor, cutoff: string): Promise<Array<HydrationListing & { issuer_id: string; label: string }>> {
+// SPY's listing when its bars are stale as a company's are (staleListings), labelled by its own id; null with none on file.
+async function benchmarkToPrice(db: QueryExecutor, cutoff: string): Promise<Array<HydrationListing & { issuer_id: string; label: string }> | null> {
   const spy = await benchmarkListing(db, cutoff);
-  return spy === undefined ? [] : staleListings(db, [{ id: spy.id, timeZone: spy.timezone, issuer_id: spy.id, label: BENCHMARK_SYMBOL }], cutoff);
+  return spy === undefined ? null : staleListings(db, [{ id: spy.id, timeZone: spy.timezone, issuer_id: spy.id, label: BENCHMARK_SYMBOL }], cutoff);
 }
 
 // The listings without a usable daily bar on or after the last completed regular session (listingsToPrice).
