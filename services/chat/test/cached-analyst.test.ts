@@ -344,6 +344,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       amd: call("search_filings", { company: "AMD", query: "wafer capacity" }),
       amdNotes: call("get_filing_disclosures", { company: "AMD" }),
       nvdaNotes: call("get_filing_disclosures", { company: "NVDA" }),
+      sectionOnly: call("search_filings", { company: "NVDA", section: "risk_factors" }),
+      formOnly: call("search_filings", { company: "NVDA", form: "10-Q" }),
     };
     const router = (extra: string) => scripted([
       () => ({ toolCalls: Object.values(asked) }),
@@ -353,6 +355,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       },
     ]);
     await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    assert.equal(results.sectionOnly!.status, "invalid_arguments", "a section filters a full-text query, so it needs one");
+    assert.equal(results.formOnly!.status, "invalid_arguments", "a form filters a full-text query, so it needs one");
     const section = tenKAnalystSections(html)["1A"];
     assert.ok(!("error" in section));
     const passages = results.risks!.passages!;

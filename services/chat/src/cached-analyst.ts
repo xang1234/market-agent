@@ -538,8 +538,8 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
       properties: {
         company,
         query: { type: "string", description: "Words in the filing's title, claim text or full text, e.g. 8-K, customer concentration, debt maturities." },
-        section: { type: "string", enum: [...FILING_SECTION_NAMES], description: "Search only this section of the full text." },
-        form: { type: "string", enum: [...FILING_FORMS], description: "Search only the latest stored filing of this form; default both." },
+        section: { type: "string", enum: [...FILING_SECTION_NAMES], description: "With a query: search only this section of the full text." },
+        form: { type: "string", enum: [...FILING_FORMS], description: "With a query: search only the latest stored filing of this form; default both." },
         limit: { type: "integer", minimum: 1, maximum: 20 },
       },
       required: ["company"],
@@ -857,6 +857,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       const limit = typeof args.limit === "number" ? args.limit : undefined;
       if (args.section !== undefined && !FILING_SECTION_NAMES.includes(args.section as FilingSectionName)) return invalid(`section is one of ${FILING_SECTION_NAMES.join(", ")}`);
       if (args.form !== undefined && !FILING_FORMS.includes(args.form as FilingForm)) return invalid(`form is one of ${FILING_FORMS.join(", ")}`);
+      if (query === undefined && (args.section !== undefined || args.form !== undefined)) return invalid("section and form filter a full-text query, so they need a query");
       const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
       if (query !== undefined) {
         const forms = args.form === undefined ? FILING_FORMS : [args.form as FilingForm];
