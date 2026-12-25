@@ -154,3 +154,51 @@ test("the bars read are the range with the latest end in two years, the longest 
   await range(splitter!.id, "2026-06-15", "2026-08-31", "2026-08-31T22:00:00Z");
   assert.deepEqual(await dates(splitter!.id, "SPLT"), ["2026-06-15", "2026-08-31"]);
 });
+
+test("the bars read are the longest range current at the cutoff, so a Symbol overview range fetched the next morning, or one holding only a forming bar, never hides chat's two years", { timeout: 300_000 }, async (t) => {
+  if (!dockerAvailable()) {
+    t.skip("Docker is required for market bar coverage");
+    return;
+  }
+  const { databaseUrl } = await bootstrapDatabase(t, "chat-market-bars-current");
+  const client = await connectedClient(t, databaseUrl);
+  await seedGoldenDataset(client);
+  const db = client as unknown as QueryExecutor;
+  const { rows: [listing] } = await client.query<{ id: string }>(
+    `with i as (insert into issuers (legal_name) values ('Longrange Inc.') returning issuer_id),
+          n as (insert into instruments (issuer_id, asset_type) select issuer_id, 'common_stock' from i returning instrument_id)
+     insert into listings (instrument_id, mic, ticker, trading_currency, timezone) select instrument_id, 'XNAS', 'LONG', 'USD', $1 from n
+     returning listing_id::text as id`,
+    [NY],
+  );
+  // A split-adjusted daily range of every weekday from `from` to `to`, stamped at New York midnight, ending at `end`, stored at `fetchedAt`.
+  const range = async (from: string, to: string, end: string, fetchedAt: string) => {
+    const { rows } = await client.query<{ id: string }>(
+      `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1::uuid, $2::uuid, 'polygon', '1d', 'split_adjusted', $3::date + interval '4 hours', $4::timestamptz, $5::timestamptz, 'eod', 'USD', $5::timestamptz, $5::timestamptz + interval '100 years')
+       returning bar_range_id::text as id`,
+      [listing!.id, MARKET_SOURCE_ID, from, end, fetchedAt],
+    );
+    await client.query(
+      `insert into market_bars (bar_range_id, ts, open, high, low, close, volume)
+       select $1::uuid, d + interval '4 hours', 100, 100, 100, 100, 1000000
+         from generate_series($2::timestamptz, $3::timestamptz, interval '1 day') d where extract(isodow from d) < 6`,
+      [rows[0]!.id, `${from}T00:00:00Z`, `${to}T00:00:00Z`],
+    );
+  };
+  const dates = async (asOf: string) => {
+    const read = await loadMarketBars(db, { issuer_id: NVDA.issuer_id, as_of: asOf, user_id: null }, { id: listing!.id, label: "LONG", timezone: NY });
+    return read.status === "ok" ? [read.data.target.bars[0]!.date, read.data.target.bars.at(-1)!.date] : read.status;
+  };
+
+  // Chat's hydration stores two years through Friday 2026-08-28, after its close.
+  await range("2024-08-28", "2026-08-28", "2026-08-29T04:00:00Z", "2026-08-28T22:00:00Z");
+  // Saturday morning the Symbol overview asks for 1M and 5D ending now, rounded up to the next New York midnight:
+  // both end a day later, on the same last session.
+  await range("2026-07-29", "2026-08-28", "2026-08-30T04:00:00Z", "2026-08-29T14:00:00Z");
+  await range("2026-08-24", "2026-08-28", "2026-08-30T04:00:00Z", "2026-08-29T14:05:00Z");
+  assert.deepEqual(await dates("2026-08-30T12:00:00Z"), ["2024-09-02", "2026-08-28"]);
+  // Monday before the close, a range holding only Monday's forming bar has no completed session to read.
+  await range("2026-08-31", "2026-08-31", "2026-09-01T04:00:00Z", "2026-08-31T15:00:00Z");
+  assert.deepEqual(await dates("2026-08-31T16:00:00Z"), ["2024-09-02", "2026-08-28"]);
+});
