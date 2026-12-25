@@ -334,33 +334,36 @@ test("computeRiskRewardSkew: computes exact upside/downside and skew ratio acros
 // Three companies, as the peer comp sheet tests build them. ALPHA (the subject): EV 900B; BETA:
 // EV/FCF 25x, EV/LTM revenue 10x, EV/EBIT 20x, EV/EBITDA 16.67x; GAMMA: EV/FCF 20x, EV/revenue 4x,
 // EV/EBIT 20x, no D&A so no EV/EBITDA.
-function issuer(ticker: string, o: Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex: string; shares: string; cash: string; debt: string; price: string }>, segments: ReadonlyArray<SegmentFactRow> = []): CompanyRead {
+// `currency` is the filings' currency and `priceCurrency` the price's, both USD unless given.
+type IssuerFigures = Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex?: string; shares: string; cash: string; debt: string; price: string; currency?: string; priceCurrency?: string }>;
+function issuer(ticker: string, o: IssuerFigures, segments: ReadonlyArray<SegmentFactRow> = [], more: Partial<CompanyRead> = {}): CompanyRead {
   const listingId = stableUuid(`driver-test:listing:${ticker}`);
   const rows: FactRow[] = [
     ...year(o.fyEnd, 2026, {
       revenue: o.revenue, operating_income: o.operatingIncome, ...(o.da ? { depreciation_and_amortization: o.da } : {}),
-      net_income: o.operatingIncome, net_income_consolidated: o.operatingIncome, operating_cash_flow: o.ocf, capex: o.capex,
+      net_income: o.operatingIncome, net_income_consolidated: o.operatingIncome, operating_cash_flow: o.ocf, ...(o.capex ? { capex: o.capex } : {}),
       weighted_average_diluted_shares: o.shares, income_tax_expense: "0", pretax_income: o.operatingIncome,
     }),
     fact("cash_and_equivalents", "point", o.fyEnd, o.cash, { fiscal_year: 2026, fiscal_period: "FY" }),
     fact("total_debt", "point", o.fyEnd, o.debt, { fiscal_year: 2026, fiscal_period: "FY" }),
     fact("shares_outstanding", "point", "2026-07-01", o.shares, { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-15T00:00:00.000Z" }),
-  ].map((row) => ({ ...row, fact_id: stableUuid(`driver-test:fact:${ticker}:${row.metric_key}:${row.period_kind}:${row.period_end}`), source_id: stableUuid(`driver-test:source:${ticker}`) }));
+  ].map((row) => ({ ...row, ...(o.currency && row.currency !== null ? { currency: o.currency } : {}), fact_id: stableUuid(`driver-test:fact:${ticker}:${row.metric_key}:${row.period_kind}:${row.period_end}`), source_id: stableUuid(`driver-test:source:${ticker}`) }));
   return companyRead(rows, {
     issuer_id: stableUuid(`driver-test:${ticker}`),
     company: ticker,
     profile: ok({ ticker, legal_name: `${ticker} Corp`, cik: "00001", sector: "Technology", industry: "Semiconductors", listing_id: listingId, exchange: "XNAS", listing_timezone: "America/New_York" }),
-    price: ok({ value: o.price, trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: "USD" }),
+    price: ok({ value: o.price, trade_date: "2026-08-31", source_id: PRICE_SOURCE, kind: "price_observation", as_filed_on: null, currency: o.priceCurrency ?? "USD" }),
     splits: { status: "ok", listing_id: listingId, timezone: "America/New_York", checked_at: AS_OF, splits: [] },
     ...(segments.length > 0 ? { segments: ok(segments) } : {}),
+    ...more,
   });
 }
 
 const segmentRow = (name: string, kind: FactRow["period_kind"], end: string, value: string): SegmentFactRow =>
   ({ ...fact("revenue", kind, end, value, { fiscal_year: 2026, fiscal_period: kind === "fiscal_y" ? "FY" : "Q4" }), fact_id: stableUuid(`driver-test:segment:${name}:${kind}`), segment_name: name });
 
-const alphaRead = (segments: ReadonlyArray<SegmentFactRow> = []) =>
-  issuer("ALPHA", { fyEnd: "2026-06-30", revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" }, segments);
+const ALPHA = { fyEnd: "2026-06-30", revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" };
+const alphaRead = (segments: ReadonlyArray<SegmentFactRow> = []) => issuer("ALPHA", ALPHA, segments);
 
 // The peers' fiscal years end within 45 days of ALPHA's 2026-06-30, so the sheet calendarizes them with it.
 const BETA = { fyEnd: "2026-07-26", revenue: "50000000000", operatingIncome: "25000000000", da: "5000000000", ocf: "25000000000", capex: "5000000000", shares: "5000000000", cash: "50000000000", debt: "50000000000", price: "100" };
@@ -492,4 +495,29 @@ test("runDriverModelTool sotp: segment bases come from the dossier's annual segm
 
   const overhead = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Gaming", metric: "revenue", exit_multiple: "8" }], corporate_overhead: "1000000000" });
   assert.equal((overhead as { reason_code?: string }).reason_code, "invalid_multiple", "an overhead multiple needs an anchor too");
+});
+
+const midcycle: DossierDriverModelRequest = { company: "ALPHA", mode: "normalized_midcycle", normalized_revenue: "100000000000", margin_metric: "operating_margin", midcycle_margin: "0.3", target_multiple: "20" };
+const declineOf = (run: unknown) => run as { status: string; reason_code: string; text: string };
+
+test("runDriverModelTool: declines a price and filed figures in different currencies, and labels a run by the currency it read", () => {
+  // TSM: a USD ADR price over TWD financials.
+  const tsm = buildTurnDossier({ as_of: AS_OF, companies: [issuer("ALPHA", { ...ALPHA, currency: "TWD" }), issuer("BETA", BETA), issuer("GAMMA", GAMMA)] });
+  for (const request of [drivers(), midcycle]) {
+    const mixed = declineOf(runDriverModelTool(tsm, request));
+    assert.equal(mixed.status, "declined", JSON.stringify(mixed));
+    assert.equal(mixed.reason_code, "incompatible_currency");
+    assert.match(mixed.text, /USD/u);
+    assert.match(mixed.text, /TWD/u);
+  }
+
+  // A EUR company whose reverse DCF declines (no capex on file), so the valuation has no inputs.
+  const eur = buildTurnDossier({ as_of: AS_OF, companies: [issuer("ALPHA", { ...ALPHA, capex: undefined, currency: "EUR", priceCurrency: "EUR" }), issuer("BETA", BETA), issuer("GAMMA", GAMMA)] });
+  const valuation = eur.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.inputs === null);
+  const run = runDriverModelTool(eur, midcycle);
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  assert.equal(run.result.currency, "EUR");
+  assert.ok("value_per_share" in run.result);
+  assert.match(run.result.value_per_share.value_text, / EUR$/u);
 });

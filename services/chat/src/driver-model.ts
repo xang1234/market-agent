@@ -22,6 +22,7 @@ import {
   type CompanyDossier,
   type DerivedEntry,
   type DerivedProvenance,
+  type DossierEntry,
   type DossierUnit,
   type TurnDossier,
   type Unnumbered,
@@ -824,6 +825,13 @@ function collectProvenance(dossier: TurnDossier, entryIds: ReadonlyArray<string>
   return { operand_fact_ids: [...factIds], source_ids: [...sourceIds], bindings: [...bindings.values()] };
 }
 
+// The currency an amount on file is in: a fact's own, or a derived amount's as the dossier prints it
+// (a trailing code, or "$" for USD, as peer-comp-sheet.ts reads it); null when it names none.
+function amountCurrency(entry: Exclude<DossierEntry, { kind: "claim" }>): string | null {
+  if (entry.kind === "fact") return entry.currency?.trim().toUpperCase() || null;
+  return /\s([A-Z]{3})$/u.exec(entry.value_text)?.[1] ?? (/^-?\$/u.test(entry.value_text) ? "USD" : null);
+}
+
 export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverModelRequest): DriverModelToolOutput {
   if (!request || typeof request !== "object") return invalid("invalid_request", "request must be an object");
   const company = findDossierCompany(dossier, request.company);
@@ -831,7 +839,6 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
 
   const val = company.valuation.status === "ok" ? company.valuation.data : null;
   const annual = company.annual_financials.status === "ok" ? company.annual_financials.data[0] : undefined;
-  const currency = normCurrency(val?.inputs?.currency ?? "USD");
   const used: string[] = [];
   const anchors: MultipleAnchor[] = [];
 
@@ -889,10 +896,25 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
 
   const price = onFile(val?.values.price, "market_observation");
   if (price === undefined) return declined("missing_price", `no share price is on file for ${company.company}`);
+  // The run is in the price's currency, and every amount on file it reads must be too: the model converts none.
+  const runCurrency = (): string | DriverModelDecline => {
+    const amounts = used.map((id) => dossier.entries.get(id) as Exclude<DossierEntry, { kind: "claim" }>).filter((entry) => entry.unit === "currency" || entry.unit === "per_share");
+    const priceCurrency = amountCurrency(dossier.entries.get(val!.values.price!) as Exclude<DossierEntry, { kind: "claim" }>);
+    if (priceCurrency === null) return declined("unknown_currency", `the share price on file for ${company.company} names no currency`);
+    for (const entry of amounts) {
+      const currency = amountCurrency(entry);
+      if (currency !== priceCurrency) {
+        return declined("incompatible_currency", `${company.company}'s share price on file is in ${priceCurrency} while its ${entry.label} (${entry.period}) is in ${currency ?? "no named currency"}, and the driver model converts no currency`);
+      }
+    }
+    return priceCurrency;
+  };
   const wrap = (result: Extract<DriverModelToolOutput, { status: "ok" }>["result"]): DriverModelToolOutput =>
     ({ status: "ok", company: company.company, issuer_id: company.issuer_id, as_of: dossier.as_of, provenance: collectProvenance(dossier, used), anchors, result });
 
   if (request.mode === "risk_reward_skew") {
+    const currency = runCurrency();
+    if (isDecline(currency)) return currency;
     const skew = computeRiskRewardSkew({ bull: request.bull, base: request.base, bear: request.bear, current_price: price.value, currency });
     return skew.status === "ok" ? wrap(skew) : skew;
   }
@@ -900,9 +922,9 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
   if (shares === undefined) return declined("missing_shares", `no share count is on file for ${company.company}`);
   const netCash = overridden(request.net_cash, () => onFile(annual?.values.net_cash, "reported_fact"));
   if (netCash === undefined) return declined("missing_net_cash", `no certified net cash is on file for ${company.company}`);
-  const common = { company: company.company, shares, net_cash: netCash, current_price: price, currency };
+  const common = { company: company.company, shares, net_cash: netCash, current_price: price };
 
-  let computed: DriverModelResult;
+  let model: DriverModelRequest;
   if (request.mode === "operating_drivers") {
     const baseRevenue = overridden(request.base_revenue, () => onFile(annual?.values.revenue, "reported_fact"));
     if (baseRevenue === undefined) return declined("missing_base_revenue", `no annual revenue is on file for ${company.company}`);
@@ -912,10 +934,10 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     if (!Object.hasOwn(EXIT_ANCHOR, request.exit_metric)) return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
     const exitMultiple = anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric], `Exit multiple (${request.exit_metric})`);
     if (isDecline(exitMultiple)) return exitMultiple;
-    computed = computeDriverModel({
+    model = {
       ...request, ...common, base_revenue: baseRevenue, exit_multiple: exitMultiple,
       ...(baseMargin !== undefined ? { base_operating_margin: baseMargin } : { base_operating_margin: undefined }),
-    });
+    };
   } else if (request.mode === "sotp") {
     const segmentsOnFile = company.segments.status === "ok" ? company.segments.data : null;
     if (segmentsOnFile === null) return declined("no_segments", `no segment figures are on file for ${company.company}, so there is no sum of the parts`);
@@ -941,13 +963,16 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
       ? anchored(request.corporate_overhead_multiple, "ev_to_ltm_ebit", "Corporate overhead multiple (EV/EBIT)")
       : undefined;
     if (isDecline(overheadMultiple)) return overheadMultiple;
-    computed = computeDriverModel({ ...request, ...common, segments, ...(overheadMultiple ? { corporate_overhead_multiple: overheadMultiple } : { corporate_overhead_multiple: undefined }) });
+    model = { ...request, ...common, segments, ...(overheadMultiple ? { corporate_overhead_multiple: overheadMultiple } : { corporate_overhead_multiple: undefined }) };
   } else {
     if (!Object.hasOwn(MIDCYCLE_ANCHOR, request.margin_metric)) return invalid("invalid_margin_metric", "margin_metric must be 'operating_margin' or 'ebitda_margin'");
     const targetMultiple = anchored(request.target_multiple, MIDCYCLE_ANCHOR[request.margin_metric], "Target multiple");
     if (isDecline(targetMultiple)) return targetMultiple;
-    computed = computeDriverModel({ ...request, ...common, target_multiple: targetMultiple });
+    model = { ...request, ...common, target_multiple: targetMultiple };
   }
+  const currency = runCurrency();
+  if (isDecline(currency)) return currency;
+  const computed = computeDriverModel({ ...model, currency });
   return computed.status === "ok" ? wrap(computed) : computed;
 }
 
