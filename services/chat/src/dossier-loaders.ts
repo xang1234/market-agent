@@ -76,7 +76,7 @@ export const DOSSIER_METRICS = [
   "interest_expense", "depreciation_and_amortization",
   ...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS, "total_debt",
   // The accounting quality section's lines (accounting-quality.ts).
-  "research_and_development", "sga_expense", "acquisitions_cash", "accounts_receivable", "inventory", "accounts_payable", "deferred_revenue",
+  "cost_of_revenue", "research_and_development", "sga_expense", "acquisitions_cash", "accounts_receivable", "inventory", "accounts_payable", "deferred_revenue",
   "remaining_performance_obligations", "goodwill", "intangible_assets", "ppe_net", "preferred_stock", "noncontrolling_interest",
   "operating_lease_liabilities", "total_assets",
 ];
@@ -441,8 +441,11 @@ function earliestPublicAvailability(
   return { status: anyKnown ? "not_yet_public" : "unknown" };
 }
 
+// Currency lines the dossier reads that financial-core defines no metric for.
+const UNDEFINED_CURRENCY_METRICS: ReadonlySet<string> = new Set(["total_debt", "cost_of_revenue"]);
+
 function unitMatchesMetric(metricKey: string, unit: string, currency: string | null): boolean {
-  const unitKind = metricKey === "total_debt" ? "currency" : resolveMetricDefinition(metricKey)?.unit_kind ?? null;
+  const unitKind = UNDEFINED_CURRENCY_METRICS.has(metricKey) ? "currency" : resolveMetricDefinition(metricKey)?.unit_kind ?? null;
   if (unitKind === "currency" || unitKind === "currency_per_share") {
     return unit === unitKind && currency !== null && /^[A-Z]{3}$/u.test(currency);
   }

@@ -96,6 +96,8 @@ test("the accounting lines, segment operating income and geographic revenue are 
   const receivable = await filed({ ...issuer, metric: "accounts_receivable", kind: "point", start: null, end: "2026-01-25", value: "23065000000" });
   const research = await filed({ ...issuer, metric: "research_and_development", kind: "fiscal_y", start: "2025-01-27", end: "2026-01-25", value: "12914000000" });
   const unproven = await filed({ ...issuer, metric: "inventory", kind: "point", start: null, end: "2026-01-25", value: "19784000000", proven: false });
+  // Days inventory and payables read cost of revenue first (accounting-quality.ts), for a filer with no gross profit line.
+  const cost = await filed({ ...issuer, metric: "cost_of_revenue", kind: "fiscal_y", start: "2025-01-27", end: "2026-01-25", value: "62475000000" });
 
   const segment = async (axis: string, name: string) => (await client.query<{ id: string }>(
     `insert into segments (issuer_id, axis, name, definition_as_of) values ($1::uuid, $2, $3, $4::timestamptz)
@@ -109,7 +111,7 @@ test("the accounting lines, segment operating income and geographic revenue are 
 
   const read = { issuer_id: NVDA.issuer_id, as_of: AS_OF, user_id: USER };
   const facts = await loadIssuerFacts(db, read);
-  assert.deepEqual([receivable, research, unproven].map((id) => facts.some((row) => row.fact_id === id)), [true, true, false], "an unproven inventory figure is not read");
+  assert.deepEqual([receivable, research, cost, unproven].map((id) => facts.some((row) => row.fact_id === id)), [true, true, true, false], "an unproven inventory figure is not read");
   const segments = await loadIssuerSegments(db, read);
   assert.deepEqual(segments.revenue.map((row) => row.segment_name).sort(), ["Automotive", "Data Center", "Gaming", "OEM & Other", "Professional Visualization"], "business revenue alone");
   assert.deepEqual(segments.operating_income.map((row) => [row.segment_name, row.fact_id]), [["Data Center", income]]);
