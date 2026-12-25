@@ -34,7 +34,8 @@ export function downloadCsv(filename: string, rows: TableRows): void {
   link.href = url
   link.download = filename
   link.click()
-  URL.revokeObjectURL(url)
+  // Safari and Firefox start the download after click() returns; revoking now would cancel it.
+  setTimeout(() => URL.revokeObjectURL(url), 0)
 }
 
 export function provenanceRow(block: { as_of: string; snapshot_id: string }): ReadonlyArray<string> {
