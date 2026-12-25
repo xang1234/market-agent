@@ -18,17 +18,22 @@ import { buildSecSource, sourceIdForAccession, US_GAAP_TO_METRIC_KEY } from "./s
 import { recordSecFetchPublication, secAccessionVersionHash } from "./sec-publication-proof.ts";
 
 const SEGMENTS_AXIS = "us-gaap:StatementBusinessSegmentsAxis";
-// A segment's own revenue is tagged on its member alone, or on its member as an
+const GEOGRAPHY_AXES: ReadonlySet<string> = new Set(["srt:StatementGeographicalAxis", "us-gaap:StatementGeographicalAxis"]);
+// A segment's own revenue or operating income is tagged on its member alone, or on its member as an
 // operating segment of the consolidation; any other dimension is a slice of it.
 const OPERATING_SEGMENT = "srt:ConsolidationItemsAxis=us-gaap:OperatingSegmentsMember";
 // The concepts consolidated revenue is read from, in the order it prefers them.
 const REVENUE_CONCEPTS = Object.keys(US_GAAP_TO_METRIC_KEY).filter((concept) => US_GAAP_TO_METRIC_KEY[concept] === "revenue");
+const OPERATING_INCOME_CONCEPTS: ReadonlyArray<string> = ["OperatingIncomeLoss"];
 // An instance's lexical decimal: stored exactly as written.
 const DECIMAL = /^-?\d+(?:\.\d+)?$/u;
 const DAY_MS = 86_400_000;
 // ponytail: a larger instance (the biggest banks' run 15 MB) would hold the
 // process for seconds while it parses; reading only its segment contexts is the upgrade.
 const MAX_INSTANCE_BYTES = 25_000_000;
+
+export type SegmentAxisKind = "business" | "geography";
+export type SegmentMetricKey = "revenue" | "operating_income";
 
 export type SegmentRevenue = Readonly<{
   segment: string;
@@ -41,22 +46,30 @@ export type SegmentRevenue = Readonly<{
   locator: string;
 }>;
 
-/**
- * Each top-level business segment's revenue for each fiscal year an XBRL
- * instance states, and the instance's period end; null without its fiscal
- * year focus and period end. A segment and year whose preferred concept states
- * two values or currencies is left out.
- */
-export function annualSegmentRevenue(xbrl: string): Readonly<{ period_end: string; rows: ReadonlyArray<SegmentRevenue> }> | null {
-  const focus = /<dei:DocumentFiscalYearFocus\b[^>]*>\s*(\d{4})\s*</u.exec(xbrl)?.[1];
-  const end = /<dei:DocumentPeriodEndDate\b[^>]*>\s*(\d{4}-\d{2}-\d{2})\s*</u.exec(xbrl)?.[1];
-  if (focus === undefined || end === undefined) return null;
-  const concepts = REVENUE_CONCEPTS.map((concept) => `us-gaap:${concept}`);
-  const facts = extractXbrlExtensionSegments({ xbrl, source_id: "", as_of: end, concepts }).items.filter((item): item is XbrlSegmentFactItem & { currency: string; period_start: string } =>
-    item.item_type === "xbrl_segment_fact"
-    && item.axis.name === SEGMENTS_AXIS
-    && item.context_dimensions.every((dimension) => dimension.axis.name === SEGMENTS_AXIS || `${dimension.axis.name}=${dimension.member.name}` === OPERATING_SEGMENT)
-    && item.concept.prefix === "us-gaap" && REVENUE_CONCEPTS.includes(item.concept.local_name)
+export type SegmentFact = SegmentRevenue & Readonly<{
+  axis: SegmentAxisKind;
+  metric_key: SegmentMetricKey;
+}>;
+
+export type AnnualSegmentFinancials = Readonly<{
+  period_end: string;
+  business_revenue: ReadonlyArray<SegmentRevenue>;
+  geographic_revenue: ReadonlyArray<SegmentRevenue>;
+  segment_operating_income: ReadonlyArray<SegmentRevenue>;
+  rows: ReadonlyArray<SegmentFact>;
+}>;
+
+function extractAnnualSegmentSlice(
+  items: ReadonlyArray<XbrlSegmentFactItem>,
+  focus: number,
+  end: string,
+  axisMatches: (axisName: string) => boolean,
+  preferredConcepts: ReadonlyArray<string>,
+): SegmentRevenue[] {
+  const facts = items.filter((item): item is XbrlSegmentFactItem & { currency: string; period_start: string } =>
+    axisMatches(item.axis.name)
+    && item.context_dimensions.every((dimension) => dimension.axis.name === item.axis.name || `${dimension.axis.name}=${dimension.member.name}` === OPERATING_SEGMENT)
+    && item.concept.prefix === "us-gaap" && preferredConcepts.includes(item.concept.local_name)
     && item.currency !== undefined && item.scale === 1 && DECIMAL.test(item.value_token)
     // A fiscal year, 52 or 53 weeks included.
     && item.period_start !== null && Math.abs(Date.parse(item.period_end) - Date.parse(item.period_start) - 365 * DAY_MS) <= 15 * DAY_MS);
@@ -66,7 +79,7 @@ export function annualSegmentRevenue(xbrl: string): Readonly<{ period_end: strin
     groups.set(key, [...(groups.get(key) ?? []), fact]);
   }
   const rows = [...groups.values()].flatMap((group) => {
-    const concept = REVENUE_CONCEPTS.find((name) => group.some((fact) => fact.concept.local_name === name));
+    const concept = preferredConcepts.find((name) => group.some((fact) => fact.concept.local_name === name));
     // A value stated twice is cited where the member stands alone, whatever the instance's order.
     const stated = group.filter((fact) => fact.concept.local_name === concept)
       .sort((a, b) => a.context_dimensions.length - b.context_dimensions.length || a.context_ref.localeCompare(b.context_ref));
@@ -77,14 +90,87 @@ export function annualSegmentRevenue(xbrl: string): Readonly<{ period_end: strin
       period_start: fact.period_start,
       period_end: fact.period_end,
       // The year before the instance's ends about 365 days before its period end.
-      fiscal_year: Number(focus) - Math.round((Date.parse(end) - Date.parse(fact.period_end)) / (365.25 * DAY_MS)),
+      fiscal_year: focus - Math.round((Date.parse(end) - Date.parse(fact.period_end)) / (365.25 * DAY_MS)),
       token: fact.value_token,
       currency: fact.currency,
       locator: `${fact.concept.name}@${fact.context_ref}`,
     }];
   });
   rows.sort((a, b) => a.segment.localeCompare(b.segment) || a.period_end.localeCompare(b.period_end));
-  return { period_end: end, rows };
+  return rows;
+}
+
+function readInstanceHeader(xbrl: string): Readonly<{ focus: number; end: string }> | null {
+  const focus = /<dei:DocumentFiscalYearFocus\b[^>]*>\s*(\d{4})\s*</u.exec(xbrl)?.[1];
+  const end = /<dei:DocumentPeriodEndDate\b[^>]*>\s*(\d{4}-\d{2}-\d{2})\s*</u.exec(xbrl)?.[1];
+  if (focus === undefined || end === undefined) return null;
+  return { focus: Number(focus), end };
+}
+
+function segmentFactItems(xbrl: string, end: string, localConcepts: ReadonlyArray<string>): XbrlSegmentFactItem[] {
+  const concepts = localConcepts.map((concept) => `us-gaap:${concept}`);
+  return extractXbrlExtensionSegments({ xbrl, source_id: "", as_of: end, concepts })
+    .items
+    .filter((item): item is XbrlSegmentFactItem => item.item_type === "xbrl_segment_fact");
+}
+
+/**
+ * Each top-level business segment's revenue for each fiscal year an XBRL
+ * instance states, and the instance's period end; null without its fiscal
+ * year focus and period end. A segment and year whose preferred concept states
+ * two values or currencies is left out.
+ */
+export function annualSegmentRevenue(xbrl: string): Readonly<{ period_end: string; rows: ReadonlyArray<SegmentRevenue> }> | null {
+  const header = readInstanceHeader(xbrl);
+  if (header === null) return null;
+  const items = segmentFactItems(xbrl, header.end, REVENUE_CONCEPTS);
+  const rows = extractAnnualSegmentSlice(items, header.focus, header.end, (axis) => axis === SEGMENTS_AXIS, REVENUE_CONCEPTS);
+  return { period_end: header.end, rows };
+}
+
+/**
+ * Each geographic region's revenue (StatementGeographicalAxis) for each fiscal
+ * year an XBRL instance states, and the instance's period end; null without its
+ * fiscal year focus and period end.
+ */
+export function annualGeographicRevenue(xbrl: string): Readonly<{ period_end: string; rows: ReadonlyArray<SegmentRevenue> }> | null {
+  const header = readInstanceHeader(xbrl);
+  if (header === null) return null;
+  const items = segmentFactItems(xbrl, header.end, REVENUE_CONCEPTS);
+  const rows = extractAnnualSegmentSlice(items, header.focus, header.end, (axis) => GEOGRAPHY_AXES.has(axis), REVENUE_CONCEPTS);
+  return { period_end: header.end, rows };
+}
+
+/**
+ * Each top-level business segment's operating income (OperatingIncomeLoss) for
+ * each fiscal year an XBRL instance states, and the instance's period end; null
+ * without its fiscal year focus and period end.
+ */
+export function annualSegmentOperatingIncome(xbrl: string): Readonly<{ period_end: string; rows: ReadonlyArray<SegmentRevenue> }> | null {
+  const header = readInstanceHeader(xbrl);
+  if (header === null) return null;
+  const items = segmentFactItems(xbrl, header.end, OPERATING_INCOME_CONCEPTS);
+  const rows = extractAnnualSegmentSlice(items, header.focus, header.end, (axis) => axis === SEGMENTS_AXIS, OPERATING_INCOME_CONCEPTS);
+  return { period_end: header.end, rows };
+}
+
+/**
+ * Extracts business-segment revenue, geographic revenue, and business-segment
+ * operating income in one pass over the XBRL instance.
+ */
+export function annualSegmentFinancials(xbrl: string): AnnualSegmentFinancials | null {
+  const header = readInstanceHeader(xbrl);
+  if (header === null) return null;
+  const items = segmentFactItems(xbrl, header.end, [...REVENUE_CONCEPTS, ...OPERATING_INCOME_CONCEPTS]);
+  const business_revenue = extractAnnualSegmentSlice(items, header.focus, header.end, (axis) => axis === SEGMENTS_AXIS, REVENUE_CONCEPTS);
+  const geographic_revenue = extractAnnualSegmentSlice(items, header.focus, header.end, (axis) => GEOGRAPHY_AXES.has(axis), REVENUE_CONCEPTS);
+  const segment_operating_income = extractAnnualSegmentSlice(items, header.focus, header.end, (axis) => axis === SEGMENTS_AXIS, OPERATING_INCOME_CONCEPTS);
+  const rows: SegmentFact[] = [
+    ...business_revenue.map((row): SegmentFact => ({ ...row, axis: "business", metric_key: "revenue" })),
+    ...segment_operating_income.map((row): SegmentFact => ({ ...row, axis: "business", metric_key: "operating_income" })),
+    ...geographic_revenue.map((row): SegmentFact => ({ ...row, axis: "geography", metric_key: "revenue" })),
+  ].sort((a, b) => a.axis.localeCompare(b.axis) || a.metric_key.localeCompare(b.metric_key) || a.segment.localeCompare(b.segment) || a.period_end.localeCompare(b.period_end));
+  return { period_end: header.end, business_revenue, geographic_revenue, segment_operating_income, rows };
 }
 
 export type SecArchiveClient = {
@@ -117,7 +203,7 @@ export async function hydrateSecIssuerSegments(
     (input.logger ?? console).warn(`[sec-segments] ${latest.accession}: XBRL instance of ${fetched.bytes.length} bytes not read`);
     return { status: "empty", reason: "xbrl_instance_too_large" };
   }
-  const read = annualSegmentRevenue(new TextDecoder("utf-8").decode(fetched.bytes));
+  const read = annualSegmentFinancials(new TextDecoder("utf-8").decode(fetched.bytes));
   if (read === null || !isNonEmpty(read.rows)) return { status: "empty", reason: "no_business_segments" };
   const rows = read.rows;
   const source = buildSecSource({
@@ -148,17 +234,30 @@ export async function hydrateSecIssuerSegments(
       evidence: { url: fetched.url, body_sha256: createHash("sha256").update(fetched.bytes).digest("hex"), completed_at: fetched.retrievedAt },
     });
     const definedAt = `${read.period_end}T00:00:00.000Z`;
-    const segmentRows = (await tx.query<{ name: string; segment_id: string; inserted: boolean }>(
-      `insert into segments (issuer_id, axis, name, definition_as_of)
-       select $1::uuid, 'business', name, $3::timestamptz from unnest($2::text[]) as name
-       on conflict (issuer_id, axis, name, definition_as_of) do update set name = excluded.name
-       returning name, segment_id::text as segment_id, (xmax = 0) as inserted`,
-      [input.issuerId, [...new Set(rows.map((row) => row.segment))], definedAt],
+    const segmentIds = new Map<string, string>();
+    let insertedCount = 0;
+    for (const axis of ["business", "geography"] as const) {
+      const names = [...new Set(rows.filter((row) => row.axis === axis).map((row) => row.segment))];
+      if (names.length === 0) continue;
+      const segmentRows = (await tx.query<{ name: string; segment_id: string; inserted: boolean }>(
+        `insert into segments (issuer_id, axis, name, definition_as_of)
+         select $1::uuid, $2, name, $4::timestamptz from unnest($3::text[]) as name
+         on conflict (issuer_id, axis, name, definition_as_of) do update set name = excluded.name
+         returning name, segment_id::text as segment_id, (xmax = 0) as inserted`,
+        [input.issuerId, axis, names, definedAt],
+      )).rows;
+      for (const row of segmentRows) segmentIds.set(`${axis}|${row.name}`, row.segment_id);
+      insertedCount += segmentRows.filter((row) => row.inserted).length;
+    }
+    const metricKeys = [...new Set(rows.map((row) => row.metric_key))];
+    const metricRows = (await tx.query<{ metric_key: string; metric_id: string }>(
+      `select metric_key, metric_id::text as metric_id from metrics where metric_key = any($1::text[])`,
+      [metricKeys],
     )).rows;
-    const segmentIds = new Map(segmentRows.map((row) => [row.name, row.segment_id] as const));
-    let insertedCount = segmentRows.filter((row) => row.inserted).length;
-    const { rows: [metric] } = await tx.query<{ metric_id: string }>(`select metric_id::text as metric_id from metrics where metric_key = 'revenue'`);
-    if (metric === undefined) throw new Error("metric 'revenue' missing from db/seed/metrics.sql");
+    const metricIds = new Map(metricRows.map((row) => [row.metric_key, row.metric_id] as const));
+    for (const key of metricKeys) {
+      if (!metricIds.has(key)) throw new Error(`metric '${key}' missing from db/seed/metrics.sql`);
+    }
     for (const row of rows) {
       const { rows: [inserted] } = await tx.query<{ fact_id: string }>(
         `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period,
@@ -169,7 +268,7 @@ export async function hydrateSecIssuerSegments(
          on conflict do nothing
          returning fact_id::text as fact_id`,
         // Dated and observed when the download completed, as the companyfacts statements are dated.
-        [segmentIds.get(row.segment), metric.metric_id, row.period_start, row.period_end, row.fiscal_year, row.token, row.currency, fetched.retrievedAt, source.source_id],
+        [segmentIds.get(`${row.axis}|${row.segment}`), metricIds.get(row.metric_key), row.period_start, row.period_end, row.fiscal_year, row.token, row.currency, fetched.retrievedAt, source.source_id],
       );
       // A fact stored before carries the proof it was stored with.
       if (inserted === undefined) continue;
@@ -184,7 +283,7 @@ export async function hydrateSecIssuerSegments(
       });
     }
     if (insertedCount === 0) return { status: "empty", reason: "latest_10k_on_file" };
-    const stated = (row: SegmentRevenue) => ({ segment: row.segment, fiscal_year: row.fiscal_year });
+    const stated = (row: SegmentFact) => ({ segment: row.segment, fiscal_year: row.fiscal_year });
     return { status: "stored", rows: [stated(rows[0]), ...rows.slice(1).map(stated)] };
   });
 }

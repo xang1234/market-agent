@@ -8,7 +8,14 @@ import { extractXbrlExtensionSegments } from "../../evidence/src/reader/xbrl-seg
 import { filingArchiveUrl, type FetchFilingInput } from "../../evidence/src/sec-edgar.ts";
 import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { buildSecSource, sourceIdForAccession } from "../src/sec-edgar.ts";
-import { annualSegmentRevenue, hydrateSecIssuerSegments, type SecArchiveClient } from "../src/sec-segment-revenue.ts";
+import {
+  annualGeographicRevenue,
+  annualSegmentFinancials,
+  annualSegmentOperatingIncome,
+  annualSegmentRevenue,
+  hydrateSecIssuerSegments,
+  type SecArchiveClient,
+} from "../src/sec-segment-revenue.ts";
 
 const fixture = (name: string) => readFile(join(import.meta.dirname, "fixtures", "sec-xbrl", name), "utf8");
 const brief = (rows: ReadonlyArray<{ segment: string; fiscal_year: number; period_start: string; period_end: string; token: string }>) =>
@@ -111,6 +118,70 @@ test("a segment's revenue reads its member alone or as an operating segment, in 
     ["Delta", 2025, "2025-01-01", "2025-12-31", "12.5"],
   ]);
   assert.equal(annualSegmentRevenue(instance([context("a", ...year, [segmentOf("Alpha")]), fact("Revenues", "a", "1")], false)), null, "no fiscal year focus, no fiscal year to label");
+});
+
+test("geographic revenue reads srt: and us-gaap: StatementGeographicalAxis and segment EBIT reads OperatingIncomeLoss on business segments", () => {
+  const fy25 = ["2025-01-01", "2025-12-31"] as const;
+  const fy24 = ["2024-01-01", "2024-12-31"] as const;
+  const parts = [
+    // Geographic revenue on srt:StatementGeographicalAxis and us-gaap:StatementGeographicalAxis
+    context("g_us_25", ...fy25, [["srt:StatementGeographicalAxis", "country:US"]]),
+    fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g_us_25", "120000"),
+    fact("Revenues", "g_us_25", "125000"),
+    context("g_us_24", ...fy24, [["srt:StatementGeographicalAxis", "country:US"]]),
+    fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g_us_24", "100000"),
+    context("g_eu_25", ...fy25, [["us-gaap:StatementGeographicalAxis", "x:EuropeMember"]]),
+    fact("Revenues", "g_eu_25", "45000"),
+    // Cross-slice (business segment + geography) and quarterly geo are ignored
+    context("g_cross", ...fy25, [["srt:StatementGeographicalAxis", "country:US"], segmentOf("Alpha")]),
+    fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g_cross", "60000"),
+    context("g_q4", "2025-10-01", "2025-12-31", [["srt:StatementGeographicalAxis", "country:US"]]),
+    fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g_q4", "35000"),
+    // Conflicting geographic revenue dropped
+    context("g_ap1", ...fy25, [["srt:StatementGeographicalAxis", "x:AsiaPacificMember"]]),
+    context("g_ap2", ...fy25, [["srt:StatementGeographicalAxis", "x:AsiaPacificMember"], ["srt:ConsolidationItemsAxis", "us-gaap:OperatingSegmentsMember"]]),
+    fact("Revenues", "g_ap1", "20000"),
+    fact("Revenues", "g_ap2", "21000"),
+
+    // Business segment revenue + operating income (including negative operating loss)
+    context("b_alpha_25", ...fy25, [segmentOf("Alpha")]),
+    fact("RevenueFromContractWithCustomerExcludingAssessedTax", "b_alpha_25", "140000"),
+    fact("OperatingIncomeLoss", "b_alpha_25", "52000"),
+    context("b_beta_25", ...fy25, [segmentOf("Beta"), ["srt:ConsolidationItemsAxis", "us-gaap:OperatingSegmentsMember"]]),
+    fact("RevenueFromContractWithCustomerExcludingAssessedTax", "b_beta_25", "25000"),
+    fact("OperatingIncomeLoss", "b_beta_25", "-4500"),
+    // Product-sliced EBIT and intersegment elimination EBIT are ignored
+    context("b_alpha_prod", ...fy25, [segmentOf("Alpha"), ["srt:ProductOrServiceAxis", "x:WidgetsMember"]]),
+    fact("OperatingIncomeLoss", "b_alpha_prod", "30000"),
+    context("b_alpha_elim", ...fy25, [segmentOf("Alpha"), ["srt:ConsolidationItemsAxis", "us-gaap:IntersegmentEliminationMember"]]),
+    fact("OperatingIncomeLoss", "b_alpha_elim", "-200"),
+    // Geographic operating income is not business segment operating income
+    fact("OperatingIncomeLoss", "g_us_25", "40000"),
+  ];
+
+  const geo = annualGeographicRevenue(instance(parts));
+  assert.deepEqual(annualGeographicRevenue(instance([...parts].reverse())), geo, "geographic revenue is arrival-order independent");
+  assert.equal(geo?.period_end, "2025-12-31");
+  assert.deepEqual(brief(geo!.rows), [
+    ["Europe", 2025, "2025-01-01", "2025-12-31", "45000"],
+    ["US", 2024, "2024-01-01", "2024-12-31", "100000"],
+    ["US", 2025, "2025-01-01", "2025-12-31", "120000"],
+  ]);
+
+  const ebit = annualSegmentOperatingIncome(instance(parts));
+  assert.deepEqual(annualSegmentOperatingIncome(instance([...parts].reverse())), ebit, "segment operating income is arrival-order independent");
+  assert.equal(ebit?.period_end, "2025-12-31");
+  assert.deepEqual(brief(ebit!.rows), [
+    ["Alpha", 2025, "2025-01-01", "2025-12-31", "52000"],
+    ["Beta", 2025, "2025-01-01", "2025-12-31", "-4500"],
+  ]);
+
+  const all = annualSegmentFinancials(instance(parts));
+  assert.equal(all?.period_end, "2025-12-31");
+  assert.deepEqual(all?.business_revenue, annualSegmentRevenue(instance(parts))?.rows);
+  assert.deepEqual(all?.geographic_revenue, geo?.rows);
+  assert.deepEqual(all?.segment_operating_income, ebit?.rows);
+  assert.equal(all?.rows.length, 7);
 });
 
 // META's latest 10-K, as SEC's submissions list it.
@@ -257,5 +328,40 @@ test("hydrating a company's segments stores its latest 10-K's segment revenue on
     assert.deepEqual(movedOutcome, { status: "empty", reason: "cik_moved" });
     const { rows: [none] } = await db.query<{ n: number }>(`select count(*)::int as n from segments where issuer_id = any($1::uuid[])`, [[bare, noTenK, large, moved]]);
     assert.equal(none!.n, 0);
+  });
+
+  await t.test("stores geographic revenue and business-segment operating income alongside business-segment revenue, idempotently", async () => {
+    const EXPANDED = "35000000-0000-4000-8000-000000000010";
+    const EXPANDED_ACC = "0001628280-26-009910";
+    await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'GeoAndEbit Corp.', '1000010')`, [EXPANDED]);
+    const fy25 = ["2025-01-01", "2025-12-31"] as const;
+    const expandedXbrl = instance([
+      context("b_cloud", ...fy25, [segmentOf("Cloud")]),
+      fact("RevenueFromContractWithCustomerExcludingAssessedTax", "b_cloud", "800000000"),
+      fact("OperatingIncomeLoss", "b_cloud", "310000000"),
+      context("g_us", ...fy25, [["srt:StatementGeographicalAxis", "country:US"]]),
+      fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g_us", "550000000"),
+    ]);
+    const expandedClient: SecArchiveClient = {
+      fetchSubmissions: async () => ({ filings: { recent: { accessionNumber: [EXPANDED_ACC], form: ["10-K"], primaryDocument: ["geo-20251231.htm"], filingDate: ["2026-02-15"] } } }),
+      fetchFiling: async (input: FetchFilingInput) => ({ bytes: new TextEncoder().encode(expandedXbrl), contentType: "application/xml", retrievedAt: RETRIEVED_AT, url: filingArchiveUrl(input) }),
+    };
+    assert.equal((await hydrateSecIssuerSegments(db, { issuerId: EXPANDED, secClient: expandedClient })).status, "stored");
+    const { rows: expandedRows } = await db.query<{ axis: string; name: string; metric_key: string; value: string; precision_class: string }>(
+      `select sg.axis, sg.name, m.metric_key, f.value_num::text as value, a.precision_class
+         from segments sg
+         join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
+         join metrics m on m.metric_id = f.metric_id
+         join current_fact_precision_attestations a on a.fact_id = f.fact_id
+        where sg.issuer_id = $1
+        order by sg.axis, m.metric_key, sg.name`,
+      [EXPANDED],
+    );
+    assert.deepEqual(expandedRows, [
+      { axis: "business", name: "Cloud", metric_key: "operating_income", value: "310000000", precision_class: "source_token_preserved" },
+      { axis: "business", name: "Cloud", metric_key: "revenue", value: "800000000", precision_class: "source_token_preserved" },
+      { axis: "geography", name: "US", metric_key: "revenue", value: "550000000", precision_class: "source_token_preserved" },
+    ]);
+    assert.deepEqual(await hydrateSecIssuerSegments(db, { issuerId: EXPANDED, secClient: expandedClient }), { status: "empty", reason: "latest_10k_on_file" });
   });
 });

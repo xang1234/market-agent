@@ -48,6 +48,8 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
   [
     metric("revenue", "Revenue", "flow", "currency"),
     metric("gross_profit", "Gross profit", "flow", "currency"),
+    metric("research_and_development", "Research and development", "flow", "currency"),
+    metric("sga_expense", "Selling, general and administrative expense", "flow", "currency"),
     metric("operating_income", "Operating income", "flow", "currency"),
     // Attributable to the parent, as EPS is: us-gaap NetIncomeLoss, or ProfitLoss
     // for a period with no noncontrolling interest. Net margin divides it.
@@ -72,6 +74,7 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     // (AllClassesDividendsV1, AllEquityRepurchasesV1, #910).
     metric("dividends_paid", "Dividends paid (common stock)", "flow", "currency"),
     metric("share_repurchases", "Share repurchases (common stock)", "flow", "currency"),
+    metric("acquisitions_cash", "Cash paid for acquisitions (net of cash acquired)", "flow", "currency"),
     // A Call's inputs (ADR 0005), each one reported us-gaap concept (#594),
     // never a sum of tags: net cash and total debt sum them (BALANCE_COMPONENTS).
     // Income from continuing operations before income taxes, including equity-method income.
@@ -124,6 +127,16 @@ export const METRIC_CATALOG_V1: ReadonlyMap<MetricKey, MetricDefinition> = new M
     metric("finance_lease_noncurrent", "Finance lease liability (noncurrent)", "balance", "currency"),
     metric("finance_lease", "Finance lease liability", "balance", "currency"),
     metric("remaining_performance_obligations", "Remaining performance obligations", "balance", "currency"),
+    metric("accounts_receivable", "Accounts receivable (net, current)", "balance", "currency"),
+    metric("inventory", "Inventory (net)", "balance", "currency"),
+    metric("accounts_payable", "Accounts payable (current)", "balance", "currency"),
+    metric("deferred_revenue", "Deferred revenue (current)", "balance", "currency"),
+    metric("goodwill", "Goodwill", "balance", "currency"),
+    metric("intangible_assets", "Intangible assets (net, excluding goodwill)", "balance", "currency"),
+    metric("ppe_net", "Property, plant and equipment (net)", "balance", "currency"),
+    metric("preferred_stock", "Preferred stock", "balance", "currency"),
+    metric("noncontrolling_interest", "Noncontrolling interest", "balance", "currency"),
+    metric("operating_lease_liabilities", "Operating lease liabilities", "balance", "currency"),
     metric("total_assets", "Total assets", "balance", "currency"),
     metric("total_liabilities", "Total liabilities", "balance", "currency"),
     // Keyed as stored: SEC ingestion maps us-gaap StockholdersEquity (parent
