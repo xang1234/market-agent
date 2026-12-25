@@ -201,12 +201,12 @@ export type MidCycle = Readonly<{
   // The four quarters' revenue, and each fiscal year's revenue and net income.
   rows: Readonly<{ quarters: ReadonlyArray<FactRow>; history: ReadonlyArray<FactRow> }>;
   // The price over the mid-cycle EPS is the mid-cycle P/E.
-  eps: Readonly<{ value: ExactRational; shares: FactRow }> | Readonly<{ reason_code: ReasonCode; why: string }>;
+  eps: Readonly<{ value: ExactRational; shares: FactRow; shares_basis: "latest_quarter" | "latest_fiscal_year"; shares_period: string }> | Readonly<{ reason_code: ReasonCode; why: string }>;
 }>;
 
 const NET_MARGIN_METRICS = ["revenue", "net_income"] as const;
 
-/** Mid-cycle EPS: the median net margin of the fiscal years before the trailing four quarters, on those quarters' revenue, over the latest fiscal year's diluted shares. */
+/** Mid-cycle EPS: the median net margin of the fiscal years before the trailing four quarters, on those quarters' revenue, over the latest quarter's diluted shares (falling back to the latest fiscal year's). */
 export function midCycleInputs({ years, quarters, currency, restate_shares }: Pick<FlagInput, "years" | "quarters" | "restate_shares"> & Readonly<{ currency: string }>): MidCycle | Declined {
   const latest = quarters[0];
   if (!latest) return decline("missing_input", "No fiscal quarter with revenue is on file.");
@@ -242,18 +242,28 @@ export function midCycleInputs({ years, quarters, currency, restate_shares }: Pi
     ? netMargins[(n - 1) / 2]!.value
     : ratio(addRationals(netMargins[n / 2 - 1]!.value, netMargins[n / 2]!.value)!, amountOf("2"));
 
-  // The latest fiscal year's diluted shares, the shares the P/E's diluted EPS was divided by.
-  const shareRow = newestYear?.facts.get("weighted_average_diluted_shares");
+  // Match the trailing revenue window with the latest quarter's diluted shares when on file,
+  // falling back to the latest fiscal year's diluted shares with explicit disclosure.
+  const quarterShareRow = latest.facts.get("weighted_average_diluted_shares");
+  const fromQuarter = quarterShareRow !== undefined;
+  const shareRow = quarterShareRow ?? newestYear?.facts.get("weighted_average_diluted_shares");
+  const shareSource = fromQuarter ? "the latest quarter's" : "the latest fiscal year's";
+  const sharesPeriod = fromQuarter ? latest.label : newestYear?.label ?? "latest fiscal year";
   const shares = shareRow && (shareRow.coverage_level === undefined || shareRow.coverage_level === "full") ? restate_shares(shareRow) : null;
   const eps = shareRow === undefined || shares === null
-    ? { reason_code: "ineligible_input" as const, why: "the latest fiscal year's diluted share count is not on file, covers only some share classes, or is not on the price's split basis" }
+    ? { reason_code: "ineligible_input" as const, why: `${shareSource} diluted share count is not on file, covers only some share classes, or is not on the price's split basis` }
     : rationalSign(shares) <= 0
-      ? { reason_code: "non_positive_denominator" as const, why: "the latest fiscal year's diluted share count is zero or less" }
+      ? { reason_code: "non_positive_denominator" as const, why: `${shareSource} diluted share count is zero or less` }
     : currencyOf(revenueRows) !== currency
       ? { reason_code: "incompatible_currency" as const, why: `revenue is not in ${currency}, the price's currency` }
       : rationalSign(median) <= 0
         ? { reason_code: "non_positive_base" as const, why: "the median net margin is zero or negative" }
-        : { value: ratio(multiplyRationals(median, ttmRevenue)!, shares), shares: shareRow };
+        : {
+          value: ratio(multiplyRationals(median, ttmRevenue)!, shares),
+          shares: shareRow,
+          shares_basis: fromQuarter ? ("latest_quarter" as const) : ("latest_fiscal_year" as const),
+          shares_period: sharesPeriod,
+        };
 
   return {
     quarters: four, history, revenue: ttmRevenue, median_net_margin: median,
@@ -378,9 +388,12 @@ const RULES = [
         cite.derived({ label: `Median fiscal-year net margin (${mid.history.length} years)`, period: span(mid.history), period_end: mid.history[0]!.end, value: percent(mid.median_net_margin), unit: "percent", formula: "median of fiscal-year net income / revenue", primary: null, operands: mid.rows.history }),
       ];
       if ("value" in mid.eps) {
+        const sharesDesc = mid.eps.shares_basis === "latest_quarter"
+          ? `${mid.eps.shares_period} diluted shares, split-restated`
+          : `${mid.eps.shares_period} diluted shares, split-restated${mid.quarters[0]!.end > (mid.eps.shares.period_end ?? "") ? `; fallback because ${mid.quarters[0]!.label} diluted shares are not on file` : ""}`;
         ids.push(cite.derived({
           label: "Mid-cycle P/E", period: cite.price.period, value: ratio(cite.price.value, mid.eps.value), unit: "multiple", currency: cite.price.currency,
-          formula: "price / (median fiscal-year net margin × trailing four quarters' revenue / latest fiscal year's diluted shares, split-restated)", primary: null,
+          formula: `price / (median fiscal-year net margin × trailing four quarters' revenue / ${sharesDesc})`, primary: null,
           operands: [...mid.rows.history, ...mid.rows.quarters, mid.eps.shares], sources: cite.price.source_ids,
         }));
       }

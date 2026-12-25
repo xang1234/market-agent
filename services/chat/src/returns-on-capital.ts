@@ -39,7 +39,8 @@ export type DeclineCode =
   | "absence_unverified"
   | "nonpositive_denominator"
   | "tax_rate_out_of_range"
-  | "small_capital_change";
+  | "small_capital_change"
+  | "capital_light_expansion";
 
 export type ReturnsDecline = Readonly<{ kind: "declined"; reason_code: DeclineCode; text: string }>;
 export type ReturnFigure = Readonly<{ kind: "value"; id: string }> | ReturnsDecline;
@@ -68,6 +69,7 @@ const ROIIC_YEARS = [1, 3, 5] as const;
 const TRAJECTORY_YEARS = 3;
 const YEARS_IN_WORDS: Readonly<Record<number, string>> = { 1: "one year", 3: "three years", 5: "five years" };
 const exactly = (coefficient: bigint, scale = 0) => rationalFromDecimal({ coefficient, scale })!;
+const ZERO = exactly(0n);
 const ONE = exactly(1n);
 const TWO = exactly(2n);
 const HUNDRED = exactly(100n);
@@ -83,9 +85,10 @@ const PRETAX = [["pretax income", "pretax_income"], ["pretax income before equit
 
 type Why = Readonly<{ ok: false; reason_code: DeclineCode; why: string }>;
 type Amount = Readonly<{ ok: true; value: ExactRational; rows: ReadonlyArray<FactRow> }>;
-type Nopat = Amount & Readonly<{ rate: ExactRational; pretax: string }>;
+type Nopat = Amount & Readonly<{ rate: ExactRational; rawRate: ExactRational; taxFloored: boolean; pretax: string }>;
 type Capital = Amount & Readonly<{ label: string; formula: string; sources: ReadonlyArray<string> }>;
 type Roic = Amount & Readonly<{ nopat: Nopat; capital: Capital }>;
+type Payout = Amount & Readonly<{ label: string; formula: string }>;
 type Window =
   | Readonly<{ kind: "value"; years: number; id: string; value: ExactRational }>
   | Readonly<{ kind: "declined"; years: number; decline: ReturnsDecline }>;
@@ -98,7 +101,9 @@ const notOnFile = (label: string, names: ReadonlyArray<string>) => fail("missing
 const oneCurrency = (rows: ReadonlyArray<FactRow>) => new Set(rows.map((row) => row.currency?.trim().toUpperCase() ?? "")).size <= 1;
 const ratio = (numerator: ExactRational, denominator: ExactRational) => divideRationals(numerator, denominator)!;
 const percent = (value: ExactRational) => multiplyRationals(value, HUNDRED)!;
-const nopatFormula = (nopat: Nopat) => `operating income × (1 − income tax expense / ${nopat.pretax}), an effective tax rate of ${displayValue(percent(nopat.rate), "percent")}`;
+const nopatFormula = (nopat: Nopat) => (nopat.taxFloored
+  ? `operating income × (1 − 0%), tax benefit floored at 0% effective tax (filed income tax expense / ${nopat.pretax} was ${displayValue(percent(nopat.rawRate), "percent")})`
+  : `operating income × (1 − income tax expense / ${nopat.pretax}), an effective tax rate of ${displayValue(percent(nopat.rate), "percent")}`);
 
 /** The section from a company's fiscal years, newest first, and the rows they were read from. */
 export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>, years: ReadonlyArray<Period>, company: Company, book: Book): SectionStatus<ReturnsOnCapital> {
@@ -140,20 +145,38 @@ export function returnsOnCapital(read: CompanyRead, rows: ReadonlyArray<FactRow>
   };
   const returnsSection = returns();
   const payoutFigure: ReturnFigure = payout.ok
-    ? { kind: "value", id: entry("Reinvestment payout", latest.label, percent(payout.value), "percent", "(dividends paid + share repurchases) / (operating cash flow − capex)", payout.rows) }
+    ? { kind: "value", id: entry(payout.label, latest.label, percent(payout.value), "percent", payout.formula, payout.rows) }
     : declined("The reinvestment payout", payout);
-  const growth: ReturnFigure = !roic.ok
-    ? declined("Sustainable growth", { reason_code: roic.reason_code, why: "ROIC is not computed" })
-    : !payout.ok
-      ? declined("Sustainable growth", { reason_code: payout.reason_code, why: "the reinvestment payout is not computed" })
-      : { kind: "value", id: entry("Sustainable growth", latest.label, percent(multiplyRationals(roic.value, subtractRationals(ONE, payout.value)!)!), "percent", "ROIC × (1 − reinvestment payout)", [...roic.rows, ...payout.rows], roic.capital.sources) };
+  const growth: ReturnFigure = (() => {
+    if (!roic.ok) return declined("Sustainable growth", { reason_code: roic.reason_code, why: "ROIC is not computed" });
+    if (rationalSign(roic.nopat.value) <= 0) {
+      return declined("Sustainable growth", fail("nonpositive_denominator", `${latest.label} NOPAT is not positive`));
+    }
+    const missing = ([["operating cash flow", "operating_cash_flow"], ["capex", "capex"]] as const)
+      .filter(([, key]) => !latest.facts.has(key))
+      .map(([name]) => name);
+    if (missing.length > 0) return declined("Sustainable growth", notOnFile(latest.label, missing));
+    const ocf = latest.facts.get("operating_cash_flow")!;
+    const capex = latest.facts.get("capex")!;
+    if (!oneCurrency([ocf, capex, ...roic.nopat.rows])) {
+      return declined("Sustainable growth", fail("incompatible_currency", `${latest.label} cash flow and NOPAT figures are not in one currency`));
+    }
+    const fcf = subtractRationals(rational(ocf.value)!, rational(capex.value)!)!;
+    const reinvestmentRate = subtractRationals(ONE, ratio(fcf, roic.nopat.value))!;
+    const value = multiplyRationals(roic.value, reinvestmentRate)!;
+    return {
+      kind: "value",
+      id: entry("Sustainable growth", latest.label, percent(value), "percent", "ROIC × (1 − FCF / NOPAT)", [...roic.rows, ocf, capex], roic.capital.sources),
+    };
+  })();
   // A payout line filed in a concept scope (#731, #743, #910) is named, so the payout never reads as the reviewed lines'.
   const scoped = payout.ok ? payout.rows.flatMap((row) => (row.concept_scopes?.length ? [figureLabel(row.metric_key, row.concept_scopes)!] : [])) : [];
+  const taxBasis = nopat.ok && nopat.taxFloored ? "; tax benefit floored at 0% effective tax" : "";
   return {
     status: "ok",
     data: {
       period: latest.label,
-      basis: `NOPAT is ${NOPAT}; invested capital is ${CAPITAL}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date${scoped.length > 0 ? `; the reinvestment payout reads ${scoped.join(", ")}` : ""}`,
+      basis: `NOPAT is ${NOPAT}; invested capital is ${CAPITAL}, ${employed.average ? "the average of opening and closing balances" : "the closing balance"}; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date${taxBasis}${scoped.length > 0 ? `; the reinvestment payout reads ${scoped.join(", ")}` : ""}`,
       nopat: nopatId,
       invested_capital: capitalId,
       returns: returnsSection,
@@ -173,10 +196,13 @@ function nopatOf(year: Period): Nopat | Why {
   if (!oneCurrency([operating, tax, pretax])) return fail("incompatible_currency", `${year.label} operating income, income tax expense and ${name} are not in one currency`);
   const before = rational(pretax.value)!;
   if (rationalSign(before) <= 0) return fail("nonpositive_denominator", `${year.label} ${name} is not positive, so it has no effective tax rate`);
-  const rate = ratio(rational(tax.value)!, before);
-  if (rationalSign(rate) < 0) return fail("tax_rate_out_of_range", `the ${year.label} effective tax rate (income tax expense / ${name}) is negative, a net tax benefit`);
-  if (compareRationals(rate, ONE) > 0) return fail("tax_rate_out_of_range", `${year.label} income tax expense exceeds ${name}`);
-  return { ok: true, value: multiplyRationals(rational(operating.value)!, subtractRationals(ONE, rate)!)!, rate, pretax: name, rows: [operating, tax, pretax] };
+  const rawRate = ratio(rational(tax.value)!, before);
+  if (compareRationals(rawRate, ONE) > 0) return fail("tax_rate_out_of_range", `${year.label} income tax expense exceeds ${name}`);
+  const taxFloored = rationalSign(rawRate) < 0;
+  const rate = taxFloored ? ZERO : rawRate;
+  const operatingValue = rational(operating.value)!;
+  const value = taxFloored ? operatingValue : multiplyRationals(operatingValue, subtractRationals(ONE, rate)!)!;
+  return { ok: true, value, rate, rawRate, taxFloored, pretax: name, rows: [operating, tax, pretax] };
 }
 
 // Invested capital at a balance date, its debt and cash read as net cash reads them.
@@ -289,26 +315,65 @@ function roiicOf(
   const rows = [...roic.rows, ...nopat.rows, ...capital.rows];
   if (!oneCurrency(rows)) return fail("incompatible_currency", `${earlier.label} and ${latest.label} figures are not in one currency`);
   const change = subtractRationals(roic.capital.value, capital.value)!;
-  if (rationalSign(change) <= 0) return fail("nonpositive_denominator", `invested capital did not grow from ${earlier.label} to ${latest.label}`);
+  const deltaNopat = subtractRationals(roic.nopat.value, nopat.value)!;
+  if (rationalSign(change) <= 0) {
+    if (rationalSign(deltaNopat) > 0) {
+      return fail("capital_light_expansion", `${rationalSign(change) < 0 ? "invested capital shrank" : "invested capital did not grow"} while NOPAT grew from ${earlier.label} to ${latest.label} (capital-light expansion)`);
+    }
+    return fail("nonpositive_denominator", `invested capital did not grow from ${earlier.label} to ${latest.label}`);
+  }
   if (compareRationals(change, multiplyRationals(capital.value, MIN_CAPITAL_GROWTH)!) < 0) {
     return fail("small_capital_change", `invested capital grew less than 5% from ${earlier.label} to ${latest.label}, too little for a return on the change to mean anything`);
   }
   return {
-    ok: true, value: ratio(subtractRationals(roic.nopat.value, nopat.value)!, change), rows, period: `${earlier.label} to ${latest.label}`, earlier: earlier.label,
+    ok: true, value: ratio(deltaNopat, change), rows, period: `${earlier.label} to ${latest.label}`, earlier: earlier.label,
     sources: [...new Set([...roic.capital.sources, ...capital.sources])],
   };
 }
 
-// (Dividends paid + share repurchases) / free cash flow, all from the year's cash flow statement.
-function payoutOf(year: Period): Amount | Why {
-  const lines = [["operating cash flow", "operating_cash_flow"], ["capex", "capex"], ["dividends paid", "dividends_paid"], ["share repurchases", "share_repurchases"]] as const;
-  const missing = lines.filter(([, key]) => !year.facts.has(key)).map(([name]) => name);
-  if (missing.length > 0) return notOnFile(year.label, missing);
-  const [ocf, capex, dividends, buybacks] = lines.map(([, key]) => year.facts.get(key)!) as [FactRow, FactRow, FactRow, FactRow];
-  if (!oneCurrency([ocf, capex, dividends, buybacks])) return fail("incompatible_currency", `${year.label} cash flow figures are not in one currency`);
+// Capital return payout against free cash flow, all from the year's cash flow statement.
+function payoutOf(year: Period): Payout | Why {
+  const missingCash = ([["operating cash flow", "operating_cash_flow"], ["capex", "capex"]] as const)
+    .filter(([, key]) => !year.facts.has(key))
+    .map(([name]) => name);
+  if (missingCash.length > 0) return notOnFile(year.label, missingCash);
+  const ocf = year.facts.get("operating_cash_flow")!;
+  const capex = year.facts.get("capex")!;
+  const dividends = year.facts.get("dividends_paid");
+  const buybacks = year.facts.get("share_repurchases");
+  if (dividends === undefined && buybacks === undefined) {
+    return notOnFile(year.label, ["dividends paid", "share repurchases"]);
+  }
+  const capitalReturns = [dividends, buybacks].filter((row): row is FactRow => row !== undefined);
+  const used = [...capitalReturns, ocf, capex];
+  if (!oneCurrency(used)) return fail("incompatible_currency", `${year.label} cash flow figures are not in one currency`);
   const fcf = subtractRationals(rational(ocf.value)!, rational(capex.value)!)!;
   if (rationalSign(fcf) <= 0) return fail("nonpositive_denominator", `${year.label} free cash flow is not positive`);
-  return { ok: true, value: ratio(addRationals(rational(dividends.value)!, rational(buybacks.value)!)!, fcf), rows: [dividends, buybacks, ocf, capex] };
+  if (dividends !== undefined && buybacks !== undefined) {
+    return {
+      ok: true,
+      value: ratio(addRationals(rational(dividends.value)!, rational(buybacks.value)!)!, fcf),
+      rows: used,
+      label: "Reinvestment payout",
+      formula: "(dividends paid + share repurchases) / (operating cash flow − capex)",
+    };
+  }
+  if (buybacks !== undefined) {
+    return {
+      ok: true,
+      value: ratio(rational(buybacks.value)!, fcf),
+      rows: used,
+      label: "Share repurchases / FCF (dividends not on file)",
+      formula: "share repurchases / (operating cash flow − capex); dividends paid not on file",
+    };
+  }
+  return {
+    ok: true,
+    value: ratio(rational(dividends!.value)!, fcf),
+    rows: used,
+    label: "Dividends paid / FCF (share repurchases not on file)",
+    formula: "dividends paid / (operating cash flow − capex); share repurchases not on file",
+  };
 }
 
 /** The section as the writer reads it: each value with its tag, each figure not computed with its reason. */

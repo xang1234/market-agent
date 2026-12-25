@@ -7,7 +7,7 @@ import { divideRationals } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { resolveDossierCitations } from "../src/citation-resolver.ts";
 import { baseRateTableAsOf, computeValuation } from "../src/valuation-tool.ts";
-import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, LISTING, ok, PRICE_SOURCE, quarter, QUARTERS, SOURCE, year, YEARS, ytdChart, ytdCompany, type YtdSpec } from "./dossier-fixtures.ts";
 
 const entry = (dossier: TurnDossier, id: string | null | undefined) => dossier.entries.get(id!)! as Exclude<DossierEntry, { kind: "claim" }>;
 const derived = (dossier: TurnDossier, id: string | undefined) => entry(dossier, id) as DerivedEntry;
@@ -1813,4 +1813,62 @@ test("cash and ranged debt in different currencies decline the approximate rever
   const approximate = approximateOf(dossier)!;
   assert.equal(approximate.reverse_dcf.conservative.kind, "declined");
   assert.equal(approximate.reverse_dcf.conservative.reason_code, "incompatible_currency");
+});
+
+test("LTM valuation multiples compute alongside FY multiples using the latest certified balance-sheet date and fall back explicitly to FY net cash", () => {
+  // Four consecutive quarters ending 2026-07-26 (Q2 FY2027), all with revenue, EBIT, OCF, capex, D&A, and diluted EPS.
+  // LTM sums: revenue 250B, EBIT 100B, D&A 20B (EBITDA 120B), OCF 110B, capex 10B (FCF 100B), diluted EPS $5.00.
+  const qMetrics = [
+    ["2026-07-26", 2027, "Q2", { revenue: "70000000000", operating_income: "30000000000", depreciation_and_amortization: "6000000000", operating_cash_flow: "32000000000", capex: "3000000000", eps_diluted: "1.50" }],
+    ["2026-04-26", 2027, "Q1", { revenue: "65000000000", operating_income: "26000000000", depreciation_and_amortization: "5000000000", operating_cash_flow: "29000000000", capex: "3000000000", eps_diluted: "1.30" }],
+    ["2026-01-25", 2026, "Q4", { revenue: "60000000000", operating_income: "24000000000", depreciation_and_amortization: "5000000000", operating_cash_flow: "26000000000", capex: "2000000000", eps_diluted: "1.20" }],
+    ["2025-10-26", 2026, "Q3", { revenue: "55000000000", operating_income: "20000000000", depreciation_and_amortization: "4000000000", operating_cash_flow: "23000000000", capex: "2000000000", eps_diluted: "1.00" }],
+  ] as const;
+  const baseRows: FactRow[] = [
+    ...qMetrics.flatMap(([end, fy, fp, metrics]) => quarter(end, fy, fp, metrics)),
+    ...YEARS,
+  ];
+  // 1) No 10-Q balance sheet at 2026-07-26 -> EV falls back to latest certified FY balance sheet (2026-01-25, net cash $32B, EV $4,303.12B).
+  const fallback = valuationOn(baseRows);
+  const fv = fallback.data.values;
+  // Market cap 4,335.12B, FY net cash 32B -> EV 4,303.12B.
+  assert.equal(derived(fallback.dossier, fv.ltm_pe).value_text, "35.68x");
+  assert.equal(derived(fallback.dossier, fv.ev_to_ltm_fcf).value_text, "43.03x");
+  assert.equal(derived(fallback.dossier, fv.ev_to_ltm_ebit).value_text, "43.03x");
+  assert.equal(derived(fallback.dossier, fv.ev_to_ltm_revenue).value_text, "17.21x");
+  assert.equal(derived(fallback.dossier, fv.ev_to_ltm_ebitda).value_text, "35.86x");
+  assert.match(derived(fallback.dossier, fv.ev_to_ltm_fcf).label, /2026-07-26.*2026-01-25/u);
+  assert.match(derived(fallback.dossier, fv.ev_to_ltm_ebitda).formula, /2026-01-25/u);
+  const mdFallback = renderDossierMarkdown(fallback.dossier);
+  assert.match(mdFallback, /LTM P\/E/u);
+  assert.match(mdFallback, /EV \/ LTM EBITDA/u);
+
+  // 2) Certified 10-Q balance sheet at 2026-07-26 (cash $100B, debt $0? Use $20B debt -> net cash $80B, EV = 4,335.12B - 80B = 4,255.12B).
+  const withQBalance: FactRow[] = [
+    ...baseRows,
+    fact("cash_and_equivalents", "point", "2026-07-26", "100000000000", { fiscal_year: 2027, fiscal_period: "Q2" }),
+    fact("long_term_debt_noncurrent", "point", "2026-07-26", "20000000000", { fiscal_year: 2027, fiscal_period: "Q2" }),
+  ];
+  const latestBal = valuationOn(withQBalance);
+  const lv = latestBal.data.values;
+  // EV 4,255.12B / 100B FCF = 42.55x; / 120B EBITDA = 35.46x; / 250B revenue = 17.02x.
+  assert.equal(derived(latestBal.dossier, lv.ev_to_ltm_fcf).value_text, "42.55x");
+  assert.equal(derived(latestBal.dossier, lv.ev_to_ltm_ebit).value_text, "42.55x");
+  assert.equal(derived(latestBal.dossier, lv.ev_to_ltm_revenue).value_text, "17.02x");
+  assert.equal(derived(latestBal.dossier, lv.ev_to_ltm_ebitda).value_text, "35.46x");
+  assert.match(derived(latestBal.dossier, lv.ev_to_ltm_fcf).label, /balance sheet 2026-07-26/u);
+
+  // 3) Without D&A on file, EV/LTM EBITDA is omitted (never fabricated as EBIT + 0).
+  const noDa = valuationOn(baseRows.filter((row) => row.metric_key !== "depreciation_and_amortization"));
+  assert.equal(noDa.data.values.ev_to_ltm_ebitda, undefined);
+  assert.ok(noDa.data.values.ev_to_ltm_ebit !== undefined);
+
+  // 4) When latest 10-K debt is withheld (#886), LTM EV multiples do not bypass withholding on an unreviewed 10-Q balance sheet, while LTM P/E still computes.
+  const withheld = valuationOn(withQBalance, { balance_faces: ok([faceAt({ unread_debt_lines: ["NotesPayableCurrent"] })]) });
+  assert.equal(withheld.data.values.enterprise_value, undefined);
+  assert.equal(withheld.data.values.ev_to_ltm_fcf, undefined);
+  assert.equal(withheld.data.values.ev_to_ltm_ebit, undefined);
+  assert.equal(withheld.data.values.ev_to_ltm_revenue, undefined);
+  assert.equal(withheld.data.values.ev_to_ltm_ebitda, undefined);
+  assert.equal(derived(withheld.dossier, withheld.data.values.ltm_pe).value_text, "35.68x");
 });
