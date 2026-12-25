@@ -1130,11 +1130,18 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
 }
 
 // SPY's listing active at the cutoff, if one is on file: resolver discovery stores it once SPY is resolved.
+// Of several, one trading in dollars first, then one with a public split-adjusted daily range stored by then.
 export async function benchmarkListing(db: Pick<QueryExecutor, "query">, asOf: string): Promise<{ id: string; timezone: string } | undefined> {
   const { rows } = await db.query<{ id: string; timezone: string }>(
     `select l.listing_id::text as id, l.timezone from listings l
       where l.ticker = $1 and (l.active_from is null or l.active_from <= $2::timestamptz) and (l.active_to is null or l.active_to > $2::timestamptz)
-      order by l.mic, l.listing_id limit 1`,
+      order by l.trading_currency = 'USD' desc,
+               exists (select 1 from market_bar_ranges r join sources s on s.source_id = r.source_id
+                        where r.listing_id = l.listing_id and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+                          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+                          and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz and s.user_id is null) desc,
+               l.mic, l.listing_id
+      limit 1`,
     [BENCHMARK_SYMBOL, asOf],
   );
   return rows[0];

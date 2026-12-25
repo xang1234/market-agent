@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { bootstrapDatabase, connectedClient, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
-import { loadMarketBars } from "../src/dossier-loaders.ts";
+import { benchmarkListing, loadMarketBars } from "../src/dossier-loaders.ts";
 import { marketStructure } from "../src/market-structure-section.ts";
 import { GOLDEN_COMPANIES, MARKET_SOURCE_ID, seedGoldenDataset } from "./golden/dataset.ts";
 
@@ -76,7 +76,7 @@ test("market structure reads one split-adjusted range, so a 10-for-1 split is no
   assert.equal(withSpy.data.benchmark.bars.at(-1)!.date, "2026-08-31");
 });
 
-test("the bars read are the range with the latest end in two years, the longest of those, never one on a basis before a split executed by the cutoff", { timeout: 300_000 }, async (t) => {
+test("the bars read are the range with the latest end in two years, the longest of those, never one on a basis before a split executed by the cutoff, and SPY is a dollar listing with bars", { timeout: 300_000 }, async (t) => {
   if (!dockerAvailable()) {
     t.skip("Docker is required for market bar coverage");
     return;
@@ -126,6 +126,16 @@ test("the bars read are the range with the latest end in two years, the longest 
   const withSpy = await loadMarketBars(db, { issuer_id: NVDA.issuer_id, as_of: AS_OF, user_id: null }, { id: NVDA.listing_id, label: "NVDA", timezone: NY });
   assert.ok(withSpy.status === "ok" && !("ok" in withSpy.data.benchmark));
   assert.equal(withSpy.data.benchmark.bars[0]!.date, "2024-09-02", "SPY's closes reach an earnings reaction 23 months back");
+  // Two more listings named SPY, each sorting first by venue: one in euros with bars, one in dollars with none. The benchmark is still the dollar one with bars.
+  const otherSpy = async (mic: string, currency: string) => (await client.query<{ id: string }>(
+    `insert into listings (instrument_id, mic, ticker, trading_currency, timezone)
+     select instrument_id, $1, 'SPY', $2, $3 from listings where listing_id = $4::uuid
+     returning listing_id::text as id`,
+    [mic, currency, NY, spy!.id],
+  )).rows[0]!.id;
+  await range(await otherSpy("AQXE", "EUR"), "2024-08-23", "2026-08-31", "2026-08-31T22:00:00Z");
+  await otherSpy("AMEX", "USD");
+  assert.equal((await benchmarkListing(db, AS_OF))?.id, spy!.id);
 
   // A range stored before a 4-for-1 split that executed by the cutoff is on another basis.
   const { rows: [splitter] } = await client.query<{ id: string }>(
