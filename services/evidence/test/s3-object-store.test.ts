@@ -11,7 +11,7 @@ import {
 } from "@aws-sdk/client-s3";
 
 import { RAW_BLOB_ID_PREFIX } from "../src/object-store.ts";
-import { S3ObjectStore } from "../src/s3-object-store.ts";
+import { ObjectTooLargeError, S3ObjectStore } from "../src/s3-object-store.ts";
 
 type SentCommand = HeadObjectCommand | GetObjectCommand | PutObjectCommand | DeleteObjectCommand;
 type Handler = (command: SentCommand) => Promise<unknown>;
@@ -311,4 +311,45 @@ test("does NOT classify AccessDenied-with-status-404 as not-found (R2 gateway ed
   });
   const hasStore = new S3ObjectStore({ client: hasClient, bucket: "blobs" });
   await assert.rejects(hasStore.has(HELLO_ID), /Access denied/);
+});
+
+test("get with maxBytes refuses an object whose ContentLength is over it before reading its body", async () => {
+  let read = false;
+  let destroyed = false;
+  const { client } = mockClient(async (command) => {
+    if (command instanceof GetObjectCommand) {
+      return {
+        ContentLength: 30_000_000,
+        Body: {
+          async transformToByteArray() {
+            read = true;
+            return HELLO;
+          },
+          destroy() {
+            destroyed = true;
+          },
+        },
+      };
+    }
+    throw new Error("unexpected command");
+  });
+  const store = new S3ObjectStore({ client, bucket: "blobs" });
+  await assert.rejects(store.get(HELLO_ID, { maxBytes: 25_000_000 }), (error: unknown) => {
+    assert.ok(error instanceof ObjectTooLargeError);
+    assert.equal(error.size, 30_000_000);
+    assert.equal(error.maxBytes, 25_000_000);
+    return true;
+  });
+  assert.equal(read, false);
+  assert.equal(destroyed, true);
+});
+
+test("get with maxBytes refuses a body over it when the object has no ContentLength, and reads one within it", async () => {
+  const { client } = mockClient(async (command) => {
+    if (command instanceof GetObjectCommand) return { Body: { async transformToByteArray() { return HELLO; } } };
+    throw new Error("unexpected command");
+  });
+  const store = new S3ObjectStore({ client, bucket: "blobs" });
+  await assert.rejects(store.get(HELLO_ID, { maxBytes: 4 }), ObjectTooLargeError);
+  assert.equal((await store.get(HELLO_ID, { maxBytes: 5 }))?.size, 5);
 });

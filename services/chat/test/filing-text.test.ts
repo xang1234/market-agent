@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { MemoryObjectStore, type ObjectStore } from "../../evidence/src/object-store.ts";
+import { ObjectTooLargeError } from "../../evidence/src/s3-object-store.ts";
 import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { filingDisclosures, readFilingText, searchFilingTexts, type StoredFiling } from "../src/filing-text.ts";
@@ -53,6 +54,13 @@ test("text that cannot be read says why, with its cause, and is never read as sa
   const down: ObjectStore = { put: (bytes) => memory.put(bytes), has: (id) => memory.has(id), delete: (id) => memory.delete(id), get: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:9000"); } };
   const failed = await readFilingText(down, filing);
   assert.deepEqual(failed, { kind: "unreadable", filing, reason: "the object store read failed (connect ECONNREFUSED 127.0.0.1:9000), so nothing is known of its text" });
+
+  // A filing over the byte ceiling is not decoded or searched, whether the store refuses it or hands it over.
+  const huge = await stored(memory, `${tenKHtml(RISKS_2026)}<!--${"x".repeat(25_000_000)}-->`, "2026-02-26");
+  const tooLarge = "its stored text is over the 25,000,000-byte ceiling for one filing read, so it was not read";
+  assert.deepEqual(await readFilingText(memory, huge), { kind: "unreadable", filing: huge, reason: tooLarge });
+  const refusing: ObjectStore = { ...down, get: async () => { throw new ObjectTooLargeError("blobs/sha256/x", 30_000_000, 25_000_000); } };
+  assert.deepEqual(await readFilingText(refusing, filing), { kind: "unreadable", filing, reason: tooLarge });
 
   const store = new MemoryObjectStore();
   const notIn10K = searchFilingTexts([await readFilingText(store, await stored(store, tenKHtml(RISKS_2026), "2026-02-26"))], "lawsuit", "legal_proceedings");
