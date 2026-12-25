@@ -5,7 +5,7 @@ import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, renderDossierMarkdown, type CompanyRead, type ConsensusRow, type DerivedEntry, type FactRow } from "../src/dossier.ts";
 import type { BarRow, ReactionInputs, ReleaseRow } from "../src/lookback.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, quarter, year } from "./dossier-fixtures.ts";
-import { compounded, marketBars, SPY_SOURCE, spyReturn, weekdays } from "./market-structure-fixtures.ts";
+import { compounded, marketBars, SPY_SOURCE, spyReturn, TARGET_SOURCE, weekdays } from "./market-structure-fixtures.ts";
 
 const M = (millions: number) => `${millions}000000`;
 
@@ -434,7 +434,8 @@ test("with beta to SPY computed, a reaction splits into its market-implied and i
   assert.ok(Math.abs(implied - 2 * spyMove * 100) < 1e-6, `implied ${implied} vs ${2 * spyMove * 100}`);
   assert.ok(Math.abs(idiosyncratic - (12 - 2 * spyMove * 100)) < 1e-6);
   assert.equal(entry(latest.move.split.implied).period, "close 2026-07-29 to close 2026-07-31");
-  assert.ok(entry(latest.move.split.implied).source_ids.includes(SPY_SOURCE));
+  // Sealed on the reaction's range, the bars beta was fitted on, SPY's bars and the release.
+  for (const id of [latest.move.split.implied, latest.move.split.idiosyncratic]) assert.deepEqual(entry(id).source_ids, [RANGE_SOURCE, TARGET_SOURCE, SPY_SOURCE, RELEASES[0]!.source_id]);
   assert.match(section("- 8-K filed 2026-07-30")[0]!, /move 12\.00% \[D\d+\] \(close 2026-07-29 to close 2026-07-31\), market-implied -?\d+\.\d\d% \[D\d+\], idiosyncratic -?\d+\.\d\d% \[D\d+\];/);
   assert.ok(!section("### Earnings-day reactions").some((line) => line.startsWith("- No move is split")));
 });

@@ -67,7 +67,8 @@ const declinedText = (decline: Declined<string>) => `not computed (${decline.rea
 
 /** What the earnings reactions adjust a move with: today's beta and SPY's closes by session, or why no move can be adjusted. */
 export type ReactionMarket =
-  | Readonly<{ kind: "beta"; beta: number; window: string; closes: ReadonlyMap<IsoDate, number>; source_id: string }>
+  // target_source_id: the listing's bars beta was fitted on; source_id: SPY's bars.
+  | Readonly<{ kind: "beta"; beta: number; window: string; closes: ReadonlyMap<IsoDate, number>; target_source_id: string; source_id: string }>
   | Readonly<{ kind: "none"; text: string }>;
 
 export function reactionMarket(structure: SectionStatus<MarketStructure>): ReactionMarket {
@@ -81,6 +82,7 @@ export function reactionMarket(structure: SectionStatus<MarketStructure>): React
     beta: beta.beta,
     window: `${beta.return_pairs} daily return pairs, ${beta.window_start_date} to ${beta.window_end_date}`,
     closes: new Map(benchmark.bars.map((bar) => [bar.date, Number(bar.close)])),
+    target_source_id: read.target.source_id,
     source_id: benchmark.source_id,
   };
 }
