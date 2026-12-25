@@ -1,0 +1,253 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { stableUuid } from "../src/chat-ids.ts";
+import { resolveDossierCitations } from "../src/citation-resolver.ts";
+import { buildTurnDossier, type CompanyRead, type FactRow } from "../src/dossier.ts";
+import { buildPeerCompSheet, renderPeerCompSheetMarkdown, tagPeerCompSheet } from "../src/peer-comp-sheet.ts";
+import { auditAnswerProse, knownFigures } from "../src/prose-audit.ts";
+import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
+
+function makeIssuer(
+  ticker: string,
+  opts: Readonly<{
+    fyEnd: string;
+    priorFyEnd: string;
+    qEnd?: string;
+    revenue: string;
+    priorRevenue: string;
+    grossProfit: string;
+    operatingIncome: string;
+    da?: string;
+    netIncome: string;
+    ocf: string;
+    capex: string;
+    eps: string;
+    shares: string;
+    cash: string;
+    debt: string;
+    equity: string;
+    priorEquity: string;
+    tax: string;
+    pretax: string;
+    price: string;
+  }>,
+): CompanyRead {
+  const issuerId = stableUuid(`peer-comp-test:${ticker}`);
+  const sourceId = stableUuid(`peer-comp-test:source:${ticker}`);
+  const listingId = stableUuid(`peer-comp-test:listing:${ticker}`);
+  const withSrc = (rows: FactRow[]): FactRow[] => rows.map((row) => ({
+    ...row,
+    fact_id: stableUuid(`peer-comp-test:fact:${ticker}:${row.metric_key}:${row.period_kind}:${row.period_end}`),
+    source_id: sourceId,
+  }));
+
+  const fyRows = withSrc([
+    ...year(opts.fyEnd, 2026, {
+      revenue: opts.revenue,
+      gross_profit: opts.grossProfit,
+      operating_income: opts.operatingIncome,
+      ...(opts.da ? { depreciation_and_amortization: opts.da } : {}),
+      net_income: opts.netIncome,
+      net_income_consolidated: opts.netIncome,
+      operating_cash_flow: opts.ocf,
+      capex: opts.capex,
+      eps_diluted: opts.eps,
+      weighted_average_diluted_shares: opts.shares,
+      income_tax_expense: opts.tax,
+      pretax_income: opts.pretax,
+    }),
+    ...year(opts.priorFyEnd, 2025, {
+      revenue: opts.priorRevenue,
+      operating_income: opts.operatingIncome,
+      income_tax_expense: opts.tax,
+      pretax_income: opts.pretax,
+    }),
+    fact("cash_and_equivalents", "point", opts.fyEnd, opts.cash, { fiscal_year: 2026, fiscal_period: "FY" }),
+    fact("total_debt", "point", opts.fyEnd, opts.debt, { fiscal_year: 2026, fiscal_period: "FY" }),
+    fact("total_equity", "point", opts.fyEnd, opts.equity, { fiscal_year: 2026, fiscal_period: "FY" }),
+    fact("cash_and_equivalents", "point", opts.priorFyEnd, opts.cash, { fiscal_year: 2025, fiscal_period: "FY" }),
+    fact("total_debt", "point", opts.priorFyEnd, opts.debt, { fiscal_year: 2025, fiscal_period: "FY" }),
+    fact("total_equity", "point", opts.priorFyEnd, opts.priorEquity, { fiscal_year: 2025, fiscal_period: "FY" }),
+    fact("shares_outstanding", "point", "2026-07-01", opts.shares, { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-15T00:00:00.000Z" }),
+    ...(opts.qEnd
+      ? quarter(opts.qEnd, 2026, "Q4", {
+          revenue: String(BigInt(opts.revenue) / 4n),
+          gross_profit: String(BigInt(opts.grossProfit) / 4n),
+          operating_income: String(BigInt(opts.operatingIncome) / 4n),
+        })
+      : []),
+  ]);
+
+  return companyRead(fyRows, {
+    issuer_id: issuerId,
+    company: ticker,
+    profile: ok({
+      ticker,
+      legal_name: `${ticker} Corp`,
+      cik: "00001",
+      sector: "Technology",
+      industry: "Semiconductors",
+      listing_id: listingId,
+      exchange: "XNAS",
+      listing_timezone: "America/New_York",
+    }),
+    price: ok({
+      value: opts.price,
+      trade_date: "2026-08-31",
+      source_id: PRICE_SOURCE,
+      kind: "price_observation",
+      as_filed_on: null,
+      currency: "USD",
+    }),
+    splits: { status: "ok", listing_id: listingId, timezone: "America/New_York", checked_at: AS_OF, splits: [] },
+  });
+}
+
+function buildThreePeerDossier() {
+  // Three companies with staggered fiscal calendars (>45 days apart!):
+  // ALPHA: FY ends 2026-06-30 (subject)
+  //   Rev=100B (prior 80B -> +25% YoY), GP=60B (60%), OI=40B (40%), D&A=10B -> EBITDA=50B,
+  //   OCF=40B, CapEx=10B -> FCF=30B (FCF margin 30%), EPS=4.00, Shares=10B, Price=$100 -> MktCap=1000B,
+  //   Cash=100B, Debt=0 -> NetCash=100B, EV=900B.
+  //   EV/Rev=9x, EV/EBITDA=18x, EV/EBIT=22.5x, EV/FCF=30x, P/E=25x, FCF Yield=30/1000=3.00%.
+  // BETA: FY ends 2026-01-25 (~5 months offset from ALPHA!)
+  //   Rev=50B (prior 40B -> +25% YoY), GP=35B (70%), OI=25B (50%), D&A=5B -> EBITDA=30B,
+  //   OCF=25B, CapEx=5B -> FCF=20B (FCF margin 40%), EPS=5.00, Shares=5B, Price=$100 -> MktCap=500B,
+  //   Cash=50B, Debt=50B -> NetCash=0, EV=500B.
+  //   EV/Rev=10x, EV/EBITDA=16.666...x, EV/EBIT=20x, EV/FCF=25x, P/E=20x, FCF Yield=20/500=4.00%.
+  // GAMMA: FY ends 2025-12-31 (~6 months offset from ALPHA!), NO D&A (to test explicit missing EV/EBITDA)
+  //   Rev=200B (prior 200B -> 0% YoY), GP=100B (50%), OI=40B (20%), no D&A,
+  //   OCF=50B, CapEx=10B -> FCF=40B (FCF margin 20%), EPS=2.00, Shares=20B, Price=$30 -> MktCap=600B,
+  //   Cash=0, Debt=200B -> NetCash=-200B, EV=800B.
+  //   EV/Rev=4x, EV/EBITDA=missing, EV/EBIT=20x, EV/FCF=20x, P/E=15x, FCF Yield=40/600=6.67%.
+  return buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      makeIssuer("ALPHA", {
+        fyEnd: "2026-06-30", priorFyEnd: "2025-06-30",
+        revenue: "100000000000", priorRevenue: "80000000000",
+        grossProfit: "60000000000", operatingIncome: "40000000000", da: "10000000000",
+        netIncome: "32000000000", ocf: "40000000000", capex: "10000000000",
+        eps: "4.00", shares: "10000000000", cash: "100000000000", debt: "0",
+        equity: "200000000000", priorEquity: "200000000000", tax: "8000000000", pretax: "40000000000", price: "100",
+      }),
+      makeIssuer("BETA", {
+        fyEnd: "2026-01-25", priorFyEnd: "2025-01-26",
+        revenue: "50000000000", priorRevenue: "40000000000",
+        grossProfit: "35000000000", operatingIncome: "25000000000", da: "5000000000",
+        netIncome: "20000000000", ocf: "25000000000", capex: "5000000000",
+        eps: "5.00", shares: "5000000000", cash: "50000000000", debt: "50000000000",
+        equity: "100000000000", priorEquity: "100000000000", tax: "5000000000", pretax: "25000000000", price: "100",
+      }),
+      makeIssuer("GAMMA", {
+        fyEnd: "2025-12-31", priorFyEnd: "2024-12-31",
+        revenue: "200000000000", priorRevenue: "200000000000",
+        grossProfit: "100000000000", operatingIncome: "40000000000",
+        netIncome: "30000000000", ocf: "50000000000", capex: "10000000000",
+        eps: "2.00", shares: "20000000000", cash: "0", debt: "200000000000",
+        equity: "200000000000", priorEquity: "200000000000", tax: "10000000000", pretax: "40000000000", price: "30",
+      }),
+    ],
+  });
+}
+
+test("buildPeerCompSheet: solves >45-day fiscal calendar blackout with LTM end-date disclosures and exact peer stats", () => {
+  const dossier = buildThreePeerDossier();
+  const sheet = buildPeerCompSheet(dossier, { target: "ALPHA" });
+  assert.equal(sheet.status, "ok");
+  assert.equal(sheet.target, "ALPHA");
+  assert.equal(sheet.companies.length, 3);
+
+  // Calendar offset disclosure for staggered fiscal year ends
+  const alphaMeta = sheet.companies.find((c) => c.company === "ALPHA")!;
+  const betaMeta = sheet.companies.find((c) => c.company === "BETA")!;
+  const gammaMeta = sheet.companies.find((c) => c.company === "GAMMA")!;
+  assert.equal(alphaMeta.ltm_end_date, "2026-06-30");
+  assert.equal(alphaMeta.calendar_offset_months, 0);
+  assert.equal(betaMeta.ltm_end_date, "2026-01-25");
+  assert.equal(betaMeta.calendar_offset_months, -5);
+  assert.equal(gammaMeta.ltm_end_date, "2025-12-31");
+  assert.equal(gammaMeta.calendar_offset_months, -6);
+  assert.ok(sheet.calendar_disclosure !== null);
+  assert.match(sheet.calendar_disclosure!, /months apart/u);
+
+  // Check explicit null + reason for missing EV/LTM EBITDA on GAMMA
+  const ebitdaRow = sheet.metrics.find((m) => m.key === "ev_to_ltm_ebitda")!;
+  const gammaEbitda = ebitdaRow.cells.find((c) => c.company === "GAMMA")!;
+  assert.equal(gammaEbitda.status, "missing");
+  assert.equal(gammaEbitda.value, null);
+  assert.ok(gammaEbitda.reason.length > 0);
+
+  // Operating margin: ALPHA=40%, BETA=50%, GAMMA=20%
+  // Peer median (BETA, GAMMA) = (50 + 20) / 2 = 35%
+  // All-group median (20, 40, 50) = 40%
+  // Subject vs peer median spread = 40 - 35 = +5.00 pp
+  // Percentile rank of ALPHA (40 in [20, 40, 50]) = 50%
+  const opMargin = sheet.metrics.find((m) => m.key === "ltm_operating_margin")!;
+  assert.equal(opMargin.peer_median?.numeric_value, "35");
+  assert.equal(opMargin.all_group_median?.numeric_value, "40");
+  assert.equal(opMargin.peer_mean?.numeric_value, "35");
+  assert.equal(opMargin.subject_vs_peer_median?.spread_pp?.numeric_value, "5");
+  assert.equal(opMargin.subject_vs_peer_median?.spread_pp?.value_text, "5.00 pp");
+  assert.equal(opMargin.subject_percentile_rank?.numeric_value, "50");
+
+  // EV/LTM FCF: ALPHA=30x, BETA=25x, GAMMA=20x
+  // Peer median (BETA, GAMMA) = 22.5x; All-group median = 25x
+  // Subject spread = +7.50x turns; premium = (30 - 22.5) / 22.5 * 100 = 33.3333333333%
+  // Percentile rank of ALPHA (highest of 3) = 100%
+  const evFcf = sheet.metrics.find((m) => m.key === "ev_to_ltm_fcf")!;
+  assert.equal(evFcf.peer_median?.numeric_value, "22.5");
+  assert.equal(evFcf.all_group_median?.numeric_value, "25");
+  assert.equal(evFcf.subject_vs_peer_median?.spread_turns?.numeric_value, "7.5");
+  assert.equal(evFcf.subject_vs_peer_median?.premium_discount_pct?.value_text, "33.33%");
+  assert.equal(evFcf.subject_percentile_rank?.numeric_value, "100");
+
+  // FCF Yield: ALPHA=3%, BETA=4%, GAMMA=6.6667% -> ALPHA is lowest (0th percentile)
+  const fcfYield = sheet.metrics.find((m) => m.key === "fcf_yield")!;
+  assert.equal(fcfYield.cells.find((c) => c.company === "ALPHA")?.value?.numeric_value, "3");
+  assert.equal(fcfYield.subject_percentile_rank?.numeric_value, "0");
+
+  // LTM FCF Margin: ALPHA=30%, BETA=40%, GAMMA=20%
+  const fcfMargin = sheet.metrics.find((m) => m.key === "ltm_fcf_margin")!;
+  assert.equal(fcfMargin.cells.find((c) => c.company === "ALPHA")?.value?.numeric_value, "30");
+  assert.equal(fcfMargin.peer_median?.numeric_value, "30");
+
+  // ROIC: ALPHA NOPAT = 32B, IC = 200B + 0 - 100B = 100B -> ROIC = 32%
+  const roic = sheet.metrics.find((m) => m.key === "roic")!;
+  assert.equal(roic.cells.find((c) => c.company === "ALPHA")?.value?.numeric_value, "32");
+});
+
+test("tagPeerCompSheet + renderPeerCompSheetMarkdown: tags every figure cleanly and passes citation-resolver & prose-audit", () => {
+  const dossier = buildThreePeerDossier();
+  const sheet = buildPeerCompSheet(dossier, { target: "ALPHA" });
+  assert.equal(sheet.status, "ok");
+
+  const tagged = tagPeerCompSheet(dossier, sheet);
+  const markdown = renderPeerCompSheetMarkdown(tagged.sheet);
+  assert.match(markdown, /\| Metric \| ALPHA \| BETA \| GAMMA \| Peer Median \| Peer Mean \| All-Group Median \|/u);
+  assert.match(markdown, /\[D\d+\]/u);
+
+  // Cite a subject figure, peer median, and spread in prose and verify citation-resolver + prose-audit seal with 0 failures!
+  const evFcf = tagged.sheet.metrics.find((m) => m.key === "ev_to_ltm_fcf")!;
+  const alphaCell = evFcf.cells.find((c) => c.company === "ALPHA")!;
+  assert.equal(alphaCell.status, "ok");
+  assert.ok(alphaCell.tag);
+  assert.ok(evFcf.peer_median_tag);
+  assert.ok(evFcf.subject_vs_peer_median_turns_tag);
+  assert.ok(evFcf.subject_vs_peer_median_pct_tag);
+
+  const prose = `ALPHA trades at ${alphaCell.value.value_text} [${alphaCell.tag}] EV/LTM FCF versus the peer median of ${evFcf.peer_median!.value_text} [${evFcf.peer_median_tag}], a spread of ${evFcf.subject_vs_peer_median!.spread_turns!.value_text} [${evFcf.subject_vs_peer_median_turns_tag}] (${evFcf.subject_vs_peer_median!.premium_discount_pct!.value_text} [${evFcf.subject_vs_peer_median_pct_tag}] premium).`;
+  const resolved = resolveDossierCitations(prose, tagged.dossier);
+  assert.deepEqual(resolved.warnings, []);
+  assert.ok(resolved.provenance_fact_refs.length > 0, "seals underlying fact refs across the peer group");
+  assert.ok(resolved.source_refs.includes(PRICE_SOURCE));
+
+  const failures = auditAnswerProse({
+    markdown: prose,
+    dossier: tagged.dossier,
+    resolved,
+    known: knownFigures([markdown]),
+  });
+  assert.deepEqual(failures, [], `expected 0 prose-audit failures, got: ${JSON.stringify(failures)}`);
+});
