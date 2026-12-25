@@ -61,8 +61,6 @@ export async function buildFundamentalsDevServer(
   const segments = createUnsupportedSegmentsRepository();
   const consensus = devProviderRuntime?.consensus ?? createUnsupportedConsensusRepository();
   const earnings = devProviderRuntime?.earnings ?? createUnsupportedEarningsRepository();
-  // Official SEC Form 4 insider data is served ahead of the yfinance dev provider;
-  // the SEC repo returns null for institutional + uncovered issuers → falls through.
   const devHolders = devProviderRuntime?.holders ?? createUnsupportedHoldersRepository();
   const holders = createFallthroughHoldersRepository(createSecHoldersRepository(pool), devHolders);
   const server = createFundamentalsServer({

@@ -32,7 +32,10 @@ import {
 import { DEV_SEGMENTS } from "../src/dev-segment-fixtures.ts";
 import { DEV_STATEMENTS } from "../src/dev-statement-fixtures.ts";
 import { DEV_STATS_INPUTS } from "../src/dev-stats-fixtures.ts";
-import type { UnavailableEnvelope } from "../src/availability.ts";
+import {
+  FundamentalsDataUnavailableError,
+  type UnavailableEnvelope,
+} from "../src/availability.ts";
 
 const FIXED_NOW = new Date("2026-04-26T15:30:00.000Z");
 const APPLE_ISSUER_ID = DEV_CONSENSUS_INPUTS[0].subject_id;
@@ -175,4 +178,31 @@ test("GET /v1/fundamentals/consensus returns 502 when the consensus repository t
   assert.equal(res.status, 502);
   const body = (await res.json()) as { error: string };
   assert.equal(body.error, "upstream fundamentals data unavailable");
+});
+
+test("GET /v1/fundamentals/consensus maps repository unavailability to a structured response", async (t) => {
+  for (const [reason, retryable, detail, expectedStatus] of [
+    ["provider_error", true, "yfinance consensus endpoint changed shape", 502],
+    ["rate_limited", true, "yfinance rate limited", 429],
+    ["stale_data", false, "consensus snapshot expired", 503],
+  ] as const) {
+    const unavailableConsensus: ConsensusRepository = {
+      async find() {
+        throw new FundamentalsDataUnavailableError(reason, detail, retryable);
+      },
+    };
+    const url = await startServer(t, buildDeps({ consensus: unavailableConsensus }));
+    const res = await fetch(
+      `${url}/v1/fundamentals/consensus?subject_kind=issuer&subject_id=${APPLE_ISSUER_ID}`,
+    );
+    assert.equal(res.status, expectedStatus);
+    const body = (await res.json()) as { error: string; unavailable: UnavailableEnvelope };
+    assert.equal(body.error, "fundamentals consensus unavailable");
+    assert.equal(body.unavailable.outcome, "unavailable");
+    assert.equal(body.unavailable.reason, reason);
+    assert.equal(body.unavailable.subject.id, APPLE_ISSUER_ID);
+    assert.equal(body.unavailable.retryable, retryable);
+    assert.equal(body.unavailable.as_of, FIXED_NOW.toISOString());
+    assert.equal(body.unavailable.detail, detail);
+  }
 });
