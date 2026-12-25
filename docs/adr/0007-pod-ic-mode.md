@@ -38,7 +38,7 @@ It may not assign probabilities or a probability-weighted value, as ADR 0005's s
 
 ### The hurdle is fixed
 
-The required return is ADR 0006's `r`, an owner policy setting, 10% to start. The agent cannot choose it. `run_driver_model` takes no hurdle input and discounts at `REQUIRED_RETURN`, and in Pod IC mode `compute_valuation` takes none either. Every run shows the value it used, labelled owner policy.
+The required return is ADR 0006's `r`, an owner policy setting, 10% to start. The agent cannot choose it. `run_driver_model` takes no hurdle input and discounts at `REQUIRED_RETURN`. Every run shows the value it used, labelled owner policy.
 
 ### An exit multiple needs an anchor
 
@@ -50,6 +50,8 @@ An exit multiple is an agent assumption. It is used only when it falls inside a 
 The same holds for every multiple a run capitalizes with: a SOTP segment's operating income anchors to EV/LTM EBIT, capitalized corporate overhead to EV/LTM EBIT, and a normalized mid-cycle target multiple to EV/LTM EBIT or EV/LTM EBITDA by its margin. "Inside" is judged at the precision the sheet prints, two decimals, so a multiple read off the sheet is inside.
 
 Otherwise the scenario declines and names why: no peer range on file, too few peers, or the multiple outside the range. The run returns the range it checked, each end tagged so the memo can cite it. The dossier holds no multiple history of the company's own yet (ADR 0005's ten years of closes, #605, are not read by chat), so until it does only the peer range anchors.
+
+In Pod IC, `compute_valuation` is not offered, since its grid capitalizes at multiples nothing anchors. Its reverse DCF is already in the dossier.
 
 ### Every input is labelled with its kind and basis
 
