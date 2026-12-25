@@ -39,9 +39,9 @@ export const PEER_COMP_SHEET_VERSION = "peer_comp_sheet.v1";
 
 export const CALENDAR_DAYS_APART = 45;
 
-// A figure ending within 45 days of the sheet's reference end is calendarized with it. The statistics keep to those
-// figures, and so do the driver model's peer anchors (ADR 0007).
-export function endsNearReference(end: string | null, referenceEnd: string | null): boolean {
+// A figure ending within 45 days of the end it is compared with is calendarized with it. The statistics keep to those
+// figures, and the driver model's peer anchors keep to the cells marked in_statistics (ADR 0007).
+function endsNearReference(end: string | null, referenceEnd: string | null): boolean {
   return end !== null && referenceEnd !== null && Math.abs(dayNumber(end) - dayNumber(referenceEnd)) <= CALENDAR_DAYS_APART;
 }
 const ZERO = rational("0")!;
@@ -76,26 +76,34 @@ export type CompStatValue = Readonly<{
   provenance: DerivedProvenance;
 }>;
 
+type CellFigure = Readonly<{
+  company: string;
+  issuer_id: string;
+  status: "ok";
+  value: CompStatValue;
+  // Existing dossier tag ([F#]/[D#]), or undefined when newly derived (tagged by tagPeerCompSheet).
+  tag?: string;
+  period: string;
+  // The end of the period the figure covers.
+  period_end: string | null;
+  formula?: string;
+}>;
+
+type MissingCell = Readonly<{
+  company: string;
+  issuer_id: string;
+  status: "missing";
+  value: null;
+  reason: string;
+}>;
+
 export type CompCell =
-  | Readonly<{
-    company: string;
-    issuer_id: string;
-    status: "ok";
-    value: CompStatValue;
-    // Existing dossier tag ([F#]/[D#]), or undefined when newly derived (tagged by tagPeerCompSheet).
-    tag?: string;
-    period: string;
-    // The end of the period the figure covers; a figure whose end is more than 45 days from the reference end stays out of the statistics.
-    period_end: string | null;
-    formula?: string;
-  }>
-  | Readonly<{
-    company: string;
-    issuer_id: string;
-    status: "missing";
-    value: null;
-    reason: string;
-  }>;
+  | (CellFigure & Readonly<{
+    // Whether the row's statistics count the figure: it ends within 45 days of reference_end, the end it is compared with.
+    in_statistics: boolean;
+    reference_end: string | null;
+  }>)
+  | MissingCell;
 
 export type SubjectVsPeerSpread = Readonly<{
   spread_pp?: CompStatValue;
@@ -403,11 +411,12 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
     }
   }
 
-  const extractCell = (company: CompanyDossier, metricKey: PeerCompMetricKey, unit: DossierUnit): { cell: CompCell; raw: ExactRational | null; column?: Column; currency?: string } => {
+  type Extracted = Readonly<{ cell: MissingCell; raw: null }> | Readonly<{ cell: CellFigure; raw: ExactRational; column: Column; currency?: string }>;
+  const extractCell = (company: CompanyDossier, metricKey: PeerCompMetricKey, unit: DossierUnit): Extracted => {
     const ltmEnd = valuationLtmEnd(company);
     const base = { company: company.company, issuer_id: company.issuer_id };
-    const missing = (reason: string) => ({ cell: { ...base, status: "missing" as const, value: null, reason }, raw: null });
-    const fromExisting = (input: ResolvedCellInput) => {
+    const missing = (reason: string): Extracted => ({ cell: { ...base, status: "missing", value: null, reason }, raw: null });
+    const fromExisting = (input: ResolvedCellInput): Extracted => {
       if (!input.ok) return missing(input.reason);
       const currency = unit === "currency" ? entryCurrency(input.entry) : "USD";
       const prov = provenanceOfEntries([input.entry]);
@@ -504,9 +513,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
 
   const metrics: PeerCompMetricRow[] = PEER_COMP_METRICS.map((spec) => {
     const extracted = selected.map((company) => extractCell(company, spec.key, spec.unit));
-    const shown = extracted.filter((item): item is { cell: Extract<CompCell, { status: "ok" }>; raw: ExactRational; column: Column; currency?: string } =>
-      item.cell.status === "ok" && item.raw !== null,
-    );
+    const shown = extracted.filter((item): item is Extract<Extracted, { raw: ExactRational }> => item.raw !== null);
     // Every statistic spans figures ending within 45 days of the target's own figure in the row, so a peer is compared
     // with the period the target's figure covers. With no target figure, a figure is compared with the target's end of
     // its own column: an LTM figure with its LTM end, a fiscal-year figure (ROIC) with its fiscal year's end.
@@ -573,7 +580,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
       key: spec.key,
       label: spec.label,
       unit: spec.unit,
-      cells: extracted.map((item) => item.cell),
+      cells: extracted.map((item) => item.raw === null ? item.cell : { ...item.cell, in_statistics: endsNearReference(item.cell.period_end, referenceOf(item)), reference_end: referenceOf(item) }),
       peer_median: peerMedian,
       all_group_median: allGroupMedian,
       peer_mean: peerMean,

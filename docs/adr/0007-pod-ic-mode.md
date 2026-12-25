@@ -44,7 +44,7 @@ The required return is ADR 0006's `r`, an owner policy setting, 10% to start. Th
 
 An exit multiple is an agent assumption. It is used only when it falls inside a cited range:
 
-- the peer range: the lowest to the highest value of the same LTM multiple among at least two peers in the turn's calendarized peer comp sheet (EV/LTM EBITDA, EV/LTM EBIT, EV/LTM FCF, or EV/LTM revenue for a revenue-based SOTP segment), counting only the peers the sheet's statistics count: those whose figures end within 45 days of its reference end;
+- the peer range: the lowest to the highest value of the same LTM multiple among at least two peers in the turn's calendarized peer comp sheet (EV/LTM EBITDA, EV/LTM EBIT, EV/LTM FCF, or EV/LTM revenue for a revenue-based SOTP segment), counting only the peers the sheet's statistics count (`in_statistics` on each cell): those whose figures end within 45 days of the target's own figure in that row, or, when the target has none there, of the target's end of the same column (its latest twelve months, or its fiscal year for a fiscal-year figure);
 - or the company's own multiple history.
 
 The same holds for every multiple a run capitalizes with: a SOTP segment's operating income anchors to EV/LTM EBIT, capitalized corporate overhead to EV/LTM EBIT, and a normalized mid-cycle target multiple to EV/LTM EBIT or EV/LTM EBITDA by its margin. "Inside" is judged at the precision the sheet prints, two decimals, so a multiple read off the sheet is inside.

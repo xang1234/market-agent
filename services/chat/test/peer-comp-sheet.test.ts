@@ -176,6 +176,9 @@ test("buildPeerCompSheet: discloses fiscal ends more than 45 days apart and leav
   // BETA (156 days) and GAMMA (181 days) are more than 45 days from ALPHA's 2026-06-30: no peer statistic spans them.
   const opMargin = sheet.metrics.find((m) => m.key === "ltm_operating_margin")!;
   assert.equal(opMargin.cells.filter((c) => c.status === "ok").length, 3, "each company's own figure is still shown");
+  assert.deepEqual(opMargin.cells.map((c) => c.status === "ok" ? [c.company, c.in_statistics, c.reference_end] : [c.company]), [
+    ["ALPHA", true, "2026-06-30"], ["BETA", false, "2026-06-30"], ["GAMMA", false, "2026-06-30"],
+  ], "each figure says whether the statistics count it, and the end it was compared with");
   assert.equal(opMargin.peer_median, null);
   assert.equal(opMargin.peer_mean, null);
   assert.equal(opMargin.subject_vs_peer_median, null);
