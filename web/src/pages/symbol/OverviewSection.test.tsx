@@ -235,3 +235,47 @@ test('Overview cards that fail together are announced once, joined, and a repeat
     restoreGlobals()
   }
 })
+
+test('Overview starts a new symbol\'s scenario modeler over, never with the last symbol\'s inputs', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  const originalFetch = globalThis.fetch
+  const subjectOf = (id: string, name: string): ResolvedSubject => ({ subject_ref: { kind: 'issuer', id }, display_name: name, confidence: 1 })
+  const nvda = subjectOf('22222222-2222-4222-a222-222222222222', 'NVIDIA Corp.')
+  const aapl = subjectOf('33333333-3333-4333-a333-333333333333', 'Apple Inc.')
+  let root: Root | null = null
+  try {
+    globalThis.fetch = async () => new Response('{}', { status: 503, headers: { 'content-type': 'application/json' } })
+    const mountedRoot = createRoot(dom.window.document.getElementById('root')!)
+    root = mountedRoot
+    // The shell keeps one Overview mounted across symbols: only its subject changes.
+    const show = (subject: ResolvedSubject) => act(async () => {
+      mountedRoot.render(
+        <MemoryRouter initialEntries={['/symbol/x/overview']}>
+          <Routes>
+            <Route element={<SubjectOutlet subject={subject} />}>
+              <Route path="/symbol/x/overview" element={<OverviewSection />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      )
+    })
+    const doc = dom.window.document
+    const card = () => doc.querySelector('[data-testid="scenario-modeler-card"]')?.textContent ?? ''
+    await show(nvda)
+    await waitFor(() => assert.match(card(), /No value is shown until these assumptions are yours/))
+    // Picking a preset makes the assumptions the user's (React here sees clicks, not typed input).
+    await act(async () => doc.querySelector<HTMLButtonElement>('[data-testid="scenario-preset-base"]')!.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })))
+    assert.match(card(), /above to compute your scenario/)
+
+    await show(aapl)
+    assert.match(card(), /No value is shown until these assumptions are yours/, "Apple's card does not start from NVIDIA's confirmed assumptions")
+  } finally {
+    if (root !== null) {
+      await act(async () => root?.unmount())
+    }
+    dom.window.close()
+    globalThis.fetch = originalFetch
+    restoreGlobals()
+  }
+})
