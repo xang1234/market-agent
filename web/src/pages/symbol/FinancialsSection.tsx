@@ -130,7 +130,8 @@ export function FinancialsSection() {
   const requestedPeriods =
     periodMode === 'annual'
       ? recentFyPeriods(currentYear, ANNUAL_LOOKBACK_COUNT)
-      : recentFiscalQuarterPeriods(currentYear, LATEST_FISCAL_QUARTER, QUARTER_LOOKBACK_COUNT)
+      : // Fiscal quarters run ahead of the calendar (MSFT's Q1 FY2027 ends in Sep 2026), so they start a year on.
+        recentFiscalQuarterPeriods(currentYear + 1, LATEST_FISCAL_QUARTER, QUARTER_LOOKBACK_COUNT)
 
   const periodSpan =
     periodMode === 'annual' ? `last ${PERIOD_COUNT} FY` : `last ${QUARTER_PERIOD_COUNT} quarters`

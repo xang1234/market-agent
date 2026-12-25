@@ -206,7 +206,8 @@ test('FinancialsSection requests dynamic periods up to current UTC year and swit
     await waitFor(() => {
       assert.ok(
         statementCalls.some(
-          (call) => call.periods[0] === `${currentYear}-Q4` && call.periods.includes(`${currentYear}-Q1`),
+          // Fiscal quarters run ahead of the calendar (MSFT's Q1 FY2027 ends in Sep 2026), so the window starts a year on.
+          (call) => call.periods[0] === `${currentYear + 1}-Q4` && call.periods.includes(`${currentYear}-Q1`),
         ),
       )
     })
