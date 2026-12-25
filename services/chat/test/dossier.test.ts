@@ -621,8 +621,9 @@ const proofAt = (end: string): BalanceLineAbsence => ({
   reported_at: "2026-03-01T00:00:00.000Z", observed_at: "2026-03-02T10:00:00.000Z",
 });
 
-function shapeRead(shape: Shape, absent: Readonly<Record<string, ReadonlyArray<string>>>, ineligible: Readonly<Record<string, ReadonlyArray<string>>> = {}) {
+function shapeRead(shape: Shape, absent: Readonly<Record<string, ReadonlyArray<string>>>, ineligible: Readonly<Record<string, ReadonlyArray<string>>> = {}, extra: ReadonlyArray<FactRow> = []) {
   const rows = [
+    ...extra,
     ...QUARTERS,
     ...YEARS.filter((row) => !(row.period_kind === "point" && row.period_end === FY && row.metric_key !== "shares_outstanding")),
     ...Object.entries(shape.lines).map(([metric, value]) => fact(metric, "point", FY, value, { fiscal_year: 2026, fiscal_period: "FY" })),
@@ -759,6 +760,22 @@ test("a debt-free balance sheet whose 10-K proves every debt component absent ha
 
   const ineligible = shapeRead(shape, Object.fromEntries(debtComponents.map((metric) => [metric, [FY]])), { commercial_paper: [FY] });
   assert.equal(yearOf(ineligible).total_debt, undefined, "a row stored on the date contradicts the proof");
+});
+
+test("a debt-free company's accounting-quality total debt, full EV bridge and net debt / EBITDA rest on the 10-K that proves the zero", () => {
+  const shape: Shape = { lines: { cash_and_equivalents: "25354000", short_term_investments: "5000000" }, dropped: {}, debt: "0", net_cash: "30354000" };
+  const debtComponents = BALANCE_COMPONENTS.filter((component) => component.side === "debt").map((component) => component.metric_key);
+  // FY D&A beside the fixture's operating income, so net debt / EBITDA computes.
+  const proven = shapeRead(shape, Object.fromEntries(debtComponents.map((metric) => [metric, [FY]])), {}, year(FY, 2026, { depreciation_and_amortization: "6000000000" }));
+  const section = proven.companies[0]!.accounting_quality;
+  assert.equal(section.status, "ok");
+  for (const path of ["credit_and_ev.full_ev_bridge.total_debt", "credit_and_ev.full_ev_bridge.enterprise_value", "credit_and_ev.net_debt_to_ebitda"]) {
+    const id = section.data.ids[path];
+    assert.ok(id !== undefined, `${path} is computed: ${JSON.stringify(Object.keys(section.data.ids))}`);
+    assert.ok(derived(proven, id).source_ids.includes(INDEX_SOURCE), `${path} seals the proving 10-K: ${JSON.stringify(derived(proven, id).source_ids)}`);
+  }
+  // Cash has rows of its own and no proof: its sources stay the facts'.
+  assert.ok(!derived(proven, section.data.ids["credit_and_ev.full_ev_bridge.cash_and_investments"]).source_ids.includes(INDEX_SOURCE));
 });
 
 test("an absence proof explains only its own line on its own date, and never a line stored but ineligible there (#853)", () => {

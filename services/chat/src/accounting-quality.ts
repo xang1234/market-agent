@@ -61,6 +61,8 @@ export type QualityValue = Readonly<{
   formula: string;
   period: string;
   operand_fact_ids: ReadonlyArray<string>;
+  // The 10-Ks whose balance sheets prove a line absent (provenAbsent): sources of the figure beside its operands'.
+  proof_source_ids?: ReadonlyArray<string>;
   // The figure's own name when an operand is filed under a narrower concept than its metric's (interest coverage).
   label?: string;
 }>;
@@ -292,6 +294,10 @@ function valueFigure(
     period,
     operand_fact_ids: uniqueFactIds(operands),
   };
+}
+
+function proved(figure: QualityValue, proof: Readonly<{ sources: ReadonlyArray<string> }>): QualityValue {
+  return proof.sources.length > 0 ? { ...figure, proof_source_ids: proof.sources } : figure;
 }
 
 function decline(reason_code: AccountingQualityDeclineCode, subject: string, why: string): QualityDecline {
@@ -855,17 +861,19 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
     const proven = provenAbsent(formulaParts.join(" "), [cashSum, debtSum]);
     if (proven.notes.length > 0) notes.push(...proven.notes);
     const allOperands = [...baseBalanceRows, ...extraRows];
-    const enterpriseValue = valueFigure(
+    const enterpriseValue = proved(valueFigure(
       ev, "currency", `balance sheet at ${bridgeEnd}, market cap at ${marketCap.price_date}`,
       excluded.length === 0 ? proven.formula : `${proven.formula}; leaves out ${excludedNames}, not on file`, allOperands, marketCap.currency,
-    );
+    ), proven);
+    const debtProof = provenAbsent("certified total debt", [debtSum]);
+    const cashProof = provenAbsent("certified cash and investments", [cashSum]);
 
     return {
       kind: "value",
       enterprise_value: excluded.length === 0 ? enterpriseValue : { ...enterpriseValue, label: `Enterprise value excluding ${excludedNames} (not on file)` },
       market_cap: valueFigure(marketCap.value, "currency", `at ${marketCap.price_date}`, "market cap input", [], marketCap.currency),
-      total_debt: valueFigure(debtSum.value, "currency", `at ${bridgeEnd}`, provenAbsent("certified total debt", [debtSum]).formula, debtSum.rows, marketCap.currency),
-      cash_and_investments: valueFigure(cashSum.value, "currency", `at ${bridgeEnd}`, provenAbsent("certified cash and investments", [cashSum]).formula, cashSum.rows, marketCap.currency),
+      total_debt: proved(valueFigure(debtSum.value, "currency", `at ${bridgeEnd}`, debtProof.formula, debtSum.rows, marketCap.currency), debtProof),
+      cash_and_investments: proved(valueFigure(cashSum.value, "currency", `at ${bridgeEnd}`, cashProof.formula, cashSum.rows, marketCap.currency), cashProof),
       preferred_stock: preferredFigure,
       noncontrolling_interest: nciFigure,
       unverified_lines: unverified,
@@ -894,7 +902,7 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
     if (rationalSign(ebitda) <= 0) return decline("nonpositive_denominator", "Net debt / EBITDA", `${fyLabel} EBITDA (operating income + D&A) is not positive`);
     const netDebt = sub(debtSum.value, cashSum.value);
     const proven = provenAbsent("(certified total debt − certified cash) / (operating income + D&A)", [cashSum, debtSum]);
-    return valueFigure(div(netDebt, ebitda), "multiple", fyLabel, proven.formula, used);
+    return proved(valueFigure(div(netDebt, ebitda), "multiple", fyLabel, proven.formula, used), proven);
   })();
 
   const interestCoverage: QualityFigure = (() => {

@@ -1914,7 +1914,7 @@ function accountingQualitySection(read: CompanyRead, rows: ReadonlyArray<FactRow
       ids[path] = capId;
       continue;
     }
-    const own = derivedProvenance(figure.operand_fact_ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])));
+    const own = derivedProvenance(figure.operand_fact_ids.flatMap((id) => (byId.has(id) ? [byId.get(id)!] : [])), figure.proof_source_ids);
     const onCap = cap !== undefined && (key === "fcf_less_sbc_yield" || key === "enterprise_value");
     ids[path] = book.derivedEntry({
       kind: "derived", company: company.label, issuer_id: company.issuer_id, label: figure.label ?? QUALITY_LABELS[key] ?? key, period: figure.period,
