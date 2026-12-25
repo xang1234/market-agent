@@ -341,3 +341,27 @@ test("buildPeerCompSheet: a fiscal-year figure is compared with the target's fis
   assert.equal(untargeted.status, "ok");
   assert.equal(untargeted.metrics.find((m) => m.key === "roic")!.all_group_median?.numeric_value, "26", "ALPHA's 32% and BETA's 20%");
 });
+
+test("buildPeerCompSheet: a fiscal year ending after the quarters on file is the latest twelve months, as the valuation takes it", () => {
+  // Between a 10-K and the next 10-Q: quarters only through Q3 (2025-09-30) beside a fiscal year ending 2025-12-31.
+  const q3 = ["2025-03-31", "2025-06-30", "2025-09-30"];
+  const year = ["2025-12-31", "2024-12-31"] as const;
+  const sheet = buildPeerCompSheet(
+    buildThreePeerDossier(
+      { ALPHA: year, BETA: year, GAMMA: year },
+      { ALPHA: quartersTo(q3, "100000000000"), BETA: quartersTo(q3, "50000000000"), GAMMA: quartersTo(q3, "200000000000") },
+    ),
+    { target: "ALPHA" },
+  );
+  assert.equal(sheet.status, "ok");
+  assert.equal(sheet.reference_ltm_end_date, "2025-12-31");
+  const alphaRevenue = sheet.metrics.find((m) => m.key === "ltm_revenue")!.cells.find((c) => c.company === "ALPHA")!;
+  assert.equal(alphaRevenue.status === "ok" ? alphaRevenue.period_end : null, "2025-12-31");
+  assert.equal(alphaRevenue.status === "ok" ? alphaRevenue.value.numeric_value : null, "100000000000", "the fiscal year's revenue");
+  const multiples = sheet.metrics.filter((m) => ["ev_to_ltm_revenue", "ev_to_ltm_ebit", "ev_to_ltm_fcf"].includes(m.key));
+  assert.equal(multiples.length, 3);
+  for (const row of multiples) {
+    assert.equal(row.note, undefined, `${row.key} leaves no figure out`);
+    assert.ok(row.peer_median !== null, `${row.key} has a peer median`);
+  }
+});

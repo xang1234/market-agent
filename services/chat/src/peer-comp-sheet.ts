@@ -239,10 +239,15 @@ function picked(entry: NumericEntry | undefined, column: Column, end: string | n
   return entry && value !== null ? { ok: true, value, entry, tag: entry.id, end, column } : null;
 }
 
+// The latest twelve months end at the later of the grid's quarter LTM and the fiscal year, as valuationSection takes them:
+// between a 10-K and the next 10-Q, the quarters on file can stop at Q3 while the fiscal year runs to Q4.
 function pickFrom(from: Column, dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {
-  if (from === "FY") return picked(numericEntry(dossier, annualId(company, fyMetric)), "FY") ?? { ok: false, reason: `${fyMetric} is not on file` };
+  const fy = picked(numericEntry(dossier, annualId(company, fyMetric)), "FY");
+  if (from === "FY") return fy ?? { ok: false, reason: `${fyMetric} is not on file` };
   const grid = ltmGridId(company, line, column);
-  return picked(numericEntry(dossier, grid.id), "LTM") ?? { ok: false, reason: grid.reason ?? `${line} ${column} is not formed` };
+  const ltm = picked(numericEntry(dossier, grid.id), "LTM");
+  if (ltm?.end != null && fy?.end != null && fy.end > ltm.end) return { ...fy, column: "LTM" };
+  return ltm ?? { ok: false, reason: grid.reason ?? `${line} ${column} is not formed` };
 }
 
 function pickLtmOrFy(dossier: TurnDossier, company: CompanyDossier, line: LineKey, column: "ltm" | "ltm_yoy", fyMetric: PeriodMetric): ResolvedCellInput {

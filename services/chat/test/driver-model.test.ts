@@ -13,7 +13,7 @@ import {
   type DriverValue,
   type Given,
 } from "../src/driver-model.ts";
-import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, year } from "./dossier-fixtures.ts";
+import { AS_OF, companyRead, fact, ok, PRICE_SOURCE, quarter, year } from "./dossier-fixtures.ts";
 
 const filed = (value: string): Given => ({ value, kind: "reported_fact" });
 const observed = (value: string): Given => ({ value, kind: "market_observation" });
@@ -334,7 +334,7 @@ test("computeRiskRewardSkew: computes exact upside/downside and skew ratio acros
 // Three companies, as the peer comp sheet tests build them. ALPHA (the subject): EV 900B; BETA:
 // EV/FCF 25x, EV/LTM revenue 10x, EV/EBIT 20x, EV/EBITDA 16.67x; GAMMA: EV/FCF 20x, EV/revenue 4x,
 // EV/EBIT 20x, no D&A so no EV/EBITDA.
-function issuer(ticker: string, o: Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex: string; shares: string; cash: string; debt: string; price: string }>, segments: ReadonlyArray<SegmentFactRow> = []): CompanyRead {
+function issuer(ticker: string, o: Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex: string; shares: string; cash: string; debt: string; price: string }>, segments: ReadonlyArray<SegmentFactRow> = [], extra: ReadonlyArray<FactRow> = []): CompanyRead {
   const listingId = stableUuid(`driver-test:listing:${ticker}`);
   const rows: FactRow[] = [
     ...year(o.fyEnd, 2026, {
@@ -345,6 +345,7 @@ function issuer(ticker: string, o: Readonly<{ fyEnd: string; revenue: string; op
     fact("cash_and_equivalents", "point", o.fyEnd, o.cash, { fiscal_year: 2026, fiscal_period: "FY" }),
     fact("total_debt", "point", o.fyEnd, o.debt, { fiscal_year: 2026, fiscal_period: "FY" }),
     fact("shares_outstanding", "point", "2026-07-01", o.shares, { fiscal_year: 2026, fiscal_period: "Q2", reported_at: "2026-07-15T00:00:00.000Z" }),
+    ...extra,
   ].map((row) => ({ ...row, fact_id: stableUuid(`driver-test:fact:${ticker}:${row.metric_key}:${row.period_kind}:${row.period_end}`), source_id: stableUuid(`driver-test:source:${ticker}`) }));
   return companyRead(rows, {
     issuer_id: stableUuid(`driver-test:${ticker}`),
@@ -423,6 +424,30 @@ test("runDriverModelTool: anchors only to peers the sheet calendarizes with the 
   assert.equal(run.status, "declined", JSON.stringify(run));
   assert.equal((run as { reason_code: string }).reason_code, "no_peer_anchor");
   assert.match((run as { text: string }).text, /GAMMA ends 2025-12-31, more than 45 days from 2026-06-30/u);
+});
+
+test("runDriverModelTool: anchors when the quarters on file stop before a later fiscal year, as between a 10-K and the next 10-Q", () => {
+  // Quarters only through Q3 (2025-09-30) beside a fiscal year ending 2025-12-31: the multiples are the fiscal year's, and so
+  // is the sheet's latest twelve months.
+  const throughQ3 = (revenue: string): FactRow[] => [
+    ...year("2024-12-31", 2025, { revenue }),
+    ...["03-31", "06-30", "09-30"].flatMap((day, index) => [
+      ...quarter(`2025-${day}`, 2026, `Q${index + 1}`, { revenue: String(BigInt(revenue) / 4n) }),
+      ...quarter(`2024-${day}`, 2025, `Q${index + 1}`, { revenue: String(BigInt(revenue) / 4n) }),
+    ]),
+  ];
+  const fyEnd = "2025-12-31";
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      issuer("ALPHA", { fyEnd, revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" }, [], throughQ3("100000000000")),
+      issuer("BETA", { ...BETA, fyEnd }, [], throughQ3(BETA.revenue)),
+      issuer("GAMMA", { ...GAMMA, fyEnd }, [], throughQ3(GAMMA.revenue)),
+    ],
+  });
+  const run = runDriverModelTool(dossier, drivers());
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  assert.equal(run.result.inputs.find((item) => item.label === "Exit multiple (ev_to_fcf)")!.basis, "anchored to the peer EV / LTM FCF 20.00x (GAMMA) to 25.00x (BETA) across 2 peers");
 });
 
 test("runDriverModelTool: an override is the agent's assumption and binds no fact", () => {
