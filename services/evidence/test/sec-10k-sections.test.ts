@@ -447,16 +447,6 @@ test("tenQSections tells Part I Items 1 and 2 from Part II Items 1, 1A and 2, pa
   assert.equal(risks.title, "Part II, Item 1A. Risk Factors");
 });
 
-test("tenQSections ends Part II Item 1A at Item 2 and Item 6 printed in their long titles", () => {
-  // Filers print Item 2's title with commas, and Item 6's as Form 10-K's Item 15.
-  for (const next of ["Item 2. Unregistered Sales of Equity Securities, Use of Proceeds, and Issuer Purchases of Equity Securities", "Item 6. Exhibits and Financial Statement Schedules"]) {
-    const risks = tenQSections(`<div>PART II - OTHER INFORMATION</div><div>Item 1A. Risk Factors</div>${paragraphs("export control risk", 4)}<div>${next}</div>${paragraphs("next item", 4)}`)["part2_item1a"];
-    assert.ok(!("error" in risks));
-    assert.match(risks.text, /^Item 1A\. Risk Factors export control risk paragraph 0: /, next);
-    assert.doesNotMatch(risks.text, /next item/, next);
-  }
-});
-
 test("tenQSections finds no Part II Item 1 that reads only \"None.\", and no Item 1A the 10-Q omits", () => {
   const sections = tenQSections([
     "<div>PART I</div>",

@@ -125,9 +125,7 @@ function headedItem(block: string): Heading | null {
 // A 10-Q's items, each by its Part and title, since Part I and Part II both
 // number from Item 1. The Part may share the heading's block ("PART II -
 // OTHER INFORMATION Item 1. Legal Proceedings") or head a block of its own,
-// which ends the item before it, as "SIGNATURES" ends the last. Commas drop
-// out of the matched letters, so "Securities, Use of Proceeds, and Issuer
-// Purchases" reads with its "and"s optional.
+// which ends the item before it, as "SIGNATURES" ends the last.
 const PART_I = "(?:parti(?:financialinformation)?)?";
 const PART_II = "(?:partii(?:otherinformation)?)?";
 const TEN_Q_HEADINGS = ([
@@ -137,11 +135,11 @@ const TEN_Q_HEADINGS = ([
   ["part1_item4", PART_I, "4", "controlsandprocedures"],
   ["part2_item1", PART_II, "1", "legalproceedings"],
   ["part2_item1a", PART_II, "1a", "riskfactors"],
-  ["part2_item2", PART_II, "2", "(?:unregisteredsalesofequitysecurities(?:(?:and)?useofproceeds)?(?:(?:and)?issuerpurchasesofequitysecurities)?|issuerpurchasesofequitysecurities)"],
+  ["part2_item2", PART_II, "2", "(?:unregisteredsalesofequitysecurities(?:anduseofproceeds)?(?:andissuerpurchasesofequitysecurities)?|issuerpurchasesofequitysecurities)"],
   ["part2_item3", PART_II, "3", "defaultsuponseniorsecurities"],
   ["part2_item4", PART_II, "4", "(?:minesafetydisclosures?|removedandreserved)"],
   ["part2_item5", PART_II, "5", "otherinformation"],
-  ["part2_item6", PART_II, "6", "exhibits?(?:andfinancialstatementschedules?)?"],
+  ["part2_item6", PART_II, "6", "exhibits?"],
 ] as const).map(([item, part, number, title]) => ({
   item,
   part: new RegExp(`^${part}(?=${LABEL}\\d)`),
