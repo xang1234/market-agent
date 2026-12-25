@@ -364,4 +364,34 @@ test("hydrating a company's segments stores its latest 10-K's segment revenue on
     ]);
     assert.deepEqual(await hydrateSecIssuerSegments(db, { issuerId: EXPANDED, secClient: expandedClient }), { status: "empty", reason: "latest_10k_on_file" });
   });
+
+  await t.test("a 10-K read before for business revenue alone stores its operating income and geographic revenue when read again, and says it stored only those", async () => {
+    const UPGRADED = "35000000-0000-4000-8000-000000000011";
+    const UPGRADED_ACC = "0001628280-26-009911";
+    await db.query(`insert into issuers (issuer_id, legal_name, cik) values ($1, 'Upgraded Corp.', '1000011')`, [UPGRADED]);
+    const fy25 = ["2025-01-01", "2025-12-31"] as const;
+    const revenueOnly = [
+      context("b_cloud", ...fy25, [segmentOf("Cloud")]),
+      fact("RevenueFromContractWithCustomerExcludingAssessedTax", "b_cloud", "800000000"),
+    ];
+    const read = (xbrl: string): SecArchiveClient => ({
+      fetchSubmissions: async () => ({ filings: { recent: { accessionNumber: [UPGRADED_ACC], form: ["10-K"], primaryDocument: ["up-20251231.htm"], filingDate: ["2026-02-15"] } } }),
+      fetchFiling: async (input: FetchFilingInput) => ({ bytes: new TextEncoder().encode(xbrl), contentType: "application/xml", retrievedAt: RETRIEVED_AT, url: filingArchiveUrl(input) }),
+    });
+    assert.deepEqual(await hydrateSecIssuerSegments(db, { issuerId: UPGRADED, secClient: read(instance(revenueOnly)) }), {
+      status: "stored", rows: [{ segment: "Cloud", fiscal_year: 2025, axis: "business", metric_key: "revenue" }],
+    });
+    const expanded = instance([
+      ...revenueOnly,
+      fact("OperatingIncomeLoss", "b_cloud", "310000000"),
+      context("g_us", ...fy25, [["srt:StatementGeographicalAxis", "country:US"]]),
+      fact("RevenueFromContractWithCustomerExcludingAssessedTax", "g_us", "550000000"),
+    ]);
+    const again = await hydrateSecIssuerSegments(db, { issuerId: UPGRADED, secClient: read(expanded) });
+    assert.equal(again.status, "stored");
+    assert.deepEqual(again.status === "stored" ? [...again.rows].sort((a, b) => a.axis.localeCompare(b.axis) || a.metric_key.localeCompare(b.metric_key)) : again, [
+      { segment: "Cloud", fiscal_year: 2025, axis: "business", metric_key: "operating_income" },
+      { segment: "US", fiscal_year: 2025, axis: "geography", metric_key: "revenue" },
+    ]);
+  });
 });

@@ -179,17 +179,18 @@ export type SecArchiveClient = {
 };
 
 /**
- * Stores the business-segment revenue of the issuer's latest 10-K, in one
- * transaction: its segments, defined as of the 10-K's period end, and a fact
- * per segment and fiscal year. Stored with every row the filing states, stored
- * now or before; empty for a frozen golden issuer, one with no usable CIK or
- * 10-K, an instance too large to read, or a filing with no business segments.
- * A failure fetching or storing throws.
+ * Stores the segment figures of the issuer's latest 10-K, in one transaction:
+ * its segments, defined as of the 10-K's period end, and a fact per segment,
+ * metric and fiscal year. Stored with the rows this read stored, so a 10-K read
+ * before stores what a newer extraction reads in it (operating income,
+ * geographic revenue); empty for a frozen golden issuer, one with no usable CIK
+ * or 10-K, an instance too large to read, a filing with no business segments,
+ * or one whose every row is on file. A failure fetching or storing throws.
  */
 export async function hydrateSecIssuerSegments(
   db: QueryExecutor,
   input: { issuerId: string; secClient: SecArchiveClient; logger?: Pick<Console, "warn"> },
-): Promise<Outcome<Readonly<{ segment: string; fiscal_year: number }>>> {
+): Promise<Outcome<Readonly<{ segment: string; fiscal_year: number; axis: SegmentAxisKind; metric_key: SegmentMetricKey }>>> {
   if (FROZEN_ISSUER_IDS.has(input.issuerId)) return { status: "empty", reason: "frozen_issuer" };
   const { rows: [issuer] } = await db.query<{ cik: string | null }>(`select cik from issuers where issuer_id = $1`, [input.issuerId]);
   const cik = Number(issuer?.cik);
@@ -235,19 +236,17 @@ export async function hydrateSecIssuerSegments(
     });
     const definedAt = `${read.period_end}T00:00:00.000Z`;
     const segmentIds = new Map<string, string>();
-    let insertedCount = 0;
     for (const axis of ["business", "geography"] as const) {
       const names = [...new Set(rows.filter((row) => row.axis === axis).map((row) => row.segment))];
       if (names.length === 0) continue;
-      const segmentRows = (await tx.query<{ name: string; segment_id: string; inserted: boolean }>(
+      const segmentRows = (await tx.query<{ name: string; segment_id: string }>(
         `insert into segments (issuer_id, axis, name, definition_as_of)
          select $1::uuid, $2, name, $4::timestamptz from unnest($3::text[]) as name
          on conflict (issuer_id, axis, name, definition_as_of) do update set name = excluded.name
-         returning name, segment_id::text as segment_id, (xmax = 0) as inserted`,
+         returning name, segment_id::text as segment_id`,
         [input.issuerId, axis, names, definedAt],
       )).rows;
       for (const row of segmentRows) segmentIds.set(`${axis}|${row.name}`, row.segment_id);
-      insertedCount += segmentRows.filter((row) => row.inserted).length;
     }
     const metricKeys = [...new Set(rows.map((row) => row.metric_key))];
     const metricRows = (await tx.query<{ metric_key: string; metric_id: string }>(
@@ -258,6 +257,7 @@ export async function hydrateSecIssuerSegments(
     for (const key of metricKeys) {
       if (!metricIds.has(key)) throw new Error(`metric '${key}' missing from db/seed/metrics.sql`);
     }
+    const storedRows: Array<Readonly<{ segment: string; fiscal_year: number; axis: SegmentAxisKind; metric_key: SegmentMetricKey }>> = [];
     for (const row of rows) {
       const { rows: [inserted] } = await tx.query<{ fact_id: string }>(
         `insert into facts (subject_kind, subject_id, metric_id, period_kind, period_start, period_end, fiscal_year, fiscal_period,
@@ -272,7 +272,7 @@ export async function hydrateSecIssuerSegments(
       );
       // A fact stored before carries the proof it was stored with.
       if (inserted === undefined) continue;
-      insertedCount += 1;
+      storedRows.push({ segment: row.segment, fiscal_year: row.fiscal_year, axis: row.axis, metric_key: row.metric_key });
       await recordFactPrecisionAttestation(tx, {
         fact_id: inserted.fact_id,
         precision_class: "source_token_preserved",
@@ -282,8 +282,6 @@ export async function hydrateSecIssuerSegments(
         validation_method: "sec_xbrl_instance_token.v1",
       });
     }
-    if (insertedCount === 0) return { status: "empty", reason: "latest_10k_on_file" };
-    const stated = (row: SegmentFact) => ({ segment: row.segment, fiscal_year: row.fiscal_year });
-    return { status: "stored", rows: [stated(rows[0]), ...rows.slice(1).map(stated)] };
+    return isNonEmpty(storedRows) ? { status: "stored", rows: storedRows } : { status: "empty", reason: "latest_10k_on_file" };
   });
 }

@@ -1,6 +1,6 @@
 // Fetches what a turn's companies lack before the turn reads them: SEC
 // filings for a company with none on file, its latest 8-Ks and its latest
-// 10-K's segment revenue when none recent are (#853), daily bars for one whose
+// 10-K's segment figures when none recent are (#853), daily bars for one whose
 // listing lacks a bar from the last completed regular session or two years of
 // them (#940), and the split history of a listing not checked through the cutoff
 // (#851), so a ticker named in chat is answered and valued from its own data
@@ -309,7 +309,8 @@ const TURN_READS: ReadonlyArray<Readonly<{
 }>> = [
   { dep: "fetchFilings", provider: "sec", key: "sec", tool_name: "fetch_filings", noun: "filings", label: "Fetching filings for", lacking: issuersWithoutFilings },
   { dep: "fetchEvents", provider: "sec", key: "8k", tool_name: "fetch_events", noun: "recent 8-K filings", label: "Fetching recent 8-K filings for", lacking: issuersWithoutRecent8k },
-  { dep: "fetchSegments", provider: "sec", key: "segments", tool_name: "fetch_segments", noun: "segment revenue", label: "Fetching segment revenue for", lacking: issuersWithoutSegments },
+  // A 10-K read again may hold nothing new, so its empty answer says no new figures, not none.
+  { dep: "fetchSegments", provider: "sec", key: "segments", tool_name: "fetch_segments", noun: "new segment figures", label: "Fetching segment figures for", lacking: issuersWithoutSegments },
   { dep: "fetchConsensus", provider: "dev_providers", key: "consensus", tool_name: "fetch_consensus", noun: "analyst consensus", label: "Fetching analyst consensus for", lacking: issuersWithoutConsensus },
 ];
 
@@ -480,18 +481,34 @@ async function issuersWithoutRecent8k(db: Pick<QueryExecutor, "query">, issuerId
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
 }
 
-// The companies with no business segment on file that a 10-K defined in the 15
-// months to the cutoff: after that, a newer 10-K is due. Frozen golden issuers
-// are skipped, as above.
+// The companies whose segment figures from a 10-K that defined its segments in
+// the 15 months to the cutoff lack business revenue, or both segment operating
+// income and geographic revenue, as a 10-K read before those two were read
+// does: after 15 months a newer 10-K is due, and before it the same 10-K is
+// read again (hydrateSecIssuerSegments stores what it lacks). Either newer
+// kind on file shows the 10-K was read for both. Frozen golden issuers are
+// skipped, as above.
+// ponytail: a 10-K that states neither is read again each EMPTY_COOLDOWN_MS a
+// turn names its company; recording which extraction read an accession is the
+// upgrade if SEC load matters.
 async function issuersWithoutSegments(db: Pick<QueryExecutor, "query">, issuerIds: ReadonlyArray<string>, cutoff: string): Promise<Set<string>> {
   const live = issuerIds.filter((id) => !FROZEN_ISSUER_IDS.has(id));
   if (live.length === 0) return new Set();
   const { rows } = await db.query<{ issuer_id: string }>(
-    `select issuer.id::text as issuer_id
+    `with recent as (
+       select issuer.id as issuer_id, sg.segment_id, sg.axis
+         from unnest($1::uuid[]) as issuer(id)
+         join segments sg on sg.issuer_id = any(issuer_family_ids(issuer.id))
+        where sg.definition_as_of > $2::timestamptz - interval '15 months'
+     )
+     select issuer.id::text as issuer_id
        from unnest($1::uuid[]) as issuer(id)
-      where not exists (select 1 from segments sg
-                         where sg.issuer_id = any(issuer_family_ids(issuer.id)) and sg.axis = 'business'
-                           and sg.definition_as_of > $2::timestamptz - interval '15 months')`,
+      where not exists (select 1 from recent r where r.issuer_id = issuer.id and r.axis = 'business')
+         or not exists (select 1 from recent r
+                         where r.issuer_id = issuer.id
+                           and (r.axis = 'geography'
+                                or exists (select 1 from facts f join metrics m on m.metric_id = f.metric_id and m.metric_key = 'operating_income'
+                                            where f.subject_kind = 'segment' and f.subject_id = r.segment_id)))`,
     [live, cutoff],
   );
   return new Set(rows.map((row) => row.issuer_id.toLowerCase()));
