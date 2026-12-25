@@ -155,6 +155,11 @@ test('buildScenarioExportRows labels each baseline source and the scenario as th
   assert.match(flat, /Your Scenario Outputs/)
   assert.doesNotMatch(flat, /Reported|EBITDA/)
 
+  const eur = buildScenarioExportRows({ subjectLabel: 'SAP', baseline: { ...BASELINE, currency: 'EUR' }, sources, assumptions, result }).map((r) => r.join(' | ')).join('\n')
+  assert.match(eur, /Net Cash \(EUR M\) \| Base Revenue \(EUR M\)/)
+  assert.match(eur, /Year-5 Revenue \(EUR M\)[\s\S]*Year-5 FCF \(EUR M\)/)
+  assert.doesNotMatch(eur, /\$M/)
+
   const unconfirmed = buildScenarioExportRows({ subjectLabel: 'NVDA', baseline: BASELINE, sources, assumptions, result: null })
   assert.doesNotMatch(unconfirmed.map((r) => r.join(' | ')).join('\n'), /Outputs|Value \/ Share/)
 })

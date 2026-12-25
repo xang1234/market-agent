@@ -19,12 +19,12 @@ const BASELINE = {
 }
 const SOURCES = { currentPrice: 'Quote', dilutedSharesMillions: 'Reported FY2027', baseRevenueMillions: 'Reported FY2027' }
 
-async function renderCard(sources: Record<string, string> = SOURCES) {
+async function renderCard(sources: Record<string, string> = SOURCES, baseline = BASELINE) {
   const container = document.createElement('div')
   document.body.append(container)
   const root = createRoot(container)
   await act(async () => {
-    root.render(<ScenarioModelerCard subjectLabel="NVDA" initialBaseline={BASELINE} sources={sources} />)
+    root.render(<ScenarioModelerCard subjectLabel="NVDA" initialBaseline={baseline} sources={sources} />)
   })
   const doc = document
   const card = () => doc.querySelector('[data-testid="scenario-modeler-card"]')!
@@ -86,6 +86,28 @@ test('ScenarioModelerCard labels each baseline value with its source, and net ca
     await view.type('scenario-baseline-revenue', '2500')
     assert.equal(view.sourceOf('scenario-baseline-netcash'), 'Your input')
     assert.equal(view.sourceOf('scenario-baseline-revenue'), 'Your input')
+  } finally {
+    await view.cleanup()
+  }
+})
+
+test('ScenarioModelerCard names the listing currency on every amount in millions, and a cleared value as missing', async () => {
+  const view = await renderCard(SOURCES, { ...BASELINE, currency: 'EUR' })
+  const labelOf = (inputId: string) => view.doc.getElementById(inputId)?.closest('label')?.textContent ?? ''
+  try {
+    assert.match(labelOf('scenario-baseline-netcash'), /Net Cash \(EUR M, debt negative\)/)
+    assert.match(labelOf('scenario-baseline-revenue'), /Base Revenue \(EUR M\)/)
+
+    await view.type('scenario-baseline-netcash', '1000')
+    await view.click('scenario-confirm')
+    assert.match(view.byTestId('scenario-outputs')?.textContent ?? '', /Year-5 Revenue \(EUR M\).*Year-5 FCF \(EUR M\)/)
+    assert.doesNotMatch(view.text(), /\$M/)
+
+    // A value the user clears is missing again, not theirs.
+    await view.type('scenario-baseline-netcash', '')
+    await view.type('scenario-baseline-revenue', '')
+    assert.equal(view.sourceOf('scenario-baseline-netcash'), 'Not certified · enter yours')
+    assert.equal(view.sourceOf('scenario-baseline-revenue'), 'Enter yours')
   } finally {
     await view.cleanup()
   }

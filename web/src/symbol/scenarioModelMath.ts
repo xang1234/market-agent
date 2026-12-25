@@ -300,7 +300,7 @@ export function buildScenarioExportRows(input: {
 
   const rows: string[][] = [
     ['Your Scenario Model', subjectLabel, 'Multiple basis: EV/FCF', `Horizon: ${SCENARIO_HORIZON_YEARS}Y`],
-    ['Baseline', 'Price', 'Diluted Shares (M)', 'Net Cash ($M)', 'Base Revenue ($M)'],
+    ['Baseline', 'Price', 'Diluted Shares (M)', `Net Cash (${baseline.currency} M)`, `Base Revenue (${baseline.currency} M)`],
     [
       baseline.currency,
       fmtNum(baseline.currentPrice),
@@ -328,8 +328,8 @@ export function buildScenarioExportRows(input: {
     rows.push(
       [],
       ['Your Scenario Outputs', 'Bear', 'Base', 'Bull'],
-      ['Year-5 Revenue ($M)', ...result.ordered.map((c) => c.year5RevenueMillions.toFixed(2))],
-      ['Year-5 FCF ($M)', ...result.ordered.map((c) => c.year5FcfMillions.toFixed(2))],
+      [`Year-5 Revenue (${baseline.currency} M)`, ...result.ordered.map((c) => c.year5RevenueMillions.toFixed(2))],
+      [`Year-5 FCF (${baseline.currency} M)`, ...result.ordered.map((c) => c.year5FcfMillions.toFixed(2))],
       ['Year-5 Exit Value / Share', ...result.ordered.map((c) => c.exitValuePerShare.toFixed(2))],
       ['Implied Value / Share (PV)', ...result.ordered.map((c) => c.pvValuePerShare.toFixed(2))],
       ['Conditional Price Gap (V-P)/P (%)', ...result.ordered.map((c) => fmtNum(c.conditionalPriceGapPct))],

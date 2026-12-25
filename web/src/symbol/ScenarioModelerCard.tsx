@@ -128,9 +128,9 @@ export function ScenarioModelerCard({
   }
 
   const fieldSource = (field: ScenarioBaselineField): string => {
-    if (field in overrides) return 'Your input'
-    if (sources[field]) return sources[field]
-    return field === 'netCashMillions' ? 'Not certified · enter yours' : 'Enter yours'
+    // A value the user cleared is missing again, not theirs.
+    if (field in overrides) return overrides[field] === null ? missingSource(field) : 'Your input'
+    return sources[field] ?? missingSource(field)
   }
 
   function currentSources(): ScenarioBaselineSources {
@@ -203,7 +203,7 @@ export function ScenarioModelerCard({
           />
           <BaselineInput
             id="scenario-baseline-netcash"
-            label="Net Cash ($M, debt negative)"
+            label={`Net Cash (${baseline.currency} M, debt negative)`}
             source={fieldSource('netCashMillions')}
             value={baseline.netCashMillions}
             step={10}
@@ -211,7 +211,7 @@ export function ScenarioModelerCard({
           />
           <BaselineInput
             id="scenario-baseline-revenue"
-            label="Base Revenue ($M)"
+            label={`Base Revenue (${baseline.currency} M)`}
             source={fieldSource('baseRevenueMillions')}
             value={baseline.baseRevenueMillions}
             step={10}
@@ -345,7 +345,7 @@ export function ScenarioModelerCard({
               <tbody>
                 {OUTPUT_ROWS.map((row) => (
                   <tr key={row.label} className="border-b border-line/60 last:border-b-0">
-                    <td className="py-1.5 pr-3 text-fg-soft">{row.label}</td>
+                    <td className="py-1.5 pr-3 text-fg-soft">{row.inMillions ? `${row.label} (${baseline.currency} M)` : row.label}</td>
                     {result.ordered.map((c) => (
                       <td
                         key={c.key}
@@ -370,15 +370,19 @@ export function ScenarioModelerCard({
   )
 }
 
+const missingSource = (field: ScenarioBaselineField) => (field === 'netCashMillions' ? 'Not certified · enter yours' : 'Enter yours')
+
 const millions = (value: number) => value.toLocaleString('en-US', { maximumFractionDigits: 1 })
 
 const OUTPUT_ROWS: ReadonlyArray<{
   label: string
   testId?: string
+  // An amount in millions of the listing currency, named in its label.
+  inMillions?: true
   format: (c: ScenarioCaseResult, currency: string) => string
 }> = [
-  { label: 'Year-5 Revenue ($M)', format: (c) => millions(c.year5RevenueMillions) },
-  { label: 'Year-5 FCF ($M)', format: (c) => millions(c.year5FcfMillions) },
+  { label: 'Year-5 Revenue', inMillions: true, format: (c) => millions(c.year5RevenueMillions) },
+  { label: 'Year-5 FCF', inMillions: true, format: (c) => millions(c.year5FcfMillions) },
   { label: 'Year-5 Exit Value / Share', format: (c, cur) => formatCurrency2(c.exitValuePerShare, cur) },
   { label: 'Value / Share (PV)', testId: 'scenario-pv', format: (c, cur) => formatCurrency2(c.pvValuePerShare, cur) },
   { label: '(V − P) / P', testId: 'scenario-gap', format: (c) => formatSignedPct(c.conditionalPriceGapPct) },
