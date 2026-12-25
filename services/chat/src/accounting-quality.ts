@@ -833,40 +833,36 @@ export function computeAccountingQuality(input: AccountingQualityInput): Section
       return decline("incompatible_currency", "Full enterprise value bridge", `preferred stock or noncontrolling interest is not in ${marketCap.currency}`);
     }
 
-    const unverified: EvBridgeUnverifiedLine[] = [];
-    const notes: string[] = [];
+    // No balance-sheet read records preferred stock or NCI as absent (balance_line_absences covers cash and debt lines), so
+    // a line not on file is never counted as zero: the bridge leaves it out and its label names it.
     let ev = sub(add(marketCap.value, debtSum.value), cashSum.value);
     const formulaParts = ["market cap", "+ certified total debt", "− certified cash and investments"];
-
-    let preferredFigure: QualityValue | null = null;
-    if (prefRow !== undefined) {
-      const val = rational(prefRow.value)!;
+    const extra = (row: FactRow | undefined, name: string): QualityValue | null => {
+      if (row === undefined) return null;
+      const val = rational(row.value)!;
       ev = add(ev, val);
-      formulaParts.push("+ preferred stock");
-      preferredFigure = valueFigure(val, "currency", `at ${bridgeEnd}`, "preferred stock on balance sheet", [prefRow], marketCap.currency);
-    } else {
-      unverified.push("preferred_stock");
-      notes.push(`Preferred stock at ${bridgeEnd} is not on file (excluded from EV, not assumed zero).`);
-    }
-
-    let nciFigure: QualityValue | null = null;
-    if (nciRow !== undefined) {
-      const val = rational(nciRow.value)!;
-      ev = add(ev, val);
-      formulaParts.push("+ noncontrolling interest");
-      nciFigure = valueFigure(val, "currency", `at ${bridgeEnd}`, "noncontrolling interest on balance sheet", [nciRow], marketCap.currency);
-    } else {
-      unverified.push("noncontrolling_interest");
-      notes.push(`Noncontrolling interest at ${bridgeEnd} is not on file (excluded from EV, not assumed zero).`);
-    }
+      formulaParts.push(`+ ${name}`);
+      return valueFigure(val, "currency", `at ${bridgeEnd}`, `${name} on balance sheet`, [row], marketCap.currency);
+    };
+    const preferredFigure = extra(prefRow, "preferred stock");
+    const nciFigure = extra(nciRow, "noncontrolling interest");
+    const excluded = ([[prefRow, "preferred_stock", "preferred stock"], [nciRow, "noncontrolling_interest", "noncontrolling interest"]] as const)
+      .filter(([row]) => row === undefined);
+    const unverified = excluded.map(([, key]) => key);
+    const excludedNames = listed(excluded.map(([, , name]) => name));
+    const notes = excluded.map(([, , name]) => `${name[0]!.toUpperCase()}${name.slice(1)} at ${bridgeEnd} is not on file and no balance-sheet read proves it absent, so the enterprise value leaves it out (not assumed zero).`);
 
     const proven = provenAbsent(formulaParts.join(" "), [cashSum, debtSum]);
     if (proven.notes.length > 0) notes.push(...proven.notes);
     const allOperands = [...baseBalanceRows, ...extraRows];
+    const enterpriseValue = valueFigure(
+      ev, "currency", `balance sheet at ${bridgeEnd}, market cap at ${marketCap.price_date}`,
+      excluded.length === 0 ? proven.formula : `${proven.formula}; leaves out ${excludedNames}, not on file`, allOperands, marketCap.currency,
+    );
 
     return {
       kind: "value",
-      enterprise_value: valueFigure(ev, "currency", `balance sheet at ${bridgeEnd}, market cap at ${marketCap.price_date}`, proven.formula, allOperands, marketCap.currency),
+      enterprise_value: excluded.length === 0 ? enterpriseValue : { ...enterpriseValue, label: `Enterprise value excluding ${excludedNames} (not on file)` },
       market_cap: valueFigure(marketCap.value, "currency", `at ${marketCap.price_date}`, "market cap input", [], marketCap.currency),
       total_debt: valueFigure(debtSum.value, "currency", `at ${bridgeEnd}`, provenAbsent("certified total debt", [debtSum]).formula, debtSum.rows, marketCap.currency),
       cash_and_investments: valueFigure(cashSum.value, "currency", `at ${bridgeEnd}`, provenAbsent("certified cash and investments", [cashSum]).formula, cashSum.rows, marketCap.currency),
@@ -980,7 +976,7 @@ export function accountingQualityMarkdown(data: AccountingQualityData): string[]
       ...(b.preferred_stock ? [`+ Preferred stock ${b.preferred_stock.display}`] : []),
       ...(b.noncontrolling_interest ? [`+ Noncontrolling interest ${b.noncontrolling_interest.display}`] : []),
     ];
-    out.push(`- Full enterprise value bridge (${b.enterprise_value.period}): ${b.enterprise_value.display} = ${bridgeParts.join(" ")}`);
+    out.push(`- ${b.enterprise_value.label ?? "Full enterprise value bridge"} (${b.enterprise_value.period}): ${b.enterprise_value.display} = ${bridgeParts.join(" ")}`);
     for (const note of b.notes) out.push(`  - Note: ${note}`);
   }
 

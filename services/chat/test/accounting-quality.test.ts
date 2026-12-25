@@ -225,7 +225,7 @@ test("working capital uses LTM flows when a newer quarter has balance-sheet line
   assert.equal(expectValue(result.data.working_capital.ccc).numeric_value, "40");
 });
 
-test("missing balance-sheet lines are never treated as zero: CCC declines on missing inventory, and EV bridge names unverified preferred/NCI lines", () => {
+test("missing balance-sheet lines are never treated as zero: CCC declines on missing inventory, and the EV bridge's own label names the preferred and NCI lines it leaves out", () => {
   const noInvOrMinority = without(without(without(baseRows(), "inventory", "2025-12-31"), "preferred_stock"), "noncontrolling_interest");
   const result = computeAccountingQuality({
     rows: noInvOrMinority,
@@ -236,12 +236,27 @@ test("missing balance-sheet lines are never treated as zero: CCC declines on mis
   const cccDecline = expectDeclined(result.data.working_capital.ccc, "missing_input");
   assert.match(cccDecline.text, /DIO/u);
 
-  // Full EV bridge still computes from certified debt/cash + market cap, but explicitly names unverified preferred stock and NCI!
-  assert.equal(result.data.credit_and_ev.full_ev_bridge.kind, "value");
-  assert.equal(result.data.credit_and_ev.full_ev_bridge.enterprise_value.numeric_value, "5600000000");
-  assert.deepEqual(result.data.credit_and_ev.full_ev_bridge.unverified_lines, ["preferred_stock", "noncontrolling_interest"]);
+  // No balance-sheet read proves preferred stock or NCI absent, so neither counts as zero: the figure is the EV without
+  // them (5,000 + 1,000 - 400), and its own label, formula and markdown line say which lines it leaves out.
+  const bridge = result.data.credit_and_ev.full_ev_bridge;
+  assert.equal(bridge.kind, "value");
+  if (bridge.kind !== "value") return;
+  assert.deepEqual(bridge.unverified_lines, ["preferred_stock", "noncontrolling_interest"]);
+  assert.equal(bridge.preferred_stock, null);
+  assert.equal(bridge.noncontrolling_interest, null);
+  assert.equal(bridge.enterprise_value.numeric_value, "5600000000");
+  assert.equal(bridge.enterprise_value.label, "Enterprise value excluding preferred stock and noncontrolling interest (not on file)");
+  assert.match(bridge.enterprise_value.formula, /leaves out preferred stock and noncontrolling interest, not on file$/u);
   const md = accountingQualityMarkdown(result.data).join("\n");
-  assert.match(md, /not on file.*not assumed zero/u);
+  assert.doesNotMatch(md, /Full enterprise value bridge/u);
+  assert.match(md, /- Enterprise value excluding preferred stock and noncontrolling interest \(not on file\) \(balance sheet at 2025-12-31, market cap at 2026-05-15\): \$5\.60B/u);
+  assert.match(md, /Preferred stock at 2025-12-31 is not on file.*not assumed zero/u);
+
+  // One line on file: the label names only the other.
+  const nciOnly = computeAccountingQuality({ rows: without(baseRows(), "preferred_stock"), market_cap: { value: M(5000), currency: "USD", price_date: "2026-05-15" } });
+  const nciBridge = nciOnly.status === "ok" ? nciOnly.data.credit_and_ev.full_ev_bridge : null;
+  assert.equal(nciBridge?.kind === "value" ? nciBridge.enterprise_value.label : null, "Enterprise value excluding preferred stock (not on file)");
+  assert.equal(nciBridge?.kind === "value" ? nciBridge.enterprise_value.numeric_value : null, "5650000000");
 
   // Explicit zero inventory computes DIO = 0 and CCC = DSO - DPO cleanly.
   const zeroInv = replaced(baseRows(), "inventory", "2025-12-31", "0");
