@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. On 2026-12-25 the owner chose to keep strict factual mode as the default and to add an explicit Pod IC mode beside it: long, short and pair-trade views, variant perception, risk/reward skew, EV/EBITDA exits and driver models. The scope below, which applies ADR 0005's separation rules and ADR 0006's fixed settings to that mode, awaits the owner's acceptance in the Wave 2 pull request.
+Accepted by the owner on 2026-12-25 for the Wave 2 pull request, the scope below as written. The owner chose to keep strict factual mode as the default and to add an explicit Pod IC mode beside it: long, short and pair-trade views, variant perception, risk/reward skew, EV/EBITDA exits and driver models. The scope below applies ADR 0005's separation rules and ADR 0006's fixed settings to that mode.
 
 ## Context
 
