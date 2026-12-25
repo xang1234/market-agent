@@ -254,6 +254,9 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
 
   // Operating
   OperatingExpenses: "operating_expenses",
+  ResearchAndDevelopmentExpense: "research_and_development",
+  ResearchAndDevelopmentExpenseExcludingAcquiredInProcessCost: "research_and_development",
+  SellingGeneralAndAdministrativeExpense: "sga_expense",
   OperatingIncomeLoss: "operating_income",
 
   // Income before income taxes, including equity-method income. A filer that
@@ -268,6 +271,7 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   // total, since this order picks the first concept with a value.
   InterestExpense: "interest_expense",
   InterestExpenseNonoperating: "interest_expense",
+  InterestExpenseDebt: "interest_expense",
   // The expense recognized, which can differ from the cash flow add-back
   // (stock_based_compensation): ADBE, NVDA.
   AllocatedShareBasedCompensationExpense: "stock_based_compensation_expense",
@@ -316,6 +320,7 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   PaymentsOfDividends: "dividends_paid",
   PaymentsForRepurchaseOfCommonStock: "share_repurchases",
   PaymentsForRepurchaseOfEquity: "share_repurchases",
+  PaymentsToAcquireBusinessesNetOfCashAcquired: "acquisitions_cash",
 
   // Balance sheet (instants at the period end)
   Assets: "total_assets",
@@ -355,6 +360,19 @@ export const US_GAAP_TO_METRIC_KEY: Readonly<Record<string, string>> = {
   FinanceLeaseLiability: "finance_lease",
   CapitalLeaseObligations: "finance_lease",
   RevenueRemainingPerformanceObligation: "remaining_performance_obligations",
+  // Working capital, operating assets, and EV-bridge lines (outside cash/debt BALANCE_COMPONENTS).
+  AccountsReceivableNetCurrent: "accounts_receivable",
+  InventoryNet: "inventory",
+  AccountsPayableCurrent: "accounts_payable",
+  ContractWithCustomerLiabilityCurrent: "deferred_revenue",
+  DeferredRevenueCurrent: "deferred_revenue",
+  Goodwill: "goodwill",
+  IntangibleAssetsNetExcludingGoodwill: "intangible_assets",
+  PropertyPlantAndEquipmentNet: "ppe_net",
+  PreferredStockValue: "preferred_stock",
+  MinorityInterest: "noncontrolling_interest",
+  StockholdersEquityAttributableToNoncontrollingInterest: "noncontrolling_interest",
+  OperatingLeaseLiability: "operating_lease_liabilities",
   // ponytail: no total_debt. Filers split debt across LongTermDebt, its current and
   // noncurrent parts, and commercial paper; summing tags is a definition, not a
   // reported figure. Add it with a reviewed debt definition (#226).
@@ -502,8 +520,9 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
       const lineUnit = UNIT_TO_LINE_UNIT[unitCode];
       if (!lineUnit) continue;
 
-      // A filing can state a finance lease for a later day as well (RCM Technologies' 10-Q for 2025-03-29): the statement's own date is read.
-      const match = select(FINANCE_LEASES.has(metricKey) && resolvedPeriodEnd !== null ? values.filter((value) => value.end === resolvedPeriodEnd) : values, selection, unitCode);
+      // A filing can state a finance lease or optional balance line for a later day as well (e.g. adoption or acquisition date): the statement's own date is read.
+      const pinBalanceDate = (FINANCE_LEASES.has(metricKey) || (input.family === "balance" && NEW_OPTIONAL_KEYS.has(metricKey))) && resolvedPeriodEnd !== null;
+      const match = select(pinBalanceDate ? values.filter((value) => value.end === resolvedPeriodEnd) : values, selection, unitCode);
       if (!match) continue;
       // Depreciation alone stands for D&A only where the filing charges no
       // amortization of intangibles for the period: MSFT and ORCL do, so their
@@ -599,6 +618,14 @@ export function extractStatementWithTokens(input: ExtractStatementInput): {
     sums.set("pretax_income", parts);
     seenKeys.add("pretax_income");
   }
+  if (input.family === "balance" && !seenKeys.has("operating_lease_liabilities")) {
+    const leaseSum = operatingLeaseFromParts(usGaap, selection, resolvedPeriodEnd);
+    if (leaseSum !== null) {
+      lines.push({ metric_key: "operating_lease_liabilities", value_num: Number(leaseSum.total), unit: "currency", currency: leaseSum.currency, scale: 1, coverage_level: "full" });
+      observedCurrencies.add(leaseSum.currency);
+      seenKeys.add("operating_lease_liabilities");
+    }
+  }
   if (observedCurrencies.size > 1) {
     throw new Error(
       `extractStatement: matched values use multiple currencies (${[...observedCurrencies].join(", ")}); single-currency reporting is required`,
@@ -687,6 +714,29 @@ function exactSum(tokens: ReadonlyArray<string>): string | null {
   }
   const represented = sum && rationalToValue(sum);
   return represented?.exact ? canonicalDecimalString(represented.value) : null;
+}
+
+const OPERATING_LEASE_PARTS = ["OperatingLeaseLiabilityCurrent", "OperatingLeaseLiabilityNoncurrent"] as const;
+
+// Operating lease liabilities when a filing tags current and noncurrent parts without the undivided total.
+// Requires both parts on the balance date in the same currency so a missing part is never treated as zero.
+function operatingLeaseFromParts(
+  usGaap: Record<string, SecConcept>,
+  selection: SecStatementValueSelection,
+  periodEnd: string,
+): Readonly<{ total: string; currency: string }> | null {
+  for (const [unitCode, lineUnit] of Object.entries(UNIT_TO_LINE_UNIT)) {
+    if (lineUnit.unit !== "currency" || lineUnit.currency === undefined) continue;
+    const matched = OPERATING_LEASE_PARTS.map((concept) => {
+      const values = (usGaap[concept]?.units?.[unitCode] ?? []).filter((value) => value.end === periodEnd);
+      return selectBalanceConceptValue(values, selection);
+    });
+    if (matched.some((value) => value === undefined)) continue;
+    const tokens = matched.map((value) => value!.val_token ?? String(value!.val));
+    const total = exactSum(tokens);
+    if (total !== null) return { total, currency: lineUnit.currency };
+  }
+  return null;
 }
 
 /**
@@ -1013,6 +1063,8 @@ const INCOME_KEYS: ReadonlySet<string> = new Set([
   "cost_of_revenue",
   "gross_profit",
   "operating_expenses",
+  "research_and_development",
+  "sga_expense",
   "operating_income",
   "net_income",
   "net_income_consolidated",
@@ -1031,8 +1083,24 @@ export const SEC_INCOME_METRIC_KEYS: ReadonlyArray<string> = Object.freeze(
   Array.from(INCOME_KEYS),
 );
 
-const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "depreciation_and_amortization", "dividends_paid", "share_repurchases"]);
-const NEW_OPTIONAL_KEYS: ReadonlySet<string> = new Set(["depreciation_and_amortization", "interest_expense"]);
+const CASHFLOW_KEYS: ReadonlySet<string> = new Set(["operating_cash_flow", "capex", "stock_based_compensation", "depreciation_and_amortization", "dividends_paid", "share_repurchases", "acquisitions_cash"]);
+const NEW_OPTIONAL_KEYS: ReadonlySet<string> = new Set([
+  "depreciation_and_amortization",
+  "interest_expense",
+  "research_and_development",
+  "sga_expense",
+  "acquisitions_cash",
+  "accounts_receivable",
+  "inventory",
+  "accounts_payable",
+  "deferred_revenue",
+  "goodwill",
+  "intangible_assets",
+  "ppe_net",
+  "preferred_stock",
+  "noncontrolling_interest",
+  "operating_lease_liabilities",
+]);
 const FINANCE_LEASES: ReadonlySet<string> = new Set(FINANCE_LEASE_KEYS);
 const LEFT_OUT_ALONE: ReadonlySet<string> = new Set(["dividends_paid", "share_repurchases", ...NEW_OPTIONAL_KEYS, ...FINANCE_LEASE_KEYS]);
 export const BALANCE_KEYS: ReadonlySet<string> = new Set([
@@ -1066,6 +1134,16 @@ export const BALANCE_KEYS: ReadonlySet<string> = new Set([
   "finance_lease_noncurrent",
   "finance_lease",
   "remaining_performance_obligations",
+  "accounts_receivable",
+  "inventory",
+  "accounts_payable",
+  "deferred_revenue",
+  "goodwill",
+  "intangible_assets",
+  "ppe_net",
+  "preferred_stock",
+  "noncontrolling_interest",
+  "operating_lease_liabilities",
 ]);
 
 const FAMILY_KEYS: Readonly<Record<StatementFamily, ReadonlySet<string>>> = {

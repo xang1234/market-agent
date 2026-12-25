@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { BALANCE_COMPONENTS } from "../../financial-core/src/definitions.ts";
+import { BALANCE_COMPONENTS, FINANCE_LEASE_KEYS } from "../../financial-core/src/definitions.ts";
 import { CASH_SIDE_ONLY_UNMAPPED, HOLDS_NO_COMPONENT, liabilitiesCeiling, readSecBalanceFace, secStatedValue, unreadDebtAmounts, recordSecBalanceAbsences, recordSecBalanceFaceRead, resolveSecLaterBalanceLines, secBalanceSheetFace, secLaterBalanceLines, secMetaLinksUrl, secStatedConcepts, unreadBalanceLines, unreadBalanceSides, type SecBalanceSheetFace } from "../src/sec-balance-absence.ts";
 import { sourceIdForAccession, US_GAAP_TO_METRIC_KEY, type SecCompanyFacts, type SecConceptValue } from "../src/sec-edgar.ts";
 import { secFetched } from "./fakes.ts";
@@ -591,7 +591,9 @@ test("the surveyed 2025-2026 10-Ks read the sides the widened lists cover; borro
 
 test("no line sits in two lists, a cash-side line never blocks debt, and the lines left out fail closed on both sides", () => {
   const mapped = new Set(Object.keys(US_GAAP_TO_METRIC_KEY));
-  for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mapped.has(concept), concept);
+  const componentKeys = new Set<string>([...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS]);
+  const mappedComponents = new Set(Object.entries(US_GAAP_TO_METRIC_KEY).filter(([, key]) => componentKeys.has(key)).map(([concept]) => concept));
+  for (const concept of HOLDS_NO_COMPONENT) assert.ok(!CASH_SIDE_ONLY_UNMAPPED.has(concept) && !mappedComponents.has(concept), concept);
   for (const concept of CASH_SIDE_ONLY_UNMAPPED) assert.ok(!mapped.has(concept), concept);
   const lone = (concept: string, crdr: "debit" | "credit") =>
     [...unreadBalanceSides({ role: "r", concepts: new Map([[concept, crdr]]), assets: new Set(), outsideLiabilities: new Set(), outsideAssets: new Set(), lseChildren: new Map(), dimensional: false }, { cik: 1, lines: new Set(), stated: new Set() })].sort();
