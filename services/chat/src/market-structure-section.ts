@@ -144,7 +144,8 @@ export function marketStructureSection(structure: SectionStatus<MarketStructure>
   const betaFigures = beta.ok
     ? (() => {
       const window = `${beta.return_pairs} daily return pairs, ${beta.window_start_date} to ${beta.window_end_date}`;
-      const both = [target.source_id, (read.benchmark as StoredDailyBars).source_id];      const of = (label: string, value: number, unit: DossierUnit, formula: string) => entry({ label, period: window, end: beta.window_end_date, value, unit, formula, sources: both });
+      const both = [target.source_id, (read.benchmark as StoredDailyBars).source_id];
+      const of = (label: string, value: number, unit: DossierUnit, formula: string) => entry({ label, period: window, end: beta.window_end_date, value, unit, formula, sources: both });
       return {
         window,
         beta: of(`Beta to ${BENCHMARK_SYMBOL}`, beta.beta, "number", `OLS slope of daily split-adjusted returns on ${BENCHMARK_SYMBOL}'s, over sessions both traded`),
