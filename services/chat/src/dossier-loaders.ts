@@ -51,6 +51,7 @@ import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf
 import { OWN_LOW_YEARS, type DailyClose } from "./floor-math.ts";
 import type { ReactionInputs } from "./lookback.ts";
 import { BENCHMARK_SYMBOL, type MarketBarsRead, type StoredDailyBars } from "./market-structure-section.ts";
+import type { FilingForm, StoredFiling } from "./filing-text.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
@@ -1604,4 +1605,24 @@ export async function searchFilingClaims(db: QueryExecutor, read: IssuerRead & R
     [FILING_SEARCH_FORMS, words.map((word) => `%${likeEscaped(word)}%`), `%${likeEscaped(words.join(" "))}%`],
     bounded(read.limit, FILING_SEARCH_LIMIT),
     "c.text_canonical ilike $7::text desc");
+}
+
+/** The company's latest stored filings of a form, filed and stored by the cutoff and visible to the user, newest first. */
+export async function loadStoredFilings(db: QueryExecutor, read: IssuerRead, form: FilingForm, limit: number): Promise<StoredFiling[]> {
+  const { rows } = await db.query<Omit<StoredFiling, "filed_on"> & { published_at: Date | string }>(
+    `select d.document_id::text as document_id, d.source_id::text as source_id, d.title as form, d.published_at,
+            d.provider_doc_id as accession, s.canonical_url as url, d.raw_blob_id
+       from documents d
+       join sources s on s.source_id = d.source_id
+      where exists (select 1 from mentions m where m.document_id = d.document_id and m.subject_kind = 'issuer' and m.prominence in ('headline', 'lead')
+                      and m.subject_id = any(issuer_family_ids($1::uuid)) and m.created_at <= $2::timestamptz)
+        and d.kind = 'filing' and d.title = $4
+        and d.deleted_at is null and d.parse_status <> 'superseded'
+        and d.created_at <= $2::timestamptz and d.published_at <= $2::timestamptz
+        and (s.user_id is null or s.user_id = $3::uuid)
+      order by d.published_at desc, d.document_id
+      limit $5::int`,
+    [read.issuer_id, read.as_of, read.user_id, form, limit],
+  );
+  return rows.map(({ published_at, ...row }) => ({ ...row, filed_on: utcDate(iso(published_at)) }));
 }

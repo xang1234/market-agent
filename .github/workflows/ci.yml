@@ -503,6 +503,7 @@ jobs:
             services/financial-core/package-lock.json
             services/llm/package-lock.json
             services/fundamentals/package-lock.json
+            services/evidence/package-lock.json
 
       # Chat repository integration tests import the shared db/test Docker harness.
       - name: Install db deps (needed by chat integration harness)
@@ -525,6 +526,12 @@ jobs:
       # dependencies (lossless-json) from its node_modules.
       - name: Install fundamentals deps (imported by chat)
         working-directory: services/fundamentals
+        run: npm ci
+
+      # Chat reads stored filings' text through evidence's S3 object store,
+      # which resolves @aws-sdk/client-s3 from services/evidence/node_modules.
+      - name: Install evidence deps (imported by chat)
+        working-directory: services/evidence
         run: npm ci
 
       - name: Install chat deps
@@ -634,7 +641,9 @@ jobs:
         with:
           node-version: ${{ env.NODE_VERSION }}
           cache: npm
-          cache-dependency-path: web/package-lock.json
+          cache-dependency-path: |
+            web/package-lock.json
+            services/evidence/package-lock.json
 
       # The route test loads web/vite.config.ts to keep the one-process app's
       # prefixes in step with the Vite dev proxy, so web's deps must be present.
@@ -652,6 +661,10 @@ jobs:
 
       - name: Install llm deps (types reached by the app typecheck)
         working-directory: services/llm
+        run: npm ci
+
+      - name: Install evidence deps (S3 store reached through chat by the app typecheck)
+        working-directory: services/evidence
         run: npm ci
 
       - name: Install app deps

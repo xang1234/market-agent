@@ -45,11 +45,14 @@ import {
   loadIssuerProfiles,
   loadIssuerSegments,
   loadRecentCatalysts,
+  loadStoredFilings,
   loadTurnDossier,
   searchFilingClaims,
   searchIssuerDocuments,
   type IssuerRead,
 } from "./dossier-loaders.ts";
+import type { ObjectStore } from "../../evidence/src/object-store.ts";
+import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName } from "./filing-text.ts";
 import { liveProse } from "./live-prose.ts";
 import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
@@ -77,6 +80,8 @@ export type CachedAnalystDeps = Readonly<{
   logToolCalls?: (threadId: string, calls: ReadonlyArray<ChatAnalystToolCall>) => Promise<void>;
   reasoning?: () => LlmReasoningLevel;
   turnMs?: number;
+  // The evidence object store holding stored filings' bytes; null when chat has none, so filing text is unread and says so.
+  objectStore?: ObjectStore | null;
 }>;
 
 export const ANALYST_REASONING_LEVELS: ReadonlyArray<LlmReasoningLevel> = Object.freeze(["off", "minimal", "low", "medium", "high"]);
@@ -432,10 +437,11 @@ const INSTRUCTIONS = [
   "- A valuation rerun returns a tag beside each figure it computes (required_growth_tag, base_rate_tag, terminal_growth_tag, value_per_share_tag, margin_of_safety_tag). Cite every scenario figure from a rerun with its own tag, as the rerun shows it: `$93.21 per share [D12]`.",
   "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when the claim's exact wording or figure matters. Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
+  "- A filing passage carries no tag: quote it verbatim in quotation marks and name its form, filing date and section.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
   "- Never name a tool or function (compute_valuation, get_segments, get_recent_catalysts and the like) or say you ran or did not run one. Name the investor concept instead: the reverse DCF, the segment breakdown, recent filings and catalysts.",
   "",
-  "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
+  "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings, quotable 10-K claims and verbatim passages of the latest stored 10-K and 10-Q; get_filing_disclosures reads the latest 10-K's footnote topics and risk-factor changes; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
 // One more call on the same cached prefix, the draft and what the audit found in it, for a draft
@@ -516,13 +522,24 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
   {
     name: "search_filings",
-    description: "Searches a company's filings and releases published by the cutoff. With a query: documents whose title holds it, and the stored claims from its 10-K, 10-Q and 8-K filings and press releases holding every query word (MD&A commentary, risks, guidance, segments, material events), exact phrase first, then newest, each with a tag to quote. Without one: its latest filings and its latest 10-K's business, competition, customer and risk claims.",
+    description: "Searches a company's filings and releases published by the cutoff. With a query: documents whose title holds it, the stored claims from its 10-K, 10-Q and 8-K filings and press releases holding every query word (each with a tag to quote), and passages of the full text of its latest stored 10-K and 10-Q that best answer the query, each quoted verbatim with its form, filing date, section and document id. Without one: its latest filings and its latest 10-K's business, competition, customer and risk claims.",
     parameters: {
       type: "object",
-      properties: { company, query: { type: "string", description: "Words in the filing's title or claim text, e.g. 8-K, customer concentration, debt maturities." }, limit: { type: "integer", minimum: 1, maximum: 20 } },
+      properties: {
+        company,
+        query: { type: "string", description: "Words in the filing's title, claim text or full text, e.g. 8-K, customer concentration, debt maturities." },
+        section: { type: "string", enum: [...FILING_SECTION_NAMES], description: "Search only this section of the full text." },
+        form: { type: "string", enum: [...FILING_FORMS], description: "Search only the latest stored filing of this form; default both." },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+      },
       required: ["company"],
       additionalProperties: false,
     },
+  },
+  {
+    name: "get_filing_disclosures",
+    description: "From a company's latest stored 10-K: the footnote passages disclosing debt maturities, leases, revenue disaggregation, customer concentration, contingencies, acquisitions and goodwill, stock compensation and income taxes; and its risk factors against the 10-K before it, as added, removed and materially changed paragraphs. Each quoted verbatim with its form, filing date and document id.",
+    parameters: companyOnly,
   },
   {
     name: "get_price_performance",
@@ -812,11 +829,24 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       const trimmed = typeof args.query === "string" ? args.query.trim() : "";
       const query = trimmed !== "" ? trimmed : undefined;
       const limit = typeof args.limit === "number" ? args.limit : undefined;
+      if (args.section !== undefined && !FILING_SECTION_NAMES.includes(args.section as FilingSectionName)) return invalid(`section is one of ${FILING_SECTION_NAMES.join(", ")}`);
+      if (args.form !== undefined && !FILING_FORMS.includes(args.form as FilingForm)) return invalid(`form is one of ${FILING_FORMS.join(", ")}`);
       const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
       if (query !== undefined) {
-        const [documents, matched] = await Promise.all([searchIssuerDocuments(db, { ...read, query }), searchFilingClaims(db, { ...read, query })]);
-        if (documents.length + matched.length === 0) {
-          return json("not_on_file", { company: found.label, query, reason: "no stored filing title matches the query phrase and no extracted claim holds every query word; the filings' full text is not searched, so this says nothing of what they disclose" });
+        const forms = args.form === undefined ? FILING_FORMS : [args.form as FilingForm];
+        const [documents, matched, stored] = await Promise.all([
+          searchIssuerDocuments(db, { ...read, query }),
+          searchFilingClaims(db, { ...read, query }),
+          Promise.all(forms.map((form) => loadStoredFilings(db, read, form, 1))),
+        ]);
+        const filings = stored.flat();
+        const texts = await Promise.all(filings.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
+        const { passages, notes } = searchFilingTexts(texts, query, args.section as FilingSectionName | undefined);
+        const fullText = filings.length === 0
+          ? [`no ${forms.join(" or ")} of ${found.label} is stored, so no full text was searched; filings are not fetched from SEC here`]
+          : passages.length === 0 ? [...notes, "no passage of the stored full text read holds a query word"] : notes;
+        if (documents.length + matched.length + passages.length === 0) {
+          return json("not_on_file", { company: found.label, query, reason: `no stored filing title matches the query phrase and no extracted claim holds every query word. ${fullText.join(" ")}` });
         }
         const quoted = quotable(found, matched, (predicate) => predicate);
         return json("ok", {
@@ -824,6 +854,9 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
           query,
           documents: documents.map(({ title, kind, published_at, accession, url }) => ({ title, kind, published_at, accession, url })),
           claims: matched.map((row, index) => ({ ...quoted[index]!, predicate: row.predicate, title: row.document_title, url: row.url, ...(row.source_disclosure ? { source_disclosure: row.source_disclosure } : {}) })),
+          // Passages carry no tag: quote one verbatim in quotation marks and name its form, filing date and section.
+          passages: passages as unknown as JsonValue,
+          ...(fullText.length > 0 ? { full_text_notes: fullText } : {}),
         });
       }
       const [documents, tenK] = await Promise.all([
@@ -840,6 +873,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       return documents.length + claims.length === 0
         ? json("not_on_file", { company: found.label })
         : json("ok", { company: found.label, documents: documents.map(({ title, kind, published_at, accession, url }) => ({ title, kind, published_at, accession, url })), claims });
+    }),
+    get_filing_disclosures: forCompany(async (found) => {
+      const tenKs = await loadStoredFilings(db, issuerRead(found.issuer_id), "10-K", 2);
+      if (tenKs.length === 0) return json("not_on_file", { company: found.label, reason: `no 10-K of ${found.label} is stored; filings are not fetched from SEC here` });
+      const texts = await Promise.all(tenKs.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
+      return json("ok", { company: found.label, ...(filingDisclosures(texts) as unknown as JsonObject), how_to_cite: "Quote a passage verbatim in quotation marks and name its form, filing date and section; these quotes carry no tag." });
     }),
     get_price_performance: async (args) => {
       if (!isPricePeriod(args.period)) return invalid(`period is one of ${PRICE_PERIODS.join(", ")}`);
@@ -920,6 +959,7 @@ const TOOL_WORDS: Readonly<Record<string, (who: string) => string>> = {
   get_material_events: (who) => `Reading ${who}'s 8-K events`,
   get_recent_catalysts: (who) => `Reading ${who}'s recent catalysts`,
   search_filings: (who) => `Searching ${who}'s filings`,
+  get_filing_disclosures: (who) => `Reading ${who}'s 10-K notes and risk factors`,
   get_price_performance: (who) => `Charting ${who}'s price returns`,
 };
 

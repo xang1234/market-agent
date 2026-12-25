@@ -8,6 +8,8 @@ import test, { type TestContext } from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { LlmProviderError, type ControlledRouter, type LlmChatRequest, type LlmToolCall, type LlmUsage } from "../../llm/src/router.ts";
+import { MemoryObjectStore } from "../../evidence/src/object-store.ts";
+import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 import { cachedAnalystRunner, POD_IC_TOOLS, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
@@ -18,6 +20,7 @@ import { loadTurnDossier } from "../src/dossier-loaders.ts";
 import type { ChatSubjectPreResolution } from "../src/subjects.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
 import { AS_OF, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
+import { RISKS_2026, tenKHtml } from "./filing-text-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 type Reply = { text?: string; chunks?: string[]; toolCalls?: LlmToolCall[]; truncated?: boolean; deployment?: { channel: string; model: string } };
@@ -316,6 +319,53 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(padded?.status, "ok", "leading and trailing spaces in query are trimmed for title search");
     assert.equal(padded?.query, "10-K");
     assert.ok((padded?.documents?.length ?? 0) > 0);
+  });
+
+  await t.test("search_filings searches the latest stored 10-K's text, each passage a verbatim slice with its document and source ids; unread or unstored text says so plainly", async () => {
+    type Passage = { document_id: string; source_id: string; form: string; filed_on: string; section: string; start_offset: number; end_offset: number; quote: string };
+    type Searched = { status: string; reason?: string; passages?: Passage[]; full_text_notes?: string[] };
+    const { rows: [tenK] } = await client.query<{ document_id: string; source_id: string; filed_on: string }>(
+      `select d.document_id::text as document_id, d.source_id::text as source_id, to_char(d.published_at at time zone 'UTC', 'YYYY-MM-DD') as filed_on
+         from documents d join mentions m on m.document_id = d.document_id
+        where m.subject_id = $1::uuid and d.title = '10-K' and d.published_at <= $2::timestamptz order by d.published_at desc limit 1`,
+      [NVDA, GOLDEN_AS_OF],
+    );
+    const html = tenKHtml(RISKS_2026);
+    const store = new MemoryObjectStore();
+    const { blob } = await store.put(new TextEncoder().encode(html));
+    const { rows: [{ previous }] } = await client.query<{ previous: string }>(`select raw_blob_id as previous from documents where document_id = $1::uuid`, [tenK!.document_id]);
+    await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, blob.raw_blob_id]);
+    t.after(() => client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, previous]));
+
+    const results: Record<string, Searched> = {};
+    const asked = {
+      risks: call("search_filings", { company: "NVDA", query: "wafer capacity constraints", section: "risk_factors", form: "10-K" }),
+      amd: call("search_filings", { company: "AMD", query: "wafer capacity" }),
+      amdNotes: call("get_filing_disclosures", { company: "AMD" }),
+    };
+    const router = (extra: string) => scripted([
+      () => ({ toolCalls: Object.values(asked) }),
+      (request) => {
+        for (const [key, toolCall] of Object.entries(asked)) results[`${key}${extra}`] = JSON.parse(request.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCall.id)!.content);
+        return { text: "Its 10-K names foundry capacity as a supply risk." };
+      },
+    ]);
+    await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    const section = tenKAnalystSections(html)["1A"];
+    assert.ok(!("error" in section));
+    const passages = results.risks!.passages!;
+    assert.ok(passages.length > 0, JSON.stringify(results.risks));
+    for (const passage of passages) {
+      assert.equal(passage.quote, section.text.slice(passage.start_offset, passage.end_offset));
+      assert.deepEqual([passage.document_id, passage.source_id, passage.form, passage.filed_on, passage.section], [tenK!.document_id, tenK!.source_id, "10-K", tenK!.filed_on, "risk_factors"]);
+    }
+    assert.deepEqual(results.amd, { status: "not_on_file", company: "AMD", query: "wafer capacity", reason: "no stored filing title matches the query phrase and no extracted claim holds every query word. no 10-K or 10-Q of AMD is stored, so no full text was searched; filings are not fetched from SEC here" } as unknown as Searched);
+    assert.deepEqual(results.amdNotes, { status: "not_on_file", company: "AMD", reason: "no 10-K of AMD is stored; filings are not fetched from SEC here" } as unknown as Searched);
+
+    // No object store: the text is unread, and the answer says so rather than that the filing holds nothing.
+    await ask(router(":none"), "What does NVDA's 10-K say about wafer capacity?");
+    assert.equal(results["risks:none"]!.status, "not_on_file");
+    assert.match(results["risks:none"]!.reason!, /the 10-K filed \d{4}-\d{2}-\d{2} was not read: chat has no object store configured/u);
   });
 
   const nvdaInputsRestOn = async () => {
