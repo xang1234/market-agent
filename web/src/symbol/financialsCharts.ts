@@ -13,9 +13,10 @@ export type RevenueBar = {
 }
 
 const DAY_MS = 86_400_000
-// The most days between the end dates of two adjacent periods (a 53-week year, a 14-week quarter);
-// a skipped period puts them at least a quarter or a year further apart.
-const ADJACENT_END_DAYS: Readonly<Record<string, number>> = { fiscal_q: 100, fiscal_y: 380 }
+// The most days between the end dates of two adjacent periods: a 53-week year, or a 17-week quarter
+// with slack (125 days, as QUARTER_DAYS in services/financial-core/src/periods.ts). A skipped period
+// puts them at least two 12-week quarters (168 days) or two years apart.
+const ADJACENT_END_DAYS: Readonly<Record<string, number>> = { fiscal_q: 125, fiscal_y: 380 }
 
 export function revenueBarsFromStatements(response: GetStatementsResponse): RevenueBar[] {
   const ascending = [...response.results].reverse()

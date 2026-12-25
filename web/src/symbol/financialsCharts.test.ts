@@ -69,6 +69,18 @@ test('revenueBarsFromStatements shows a quarter-over-quarter delta only between 
   assert.deepEqual(bars.map((b) => [b.period, b.deltaPct]), [['2025-Q4', null], ['2026-Q1', 1], ['2026-Q3', null]])
 })
 
+test('revenueBarsFromStatements keeps the delta across a 16-week quarter, as Costco files one', () => {
+  const at = (period: string, end: string, revenue: number) =>
+    ({ period, outcome: { outcome: 'available' as const, data: { ...statement(period, revenue), period_end: end } } })
+  const costco = (results: ReturnType<typeof at>[]): GetStatementsResponse => ({ ...response([]), results })
+  // Q3 (12 weeks) ends 2025-05-11, Q4 (16 weeks) 112 days later, Q1 (12 weeks) 84 days after that.
+  const bars = revenueBarsFromStatements(costco([at('2026-Q1', '2025-11-23', 66), at('2025-Q4', '2025-08-31', 86), at('2025-Q3', '2025-05-11', 63)]))
+  assert.deepEqual(bars.map((b) => [b.period, b.deltaPct !== null]), [['2025-Q3', false], ['2025-Q4', true], ['2026-Q1', true]])
+  // Without Q4, Q3 to Q1 is 196 days: a quarter is missing, so no delta.
+  const skipped = revenueBarsFromStatements(costco([at('2026-Q1', '2025-11-23', 66), at('2025-Q3', '2025-05-11', 63)]))
+  assert.equal(skipped[1]!.deltaPct, null)
+})
+
 test('formatPeriodLabel renders compact FY/quarter labels', () => {
   assert.equal(formatPeriodLabel('2024-FY'), 'FY24')
   assert.equal(formatPeriodLabel('2024-Q3'), "Q3'24")

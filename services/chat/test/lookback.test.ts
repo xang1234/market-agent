@@ -269,13 +269,13 @@ test("GAAP EPS below Street consensus without non-GAAP reconciliation labels the
 
 test("when reported non-GAAP diluted EPS is on file for the quarter, beat/miss compares non-GAAP EPS against Street consensus", () => {
   const nonGaapSource = stableUuid("lookback-test:nongaap-8k");
-  const nonGaapHistory = (q2NonGaap: number) => ok({
+  const nonGaapHistory = (q2NonGaap: number, filing: { form: string; filed_on: string } = { form: "8-K", filed_on: "2026-07-30" }) => ok({
     quarters: [{
       document_id: stableUuid("lookback-test:nongaap-doc"),
       source_id: nonGaapSource,
       accession: "0000000000-26-260730",
-      form: "8-K",
-      filed_on: "2026-07-30",
+      form: filing.form,
+      filed_on: filing.filed_on,
       quarter_end: "2026-06-28",
       superseded: [],
       eps: { gaap: 0.8, non_gaap: q2NonGaap, spread: Number((q2NonGaap - 0.8).toFixed(4)) },
@@ -305,6 +305,12 @@ test("when reported non-GAAP diluted EPS is on file for the quarter, beat/miss c
   const missCall = miss.company.earnings_reactions.data.rows[0]!.call;
   assert.ok(missCall !== null && missCall.kind === "miss" && missCall.basis === "non_gaap_vs_street");
   assert.match(miss.markdown, /; miss vs consensus \$1\.24 \[D\d+\] \(non-GAAP diluted EPS \$1\.20 \[D\d+\]\)\./u);
+
+  // An 8-K/A filed after the release reconciles figures the move never saw: the call keeps to GAAP and says so.
+  const amended = reactions({ captures: [capture("FY2026 Q2", "2026-07-20", "1.24")] }, { non_gaap: nonGaapHistory(1.3, { form: "8-K/A", filed_on: "2026-08-20" }) }, lowGaapFacts);
+  assert.equal(amended.company.earnings_reactions.status, "ok");
+  const amendedCall = amended.company.earnings_reactions.data.rows[0]!.call;
+  assert.ok(amendedCall !== null && amendedCall.kind === "gaap_below_consensus" && amendedCall.basis === "gaap_vs_street");
 
   // A stock split between capture and the non-GAAP release declines the call rather than comparing across split bases.
   const split = reactions(
