@@ -30,7 +30,7 @@ import {
   type RequestAuthConfig,
 } from "../../shared/src/request-auth.ts";
 import { respondJson } from "../../shared/src/http.ts";
-import { isAnalystMode, type AnalystMode } from "./pod-ic-mode.ts";
+import { isAnalystMode, modedQuestion, type AnalystMode } from "./pod-ic-mode.ts";
 
 // Keeps an idle stream open through proxies; tests pass a shorter one.
 const HEARTBEAT_INTERVAL_MS = 15_000;
@@ -49,7 +49,7 @@ type StreamRoute = {
   attach: boolean;
   lastEventId: string | null;
   liveProse: boolean;
-  mode: AnalystMode | null;
+  mode: AnalystMode;
 };
 
 type SseWritable = {
@@ -151,7 +151,7 @@ export function createChatServer(options: ChatServerOptions = {}): Server {
       ...(route.userIntent ? { userIntent: route.userIntent } : {}),
       ...(userId ? { userId } : {}),
       ...(route.liveProse ? { liveProse: true } : {}),
-      ...(route.mode ? { mode: route.mode } : {}),
+      mode: route.mode,
     };
     // Every model call the turn makes (and work it starts) is one conversation: the thread.
     const turn = route.attach
@@ -384,13 +384,13 @@ function matchStreamRoute(method: string, rawUrl: string): StreamRoute | typeof 
   const runId = nonEmptyQueryParam(url.searchParams.get("run_id"));
   const turnId = nonEmptyQueryParam(url.searchParams.get("turn_id"));
   const subjectText = nonEmptyQueryParam(url.searchParams.get("subject"));
-  const userIntent = nonEmptyQueryParam(url.searchParams.get("user_intent"));
   const userId = nonEmptyQueryParam(url.searchParams.get("user_id"));
   const rawMode = nonEmptyQueryParam(url.searchParams.get("mode"));
   if (rawMode !== null && !isAnalystMode(rawMode)) {
     return INVALID_ANALYST_MODE;
   }
-  const mode: AnalystMode | null = rawMode;
+  // The question as the turn reads it: a leading /ic is its mode, never its words (ADR 0007).
+  const asked = modedQuestion(nonEmptyQueryParam(url.searchParams.get("user_intent")) ?? "", rawMode ?? undefined);
   let threadId: string;
   try {
     threadId = decodeURIComponent(match[1]);
@@ -402,12 +402,12 @@ function matchStreamRoute(method: string, rawUrl: string): StreamRoute | typeof 
     runId,
     turnId,
     subjectText,
-    userIntent,
+    userIntent: asked.text === "" ? null : asked.text,
     userId,
     attach: url.searchParams.get("attach") === "1",
     lastEventId: url.searchParams.get("last_event_id"),
     liveProse: url.searchParams.get("live_prose") === "1",
-    mode,
+    mode: asked.mode,
   };
 }
 

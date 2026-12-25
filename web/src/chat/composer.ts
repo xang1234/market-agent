@@ -8,8 +8,12 @@ export type ChatResearchMode = 'factual' | 'pod_ic'
 const POD_IC_PREFIX = '/ic '
 const POD_IC_PREFIX_PATTERN = /^\/ic(?:\s|$)/i
 
-export function detectChatMode(text: string): ChatResearchMode {
-  return POD_IC_PREFIX_PATTERN.test(text.trim()) ? 'pod_ic' : 'factual'
+// What a turn sends on every request (ADR 0007): the question without its /ic, and the mode
+// asked for explicitly. The server reads only this mode, never the question's words.
+export function turnRequest(text: string): { content: string; mode: ChatResearchMode } {
+  const trimmed = text.trim()
+  const prefix = POD_IC_PREFIX_PATTERN.exec(trimmed)
+  return prefix ? { content: trimmed.slice(prefix[0].length).trim(), mode: 'pod_ic' } : { content: text, mode: 'factual' }
 }
 
 export function formatOutgoingPrompt(raw: string, mode: ChatResearchMode): string {

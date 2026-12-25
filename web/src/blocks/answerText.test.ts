@@ -203,3 +203,11 @@ test('a block kind the app cannot show copies as unavailable, while a chart it s
     ].join('\n\n'),
   )
 })
+
+test('a copied Pod IC memo says it is the agent\'s opinion and when', () => {
+  const memo = {
+    id: 'rt-ic', kind: 'rich_text', snapshot_id: SNAPSHOT, data_ref: { kind: 'rich_text', id: 'rt-ic' }, source_refs: [], as_of: '2026-12-25T00:00:00.000Z',
+    agent_opinion: true, segments: [{ type: 'text', text: 'Long NVDA, as opinion.' }],
+  } as unknown as Parameters<typeof answerText>[0][number]
+  assert.equal(answerText([memo]), 'Agent opinion, as of 2026-12-25: judgment, not verified facts\n\nLong NVDA, as opinion.')
+})

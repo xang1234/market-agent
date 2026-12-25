@@ -132,6 +132,9 @@ export async function currentIssuerIds(db: QueryExecutor, ids: ReadonlyArray<str
 
 export type ConversationMessage = { role: string; text: string };
 
+// How a later turn reads a Pod IC memo (ADR 0007): the agent's opinion, so no answer restates its stance as a fact.
+export const AGENT_OPINION = "[Agent opinion from a Pod IC memo: its stance, skew, IRR and assumptions are judgment, not verified facts.]";
+
 export async function loadRecentConversation(
   db: QueryExecutor,
   input: { threadId: string; limit: number; includeRefs?: boolean },
@@ -157,6 +160,7 @@ export function narrativeText(blocks: unknown): string {
     // Commentary appended to an answer is not what the answer said.
     .filter((block) => block?.kind === "rich_text" && Array.isArray(block.segments) && block.analyst_commentary !== true)
     .flatMap((block) => [
+      ...(block.agent_opinion === true ? [AGENT_OPINION] : []),
       ...block.segments.map((segment: { text?: unknown }) => (typeof segment?.text === "string" ? segment.text : "")),
       // A clarification's text is its question; the options it offered are saved beside it.
       ...(Array.isArray(block.clarification_choices) ? [block.clarification_choices.join("; ")] : []),
@@ -176,7 +180,8 @@ export function conversationText(blocks: unknown): string {
         .join("")
         .trim();
       const choices = Array.isArray(block.clarification_choices) && block.clarification_choices.length > 0 ? block.clarification_choices.join("; ") : "";
-      return choices ? (body ? `${body} ${choices}` : choices) : body;
+      const text = choices ? (body ? `${body} ${choices}` : choices) : body;
+      return block.agent_opinion === true && text ? `${AGENT_OPINION} ${text}` : text;
     })
     .filter((part) => part.length > 0)
     .join("\n\n")

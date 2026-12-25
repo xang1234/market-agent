@@ -89,6 +89,26 @@ test("an engine answer's stored analyst commentary is labelled as commentary, it
   assert.ok(!html.includes('Verified calculation') && !html.includes('data-verification='), 'it claims nothing of its own')
 })
 
+test('a Pod IC memo is headed as the agent\'s opinion, carries no block label whatever its proof, and its filing figures keep their chips (ADR 0007)', () => {
+  const opinion = { ...richTextFixture, agent_opinion: true } as Block
+  for (const proof of [LINKED, CERTIFIED, undefined]) {
+    const html = render(<BlockView block={opinion} proof={proof} />)
+    assert.ok(html.includes(`Agent opinion · as of ${richTextFixture.as_of.slice(0, 10)}`), 'headed as opinion, dated')
+    assert.ok(!html.includes('data-block-verification=') && !html.includes('Source-linked narrative') && !html.includes('Verified calculation'), 'no block label')
+  }
+  // The same prose as a factual answer keeps its label, and the opinion keeps the same figure chip.
+  const factual = render(<BlockView block={richTextFixture as Block} proof={LINKED} />)
+  assert.ok(factual.includes('Source-linked narrative') && !factual.includes('Agent opinion'))
+  const chip = /<[^>]*>\$85\.8B<\/[^>]*>/u
+  assert.equal(render(<BlockView block={opinion} proof={LINKED} />).match(chip)?.[0], factual.match(chip)?.[0])
+})
+
+test('a question asked in Pod IC mode shows its mode apart from its words', () => {
+  const question = { ...richTextFixture, source_refs: [], analyst_mode: 'pod_ic', segments: [{ type: 'text', text: 'Pitch NVDA' }] } as Block
+  const html = render(<BlockView block={question} />)
+  assert.ok(html.includes('data-analyst-mode="pod_ic"') && html.includes('>Pod IC<') && html.includes('Pitch NVDA') && !html.includes('/ic'))
+})
+
 test('a forged status cannot upgrade what the server established', () => {
   // A status written into the block's own JSON is ignored: the label is the server's.
   const claimed = { ...metricsComparisonFixture, proof: CERTIFIED } as unknown as Block

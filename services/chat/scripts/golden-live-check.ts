@@ -79,6 +79,8 @@ export async function runTurn(
   subject?: string,
   // Receives turn.completed's data (answered_by, answer_usage, ...), for the eval (#181).
   onCompleted?: (data: Record<string, unknown>) => void,
+  // Sent on the message and the stream, factual included, as the web sends it (ADR 0007).
+  mode: "factual" | "pod_ic" = "factual",
 ): Promise<TurnOutcome> {
   // One deadline for the whole turn: the message POST, the stream request, and every
   // body read (it rejects a pending read too), so a server that stops answering at any
@@ -88,11 +90,12 @@ export async function runTurn(
   let transcript = "";
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
-    const { message } = await api<{ message: { message_id: string } }>(base, "POST", `/v1/chat/threads/${threadId}/messages`, { content: question }, signal);
+    const { message } = await api<{ message: { message_id: string } }>(base, "POST", `/v1/chat/threads/${threadId}/messages`, { content: question, mode }, signal);
     const params = new URLSearchParams({
       run_id: randomUUID(),
       turn_id: message.message_id,
       user_intent: question,
+      mode,
       user_id: USER_ID,
       ...(subject ? { subject } : {}),
     });

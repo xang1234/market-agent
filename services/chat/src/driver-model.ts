@@ -1,6 +1,6 @@
 // Deterministic driver-based valuation, SOTP, normalized mid-cycle, and risk/reward skew
-// engine in exact rational arithmetic. Every input and output explicitly carries its ADR 0005
-// provenance kind: "reported_fact", "analyst_assumption", or "deterministic_result".
+// engine in exact rational arithmetic, for Pod IC (ADR 0007). Every input carries its ADR 0005
+// kind and every model-supplied input its basis; the required return is the owner's fixed setting.
 
 import { canonicalDecimalString, parseFinancialDecimal } from "../../financial-core/src/exact-decimal.ts";
 import {
@@ -18,6 +18,7 @@ import {
   decimalText,
   displayValue,
   extendTurnDossier,
+  REQUIRED_RETURN,
   type CompanyDossier,
   type DerivedEntry,
   type DerivedProvenance,
@@ -25,15 +26,16 @@ import {
   type TurnDossier,
   type Unnumbered,
 } from "./dossier.ts";
+import { buildPeerCompSheet, PEER_COMP_SHEET_VERSION, type CompCell, type PeerCompMetricKey, type PeerCompSheet } from "./peer-comp-sheet.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 
 export const DRIVER_MODEL_TOOL = "run_driver_model";
 export const DRIVER_MODEL_VERSION = "driver_model.v1";
 
-export type DriverValueKind = "reported_fact" | "analyst_assumption" | "deterministic_result";
+export type DriverValueKind = "reported_fact" | "market_observation" | "owner_policy" | "analyst_assumption" | "deterministic_result";
 export type DecimalInput = number | string;
-export type ExitMetric = "ev_to_ebitda" | "ev_to_ebit" | "ev_to_fcf" | "pe";
-export type SotpMetric = "revenue" | "ebit" | "ebitda";
+export type ExitMetric = "ev_to_ebitda" | "ev_to_ebit" | "ev_to_fcf";
+export type SotpMetric = "revenue" | "ebit";
 export type MidcycleMarginMetric = "operating_margin" | "ebitda_margin";
 
 export type DriverValue = Readonly<{
@@ -42,19 +44,18 @@ export type DriverValue = Readonly<{
   value_text: string;
   numeric_value: string;
   unit: DossierUnit;
-  source_tag?: string;
+  // What an agent assumption rests on: "judgment", or the cited range it was anchored to.
+  basis?: string;
 }>;
 
-export type DriverModelInputs = Readonly<{
-  reported_facts: ReadonlyArray<DriverValue>;
-  analyst_assumptions: ReadonlyArray<DriverValue>;
-}>;
+// An input and what it is: a dossier figure, or an agent assumption with its basis.
+export type Given = Readonly<{ value: DecimalInput; kind: "reported_fact" | "market_observation" | "analyst_assumption"; basis?: string }>;
 
 type CommonBalanceRequest = Readonly<{
   company?: string;
-  shares: DecimalInput;
-  net_cash: DecimalInput;
-  current_price: DecimalInput;
+  shares: Given;
+  net_cash: Given;
+  current_price: Given;
   currency?: string;
 }>;
 
@@ -63,8 +64,7 @@ type CommonResultBase = Readonly<{
   model_version: typeof DRIVER_MODEL_VERSION;
   company?: string;
   currency: string;
-  inputs: DriverModelInputs;
-  net_cash_bridge: DriverValue;
+  inputs: ReadonlyArray<DriverValue>;
   implied_equity_value: DriverValue;
   value_per_share: DriverValue;
   price_gap: DriverValue;
@@ -73,8 +73,8 @@ type CommonResultBase = Readonly<{
 export type OperatingDriversRequest = CommonBalanceRequest & Readonly<{
   mode: "operating_drivers";
   horizon_years?: 3 | 5;
-  base_revenue: DecimalInput;
-  base_operating_margin?: DecimalInput;
+  base_revenue: Given;
+  base_operating_margin?: Given;
   revenue_growth: DecimalInput | ReadonlyArray<DecimalInput>;
   target_operating_margin: DecimalInput;
   operating_margin_fade?: "linear" | "flat";
@@ -84,25 +84,22 @@ export type OperatingDriversRequest = CommonBalanceRequest & Readonly<{
   sbc_pct_revenue?: DecimalInput;
   annual_share_dilution?: DecimalInput;
   deduct_sbc_from_fcf?: boolean;
-  hurdle_rate: DecimalInput;
   exit_metric: ExitMetric;
-  exit_multiple: DecimalInput;
+  exit_multiple: Given;
 }>;
 
 export type SotpSegmentInput = Readonly<{
   name: string;
-  revenue: DecimalInput;
-  operating_income?: DecimalInput;
-  ebitda?: DecimalInput;
   metric: SotpMetric;
-  exit_multiple: DecimalInput;
+  base: Given;
+  exit_multiple: Given;
 }>;
 
 export type SotpRequest = CommonBalanceRequest & Readonly<{
   mode: "sotp";
   segments: ReadonlyArray<SotpSegmentInput>;
   corporate_overhead?: DecimalInput;
-  corporate_overhead_multiple?: DecimalInput;
+  corporate_overhead_multiple?: Given;
 }>;
 
 export type NormalizedMidcycleRequest = CommonBalanceRequest & Readonly<{
@@ -110,7 +107,7 @@ export type NormalizedMidcycleRequest = CommonBalanceRequest & Readonly<{
   normalized_revenue: DecimalInput;
   margin_metric: MidcycleMarginMetric;
   midcycle_margin: DecimalInput;
-  target_multiple: DecimalInput;
+  target_multiple: Given;
 }>;
 
 export type DriverModelRequest = OperatingDriversRequest | SotpRequest | NormalizedMidcycleRequest;
@@ -183,7 +180,7 @@ export type RiskRewardSkewResult =
     mode: "risk_reward_skew";
     classification: SkewClassification;
     currency: string;
-    inputs: DriverModelInputs;
+    inputs: ReadonlyArray<DriverValue>;
     bull_vs_price: DriverValue;
     base_vs_price: DriverValue;
     bear_vs_price: DriverValue;
@@ -220,6 +217,11 @@ const IRR_HIGH = parseExact("2")!;
 const IRR_BRACKET = parseExact("0.0001")!;
 const IRR_MAX_STEPS = 100;
 const MAX_SOTP_SEGMENTS = 12;
+// The owner's required return (ADR 0006); the agent never picks the rate it discounts at.
+const REQUIRED = parseExact(REQUIRED_RETURN)!;
+const JUDGMENT = "judgment";
+// The driver FCF: no working-capital line is modelled, so a working-capital build or release is not in it.
+const FCF_BASIS = "NOPAT + D&A − capex; excludes working-capital change";
 
 type Nullable = ExactRational | null;
 const lift = (op: (a: ExactRational, b: ExactRational) => Nullable) => (a: Nullable, b: Nullable): Nullable =>
@@ -232,7 +234,7 @@ const div = lift(divideRationals);
 const invalid = (reason_code: string, text: string): DriverModelDecline => ({ status: "invalid_arguments", reason_code, text });
 const declined = (reason_code: string, text: string): DriverModelDecline => ({ status: "declined", reason_code, text });
 
-function dv(kind: DriverValueKind, label: string, value: ExactRational, unit: DossierUnit, currency = "USD", sourceTag?: string): DriverValue {
+function dv(kind: DriverValueKind, label: string, value: ExactRational, unit: DossierUnit, currency = "USD", basis?: string): DriverValue {
   const shown = unit === "percent" ? mul(value, HUNDRED)! : value;
   const numeric = unit === "percent" ? canonicalDecimalString(roundRational(shown, 10)) : decimalText(shown);
   return {
@@ -241,9 +243,14 @@ function dv(kind: DriverValueKind, label: string, value: ExactRational, unit: Do
     value_text: displayValue(shown, unit, currency),
     numeric_value: numeric,
     unit,
-    ...(sourceTag ? { source_tag: sourceTag } : {}),
+    ...(basis ? { basis } : {}),
   };
 }
+
+// An agent assumption the agent chose by judgment.
+const assumed = (label: string, value: ExactRational, unit: DossierUnit, currency = "USD") => dv("analyst_assumption", label, value, unit, currency, JUDGMENT);
+const givenValue = (label: string, input: Given, value: ExactRational, unit: DossierUnit, currency: string) => dv(input.kind, label, value, unit, currency, input.basis);
+const requiredReturnInput = () => dv("owner_policy", "Required return", REQUIRED, "percent", "USD", "the owner's fixed setting (ADR 0006)");
 
 function dvPercentValue(kind: DriverValueKind, label: string, pctPoints: ExactRational): DriverValue {
   return {
@@ -257,14 +264,6 @@ function dvPercentValue(kind: DriverValueKind, label: string, pctPoints: ExactRa
 
 const inRange = (val: ExactRational | null, min: ExactRational, max: ExactRational): val is ExactRational =>
   val !== null && compareRationals(val, min) >= 0 && compareRationals(val, max) <= 0;
-
-function commonReportedFacts(common: CommonBalance): DriverValue[] {
-  return [
-    dv("reported_fact", "Shares", common.shares, "shares", common.currency),
-    dv("reported_fact", "Net cash", common.netCash, "currency", common.currency),
-    dv("reported_fact", "Current share price", common.currentPrice, "per_share", common.currency),
-  ];
-}
 
 // ---------------------------------------------------------------------------
 // Core engine
@@ -287,17 +286,35 @@ export function computeDriverModel(request: DriverModelRequest): DriverModelResu
 
 const normCurrency = (currency?: string) => (currency?.trim() ? currency.trim().toUpperCase() : "USD");
 
-type CommonBalance = Readonly<{ shares: ExactRational; netCash: ExactRational; currentPrice: ExactRational; currency: string }>;
+type CommonBalance = Readonly<{ shares: ExactRational; netCash: ExactRational; currentPrice: ExactRational; currency: string; inputs: ReadonlyArray<DriverValue> }>;
 
-function parseCommonBalance(req: Readonly<{ shares: DecimalInput; net_cash: DecimalInput; current_price: DecimalInput; currency?: string }>): CommonBalance | DriverModelDecline {
-  const shares = parseExact(req.shares);
+function parseCommonBalance(req: CommonBalanceRequest): CommonBalance | DriverModelDecline {
+  const currency = normCurrency(req.currency);
+  const shares = parseExact(req.shares?.value);
   if (shares === null || rationalSign(shares) <= 0) return invalid("invalid_shares", "shares must be a positive decimal");
-  const netCash = parseExact(req.net_cash);
+  const netCash = parseExact(req.net_cash?.value);
   if (netCash === null) return invalid("invalid_net_cash", "net_cash must be a valid decimal");
-  const currentPrice = parseExact(req.current_price);
+  const currentPrice = parseExact(req.current_price?.value);
   if (currentPrice === null || rationalSign(currentPrice) <= 0) return invalid("invalid_price", "current_price must be a positive decimal");
-  return { shares, netCash, currentPrice, currency: normCurrency(req.currency) };
+  return {
+    shares,
+    netCash,
+    currentPrice,
+    currency,
+    inputs: [
+      givenValue("Shares", req.shares, shares, "shares", currency),
+      givenValue("Net cash / (debt)", req.net_cash, netCash, "currency", currency),
+      givenValue("Current share price", req.current_price, currentPrice, "per_share", currency),
+    ],
+  };
 }
+
+function positiveMultiple(input: Given | undefined, label: string): ExactRational | DriverModelDecline {
+  const multiple = parseExact(input?.value);
+  return multiple === null || rationalSign(multiple) <= 0 ? invalid("invalid_multiple", `${label} must be > 0`) : multiple;
+}
+const isDecline = (value: unknown): value is DriverModelDecline =>
+  typeof value === "object" && value !== null && "status" in value && "reason_code" in value;
 
 function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDriversResult | DriverModelDecline {
   const horizon = req.horizon_years ?? 5;
@@ -306,7 +323,7 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
   if ("status" in common) return common;
   const { shares: shares0, netCash, currentPrice, currency } = common;
 
-  const baseRevenue = parseExact(req.base_revenue);
+  const baseRevenue = parseExact(req.base_revenue?.value);
   if (baseRevenue === null || rationalSign(baseRevenue) <= 0) return invalid("invalid_base_revenue", "base_revenue must be a positive decimal");
 
   const rawGrowths = Array.isArray(req.revenue_growth)
@@ -329,7 +346,7 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
   const fade = req.operating_margin_fade ?? (req.base_operating_margin !== undefined ? "linear" : "flat");
   if (fade !== "linear" && fade !== "flat") return invalid("invalid_margin_fade", "operating_margin_fade must be 'linear' or 'flat'");
 
-  const baseMargin = req.base_operating_margin !== undefined ? parseExact(req.base_operating_margin) : null;
+  const baseMargin = req.base_operating_margin !== undefined ? parseExact(req.base_operating_margin.value) : null;
   if (fade === "linear" && !inRange(baseMargin, MINUS_ONE, ONE)) {
     return invalid("invalid_base_margin", "linear operating_margin_fade requires base_operating_margin between -1 and 1");
   }
@@ -348,12 +365,10 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
   if (deductSbc && rationalSign(dilution) > 0 && rationalSign(sbcPct) > 0) {
     return invalid("sbc_double_count", "cannot both deduct_sbc_from_fcf and apply positive annual_share_dilution; pick one to avoid double-counting SBC");
   }
-  const hurdle = parseExact(req.hurdle_rate);
-  if (hurdle === null || rationalSign(hurdle) <= 0) return invalid("invalid_hurdle_rate", "hurdle_rate must be > 0");
-  const exitMultiple = parseExact(req.exit_multiple);
-  if (exitMultiple === null || rationalSign(exitMultiple) <= 0) return invalid("invalid_exit_multiple", "exit_multiple must be > 0");
-  if (!(["ev_to_ebitda", "ev_to_ebit", "ev_to_fcf", "pe"] as const).includes(req.exit_metric)) {
-    return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, ev_to_fcf, or pe");
+  const exitMultiple = positiveMultiple(req.exit_multiple, "exit_multiple");
+  if (isDecline(exitMultiple)) return exitMultiple;
+  if (!(["ev_to_ebitda", "ev_to_ebit", "ev_to_fcf"] as const).includes(req.exit_metric)) {
+    return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
   }
 
   // Project Years 1..N in exact rationals
@@ -366,7 +381,6 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
   let finalEbit: ExactRational = ZERO;
   let finalEbitda: ExactRational = ZERO;
   let finalFcf: ExactRational = ZERO;
-  let finalNopat: ExactRational = ZERO;
 
   for (let t = 1; t <= horizon; t += 1) {
     const g = growths[t - 1]!;
@@ -396,8 +410,8 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
     projectedCashFlowsPerShare.push(cfPerShare);
     years.push({
       year: t,
-      revenue_growth: dv("analyst_assumption", `Year-${t} revenue growth`, g, "percent", currency),
-      operating_margin: dv("analyst_assumption", `Year-${t} operating margin`, margin, "percent", currency),
+      revenue_growth: assumed(`Year-${t} revenue growth`, g, "percent", currency),
+      operating_margin: dv(fade === "flat" ? "analyst_assumption" : "deterministic_result", `Year-${t} operating margin`, margin, "percent", currency, fade === "flat" ? JUDGMENT : undefined),
       revenue: dv("deterministic_result", `Year-${t} revenue`, rev, "currency", currency),
       ebit: dv("deterministic_result", `Year-${t} EBIT`, ebit, "currency", currency),
       da: dv("deterministic_result", `Year-${t} D&A`, da, "currency", currency),
@@ -405,9 +419,9 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
       capex: dv("deterministic_result", `Year-${t} CapEx`, capex, "currency", currency),
       cash_tax: dv("deterministic_result", `Year-${t} cash tax`, tax, "currency", currency),
       nopat: dv("deterministic_result", `Year-${t} NOPAT`, nopat, "currency", currency),
-      fcf: dv("deterministic_result", `Year-${t} FCF`, fcf, "currency", currency),
+      fcf: dv("deterministic_result", `Year-${t} FCF (${FCF_BASIS})`, fcf, "currency", currency),
       sbc: dv("deterministic_result", `Year-${t} SBC`, sbc, "currency", currency),
-      fcf_less_sbc: dv("deterministic_result", `Year-${t} FCF less SBC`, fcfLessSbc, "currency", currency),
+      fcf_less_sbc: dv("deterministic_result", `Year-${t} FCF less SBC (${FCF_BASIS})`, fcfLessSbc, "currency", currency),
       shares: dv("deterministic_result", `Year-${t} shares`, sharesT, "shares", currency),
     });
 
@@ -416,7 +430,6 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
     finalEbit = ebit;
     finalEbitda = ebitda;
     finalFcf = cfForValuation;
-    finalNopat = nopat;
   }
 
   let exitBase: ExactRational;
@@ -429,9 +442,6 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
       break;
     case "ev_to_fcf":
       exitBase = finalFcf;
-      break;
-    case "pe":
-      exitBase = finalNopat;
       break;
   }
   if (rationalSign(exitBase) <= 0) {
@@ -460,37 +470,34 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
     return { pvCfPerShare: pvCf, pvExitPerShare: pvExit, vps };
   };
 
-  const atHurdle = discountAt(hurdle);
-  if (atHurdle === null) return declined("numeric_limit_exceeded", "discounting exceeded exact-arithmetic limits");
+  const atRequired = discountAt(REQUIRED);
+  if (atRequired === null) return declined("numeric_limit_exceeded", "discounting exceeded exact-arithmetic limits");
 
-  const pvCashFlows = mul(atHurdle.pvCfPerShare, shares0);
-  const pvExitValue = mul(atHurdle.pvExitPerShare, shares0);
-  const impliedEquity = mul(atHurdle.vps, shares0);
-  const priceGap = mul(div(sub(atHurdle.vps, currentPrice), currentPrice), HUNDRED);
+  const pvCashFlows = mul(atRequired.pvCfPerShare, shares0);
+  const pvExitValue = mul(atRequired.pvExitPerShare, shares0);
+  const impliedEquity = mul(atRequired.vps, shares0);
+  const priceGap = mul(div(sub(atRequired.vps, currentPrice), currentPrice), HUNDRED);
   if (pvCashFlows === null || pvExitValue === null || impliedEquity === null || priceGap === null) {
     return declined("numeric_limit_exceeded", "valuation outputs exceeded exact-arithmetic limits");
   }
 
   const impliedIrr = solveImpliedIrr(discountAt, currentPrice);
 
-  const reportedFacts: DriverValue[] = [
-    dv("reported_fact", "Base revenue", baseRevenue, "currency", currency),
-    ...(baseMargin !== null ? [dv("reported_fact", "Base operating margin", baseMargin, "percent", currency)] : []),
-    ...commonReportedFacts(common),
-  ];
-
-  const analystAssumptions: DriverValue[] = [
+  const inputs: DriverValue[] = [
+    givenValue("Base revenue", req.base_revenue, baseRevenue, "currency", currency),
+    ...(fade === "linear" ? [givenValue("Base operating margin", req.base_operating_margin!, baseMargin!, "percent", currency)] : []),
+    ...common.inputs,
+    requiredReturnInput(),
     ...(Array.isArray(req.revenue_growth)
-      ? growths.map((g, idx) => dv("analyst_assumption", `Year-${idx + 1} revenue growth`, g, "percent", currency))
-      : [dv("analyst_assumption", "Annual revenue growth", growths[0]!, "percent", currency)]),
-    dv("analyst_assumption", "Target operating margin", targetMargin, "percent", currency),
-    dv("analyst_assumption", "D&A % of revenue", daPct, "percent", currency),
-    dv("analyst_assumption", "CapEx % of revenue", capexPct, "percent", currency),
-    dv("analyst_assumption", "Cash tax rate", taxRate, "percent", currency),
-    ...(rationalSign(sbcPct) > 0 ? [dv("analyst_assumption", "SBC % of revenue", sbcPct, "percent", currency)] : []),
-    ...(rationalSign(dilution) > 0 ? [dv("analyst_assumption", "Annual share dilution", dilution, "percent", currency)] : []),
-    dv("analyst_assumption", "Hurdle rate", hurdle, "percent", currency),
-    dv("analyst_assumption", `Exit multiple (${req.exit_metric})`, exitMultiple, "multiple", currency),
+      ? growths.map((g, idx) => assumed(`Year-${idx + 1} revenue growth`, g, "percent", currency))
+      : [assumed("Annual revenue growth", growths[0]!, "percent", currency)]),
+    assumed("Target operating margin", targetMargin, "percent", currency),
+    assumed("D&A % of revenue", daPct, "percent", currency),
+    assumed("CapEx % of revenue", capexPct, "percent", currency),
+    assumed("Cash tax rate", taxRate, "percent", currency),
+    ...(rationalSign(sbcPct) > 0 ? [assumed("SBC % of revenue", sbcPct, "percent", currency)] : []),
+    ...(rationalSign(dilution) > 0 ? [assumed("Annual share dilution", dilution, "percent", currency)] : []),
+    givenValue(`Exit multiple (${req.exit_metric})`, req.exit_multiple, exitMultiple, "multiple", currency),
   ];
 
   return {
@@ -501,14 +508,13 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
     currency,
     horizon_years: horizon,
     exit_metric: req.exit_metric,
-    inputs: { reported_facts: reportedFacts, analyst_assumptions: analystAssumptions },
+    inputs,
     years,
     terminal_ev: dv("deterministic_result", `Year-${horizon} terminal value (${req.exit_metric})`, terminalEv, "currency", currency),
     pv_cash_flows: dv("deterministic_result", `PV of Year-1..Year-${horizon} cash flows`, pvCashFlows, "currency", currency),
     pv_exit_value: dv("deterministic_result", "PV of terminal exit value", pvExitValue, "currency", currency),
-    net_cash_bridge: dv("reported_fact", "Net cash / (debt) bridge", netCash, "currency", currency),
     implied_equity_value: dv("deterministic_result", "Implied equity value", impliedEquity, "currency", currency),
-    value_per_share: dv("deterministic_result", "Implied value per share", atHurdle.vps, "per_share", currency),
+    value_per_share: dv("deterministic_result", "Implied value per share", atRequired.vps, "per_share", currency),
     price_gap: dvPercentValue("deterministic_result", "Conditional price gap (V - P) / P", priceGap),
     implied_irr: impliedIrr,
   };
@@ -563,52 +569,35 @@ function computeSotp(req: SotpRequest): SotpResult | DriverModelDecline {
   if (!Array.isArray(req.segments) || req.segments.length === 0 || req.segments.length > MAX_SOTP_SEGMENTS) {
     return invalid("invalid_segments", `segments must contain 1 to ${MAX_SOTP_SEGMENTS} business segments`);
   }
-  const inputSegments: ReadonlyArray<SotpSegmentInput> = req.segments;
   const common = parseCommonBalance(req);
   if ("status" in common) return common;
   const { shares, netCash, currentPrice, currency } = common;
 
   const overhead = req.corporate_overhead !== undefined ? parseExact(req.corporate_overhead) : ZERO;
   if (overhead === null || rationalSign(overhead) < 0) return invalid("invalid_corporate_overhead", "corporate_overhead must be >= 0");
-  const overheadMultiple = req.corporate_overhead_multiple !== undefined ? parseExact(req.corporate_overhead_multiple) : ONE;
-  if (overheadMultiple === null || rationalSign(overheadMultiple) <= 0) {
-    return invalid("invalid_corporate_overhead_multiple", "corporate_overhead_multiple must be > 0");
-  }
+  const overheadMultiple = rationalSign(overhead) > 0 ? positiveMultiple(req.corporate_overhead_multiple, "corporate_overhead_multiple") : ZERO;
+  if (isDecline(overheadMultiple)) return overheadMultiple;
 
-  const parsedSegments: Array<{ name: string; metric: SotpMetric; base: ExactRational; multiple: ExactRational; ev: ExactRational }> = [];
+  const parsedSegments: Array<{ input: SotpSegmentInput; name: string; base: ExactRational; multiple: ExactRational; ev: ExactRational }> = [];
   let grossEv: ExactRational | null = ZERO;
 
-  for (const segment of inputSegments) {
+  for (const segment of req.segments) {
     if (!segment || typeof segment.name !== "string" || segment.name.trim() === "") {
       return invalid("invalid_segment_name", "each segment must have a non-empty name");
     }
-    const multiple = parseExact(segment.exit_multiple);
-    if (multiple === null || rationalSign(multiple) <= 0) {
-      return invalid("invalid_segment_multiple", `segment ${segment.name} exit_multiple must be > 0`);
+    if (segment.metric !== "revenue" && segment.metric !== "ebit") {
+      return invalid("invalid_segment_metric", `segment ${segment.name} metric must be revenue or ebit`);
     }
-    let base: ExactRational | null;
-    switch (segment.metric) {
-      case "revenue":
-        base = parseExact(segment.revenue);
-        break;
-      case "ebit":
-        base = parseExact(segment.operating_income);
-        break;
-      case "ebitda":
-        base = parseExact(segment.ebitda);
-        break;
-      default: {
-        const unknownMetric: never = segment.metric;
-        return invalid("invalid_segment_metric", `unsupported segment metric ${JSON.stringify(unknownMetric)}`);
-      }
-    }
+    const multiple = positiveMultiple(segment.exit_multiple, `segment ${segment.name} exit_multiple`);
+    if (isDecline(multiple)) return multiple;
+    const base = parseExact(segment.base?.value);
     if (base === null || rationalSign(base) < 0) {
       return invalid("invalid_segment_base", `segment ${segment.name} requires a non-negative ${segment.metric} value`);
     }
     const ev = mul(base, multiple);
     if (ev === null) return declined("numeric_limit_exceeded", `segment ${segment.name} valuation exceeded exact-arithmetic limits`);
     grossEv = add(grossEv, ev);
-    parsedSegments.push({ name: segment.name.trim(), metric: segment.metric, base, multiple, ev });
+    parsedSegments.push({ input: segment, name: segment.name.trim(), base, multiple, ev });
   }
 
   const overheadDeduction = mul(overhead, overheadMultiple);
@@ -624,23 +613,19 @@ function computeSotp(req: SotpRequest): SotpResult | DriverModelDecline {
     const share = rationalSign(grossEv) > 0 ? div(seg.ev, grossEv) : null;
     return {
       name: seg.name,
-      metric: seg.metric,
-      base_value: dv("reported_fact", `${seg.name} ${seg.metric}`, seg.base, "currency", currency),
-      exit_multiple: dv("analyst_assumption", `${seg.name} exit multiple`, seg.multiple, "multiple", currency),
+      metric: seg.input.metric,
+      base_value: givenValue(`${seg.name} ${seg.input.metric}`, seg.input.base, seg.base, "currency", currency),
+      exit_multiple: givenValue(`${seg.name} exit multiple (EV/${seg.input.metric})`, seg.input.exit_multiple, seg.multiple, "multiple", currency),
       implied_ev: dv("deterministic_result", `${seg.name} implied EV`, seg.ev, "currency", currency),
       share_of_gross_ev: share === null ? null : dv("deterministic_result", `${seg.name} share of gross EV`, share, "percent", currency),
     };
   });
 
-  const reportedFacts: DriverValue[] = [
-    ...segments.map((seg) => seg.base_value),
-    ...commonReportedFacts(common),
-  ];
-  const analystAssumptions: DriverValue[] = [
-    ...segments.map((seg) => seg.exit_multiple),
-    ...(rationalSign(overhead) > 0 ? [dv("analyst_assumption", "Corporate overhead", overhead, "currency", currency)] : []),
-    ...(rationalSign(overhead) > 0 && compareRationals(overheadMultiple, ONE) !== 0
-      ? [dv("analyst_assumption", "Corporate overhead capitalization multiple", overheadMultiple, "multiple", currency)]
+  const inputs: DriverValue[] = [
+    ...segments.flatMap((seg) => [seg.base_value, seg.exit_multiple]),
+    ...common.inputs,
+    ...(rationalSign(overhead) > 0
+      ? [assumed("Corporate overhead", overhead, "currency", currency), givenValue("Corporate overhead multiple (EV/EBIT)", req.corporate_overhead_multiple!, overheadMultiple, "multiple", currency)]
       : []),
   ];
 
@@ -650,12 +635,11 @@ function computeSotp(req: SotpRequest): SotpResult | DriverModelDecline {
     mode: "sotp",
     ...(req.company ? { company: req.company } : {}),
     currency,
-    inputs: { reported_facts: reportedFacts, analyst_assumptions: analystAssumptions },
+    inputs,
     segments,
     gross_ev: dv("deterministic_result", "SOTP gross enterprise value", grossEv, "currency", currency),
     corporate_overhead_deduction: dv("deterministic_result", "Corporate overhead deduction", overheadDeduction, "currency", currency),
     net_ev: dv("deterministic_result", "SOTP net enterprise value", netEv, "currency", currency),
-    net_cash_bridge: dv("reported_fact", "Net cash / (debt) bridge", netCash, "currency", currency),
     implied_equity_value: dv("deterministic_result", "SOTP implied equity value", impliedEquity, "currency", currency),
     value_per_share: dv("deterministic_result", "SOTP value per share", vps, "per_share", currency),
     price_gap: dvPercentValue("deterministic_result", "Conditional price gap (V - P) / P", priceGap),
@@ -675,8 +659,8 @@ function computeNormalizedMidcycle(req: NormalizedMidcycleRequest): NormalizedMi
   if (margin === null || rationalSign(margin) <= 0 || compareRationals(margin, ONE) > 0) {
     return invalid("invalid_midcycle_margin", "midcycle_margin must be in (0, 1]");
   }
-  const multiple = parseExact(req.target_multiple);
-  if (multiple === null || rationalSign(multiple) <= 0) return invalid("invalid_target_multiple", "target_multiple must be > 0");
+  const multiple = positiveMultiple(req.target_multiple, "target_multiple");
+  if (isDecline(multiple)) return multiple;
 
   const earnings = mul(normRev, margin);
   const impliedEv = mul(earnings, multiple);
@@ -688,24 +672,20 @@ function computeNormalizedMidcycle(req: NormalizedMidcycleRequest): NormalizedMi
   }
 
   const metricName = req.margin_metric === "operating_margin" ? "EBIT" : "EBITDA";
-  const multipleLabel = req.margin_metric === "operating_margin" ? "Target EV/EBIT multiple" : "Target EV/EBITDA multiple";
   return {
     status: "ok",
     model_version: DRIVER_MODEL_VERSION,
     mode: "normalized_midcycle",
     ...(req.company ? { company: req.company } : {}),
     currency,
-    inputs: {
-      reported_facts: commonReportedFacts(common),
-      analyst_assumptions: [
-        dv("analyst_assumption", "Normalized mid-cycle revenue", normRev, "currency", currency),
-        dv("analyst_assumption", `Mid-cycle ${req.margin_metric.replace("_", " ")}`, margin, "percent", currency),
-        dv("analyst_assumption", multipleLabel, multiple, "multiple", currency),
-      ],
-    },
+    inputs: [
+      ...common.inputs,
+      assumed("Normalized mid-cycle revenue", normRev, "currency", currency),
+      assumed(`Mid-cycle ${req.margin_metric.replace("_", " ")}`, margin, "percent", currency),
+      givenValue(`Target EV/${metricName} multiple`, req.target_multiple, multiple, "multiple", currency),
+    ],
     normalized_earnings: dv("deterministic_result", `Normalized mid-cycle ${metricName}`, earnings, "currency", currency),
     implied_ev: dv("deterministic_result", "Normalized mid-cycle implied EV", impliedEv, "currency", currency),
-    net_cash_bridge: dv("reported_fact", "Net cash / (debt) bridge", netCash, "currency", currency),
     implied_equity_value: dv("deterministic_result", "Normalized mid-cycle implied equity value", impliedEquity, "currency", currency),
     value_per_share: dv("deterministic_result", "Normalized mid-cycle value per share", vps, "per_share", currency),
     price_gap: dvPercentValue("deterministic_result", "Conditional price gap (V - P) / P", priceGap),
@@ -757,14 +737,12 @@ export function computeRiskRewardSkew(req: RiskRewardSkewRequest): RiskRewardSke
     mode: "risk_reward_skew",
     classification,
     currency,
-    inputs: {
-      reported_facts: [dv("reported_fact", "Current share price", price, "per_share", currency)],
-      analyst_assumptions: [
-        dv("analyst_assumption", "Bull case value per share", bull, "per_share", currency),
-        dv("analyst_assumption", "Base case value per share", base, "per_share", currency),
-        dv("analyst_assumption", "Bear case value per share", bear, "per_share", currency),
-      ],
-    },
+    inputs: [
+      dv("market_observation", "Current share price", price, "per_share", currency),
+      assumed("Bull case value per share", bull, "per_share", currency),
+      assumed("Base case value per share", base, "per_share", currency),
+      assumed("Bear case value per share", bear, "per_share", currency),
+    ],
     bull_vs_price: dvPercentValue("deterministic_result", "Bull case vs current price (Bull - P) / P", bullGap),
     base_vs_price: dvPercentValue("deterministic_result", "Base case vs current price (Base - P) / P", baseGap),
     bear_vs_price: dvPercentValue("deterministic_result", "Bear case vs current price (Bear - P) / P", bearGap),
@@ -776,19 +754,25 @@ export function computeRiskRewardSkew(req: RiskRewardSkewRequest): RiskRewardSke
 // ---------------------------------------------------------------------------
 // Dossier tool runner & [D#] tagger
 
-type DossierOverrides = Readonly<{
-  company: string;
-  shares?: DecimalInput;
-  net_cash?: DecimalInput;
-  current_price?: DecimalInput;
-  currency?: string;
-}>;
+// What the model may override: a filed figure it replaces is then its assumption and binds no fact.
+type DossierOverrides = Readonly<{ company: string; shares?: DecimalInput; net_cash?: DecimalInput }>;
 
 export type DossierDriverModelRequest =
-  | (Omit<OperatingDriversRequest, "base_revenue" | "shares" | "net_cash" | "current_price" | "currency"> & DossierOverrides & Readonly<{ base_revenue?: DecimalInput }>)
-  | (Omit<SotpRequest, "shares" | "net_cash" | "current_price" | "currency"> & DossierOverrides)
-  | (Omit<NormalizedMidcycleRequest, "shares" | "net_cash" | "current_price" | "currency"> & DossierOverrides)
-  | (Omit<RiskRewardSkewRequest, "current_price" | "currency"> & Readonly<{ mode: "risk_reward_skew"; company: string; current_price?: DecimalInput; currency?: string }>);
+  | (Omit<OperatingDriversRequest, "base_revenue" | "base_operating_margin" | "exit_multiple" | keyof CommonBalanceRequest> & DossierOverrides & Readonly<{
+    base_revenue?: DecimalInput;
+    base_operating_margin?: DecimalInput;
+    exit_multiple: DecimalInput;
+  }>)
+  | (Omit<SotpRequest, "segments" | "corporate_overhead_multiple" | keyof CommonBalanceRequest> & DossierOverrides & Readonly<{
+    segments: ReadonlyArray<Readonly<{ name: string; metric: SotpMetric; exit_multiple: DecimalInput }>>;
+    corporate_overhead_multiple?: DecimalInput;
+  }>)
+  | (Omit<NormalizedMidcycleRequest, "target_multiple" | keyof CommonBalanceRequest> & DossierOverrides & Readonly<{ target_multiple: DecimalInput }>)
+  | (Omit<RiskRewardSkewRequest, "current_price" | "currency"> & Readonly<{ mode: "risk_reward_skew"; company: string }>);
+
+// One end of the peer range an exit multiple was anchored to: the peer comp sheet's cell.
+export type AnchorEnd = Readonly<{ company: string; issuer_id: string; value_text: string; numeric_value: string; period: string; tag?: string; formula?: string; provenance: DerivedProvenance }>;
+export type MultipleAnchor = Readonly<{ applies_to: string; metric: string; peers: number; low: AnchorEnd; high: AnchorEnd }>;
 
 export type DriverModelToolOutput =
   | Readonly<{
@@ -796,10 +780,18 @@ export type DriverModelToolOutput =
     company: string;
     issuer_id: string;
     as_of: string;
+    // The dossier figures the run used, and only those: an override binds nothing.
     provenance: DerivedProvenance;
+    anchors: ReadonlyArray<MultipleAnchor>;
     result: OperatingDriversResult | SotpResult | NormalizedMidcycleResult | Extract<RiskRewardSkewResult, { status: "ok" }>;
   }>
   | DriverModelDecline;
+
+// The peer multiple each exit multiple is anchored to (ADR 0007).
+const EXIT_ANCHOR: Readonly<Record<ExitMetric, PeerCompMetricKey>> = { ev_to_ebitda: "ev_to_ltm_ebitda", ev_to_ebit: "ev_to_ltm_ebit", ev_to_fcf: "ev_to_ltm_fcf" };
+const SEGMENT_ANCHOR: Readonly<Record<SotpMetric, PeerCompMetricKey>> = { revenue: "ev_to_ltm_revenue", ebit: "ev_to_ltm_ebit" };
+const MIDCYCLE_ANCHOR: Readonly<Record<MidcycleMarginMetric, PeerCompMetricKey>> = { operating_margin: "ev_to_ltm_ebit", ebitda_margin: "ev_to_ltm_ebitda" };
+const MIN_ANCHOR_PEERS = 2;
 
 function findDossierCompany(dossier: TurnDossier, name: unknown): CompanyDossier | undefined {
   if (typeof name !== "string" || name.trim() === "") return undefined;
@@ -810,29 +802,11 @@ function findDossierCompany(dossier: TurnDossier, name: unknown): CompanyDossier
   });
 }
 
-function numericFromEntry(dossier: TurnDossier, id: string | undefined): string | undefined {
-  if (!id) return undefined;
-  const entry = dossier.entries.get(id);
-  return entry && entry.kind !== "claim" ? entry.numeric_value : undefined;
-}
-
-function collectProvenance(
-  dossier: TurnDossier,
-  parts: ReadonlyArray<DerivedProvenance | undefined>,
-  entryIds: ReadonlyArray<string | undefined>,
-): DerivedProvenance {
+function collectProvenance(dossier: TurnDossier, entryIds: ReadonlyArray<string>): DerivedProvenance {
   const factIds = new Set<string>();
   const sourceIds = new Set<string>();
   const bindings = new Map<string, DerivedEntry["bindings"][number]>();
-  const addPart = (part: DerivedProvenance | undefined) => {
-    if (!part) return;
-    for (const fid of part.operand_fact_ids) factIds.add(fid);
-    for (const sid of part.source_ids) sourceIds.add(sid);
-    for (const binding of part.bindings) bindings.set(binding.fact_id, binding);
-  };
-  for (const part of parts) addPart(part);
   for (const id of entryIds) {
-    if (!id) continue;
     const entry = dossier.entries.get(id);
     if (!entry || entry.kind === "claim") continue;
     if (entry.kind === "fact") {
@@ -840,7 +814,9 @@ function collectProvenance(
       sourceIds.add(entry.source_id);
       bindings.set(entry.binding.fact_id, entry.binding);
     } else if (entry.kind === "derived") {
-      addPart(entry);
+      for (const fid of entry.operand_fact_ids) factIds.add(fid);
+      for (const sid of entry.source_ids) sourceIds.add(sid);
+      for (const binding of entry.bindings) bindings.set(binding.fact_id, binding);
     } else {
       for (const sid of entry.source_ids) sourceIds.add(sid);
     }
@@ -855,43 +831,117 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
 
   const val = company.valuation.status === "ok" ? company.valuation.data : null;
   const annual = company.annual_financials.status === "ok" ? company.annual_financials.data[0] : undefined;
-  const currency = normCurrency(request.currency ?? val?.inputs?.currency ?? "USD");
+  const currency = normCurrency(val?.inputs?.currency ?? "USD");
+  const used: string[] = [];
+  const anchors: MultipleAnchor[] = [];
 
-  const priceId = val?.values.price;
-  const sharesId = val?.values.shares ?? annual?.values.diluted_shares;
-  const netCashId = annual?.values.net_cash;
-  const revId = annual?.values.revenue;
-  const opMarginId = annual?.values.operating_margin;
+  // A dossier figure, as the kind it is, recorded as used; or the model's override of it, an assumption.
+  const onFile = (id: string | undefined, kind: Given["kind"], scale?: ExactRational): Given | undefined => {
+    const entry = id === undefined ? undefined : dossier.entries.get(id);
+    if (!entry || entry.kind === "claim") return undefined;
+    const value = parseExact(entry.numeric_value);
+    if (value === null) return undefined;
+    used.push(id!);
+    return { value: decimalText(scale ? div(value, scale)! : value), kind };
+  };
+  const overridden = (value: DecimalInput | undefined, filed: () => Given | undefined): Given | undefined =>
+    value === undefined ? filed() : { value, kind: "analyst_assumption", basis: "judgment; overrides the figure on file" };
 
-  const currentPrice = request.current_price ?? val?.inputs?.price ?? numericFromEntry(dossier, priceId);
-  const shares = ("shares" in request ? request.shares : undefined) ?? val?.inputs?.shares ?? numericFromEntry(dossier, sharesId);
-  const netCash = ("net_cash" in request ? request.net_cash : undefined) ?? val?.inputs?.net_cash ?? numericFromEntry(dossier, netCashId);
-  const provenance = collectProvenance(dossier, [val?.provenance, val?.base_rate_provenance], [priceId, sharesId, netCashId, revId, opMarginId]);
+  let sheet: PeerCompSheet | DriverModelDecline | undefined;
+  // The model's multiple, anchored to the peer range of the same multiple, or a decline naming why not.
+  const anchored = (raw: DecimalInput | undefined, key: PeerCompMetricKey, appliesTo: string): Given | DriverModelDecline => {
+    const multiple = parseExact(raw);
+    if (multiple === null || rationalSign(multiple) <= 0) return invalid("invalid_multiple", `${appliesTo} must be > 0`);
+    if (sheet === undefined) {
+      const built = buildPeerCompSheet(dossier, { target: company.company });
+      sheet = built.status === "ok" ? built : declined("no_peer_anchor", `no peer comp sheet: ${built.reason}`);
+    }
+    if (isDecline(sheet)) return sheet;
+    const row = sheet.metrics.find((metric) => metric.key === key)!;
+    const peers = row.cells
+      .filter((cell): cell is Extract<CompCell, { status: "ok" }> => cell.status === "ok" && cell.issuer_id !== company.issuer_id)
+      .map((cell) => ({ cell, value: parseExact(cell.value.numeric_value) }))
+      .filter((peer): peer is { cell: Extract<CompCell, { status: "ok" }>; value: ExactRational } => peer.value !== null && rationalSign(peer.value) > 0)
+      .sort((a, b) => compareRationals(a.value, b.value) || a.cell.issuer_id.localeCompare(b.cell.issuer_id));
+    if (peers.length < MIN_ANCHOR_PEERS) {
+      return declined("no_peer_anchor", `${appliesTo} has no anchor: ${row.label} is on file for ${peers.length} peer${peers.length === 1 ? "" : "s"} of ${company.company} in the dossier, and a range needs ${MIN_ANCHOR_PEERS}; load peers with get_company_dossier, or leave this scenario out and say why`);
+    }
+    const low = peers[0]!;
+    const high = peers.at(-1)!;
+    const range = `${row.label} ${low.cell.value.value_text} (${low.cell.company}) to ${high.cell.value.value_text} (${high.cell.company}) across ${peers.length} peers`;
+    // Inside the range as the sheet prints it (two decimals), so a multiple read off the sheet is inside.
+    const printed = (value: ExactRational) => rationalFromDecimal(roundRational(value, 2))!;
+    if (compareRationals(multiple, printed(low.value)) < 0 || compareRationals(multiple, printed(high.value)) > 0) {
+      return declined("exit_multiple_outside_anchor", `${appliesTo} of ${displayValue(multiple, "multiple")} is outside the peer ${range}; pick a multiple inside it, or leave this scenario out and say why`);
+    }
+    const end = ({ cell }: typeof low): AnchorEnd => ({
+      company: cell.company, issuer_id: cell.issuer_id, value_text: cell.value.value_text, numeric_value: cell.value.numeric_value, period: cell.period,
+      ...(cell.tag !== undefined ? { tag: cell.tag } : {}), ...(cell.formula !== undefined ? { formula: cell.formula } : {}), provenance: cell.value.provenance,
+    });
+    anchors.push({ applies_to: appliesTo, metric: row.label, peers: peers.length, low: end(low), high: end(high) });
+    return { value: decimalText(multiple), kind: "analyst_assumption", basis: `anchored to the peer ${range}` };
+  };
 
-  const wrap = (result: OperatingDriversResult | SotpResult | NormalizedMidcycleResult | Extract<RiskRewardSkewResult, { status: "ok" }>): DriverModelToolOutput =>
-    ({ status: "ok", company: company.company, issuer_id: company.issuer_id, as_of: dossier.as_of, provenance, result });
+  const price = onFile(val?.values.price, "market_observation");
+  if (price === undefined) return declined("missing_price", `no share price is on file for ${company.company}`);
+  const wrap = (result: Extract<DriverModelToolOutput, { status: "ok" }>["result"]): DriverModelToolOutput =>
+    ({ status: "ok", company: company.company, issuer_id: company.issuer_id, as_of: dossier.as_of, provenance: collectProvenance(dossier, used), anchors, result });
 
-  if (currentPrice === undefined) return declined("missing_price", `current_price is not on file for ${company.company}`);
   if (request.mode === "risk_reward_skew") {
-    const skew = computeRiskRewardSkew({ bull: request.bull, base: request.base, bear: request.bear, current_price: currentPrice, currency });
+    const skew = computeRiskRewardSkew({ bull: request.bull, base: request.base, bear: request.bear, current_price: price.value, currency });
     return skew.status === "ok" ? wrap(skew) : skew;
   }
-  if (shares === undefined) return declined("missing_shares", `shares is not on file for ${company.company}`);
-  if (netCash === undefined) return declined("missing_net_cash", `net_cash is not on file for ${company.company}`);
+  const shares = overridden(request.shares, () => onFile(val?.values.shares ?? annual?.values.diluted_shares, "reported_fact"));
+  if (shares === undefined) return declined("missing_shares", `no share count is on file for ${company.company}`);
+  const netCash = overridden(request.net_cash, () => onFile(annual?.values.net_cash, "reported_fact"));
+  if (netCash === undefined) return declined("missing_net_cash", `no certified net cash is on file for ${company.company}`);
+  const common = { company: company.company, shares, net_cash: netCash, current_price: price, currency };
 
-  const common = { company: company.company, shares, net_cash: netCash, current_price: currentPrice, currency };
   let computed: DriverModelResult;
   if (request.mode === "operating_drivers") {
-    const baseRevenue = request.base_revenue ?? val?.inputs?.revenue ?? numericFromEntry(dossier, revId);
-    if (baseRevenue === undefined) return declined("missing_base_revenue", `base_revenue is not on file for ${company.company}`);
-    let baseMargin = request.base_operating_margin;
-    if (baseMargin === undefined && opMarginId !== undefined) {
-      const marginPct = parseExact(numericFromEntry(dossier, opMarginId));
-      if (marginPct !== null) baseMargin = decimalText(div(marginPct, HUNDRED)!);
+    const baseRevenue = overridden(request.base_revenue, () => onFile(annual?.values.revenue, "reported_fact"));
+    if (baseRevenue === undefined) return declined("missing_base_revenue", `no annual revenue is on file for ${company.company}`);
+    const baseMargin = request.operating_margin_fade === "flat"
+      ? undefined
+      : overridden(request.base_operating_margin, () => onFile(annual?.values.operating_margin, "reported_fact", HUNDRED));
+    if (!Object.hasOwn(EXIT_ANCHOR, request.exit_metric)) return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
+    const exitMultiple = anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric], `Exit multiple (${request.exit_metric})`);
+    if (isDecline(exitMultiple)) return exitMultiple;
+    computed = computeDriverModel({
+      ...request, ...common, base_revenue: baseRevenue, exit_multiple: exitMultiple,
+      ...(baseMargin !== undefined ? { base_operating_margin: baseMargin } : { base_operating_margin: undefined }),
+    });
+  } else if (request.mode === "sotp") {
+    const segmentsOnFile = company.segments.status === "ok" ? company.segments.data : null;
+    if (segmentsOnFile === null) return declined("no_segments", `no segment figures are on file for ${company.company}, so there is no sum of the parts`);
+    if (!Array.isArray(request.segments as unknown)) return invalid("invalid_segments", "segments must be an array");
+    const segments: SotpSegmentInput[] = [];
+    for (const segment of request.segments) {
+      if (!Object.hasOwn(SEGMENT_ANCHOR, segment?.metric)) return invalid("invalid_segment_metric", "each segment's metric must be revenue or ebit");
+      const row = segmentsOnFile.rows.find((each) => each.name.toLowerCase() === String(segment.name ?? "").trim().toLowerCase());
+      if (!row) return declined("segment_not_on_file", `${String(segment.name ?? "")} is not a segment on file for ${company.company}; on file: ${segmentsOnFile.rows.map((each) => each.name).join(", ")}`);
+      if (segments.some((each) => each.name === row.name)) return invalid("duplicate_segment", `${row.name} is named twice; a sum of the parts counts each segment once`);
+      const id = segment.metric === "ebit" ? row.operating_income : row.revenue;
+      if (id === undefined) return declined("segment_metric_not_on_file", `${row.name} operating income is not on file for ${company.company}`);
+      const entry = dossier.entries.get(id);
+      // A sum of the parts capitalizes a year's figure; a quarter's would understate it four times over.
+      if (entry?.kind !== "fact" || entry.binding.period_kind !== "fiscal_y") {
+        return declined("segment_not_annual", `${company.company}'s segment figures on file are for ${segmentsOnFile.period}, not a fiscal year, so there is no sum of the parts`);
+      }
+      const multiple = anchored(segment.exit_multiple, SEGMENT_ANCHOR[segment.metric], `${row.name} exit multiple (EV/${segment.metric})`);
+      if (isDecline(multiple)) return multiple;
+      segments.push({ name: row.name, metric: segment.metric, base: onFile(id, "reported_fact")!, exit_multiple: multiple });
     }
-    computed = computeDriverModel({ ...request, ...common, base_revenue: baseRevenue, ...(baseMargin !== undefined ? { base_operating_margin: baseMargin } : {}) });
+    const overheadMultiple = request.corporate_overhead !== undefined && Number(request.corporate_overhead) > 0
+      ? anchored(request.corporate_overhead_multiple, "ev_to_ltm_ebit", "Corporate overhead multiple (EV/EBIT)")
+      : undefined;
+    if (isDecline(overheadMultiple)) return overheadMultiple;
+    computed = computeDriverModel({ ...request, ...common, segments, ...(overheadMultiple ? { corporate_overhead_multiple: overheadMultiple } : { corporate_overhead_multiple: undefined }) });
   } else {
-    computed = computeDriverModel({ ...request, ...common });
+    if (!Object.hasOwn(MIDCYCLE_ANCHOR, request.margin_metric)) return invalid("invalid_margin_metric", "margin_metric must be 'operating_margin' or 'ebitda_margin'");
+    const targetMultiple = anchored(request.target_multiple, MIDCYCLE_ANCHOR[request.margin_metric], "Target multiple");
+    if (isDecline(targetMultiple)) return targetMultiple;
+    computed = computeDriverModel({ ...request, ...common, target_multiple: targetMultiple });
   }
   return computed.status === "ok" ? wrap(computed) : computed;
 }
@@ -908,9 +958,9 @@ export type TaggedDriverModelResult = Readonly<{
 
 /**
  * Registers every deterministic output figure of a driver model or risk/reward skew run into the
- * TurnDossier as [D#] entries with explicit ADR 0005 provenance ("deterministic_result from
- * analyst_assumption" + underlying reported-fact bindings), returning the updated dossier and
- * JSON payload with sibling `*_tag` fields.
+ * TurnDossier as [D#] entries carrying only the dossier figures the run used, and each end of an
+ * exit multiple's peer anchor as the peer figure it is, returning the updated dossier and JSON
+ * payload with sibling `*_tag` fields.
  */
 export function tagDriverModel(
   dossier: TurnDossier,
@@ -918,22 +968,28 @@ export function tagDriverModel(
 ): TaggedDriverModelResult {
   const period = `driver model as of ${output.as_of.slice(0, 10)}`;
   const entries: Array<Unnumbered<DerivedEntry>> = [];
-  const walk = (tag: (value: DriverValue, formulaDetail: string) => string): JsonObject => {
+  const walk = (tag: (value: DriverValue, formulaDetail: string) => string, anchorTag: (end: AnchorEnd, metric: string) => string): JsonObject => {
     const res = output.result;
+    // What the memo cites of each anchor; its provenance rides on the tagged entries.
+    const end = ({ company, value_text, period }: AnchorEnd) => ({ company, value_text, period });
+    const anchors = output.anchors.map((anchor) => ({
+      ...anchor, low: end(anchor.low), high: end(anchor.high), low_tag: anchorTag(anchor.low, anchor.metric), high_tag: anchorTag(anchor.high, anchor.metric),
+    }));
     if (res.mode === "operating_drivers") {
       return {
         ...res,
+        anchors,
         years: res.years.map((y) => ({
           ...y,
           revenue_tag: tag(y.revenue, `projected Year-${y.year} revenue`),
           ebit_tag: tag(y.ebit, `projected Year-${y.year} EBIT`),
           ebitda_tag: tag(y.ebitda, `projected Year-${y.year} EBITDA`),
-          fcf_tag: tag(y.fcf, `projected Year-${y.year} FCF`),
+          fcf_tag: tag(y.fcf, `projected Year-${y.year} FCF = ${FCF_BASIS}`),
           fcf_less_sbc_tag: tag(y.fcf_less_sbc, `projected Year-${y.year} FCF less SBC`),
         })),
         terminal_ev_tag: tag(res.terminal_ev, `Year-${res.horizon_years} terminal value on ${res.exit_metric}`),
-        pv_cash_flows_tag: tag(res.pv_cash_flows, `PV of Year-1..Year-${res.horizon_years} cash flows`),
-        pv_exit_value_tag: tag(res.pv_exit_value, "PV of terminal exit value"),
+        pv_cash_flows_tag: tag(res.pv_cash_flows, `PV of Year-1..Year-${res.horizon_years} cash flows at the required return`),
+        pv_exit_value_tag: tag(res.pv_exit_value, "PV of terminal exit value at the required return"),
         implied_equity_value_tag: tag(res.implied_equity_value, "PV(cash flows) + PV(exit value) + net cash"),
         value_per_share_tag: tag(res.value_per_share, "implied equity value / shares"),
         price_gap_tag: tag(res.price_gap, "(implied value per share - current price) / current price"),
@@ -945,6 +1001,7 @@ export function tagDriverModel(
     if (res.mode === "sotp") {
       return {
         ...res,
+        anchors,
         segments: res.segments.map((seg) => ({
           ...seg,
           implied_ev_tag: tag(seg.implied_ev, `SOTP segment ${seg.name} ${seg.metric} * exit multiple`),
@@ -960,6 +1017,7 @@ export function tagDriverModel(
     if (res.mode === "normalized_midcycle") {
       return {
         ...res,
+        anchors,
         normalized_earnings_tag: tag(res.normalized_earnings, "normalized mid-cycle revenue * mid-cycle margin"),
         implied_ev_tag: tag(res.implied_ev, "normalized earnings * target multiple"),
         implied_equity_value_tag: tag(res.implied_equity_value, "implied EV + net cash"),
@@ -976,26 +1034,46 @@ export function tagDriverModel(
     } as unknown as JsonObject;
   };
 
-  walk((value, formulaDetail) => {
-    entries.push({
-      kind: "derived",
-      company: output.company,
-      issuer_id: output.issuer_id,
-      label: `${value.label} (${value.kind})`,
-      period,
-      value_text: value.value_text,
-      numeric_value: value.numeric_value,
-      unit: value.unit,
-      formula: `${DRIVER_MODEL_VERSION} [${value.kind} from analyst_assumption]: ${formulaDetail}`,
-      primary_fact_id: null,
-      ...output.provenance,
-    });
-    return "";
-  });
+  walk(
+    (value, formulaDetail) => {
+      entries.push({
+        kind: "derived",
+        company: output.company,
+        issuer_id: output.issuer_id,
+        label: `${value.label} (${value.kind})`,
+        period,
+        value_text: value.value_text,
+        numeric_value: value.numeric_value,
+        unit: value.unit,
+        formula: `${DRIVER_MODEL_VERSION} [${value.kind} from analyst_assumption]: ${formulaDetail}`,
+        primary_fact_id: null,
+        ...output.provenance,
+      });
+      return "";
+    },
+    (end, metric) => {
+      if (end.tag !== undefined) return end.tag;
+      entries.push({
+        kind: "derived",
+        company: end.company,
+        issuer_id: end.issuer_id,
+        label: metric,
+        period: end.period,
+        value_text: end.value_text,
+        numeric_value: end.numeric_value,
+        unit: "multiple",
+        formula: `${PEER_COMP_SHEET_VERSION}: ${end.formula ?? `${metric} derived for peer comp sheet`}`,
+        primary_fact_id: null,
+        ...end.provenance,
+      });
+      return "";
+    },
+  );
   const extended = extendTurnDossier(dossier, { derived: entries });
   const ids = extended.derived.values();
+  const next = () => ids.next().value!;
   return {
     dossier: extended.dossier,
-    result: walk(() => ids.next().value!) as TaggedDriverModelResult["result"],
+    result: walk(next, (end) => end.tag ?? next()) as TaggedDriverModelResult["result"],
   };
 }

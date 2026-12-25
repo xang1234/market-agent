@@ -95,7 +95,9 @@ function RegisteredBlockView({ block, verification: verificationOverride, proof 
   // With a server proof, every claim-bearing block shows what it establishes
   // (proofLabels); without one, the kind's default label (if any) stands.
   const declared = verificationOverride ?? registry.verification(block)
-  const labels: VerificationKind[] = proof && !verificationOverride ? proofLabels(proof, block.kind) : declared === null ? [] : [declared]
+  // An agent opinion (a Pod IC memo, ADR 0007) carries no block label: its heading says what it is.
+  const opinion = (block as { agent_opinion?: unknown }).agent_opinion === true && !verificationOverride
+  const labels: VerificationKind[] = opinion ? [] : proof && !verificationOverride ? proofLabels(proof, block.kind) : declared === null ? [] : [declared]
   // The label sits on the block itself, so neighbouring blocks never borrow each other's status.
   const labelled = labels.length === 0 ? content : (
     <div className="flex flex-col items-start gap-1" data-block-verification={labels.join(' ')}>

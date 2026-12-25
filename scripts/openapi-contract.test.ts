@@ -155,6 +155,16 @@ test("OpenAPI documents the guidance record and the review of a release figure (
   }
 });
 
+test("OpenAPI documents the mode a chat turn asks for, on the message and the stream (ADR 0007)", async () => {
+  const spec = load(await readFile(OPENAPI_PATH, "utf8")) as {
+    paths: Record<string, Record<string, { parameters?: Array<{ name: string; schema: { enum?: string[] } }>; requestBody?: { content: Record<string, { schema: { properties: Record<string, { enum?: string[] }> } }> } }>>;
+  };
+  const posted = spec.paths["/v1/chat/threads/{threadId}/messages"]!.post!.requestBody!.content["application/json"]!.schema.properties.mode;
+  const streamed = spec.paths["/v1/chat/threads/{threadId}/stream"]!.get!.parameters!.find((parameter) => parameter.name === "mode");
+  assert.deepEqual(posted?.enum, ["factual", "pod_ic"]);
+  assert.deepEqual(streamed?.schema.enum, ["factual", "pod_ic"]);
+});
+
 test("OpenAPI no longer exposes the retired home feed route", async () => {
   const routes = await openApiRoutes();
 

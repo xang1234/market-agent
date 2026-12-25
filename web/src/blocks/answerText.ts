@@ -87,11 +87,12 @@ type TextBlocks = {
 }
 
 const BLOCK_TEXT: { readonly [K in keyof TextBlocks]: (block: TextBlocks[K]) => string } = {
-  rich_text: ({ segments, analyst_commentary, clarification_choices, commentary }) => {
+  rich_text: ({ segments, analyst_commentary, agent_opinion, as_of, clarification_choices, commentary }) => {
     const text = commentary ? commentaryText(commentary) : withSources(segments, citationNumbers(segments), segmentText(segments, citationNumbers(segments)))
     // A clarification's text is its question; the app shows its options as buttons.
     const choices = clarification_choices?.map((choice) => `- ${literal(choice)}`) ?? []
-    return [analyst_commentary && !commentary ? `Analyst commentary\n\n${text}` : text, choices.join('\n')].filter(Boolean).join('\n\n')
+    const headed = analyst_commentary && !commentary ? `Analyst commentary\n\n${text}` : agent_opinion ? `Agent opinion, as of ${as_of.slice(0, 10)}: judgment, not verified facts\n\n${text}` : text
+    return [headed, choices.join('\n')].filter(Boolean).join('\n\n')
   },
   table: ({ title, columns, rows }) => {
     const table = markdownTable(columns, rows.map((row) => row.map(formatTableCell)))

@@ -64,7 +64,7 @@ import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
 import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 import { DRIVER_MODEL_TOOL, runDriverModelTool, tagDriverModel, type DossierDriverModelRequest } from "./driver-model.ts";
 import { buildPeerCompSheet, PEER_COMP_SHEET_TOOL, renderPeerCompSheetMarkdown, tagPeerCompSheet, type PeerCompSheetOptions } from "./peer-comp-sheet.ts";
-import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS, resolveAnalystMode, stripPodIcPrefix } from "./pod-ic-mode.ts";
+import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS } from "./pod-ic-mode.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -135,8 +135,7 @@ function checkSignal(signal: AbortSignal): void {
 
 export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
   return (context) => {
-    const mode = resolveAnalystMode({ explicitMode: context.mode, question: context.userIntent ?? "" });
-    const deadlineMs = deps.turnMs ?? (mode === "pod_ic" ? POD_IC_TURN_MS : TURN_MS);
+    const deadlineMs = deps.turnMs ?? (context.mode === "pod_ic" ? POD_IC_TURN_MS : TURN_MS);
     return withTurnDeadline(deadlineMs, (signal) => analystTurn(deps, context, signal));
   };
 }
@@ -156,9 +155,9 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext,
 async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
   if (!context.userId || !isUuid(context.threadId)) return null;
   checkSignal(signal);
-  const rawQuestion = context.userIntent ?? "";
-  const mode = resolveAnalystMode({ explicitMode: context.mode, question: rawQuestion });
-  const question = mode === "pod_ic" ? stripPodIcPrefix(rawQuestion) || rawQuestion : rawQuestion;
+  // The turn's mode is what the user asked for (ADR 0007): the question's words never switch it.
+  const podIc = context.mode === "pod_ic";
+  const question = context.userIntent ?? "";
   const routing = deps.router();
   void routing.catch(() => {});
   const companies = await raceSignal(signal, turnCompanies(deps, context));
@@ -206,19 +205,19 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   ]));
 
   checkSignal(signal);
-  const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
+  const turn = turnTools(deps, db, { podIc, dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
   const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);
-  const instructions = mode === "pod_ic" ? POD_IC_INSTRUCTIONS : INSTRUCTIONS;
-  const tools = mode === "pod_ic" ? POD_IC_TOOLS : TOOLS;
-  const maxSteps = mode === "pod_ic" ? POD_IC_MAX_STEPS : MAX_STEPS;
+  const instructions = podIc ? POD_IC_INSTRUCTIONS : INSTRUCTIONS;
+  const tools = podIc ? POD_IC_TOOLS : TOOLS;
+  const maxSteps = podIc ? POD_IC_MAX_STEPS : MAX_STEPS;
   const request = {
     messages: [
       { role: "system", content: `${instructions}\n\n${dossierText}` },
-      ...history(earlier, rawQuestion),
+      ...history(earlier, question),
       { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
     ],
     tools,
@@ -304,7 +303,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     if (dropped === undefined && built.warnings.length > 0) {
       console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
     }
-    const prose = built.block;
+    // A Pod IC memo is the agent's opinion (ADR 0007): its own block, never labelled verified.
+    const prose = podIc ? { ...built.block, agent_opinion: true } : built.block;
     // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
     const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
       const s = segment as Record<string, unknown>;
@@ -563,9 +563,19 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
 ];
 
-export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [...TOOLS, ...POD_IC_TOOLS_EXTRA];
+// Pod IC's tools: the factual ones, with the valuation rerun taking no required return, since the
+// hurdle is the owner's fixed setting (ADR 0007), then the driver model and the peer comp sheet.
+export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [
+  ...TOOLS.map((tool) => {
+    if (tool.name !== VALUATION_TOOL) return tool;
+    const { required_return: _, ...properties } = tool.parameters.properties as JsonObject;
+    return { ...tool, parameters: { ...tool.parameters, properties } };
+  }),
+  ...POD_IC_TOOLS_EXTRA,
+];
 
 type TurnState = Readonly<{
+  podIc: boolean;
   dossier: TurnDossier;
   read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>;
   notes: ReadonlyArray<string>;
@@ -739,6 +749,7 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
 
   const handlers: Readonly<Record<string, (args: JsonObject) => Promise<ToolAnswer>>> = {
     [VALUATION_TOOL]: async (args) => {
+      if (state.podIc && args.required_return !== undefined) return invalid("in Pod IC the required return is the owner's fixed setting; leave required_return out");
       const result = computeValuation(live, args as unknown as ValuationRequest);
       if (result.status !== "ok") return json(result.status, result as unknown as JsonObject);
       const tagged = tagValuation(live, result);
@@ -749,7 +760,8 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
     },
     [DRIVER_MODEL_TOOL]: async (args) => {
       const output = runDriverModelTool(live, args as unknown as DossierDriverModelRequest);
-      if (output.status !== "ok") return json(output.status, output as unknown as JsonObject);
+      // A decline is logged with its reason, as the model reads it.
+      if (output.status !== "ok") return { ...json(output.status, output as unknown as JsonObject), logged: output as unknown as JsonObject };
       const tagged = tagDriverModel(live, output);
       live = tagged.dossier;
       return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: output.result as unknown as JsonObject };

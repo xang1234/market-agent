@@ -4,7 +4,8 @@ import test from 'node:test'
 import { JSDOM } from 'jsdom'
 import { act } from 'react'
 
-import { detectChatMode, formatOutgoingPrompt } from './composer.ts'
+import { formatOutgoingPrompt, turnRequest } from './composer.ts'
+import { openChatTurnStream } from './openChatTurnStream.ts'
 import { persistUserChatTurn } from './persistUserChatTurn.ts'
 
 function installDomGlobals(domWindow: Window): () => void {
@@ -32,20 +33,46 @@ function installDomGlobals(domWindow: Window): () => void {
   }
 }
 
-test('formatOutgoingPrompt and detectChatMode preserve factual mode and prefix Pod IC idempotently', () => {
+test('formatOutgoingPrompt prefixes Pod IC idempotently, and turnRequest sends it as the mode, never a word of the question', () => {
   assert.equal(formatOutgoingPrompt('Analyze NVDA', 'factual'), 'Analyze NVDA')
-  assert.equal(detectChatMode('Analyze NVDA'), 'factual')
+  assert.deepEqual(turnRequest('Analyze NVDA'), { content: 'Analyze NVDA', mode: 'factual' })
 
   assert.equal(formatOutgoingPrompt('Analyze NVDA', 'pod_ic'), '/ic Analyze NVDA')
   assert.equal(formatOutgoingPrompt('/ic Analyze NVDA', 'pod_ic'), '/ic Analyze NVDA')
   assert.equal(formatOutgoingPrompt('  /IC pitch AMD  ', 'pod_ic'), '/IC pitch AMD')
   assert.equal(formatOutgoingPrompt('   ', 'pod_ic'), '   ')
-  assert.equal(detectChatMode('/ic Analyze NVDA'), 'pod_ic')
-  assert.equal(detectChatMode('/IC pitch AMD'), 'pod_ic')
-  assert.equal(detectChatMode('/iconography'), 'factual')
+  assert.deepEqual(turnRequest('/ic Analyze NVDA'), { content: 'Analyze NVDA', mode: 'pod_ic' })
+  assert.deepEqual(turnRequest('/IC pitch AMD'), { content: 'pitch AMD', mode: 'pod_ic' })
+  assert.deepEqual(turnRequest('/iconography'), { content: '/iconography', mode: 'factual' })
+  for (const question of ["What did AMD's 10-K say about the short thesis risk from export controls?", 'Is the NVDA/AMD pair trade crowded? Just the facts']) {
+    assert.deepEqual(turnRequest(question), { content: question, mode: 'factual' })
+  }
 })
 
-test('persistUserChatTurn includes mode: pod_ic only in Pod IC mode', async () => {
+test('openChatTurnStream sends the question without /ic and its mode on every turn it starts', () => {
+  const urls: string[] = []
+  class FakeEventSource {
+    onopen: (() => void) | null = null
+    onmessage: ((event: MessageEvent) => void) | null = null
+    onerror: (() => void) | null = null
+    constructor(url: string) {
+      urls.push(url)
+    }
+    addEventListener() {}
+    close() {}
+  }
+  const callbacks = { onEvent: () => {}, onError: () => {} }
+  const ctor = FakeEventSource as unknown as typeof EventSource
+  openChatTurnStream({ threadId: 't1', runId: 'r1', userId: 'u1', userIntent: '/ic Pitch NVDA' }, callbacks, ctor)
+  openChatTurnStream({ threadId: 't1', runId: 'r2', userId: 'u1', userIntent: 'Is the NVDA/AMD pair trade crowded? Just the facts' }, callbacks, ctor)
+  openChatTurnStream({ threadId: 't1', runId: 'r3', userId: 'u1', attach: true }, callbacks, ctor)
+  const params = urls.map((url) => new URL(url, 'http://localhost').searchParams)
+  assert.deepEqual([params[0]!.get('user_intent'), params[0]!.get('mode')], ['Pitch NVDA', 'pod_ic'])
+  assert.deepEqual([params[1]!.get('user_intent'), params[1]!.get('mode')], ['Is the NVDA/AMD pair trade crowded? Just the facts', 'factual'])
+  assert.deepEqual([params[2]!.get('user_intent'), params[2]!.get('mode')], [null, null], 'an attach starts no turn')
+})
+
+test('persistUserChatTurn sends the mode on every turn, and the question without /ic', async () => {
   const bodies: Array<Record<string, unknown>> = []
   const origFetch = globalThis.fetch
   globalThis.fetch = async (_input, init) => {
@@ -67,12 +94,10 @@ test('persistUserChatTurn includes mode: pod_ic only in Pod IC mode', async () =
   }
   try {
     await persistUserChatTurn({ threadId: 't1', userId: 'u1', content: 'Analyze NVDA' })
-    await persistUserChatTurn({ threadId: 't1', userId: 'u1', content: 'Analyze NVDA', mode: 'factual' })
-    await persistUserChatTurn({ threadId: 't1', userId: 'u1', content: '/ic Analyze NVDA', mode: 'pod_ic' })
+    await persistUserChatTurn({ threadId: 't1', userId: 'u1', content: '/ic Analyze NVDA' })
     assert.deepEqual(bodies, [
-      { content: 'Analyze NVDA' },
-      { content: 'Analyze NVDA' },
-      { content: '/ic Analyze NVDA', mode: 'pod_ic' },
+      { content: 'Analyze NVDA', mode: 'factual' },
+      { content: 'Analyze NVDA', mode: 'pod_ic' },
     ])
   } finally {
     globalThis.fetch = origFetch
