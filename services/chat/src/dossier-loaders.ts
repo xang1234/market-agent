@@ -53,6 +53,7 @@ import type { ReactionInputs } from "./lookback.ts";
 import { BENCHMARK_SYMBOL, type MarketBarsRead, type StoredDailyBars } from "./market-structure-section.ts";
 import type { FilingForm, StoredFiling } from "./filing-text.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
+import { BAR_HISTORY_YEARS } from "./ytd-hydration.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
 
@@ -75,7 +76,7 @@ export const DOSSIER_METRICS = [
   "interest_expense", "depreciation_and_amortization",
   ...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS, "total_debt",
   // The accounting quality section's lines (accounting-quality.ts).
-  "research_and_development", "sga_expense", "acquisitions_cash", "accounts_receivable", "inventory", "accounts_payable", "deferred_revenue",
+  "cost_of_revenue", "research_and_development", "sga_expense", "acquisitions_cash", "accounts_receivable", "inventory", "accounts_payable", "deferred_revenue",
   "remaining_performance_obligations", "goodwill", "intangible_assets", "ppe_net", "preferred_stock", "noncontrolling_interest",
   "operating_lease_liabilities", "total_assets",
 ];
@@ -440,8 +441,11 @@ function earliestPublicAvailability(
   return { status: anyKnown ? "not_yet_public" : "unknown" };
 }
 
+// Currency lines the dossier reads that financial-core defines no metric for.
+const UNDEFINED_CURRENCY_METRICS: ReadonlySet<string> = new Set(["total_debt", "cost_of_revenue"]);
+
 function unitMatchesMetric(metricKey: string, unit: string, currency: string | null): boolean {
-  const unitKind = metricKey === "total_debt" ? "currency" : resolveMetricDefinition(metricKey)?.unit_kind ?? null;
+  const unitKind = UNDEFINED_CURRENCY_METRICS.has(metricKey) ? "currency" : resolveMetricDefinition(metricKey)?.unit_kind ?? null;
   if (unitKind === "currency" || unitKind === "currency_per_share") {
     return unit === unitKind && currency !== null && /^[A-Z]{3}$/u.test(currency);
   }
@@ -1126,11 +1130,18 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
 }
 
 // SPY's listing active at the cutoff, if one is on file: resolver discovery stores it once SPY is resolved.
+// Of several, one trading in dollars first, then one with a public split-adjusted daily range stored by then.
 export async function benchmarkListing(db: Pick<QueryExecutor, "query">, asOf: string): Promise<{ id: string; timezone: string } | undefined> {
   const { rows } = await db.query<{ id: string; timezone: string }>(
     `select l.listing_id::text as id, l.timezone from listings l
       where l.ticker = $1 and (l.active_from is null or l.active_from <= $2::timestamptz) and (l.active_to is null or l.active_to > $2::timestamptz)
-      order by l.mic, l.listing_id limit 1`,
+      order by l.trading_currency = 'USD' desc,
+               exists (select 1 from market_bar_ranges r join sources s on s.source_id = r.source_id
+                        where r.listing_id = l.listing_id and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+                          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+                          and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz and s.user_id is null) desc,
+               l.mic, l.listing_id
+      limit 1`,
     [BENCHMARK_SYMBOL, asOf],
   );
   return rows[0];
@@ -1150,8 +1161,10 @@ export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listin
   return { status: "ok", data: { target, benchmark } };
 }
 
-// Every completed bar by the cutoff of one stored split-adjusted daily range, so all share one split basis:
-// the range reaching back a year and a quarter if any does, then the newest, then the one fetched last.
+// Every completed bar in the BAR_HISTORY_YEARS to the cutoff of one stored split-adjusted daily range, so
+// all share one split basis: of the ranges whose bars end in that window, the one ending on the latest day,
+// then the one starting first, then the one fetched last. A range stored before a split executed by the
+// cutoff is on another basis than the cutoff's (splitFactor), so none is read.
 // ponytail: one range, never stitched; a window longer than the newest range is the upgrade if beta needs it.
 async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<StoredDailyBars | null> {
   const { rows } = await db.query<{ ts: Date | string; high: string; low: string; close: string; volume: string; source_id: string; currency: string; range_as_of: Date | string; fetched_at: Date | string }>(
@@ -1162,15 +1175,19 @@ async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Lis
           and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
           and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz
           and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
-        order by r.range_start <= $2::timestamptz - interval '15 months' desc, r.range_end desc, r.fetched_at desc, r.bar_range_id
+          and least(r.range_end, r.fetched_at) > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'
+          and not exists (select 1 from listing_splits sp where sp.listing_id = r.listing_id
+                            and sp.execution_date > (greatest(r.as_of, r.fetched_at) at time zone $4)::date
+                            and sp.execution_date <= ($2::timestamptz at time zone $4)::date)
+        order by (least(r.range_end, r.fetched_at) at time zone $4)::date desc, r.range_start, r.fetched_at desc, r.bar_range_id
         limit 1
      )
      select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
             p.source_id::text as source_id, p.currency, p.as_of as range_as_of, p.fetched_at
        from market_bars b join picked p using (bar_range_id)
-      where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '15 months'
+      where b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'
       order by b.ts`,
-    [listing.id, read.as_of, read.user_id],
+    [listing.id, read.as_of, read.user_id, listing.timezone],
   );
   const bars = rows.flatMap((row) => {
     const bar = storedClose(row, read.as_of, listing.timezone);
@@ -1613,7 +1630,7 @@ export async function searchFilingClaims(db: QueryExecutor, read: IssuerRead & R
     "c.text_canonical ilike $7::text desc");
 }
 
-/** The company's latest stored filings of a form, filed and stored by the cutoff and visible to the user, newest first. */
+/** The company's latest stored filings of a form, filed and stored by the cutoff and visible to the user, newest first: on one day, by accession. */
 export async function loadStoredFilings(db: QueryExecutor, read: IssuerRead, form: FilingForm, limit: number): Promise<StoredFiling[]> {
   const { rows } = await db.query<Omit<StoredFiling, "filed_on"> & { published_at: Date | string }>(
     `select d.document_id::text as document_id, d.source_id::text as source_id, d.title as form, d.published_at,
@@ -1626,7 +1643,7 @@ export async function loadStoredFilings(db: QueryExecutor, read: IssuerRead, for
         and d.deleted_at is null and d.parse_status <> 'superseded'
         and d.created_at <= $2::timestamptz and d.published_at <= $2::timestamptz
         and (s.user_id is null or s.user_id = $3::uuid)
-      order by d.published_at desc, d.document_id
+      order by d.published_at desc, d.provider_doc_id desc nulls last, d.document_id
       limit $5::int`,
     [read.issuer_id, read.as_of, read.user_id, form, limit],
   );

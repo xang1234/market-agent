@@ -42,6 +42,7 @@ import { createPolygonHttpFetcher } from "../../market/src/adapters/polygon.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { createTurnHydrator } from "./turn-hydration.ts";
+import { BENCHMARK_SYMBOL } from "./market-structure-section.ts";
 import { analystAgentRouter } from "./turn-deadline.ts";
 import { createLlmThreadTitleModel, createThreadTitleGenerationJob } from "./thread-title.ts";
 
@@ -111,6 +112,8 @@ const hydrateTurn = createTurnHydrator({
     const splits = await syncListingSplits(pool(), polygonSplitsFetcher(), listing);
     return { status: "stored", rows: [{ listing_id: listing.listing_id, splits }] };
   },
+  // SPY only, for beta: resolved as a ticker named in chat is, so discovery stores its listing.
+  resolveBenchmark: () => preResolveSubject({ text: BENCHMARK_SYMBOL }),
 });
 
 let cachedSplitsFetcher: { key: string; fetcher: ReturnType<typeof createPolygonHttpFetcher> } | null = null;
