@@ -110,19 +110,11 @@ test("the #915 reproduction fails on its company, its period and its untagged fi
   ]);
 });
 
-test("a figure beside a tag the dossier does not hold fails; minor rounding passes, material same-unit drift and unit changes fail", () => {
-  const grossMargin = entry((held) => held.kind === "derived" && held.label === "Gross margin" && held.period === quarterRevenue.period);
+test("a figure beside a tag the dossier does not hold fails; a corrected figure in its entry's unit passes, one in another unit fails", () => {
   assert.deepEqual(kinds("Revenue was $62.1B [F999]."), [["unknown_tag", "$62.1B"]]);
   assert.deepEqual(kinds("Revenue was $91.3B [F999]. Net income was $91.3B."), [["unknown_tag", "$91.3B"], ["untagged_figure", "$91.3B"]], "an unknown tag does not suppress a separate untagged occurrence of the same number");
   assert.deepEqual(kinds("Revenue was strong [F999]."), [], "a dropped tag with no figure before it states nothing");
-  assert.deepEqual(kinds(`Revenue was $62.5B [${quarterRevenue.id}].`), [], "a tiny rounding slip is fixed in place without failing audit");
-  const truncated = `${(Math.trunc(Number(grossMargin.numeric_value) * 10) / 10).toFixed(1)}%`;
-  assert.deepEqual(kinds(`Gross margin was ${truncated} [${grossMargin.id}].`), [], "a slip of one unit in the last printed decimal passes");
-  const offByHalfPoint = `${(Math.trunc(Number(grossMargin.numeric_value) * 10) / 10 + 0.5).toFixed(1)}%`;
-  assert.deepEqual(kinds(`Gross margin was ${offByHalfPoint} [${grossMargin.id}].`), [["material_figure_mismatch", offByHalfPoint]], "past one unit of its last printed decimal, a percent drifts materially");
-  assert.deepEqual(kinds(`Revenue was $71.4B [${quarterRevenue.id}].`), [["material_figure_mismatch", "$71.4B"]], "a >5% same-unit error fails audit so repair fixes the prose");
-  assert.deepEqual(kinds(`Rapid 45% gross margin [${grossMargin.id}].`), [["material_figure_mismatch", "45%"]], "a same-unit percent error fails audit");
-  assert.deepEqual(kinds(`Revenue was -$62.1B [${quarterRevenue.id}].`), [], "a figure that differs only in sign states the same size; the chip shows the sign");
+  assert.deepEqual(kinds(`Revenue was $71.4B [${quarterRevenue.id}].`), [], "the resolver shows the dossier's value in its place");
   assert.deepEqual(kinds(`Revenue was 71.4% [${quarterRevenue.id}].`), [["unit_changed", "71.4%"]]);
 });
 

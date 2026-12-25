@@ -755,6 +755,20 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(router.sent.length, 2);
   });
 
+  await t.test("a material same_unit figure mismatch is repaired, and the repaired answer is what streams", async (st) => {
+    const revenueOf = (request: LlmChatRequest) => tagged(system(request), /- Q\d FY\d{4} \(ended [\d-]+\): revenue/u);
+    const router = scripted([
+      (request) => ({ chunks: [`**Verdict / Trade-off:** NVDA exploded to $999.99B [${revenueOf(request).tag}] in quarterly revenue.`] }),
+      (request) => ({ chunks: [`**Verdict / Trade-off:** NVDA's latest quarterly revenue was ${revenueOf(request).value} [${revenueOf(request).tag}].`] }),
+    ]);
+    const { events, saved } = await strictTurn(st, router, "How does NVDA look on valuation?");
+    assert.equal(router.sent.length, 2, "one repair");
+    assert.match(router.sent[1]!.messages.at(-1)!.content as string, /\$999\.99B .*which differs materially/u, "the repair note names the drift");
+    assert.ok(saved);
+    const blockId = events.find((event) => event.type === "block.began")?.block_id;
+    assert.match(shownLive(events, blockId), /^\*\*Verdict \/ Trade-off:\*\* NVDA's latest quarterly revenue was \$[\d.]+B\.$/u);
+  });
+
   await t.test("tool schema numbers (such as 2.4% or 17% from TOOLS) are never whitelisted as known figures", async (st) => {
     const draft = () => ({ text: "**Verdict / Trade-off:** NVDA revenue grew 2.4% and operating margin rose 17%." });
     const router = scripted([draft, draft]);

@@ -10,7 +10,7 @@ import type { BoundFigure, CitationWarning } from "./citation-resolver.ts";
 import type { DossierEntry, TurnDossier } from "./dossier.ts";
 
 export type AuditFailure = Readonly<{
-  kind: "untagged_figure" | "unknown_tag" | "unit_changed" | "material_figure_mismatch" | "cross_company_tag" | "period_kind_mismatch";
+  kind: "untagged_figure" | "unknown_tag" | "unit_changed" | "cross_company_tag" | "period_kind_mismatch";
   figure: string;
   detail: string;
 }>;
@@ -38,8 +38,8 @@ const bps = (numeral: Numeral) => (numeral.unit === "bps" ? 100 : 1);
 const NON_FIGURE_URLS_AND_UUIDS = /https?:\/\/[^\s"'<>)]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|\b\d{10}-\d{2}-\d{6}\b/giu;
 const NON_FIGURE_HEX_DIGESTS = /(?:sha256:)?\b(?!(?:\d+b)\b)(?=[0-9a-f]*[a-f])(?=[0-9a-f]*\d)[0-9a-f]{8,}\b/gu;
 
-// Every figure in the texts the model read this turn (its dossier, the conversation, and tool
-// call arguments and results). A figure stated there was not made up, whatever it is.
+// Every figure in the texts the model read this turn (its prompt, the conversation, tool
+// definitions and results). A figure stated there was not made up, whatever it is.
 export function knownFigures(texts: ReadonlyArray<string>): KnownFigures {
   const lists: Record<Kind, Array<readonly [number, number]>> = { percent: [], multiple: [], amount: [] };
   for (const numeral of texts.flatMap((text) => enumerateNumerals(text.replace(NON_FIGURE_URLS_AND_UUIDS, " ").replace(NON_FIGURE_HEX_DIGESTS, " ")))) {
@@ -249,12 +249,7 @@ export function auditAnswerProse({ markdown, dossier, resolved, known }: AuditIn
     const lead = LEAD_LABEL.exec(markdown.slice(lineStart, figure.start))?.[1] ?? "";
     const clause = markdown.slice(Math.max(afterLast, startBefore(clauses, figure.start)), figure.start).replace(TAGS, " ");
     const cited = `${text} [${figure.id}] is ${tickerOf(entry.issuer_id)}'s ${entry.label} (${entry.period})`;
-    if (figure.correction === "unit_changed") {
-      failures.push({ kind: "unit_changed", figure: text, detail: `${cited}, ${entry.value_text}; ${text} is not in its unit.` });
-    } else if (figure.correction === "same_unit" && figure.material) {
-      const expected = figure.expected ?? entry.value_text;
-      failures.push({ kind: "material_figure_mismatch", figure: text, detail: `${cited}, ${expected}; wrote ${text}, which differs materially.` });
-    }
+    if (figure.correction === "unit_changed") failures.push({ kind: "unit_changed", figure: text, detail: `${cited}, ${entry.value_text}; ${text} is not in its unit.` });
     // A spread between two companies ("NVDA vs AMD") belongs to both parties, not to an unrelated third company.
     const spreadOwners = spreadOwnersOf(entry);
     const owner = ownerNamed(phrase, companies);

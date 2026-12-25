@@ -622,6 +622,23 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
   };
 }
 
+export type MaterialDrift = Readonly<{ kind: "material_figure_mismatch"; figure: string; detail: string }>;
+
+// Each figure written in its entry's unit whose size drifted materially from the entry (sameUnitMaterial).
+// The chip already shows the dossier's value; this fails the answer so repair rewrites the prose too.
+export function materialDrifts(markdown: string, resolved: ResolvedCitations, dossier: TurnDossier): MaterialDrift[] {
+  return resolved.figures.flatMap((figure) => {
+    const entry = dossier.entries.get(figure.id);
+    if (figure.correction !== "same_unit" || !figure.material || entry === undefined || entry.kind === "claim") return [];
+    const raw = markdown.slice(figure.start, figure.end).trim();
+    const text = raw.startsWith("[") ? entry.value_text : raw;
+    const company = dossier.companies.find((held) => held.issuer_id === entry.issuer_id);
+    const ticker = (company?.profile.status === "ok" ? company.profile.data.ticker : null) ?? company?.company ?? entry.issuer_id;
+    const expected = figure.expected ?? entry.value_text;
+    return [{ kind: "material_figure_mismatch", figure: text, detail: `${text} [${figure.id}] is ${ticker}'s ${entry.label} (${entry.period}), ${expected}; wrote ${text}, which differs materially.` }];
+  });
+}
+
 export type DossierBlockInput = Readonly<{
   snapshot_id: string;
   as_of: string;
