@@ -31,6 +31,7 @@ function makeIssuer(
     tax: string;
     pretax: string;
     price: string;
+    extra?: ReadonlyArray<FactRow>;
   }>,
 ): CompanyRead {
   const issuerId = stableUuid(`peer-comp-test:${ticker}`);
@@ -77,6 +78,7 @@ function makeIssuer(
           operating_income: String(BigInt(opts.operatingIncome) / 4n),
         })
       : []),
+    ...(opts.extra ?? []),
   ]);
 
   return companyRead(fyRows, {
@@ -110,7 +112,7 @@ const STAGGERED: Ends = { ALPHA: ["2026-06-30", "2025-06-30"], BETA: ["2026-01-2
 // Fiscal years ending within 45 days of ALPHA's.
 const ALIGNED: Ends = { ALPHA: ["2026-06-30", "2025-06-30"], BETA: ["2026-07-26", "2025-07-27"], GAMMA: ["2026-06-30", "2025-06-30"] };
 
-function buildThreePeerDossier(ends: Ends = ALIGNED) {
+function buildThreePeerDossier(ends: Ends = ALIGNED, extra: Partial<Record<keyof Ends, ReadonlyArray<FactRow>>> = {}) {
   // Three companies with staggered fiscal calendars (>45 days apart!):
   // ALPHA: FY ends 2026-06-30 (subject)
   //   Rev=100B (prior 80B -> +25% YoY), GP=60B (60%), OI=40B (40%), D&A=10B -> EBITDA=50B,
@@ -131,7 +133,7 @@ function buildThreePeerDossier(ends: Ends = ALIGNED) {
     as_of: AS_OF,
     companies: [
       makeIssuer("ALPHA", {
-        fyEnd: ends.ALPHA[0], priorFyEnd: ends.ALPHA[1],
+        fyEnd: ends.ALPHA[0], priorFyEnd: ends.ALPHA[1], extra: extra.ALPHA,
         revenue: "100000000000", priorRevenue: "80000000000",
         grossProfit: "60000000000", operatingIncome: "40000000000", da: "10000000000",
         netIncome: "32000000000", ocf: "40000000000", capex: "10000000000",
@@ -139,7 +141,7 @@ function buildThreePeerDossier(ends: Ends = ALIGNED) {
         equity: "200000000000", priorEquity: "200000000000", tax: "8000000000", pretax: "40000000000", price: "100",
       }),
       makeIssuer("BETA", {
-        fyEnd: ends.BETA[0], priorFyEnd: ends.BETA[1],
+        fyEnd: ends.BETA[0], priorFyEnd: ends.BETA[1], extra: extra.BETA,
         revenue: "50000000000", priorRevenue: "40000000000",
         grossProfit: "35000000000", operatingIncome: "25000000000", da: "5000000000",
         netIncome: "20000000000", ocf: "25000000000", capex: "5000000000",
@@ -147,7 +149,7 @@ function buildThreePeerDossier(ends: Ends = ALIGNED) {
         equity: "100000000000", priorEquity: "100000000000", tax: "5000000000", pretax: "25000000000", price: "100",
       }),
       makeIssuer("GAMMA", {
-        fyEnd: ends.GAMMA[0], priorFyEnd: ends.GAMMA[1],
+        fyEnd: ends.GAMMA[0], priorFyEnd: ends.GAMMA[1], extra: extra.GAMMA,
         revenue: "200000000000", priorRevenue: "200000000000",
         grossProfit: "100000000000", operatingIncome: "40000000000",
         netIncome: "30000000000", ocf: "50000000000", capex: "10000000000",
@@ -303,4 +305,39 @@ test("buildPeerCompSheet: FCF margin takes FCF and revenue from one column, neve
   // FY2026: (90B - 10B) / 200B, both operands ending 2026-01-25.
   assert.equal(margin.status === "ok" ? margin.value.numeric_value : null, "40");
   assert.equal(margin.status === "ok" ? margin.period : null, "FY ended 2026-01-25");
+});
+
+// Revenue for the quarters to `ends`, and the same quarters a year earlier, so an LTM forms past the fiscal year on file.
+const quartersTo = (ends: ReadonlyArray<string>, revenue: string): FactRow[] => ends.flatMap((end, index) => {
+  const yearAgo = `${Number(end.slice(0, 4)) - 1}${end.slice(4)}`;
+  const value = String(BigInt(revenue) / 4n);
+  return [...quarter(end, 2026, `Q${index + 1}`, { revenue: value }), ...quarter(yearAgo, 2025, `Q${index + 1}`, { revenue: value })];
+});
+
+test("buildPeerCompSheet: a fiscal-year figure is compared with the target's fiscal year, not its later LTM end", () => {
+  // ALPHA and BETA close 2025-12-31 and have filed through 2026-06-30, so their LTM runs to 2026-06-30 while ROIC is the
+  // fiscal year's. GAMMA's fiscal year ends 2025-06-30, six months before theirs.
+  const half = ["2026-03-31", "2026-06-30"];
+  const dossier = buildThreePeerDossier(
+    { ALPHA: ["2025-12-31", "2024-12-31"], BETA: ["2025-12-31", "2024-12-31"], GAMMA: ["2025-06-30", "2024-06-30"] },
+    { ALPHA: quartersTo(half, "100000000000"), BETA: quartersTo(half, "50000000000") },
+  );
+  const sheet = buildPeerCompSheet(dossier, { target: "ALPHA" });
+  assert.equal(sheet.status, "ok");
+  assert.equal(sheet.reference_ltm_end_date, "2026-06-30");
+
+  // ROIC: ALPHA 32%; BETA NOPAT 25B × (1 − 5/25) = 20B over invested capital 100B + 50B − 50B = 100B, so 20%.
+  const roic = sheet.metrics.find((m) => m.key === "roic")!;
+  assert.equal(roic.peer_median?.numeric_value, "20", "BETA's fiscal-year ROIC counts beside ALPHA's");
+  assert.equal(roic.subject_vs_peer_median?.spread_pp?.numeric_value, "12");
+  assert.match(roic.note ?? "", /1 of 3 figures left out .*2025-12-31 \(GAMMA 2025-06-30\)/u, "the note still names the figure it left out");
+
+  const revenue = sheet.metrics.find((m) => m.key === "ltm_revenue")!;
+  assert.equal(revenue.peer_median?.numeric_value, "50000000000", "BETA's LTM to 2026-06-30 counts; GAMMA's year to 2025-06-30 does not");
+  assert.match(revenue.note ?? "", /1 of 3 figures left out .*2026-06-30 \(GAMMA 2025-06-30\)/u);
+
+  // With no target, a fiscal-year figure is compared with the latest fiscal year's end on the sheet.
+  const untargeted = buildPeerCompSheet(dossier);
+  assert.equal(untargeted.status, "ok");
+  assert.equal(untargeted.metrics.find((m) => m.key === "roic")!.all_group_median?.numeric_value, "26", "ALPHA's 32% and BETA's 20%");
 });
