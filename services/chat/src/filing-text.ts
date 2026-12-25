@@ -41,7 +41,8 @@ export const FILING_SECTION_NAMES = Object.keys(FILING_SECTIONS) as FilingSectio
 type Section = Readonly<{ name: FilingSectionName; title: string; text: string; edges: ReadonlySet<number> }>;
 export type FilingText =
   | Readonly<{ kind: "text"; filing: StoredFiling; sections: ReadonlyArray<Section> }>
-  | Readonly<{ kind: "unreadable"; filing: StoredFiling; reason: string }>;
+  // failed: the read failed (the store threw, or the bytes are missing); else a known limit kept no text to read.
+  | Readonly<{ kind: "unreadable"; filing: StoredFiling; reason: string; failed: boolean }>;
 
 // The read the store needs: S3ObjectStore honours maxBytes before downloading; a store that ignores it is checked after.
 type FilingStore = Readonly<{ get(rawBlobId: string, options?: { maxBytes?: number }): Promise<StoredBlob | null> }>;
@@ -55,7 +56,7 @@ const NO_STORE = "chat has no object store configured (S3_BUCKET and S3_REGION a
 
 /** A stored filing's sections, or why its text cannot be read: a failed read keeps its cause. */
 export async function readFilingText(store: FilingStore | null, filing: StoredFiling): Promise<FilingText> {
-  const unreadable = (reason: string): FilingText => ({ kind: "unreadable", filing, reason });
+  const unreadable = (reason: string, failed = false): FilingText => ({ kind: "unreadable", filing, reason, failed });
   if (store === null) return unreadable(NO_STORE);
   if (isEphemeralRawBlobId(filing.raw_blob_id)) return unreadable("its license kept no copy of its text");
   let bytes: Uint8Array | null;
@@ -64,9 +65,9 @@ export async function readFilingText(store: FilingStore | null, filing: StoredFi
   } catch (error) {
     if (error instanceof ObjectTooLargeError) return unreadable(TOO_LARGE);
     // The object store is a network boundary: its failure is this filing's, told with its cause, never "not on file".
-    return unreadable(`the object store read failed (${error instanceof Error ? error.message : String(error)}), so nothing is known of its text`);
+    return unreadable(`the object store read failed (${error instanceof Error ? error.message : String(error)}), so nothing is known of its text`, true);
   }
-  if (bytes === null) return unreadable("its stored bytes are missing from the object store");
+  if (bytes === null) return unreadable("its stored bytes are missing from the object store", true);
   if (bytes.byteLength > MAX_FILING_BYTES) return unreadable(TOO_LARGE);
   const html = new TextDecoder("utf-8").decode(bytes);
   const found: Record<string, FilingSection<string> | { error: string }> = filing.form === "10-K" ? tenKAnalystSections(html) : tenQSections(html);

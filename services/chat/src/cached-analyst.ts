@@ -52,7 +52,7 @@ import {
   type IssuerRead,
 } from "./dossier-loaders.ts";
 import type { ObjectStore } from "../../evidence/src/object-store.ts";
-import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName } from "./filing-text.ts";
+import { FILING_FORMS, FILING_SECTION_NAMES, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText } from "./filing-text.ts";
 import { liveProse } from "./live-prose.ts";
 import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
@@ -585,6 +585,10 @@ type TurnState = Readonly<{
 
 const json = (status: string, body: JsonObject = {}): ToolAnswer => ({ status, content: JSON.stringify({ status, ...body }) });
 const invalid = (reason: string) => json("invalid_arguments", { reason });
+// The filings whose text read failed, each with its cause: what they hold is unknown, never absent.
+const readFailures = (texts: ReadonlyArray<FilingText>) => texts.flatMap((text) => (text.kind === "unreadable" && text.failed
+  ? [{ form: text.filing.form, filed_on: text.filing.filed_on, document_id: text.filing.document_id, reason: text.reason }]
+  : []));
 const isOptionalInteger = (value: unknown): value is number | undefined => value === undefined || Number.isInteger(value);
 
 // A dossier company by ticker, label, legal name or issuer id.
@@ -866,8 +870,10 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
         const { passages, notes } = searchFilingTexts(texts, query, args.section as FilingSectionName | undefined);
         const fullText = filings.length === 0
           ? [`no ${forms.join(" or ")} of ${found.label} is stored, so no full text was searched; filings are not fetched from SEC here`]
-          : passages.length === 0 ? [...notes, "no passage of the stored full text read holds a query word"] : notes;
+          : passages.length === 0 && texts.some((text) => text.kind === "text") ? [...notes, "no passage of the stored full text read holds a query word"] : notes;
         if (documents.length + matched.length + passages.length === 0) {
+          const failed = readFailures(texts);
+          if (failed.length > 0) return json("read_failed", { company: found.label, query, reason: "no stored filing title or extracted claim matches, and a filing's full text could not be read, so whether it holds the query is unknown", filings: failed });
           return json("not_on_file", { company: found.label, query, reason: `no stored filing title matches the query phrase and no extracted claim holds every query word. ${fullText.join(" ")}` });
         }
         const quoted = quotable(found, matched, (predicate) => predicate);
@@ -900,7 +906,12 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       const tenKs = await loadStoredFilings(db, issuerRead(found.issuer_id), "10-K", 2);
       if (tenKs.length === 0) return json("not_on_file", { company: found.label, reason: `no 10-K of ${found.label} is stored; filings are not fetched from SEC here` });
       const texts = await Promise.all(tenKs.map((filing) => readFilingText(deps.objectStore ?? null, filing)));
-      return json("ok", { company: found.label, ...(filingDisclosures(texts) as unknown as JsonObject), how_to_cite: "Quote a passage verbatim in quotation marks and name its form, filing date and section; these quotes carry no tag." });
+      const disclosures = filingDisclosures(texts);
+      const failed = readFailures(texts);
+      if (failed.length > 0 && "unavailable" in disclosures.footnotes && "unavailable" in disclosures.risk_factors) {
+        return json("read_failed", { company: found.label, reason: "a 10-K's text could not be read, so its footnotes and risk factors are unknown", filings: failed });
+      }
+      return json("ok", { company: found.label, ...(disclosures as unknown as JsonObject), how_to_cite: "Quote a passage verbatim in quotation marks and name its form, filing date and section; these quotes carry no tag." });
     }),
     get_price_performance: async (args) => {
       if (!isPricePeriod(args.period)) return invalid(`period is one of ${PRICE_PERIODS.join(", ")}`);

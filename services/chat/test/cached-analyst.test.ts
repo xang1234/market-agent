@@ -8,7 +8,7 @@ import test, { type TestContext } from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { LlmProviderError, type ControlledRouter, type LlmChatRequest, type LlmToolCall, type LlmUsage } from "../../llm/src/router.ts";
-import { MemoryObjectStore } from "../../evidence/src/object-store.ts";
+import { MemoryObjectStore, type ObjectStore } from "../../evidence/src/object-store.ts";
 import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
@@ -343,6 +343,7 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       risks: call("search_filings", { company: "NVDA", query: "wafer capacity constraints", section: "risk_factors", form: "10-K" }),
       amd: call("search_filings", { company: "AMD", query: "wafer capacity" }),
       amdNotes: call("get_filing_disclosures", { company: "AMD" }),
+      nvdaNotes: call("get_filing_disclosures", { company: "NVDA" }),
     };
     const router = (extra: string) => scripted([
       () => ({ toolCalls: Object.values(asked) }),
@@ -365,8 +366,18 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
 
     // No object store: the text is unread, and the answer says so rather than that the filing holds nothing.
     await ask(router(":none"), "What does NVDA's 10-K say about wafer capacity?");
-    assert.equal(results["risks:none"]!.status, "not_on_file");
+    assert.equal(results["risks:none"]!.status, "not_on_file", "no store is a known limit, kept as its reason");
     assert.match(results["risks:none"]!.reason!, /the 10-K filed \d{4}-\d{2}-\d{2} was not read: chat has no object store configured/u);
+    assert.doesNotMatch(results["risks:none"]!.reason!, /no passage/u, "no text was read, so none is said to lack a query word");
+
+    // The store fails: the read failed, and neither tool answers that the filing holds nothing.
+    const down: ObjectStore = { put: (bytes) => store.put(bytes), has: (id) => store.has(id), delete: (id) => store.delete(id), get: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:9000"); } };
+    await ask(router(":down"), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: down });
+    for (const key of ["risks:down", "nvdaNotes:down"]) {
+      const failed = results[key] as Searched & { filings?: Array<{ form: string; filed_on: string; reason: string }> };
+      assert.equal(failed.status, "read_failed", JSON.stringify(failed));
+      assert.ok(failed.filings!.some((filing) => filing.form === "10-K" && filing.filed_on === tenK!.filed_on && /the object store read failed \(connect ECONNREFUSED/u.test(filing.reason)), JSON.stringify(failed));
+    }
   });
 
   const nvdaInputsRestOn = async () => {
