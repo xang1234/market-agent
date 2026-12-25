@@ -26,7 +26,7 @@ import {
   type TurnDossier,
   type Unnumbered,
 } from "./dossier.ts";
-import { buildPeerCompSheet, PEER_COMP_SHEET_VERSION, type CompCell, type PeerCompMetricKey, type PeerCompSheet } from "./peer-comp-sheet.ts";
+import { buildPeerCompSheet, CALENDAR_DAYS_APART, endsNearReference, PEER_COMP_SHEET_VERSION, type CompCell, type PeerCompMetricKey, type PeerCompSheet } from "./peer-comp-sheet.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 
 export const DRIVER_MODEL_TOOL = "run_driver_model";
@@ -858,13 +858,18 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     }
     if (isDecline(sheet)) return sheet;
     const row = sheet.metrics.find((metric) => metric.key === key)!;
-    const peers = row.cells
+    const reported = row.cells
       .filter((cell): cell is Extract<CompCell, { status: "ok" }> => cell.status === "ok" && cell.issuer_id !== company.issuer_id)
       .map((cell) => ({ cell, value: parseExact(cell.value.numeric_value) }))
       .filter((peer): peer is { cell: Extract<CompCell, { status: "ok" }>; value: ExactRational } => peer.value !== null && rationalSign(peer.value) > 0)
       .sort((a, b) => compareRationals(a.value, b.value) || a.cell.issuer_id.localeCompare(b.cell.issuer_id));
+    // The peers the sheet calendarizes with the subject, as its statistics do: a stale peer's multiple anchors nothing.
+    const reference = sheet.reference_ltm_end_date;
+    const peers = reported.filter((peer) => endsNearReference(peer.cell.period_end, reference));
     if (peers.length < MIN_ANCHOR_PEERS) {
-      return declined("no_peer_anchor", `${appliesTo} has no anchor: ${row.label} is on file for ${peers.length} peer${peers.length === 1 ? "" : "s"} of ${company.company} in the dossier, and a range needs ${MIN_ANCHOR_PEERS}; load peers with get_company_dossier, or leave this scenario out and say why`);
+      const stale = reported.filter((peer) => !endsNearReference(peer.cell.period_end, reference))
+        .map((peer) => `${peer.cell.company} ends ${peer.cell.period_end ?? "undated"}, more than ${CALENDAR_DAYS_APART} days from ${reference ?? "the sheet's undated reference end"}`);
+      return declined("no_peer_anchor", `${appliesTo} has no anchor: ${row.label} is on file for ${peers.length} calendarized peer${peers.length === 1 ? "" : "s"} of ${company.company} in the dossier, and a range needs ${MIN_ANCHOR_PEERS}${stale.length > 0 ? ` (left out: ${stale.join("; ")})` : ""}; load peers with get_company_dossier, or leave this scenario out and say why`);
     }
     const low = peers[0]!;
     const high = peers.at(-1)!;

@@ -362,13 +362,17 @@ const segmentRow = (name: string, kind: FactRow["period_kind"], end: string, val
 const alphaRead = (segments: ReadonlyArray<SegmentFactRow> = []) =>
   issuer("ALPHA", { fyEnd: "2026-06-30", revenue: "100000000000", operatingIncome: "40000000000", da: "10000000000", ocf: "40000000000", capex: "10000000000", shares: "10000000000", cash: "100000000000", debt: "0", price: "100" }, segments);
 
+// The peers' fiscal years end within 45 days of ALPHA's 2026-06-30, so the sheet calendarizes them with it.
+const BETA = { fyEnd: "2026-07-26", revenue: "50000000000", operatingIncome: "25000000000", da: "5000000000", ocf: "25000000000", capex: "5000000000", shares: "5000000000", cash: "50000000000", debt: "50000000000", price: "100" };
+const GAMMA = { fyEnd: "2026-06-30", revenue: "200000000000", operatingIncome: "40000000000", ocf: "50000000000", capex: "10000000000", shares: "20000000000", cash: "0", debt: "200000000000", price: "30" };
+
 function peerDossier(alphaSegments: ReadonlyArray<SegmentFactRow> = []) {
   return buildTurnDossier({
     as_of: AS_OF,
     companies: [
       alphaRead(alphaSegments),
-      issuer("BETA", { fyEnd: "2026-01-25", revenue: "50000000000", operatingIncome: "25000000000", da: "5000000000", ocf: "25000000000", capex: "5000000000", shares: "5000000000", cash: "50000000000", debt: "50000000000", price: "100" }),
-      issuer("GAMMA", { fyEnd: "2025-12-31", revenue: "200000000000", operatingIncome: "40000000000", ocf: "50000000000", capex: "10000000000", shares: "20000000000", cash: "0", debt: "200000000000", price: "30" }),
+      issuer("BETA", BETA),
+      issuer("GAMMA", GAMMA),
     ],
   });
 }
@@ -410,6 +414,15 @@ test("runDriverModelTool: binds only the dossier figures it used, and anchors th
   const high = tagged.dossier.entries.get(anchors[0]!.high_tag);
   assert.ok(high?.kind === "derived" || high?.kind === "fact");
   assert.equal(high.value_text, "25.00x");
+});
+
+test("runDriverModelTool: anchors only to peers the sheet calendarizes with the subject, as its statistics do", () => {
+  // GAMMA's latest figures end six months before ALPHA's: the sheet leaves it out of its statistics, so it anchors nothing.
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [alphaRead(), issuer("BETA", BETA), issuer("GAMMA", { ...GAMMA, fyEnd: "2025-12-31" })] });
+  const run = runDriverModelTool(dossier, drivers());
+  assert.equal(run.status, "declined", JSON.stringify(run));
+  assert.equal((run as { reason_code: string }).reason_code, "no_peer_anchor");
+  assert.match((run as { text: string }).text, /GAMMA ends 2025-12-31, more than 45 days from 2026-06-30/u);
 });
 
 test("runDriverModelTool: an override is the agent's assumption and binds no fact", () => {

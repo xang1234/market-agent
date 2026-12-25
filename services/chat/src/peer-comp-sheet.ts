@@ -37,7 +37,13 @@ import type { LineKey } from "./change-grid.ts";
 export const PEER_COMP_SHEET_TOOL = "get_peer_comp_sheet";
 export const PEER_COMP_SHEET_VERSION = "peer_comp_sheet.v1";
 
-const CALENDAR_DAYS_APART = 45;
+export const CALENDAR_DAYS_APART = 45;
+
+// A figure ending within 45 days of the sheet's reference end is calendarized with it. The statistics keep to those
+// figures, and so do the driver model's peer anchors (ADR 0007).
+export function endsNearReference(end: string | null, referenceEnd: string | null): boolean {
+  return end !== null && referenceEnd !== null && Math.abs(dayNumber(end) - dayNumber(referenceEnd)) <= CALENDAR_DAYS_APART;
+}
 const ZERO = rational("0")!;
 const ONE = rational("1")!;
 const TWO = rational("2")!;
@@ -491,7 +497,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
       item.cell.status === "ok" && item.raw !== null,
     );
     // Every statistic spans figures ending within 45 days of the reference end; the rest are shown but left out.
-    const atReference = (end: string | null) => end !== null && referenceEnd !== null && Math.abs(dayNumber(end) - dayNumber(referenceEnd)) <= CALENDAR_DAYS_APART;
+    const atReference = (end: string | null) => endsNearReference(end, referenceEnd);
     const validAll = shown.filter((item) => atReference(item.cell.period_end));
     const leftOut = shown.filter((item) => !atReference(item.cell.period_end));
     const notes = leftOut.length === 0 ? [] : [
