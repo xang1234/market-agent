@@ -12,6 +12,7 @@ import {
 } from './scenarioModelMath.ts'
 import type { NormalizedStatement } from './statements.ts'
 import type { QuoteSnapshot } from './quote.ts'
+import type { SplitHistory } from './splitHistory.ts'
 
 const BASELINE: ScenarioBaselineInputs = {
   currentPrice: 100,
@@ -120,9 +121,10 @@ test('computeScenarioModel handles missing baseline, zero bear downside, and neg
   assert.ok(expensive.riskRewardSkew !== null && expensive.riskRewardSkew < 0)
 })
 
-const INCOME: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency'> = {
+const INCOME: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency' | 'reported_at'> = {
   fiscal_year: 2027,
   reporting_currency: 'USD',
+  reported_at: '2027-02-24T00:00:00.000Z',
   lines: [
     { metric_key: 'revenue', value_num: 100, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
     { metric_key: 'net_income', value_num: 20, unit: 'currency', scale: 1_000_000_000, coverage_level: 'full' },
@@ -132,27 +134,65 @@ const INCOME: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_cur
 }
 
 test('extractScenarioBaseline prefills only sourced figures, each labelled with its fiscal year', () => {
-  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency'> = { latest_price: 150, currency: 'USD' }
-  const { baseline, sources } = extractScenarioBaseline({ quote, income: INCOME })
+  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of'> = { latest_price: 150, currency: 'USD', as_of: '2027-06-01T19:00:00.000Z' }
+  const splits: SplitHistory = { status: 'ok', listing_id: 'l-1', timezone: 'America/New_York', checked_at: '2027-06-01T12:00:00.000Z', splits: [] }
+  const { baseline, sources } = extractScenarioBaseline({ quote, income: INCOME, splits })
   assert.deepEqual(baseline, {
     currentPrice: 150,
     baseRevenueMillions: 100_000,
-    // The fiscal year's diluted shares are on that filing's split basis, and a
-    // split after it (NVDA's 10-for-1 in June 2024) would price them at today's
-    // quote. The web cannot check splits, so shares are left for the user.
-    dilutedSharesMillions: null,
+    dilutedSharesMillions: 2_500, // the reported line, not net income / EPS
     netCashMillions: null, // no certified net cash reaches the web
     currency: 'USD',
   })
   assert.deepEqual(sources, {
     currentPrice: 'Quote',
     baseRevenueMillions: 'Reported FY2027',
+    dilutedSharesMillions: 'Reported FY2027',
   })
 
   // Revenue in another currency than the price is not prefilled.
-  const eur = extractScenarioBaseline({ quote, income: { ...INCOME, reporting_currency: 'EUR' } })
+  const eur = extractScenarioBaseline({ quote, income: { ...INCOME, reporting_currency: 'EUR' }, splits })
   assert.equal(eur.baseline.baseRevenueMillions, null)
   assert.deepEqual(eur.sources, { currentPrice: 'Quote' })
+})
+
+test('extractScenarioBaseline restates diluted shares by the splits after the filing and by the quote, and leaves them unset when it cannot (#975)', () => {
+  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of'> = { latest_price: 180, currency: 'USD', as_of: '2026-12-24T21:00:00.000Z' }
+  const history = (splits: ReadonlyArray<[string, string, string]>, checked_at = '2026-12-24T23:00:00.000Z'): SplitHistory => ({
+    status: 'ok',
+    listing_id: 'l-1',
+    timezone: 'America/New_York',
+    checked_at,
+    splits: splits.map(([execution_date, split_from, split_to]) => ({ execution_date, split_from, split_to, provider_ref: null })),
+  })
+  // NVDA: FY2024 (ended 2024-01-28), 10-K filed 2024-02-21, 10-for-1 executed 2024-06-10.
+  const nvda: typeof INCOME = { ...INCOME, fiscal_year: 2024, reported_at: '2024-02-21T00:00:00.000Z', lines: [{ metric_key: 'weighted_average_diluted_shares', value_num: 2_494, unit: 'shares', scale: 1_000_000, coverage_level: 'full' as const }] }
+  const shares = (income: typeof nvda, splits: SplitHistory | null, at = quote) => {
+    const { baseline, sources } = extractScenarioBaseline({ quote: at, income, splits })
+    return [baseline.dilutedSharesMillions, sources.dilutedSharesMillions ?? null]
+  }
+  const nvdaSplits = history([['2021-07-20', '1', '4'], ['2024-06-10', '1', '10']])
+  assert.deepEqual(shares(nvda, nvdaSplits), [24_940, 'Reported FY2024, split-adjusted'], 'only the split after the filing applies')
+
+  // WMT: FY2024 ended 2024-01-31, 3-for-1 executed 2024-02-23, 10-K filed 2024-03-15 on the post-split basis.
+  const wmt = { ...nvda, reported_at: '2024-03-15T00:00:00.000Z', lines: [{ ...nvda.lines[0]!, value_num: 8_077 }] }
+  assert.deepEqual(shares(wmt, history([['2024-02-23', '1', '3']])), [8_077, 'Reported FY2024'], 'a split before the filing is already in its count')
+
+  // A split announced for after the quote's date has not moved today's price.
+  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10'], ['2027-01-15', '1', '2']])), [24_940, 'Reported FY2024, split-adjusted'])
+  // The quote's day is the listing's: 2026-12-25 01:00 UTC is still 2026-12-24 in New York, and the history was checked that day.
+  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2026-12-24T15:00:00.000Z'), { ...quote, as_of: '2026-12-25T01:00:00.000Z' }), [24_940, 'Reported FY2024, split-adjusted'])
+
+  // Unset, never read as "no splits": loading or failed, a gap, a history checked before the quote's date, no filing date, a bad ratio.
+  for (const [splits, income, why] of [
+    [null, nvda, 'loading or failed'],
+    [{ status: 'gap', reason_code: 'split_history_missing' }, nvda, 'no history stored'],
+    [{ status: 'gap', reason_code: 'split_listing_unresolved' }, nvda, 'no one common-stock listing'],
+    [history([['2024-06-10', '1', '10']], '2026-12-23T23:00:00.000Z'), nvda, 'checked the day before the quote'],
+    [nvdaSplits, { ...nvda, reported_at: null }, 'no filing date'],
+    [history([['2024-06-10', '0', '10']]), nvda, 'a ratio that is not positive'],
+  ] as const) assert.deepEqual(shares(income, splits), [null, null], why)
+  assert.deepEqual(shares(nvda, nvdaSplits, null as never), [null, null], 'no quote, no date to restate to')
 })
 
 test('buildScenarioExportRows labels each baseline source and the scenario as the user\'s', () => {

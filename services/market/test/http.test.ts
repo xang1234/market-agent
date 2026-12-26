@@ -30,8 +30,11 @@ function buildDeps(): MarketServerDeps {
     fetcher: createDevPolygonFetcher({ clock: () => FIXED_NOW }),
     resolveListing: listingResolverFromRepository(listings),
   });
-  return { adapter, listings, clock: () => FIXED_NOW };
+  return { adapter, listings, db: noSplitsDb, clock: () => FIXED_NOW };
 }
+
+// No listing is a common-stock listing with stored splits unless a test says so.
+const noSplitsDb: MarketServerDeps["db"] = { query: async () => ({ rows: [] }) };
 
 async function startServer(t: TestContext, deps: MarketServerDeps): Promise<string> {
   const server = createMarketServer(deps);
@@ -117,7 +120,7 @@ test("GET /v1/market/quote returns 502 when the upstream adapter throws", async 
     },
     resolveListing: listingResolverFromRepository(listings),
   });
-  const url = await startServer(t, { adapter, listings });
+  const url = await startServer(t, { adapter, listings, db: noSplitsDb });
   const res = await fetch(
     `${url}/v1/market/quote?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`,
   );
@@ -357,7 +360,7 @@ test("POST /v1/market/series surfaces adapter failures as per-listing unavailabl
     },
     resolveListing: listingResolverFromRepository(listings),
   });
-  const url = await startServer(t, { adapter, listings, clock: () => FIXED_NOW });
+  const url = await startServer(t, { adapter, listings, db: noSplitsDb, clock: () => FIXED_NOW });
 
   const res = await postSeries(url, validSeriesQuery());
   assert.equal(res.status, 200);
@@ -379,7 +382,7 @@ test("POST /v1/market/series does not cache retryable unavailable outcomes", asy
       throw new Error("polygon: synthetic upstream failure");
     },
   };
-  const url = await startServer(t, { adapter, listings, clock: () => FIXED_NOW });
+  const url = await startServer(t, { adapter, listings, db: noSplitsDb, clock: () => FIXED_NOW });
   const query = validSeriesQuery();
 
   assert.equal((await postSeries(url, query)).status, 200);
@@ -480,4 +483,39 @@ test("GET /v1/market/cache-audit bounds retained runtime audit events", async (t
   assert.equal(body.dashboard.total, 2);
   assert.equal(body.dashboard.hits, 2);
   assert.equal(body.dashboard.misses, 0);
+});
+
+test("GET /v1/market/splits returns a listing's stored splits, a gap when none are stored, and a 502 when the read fails", async (t) => {
+  const listing = { listing_id: APPLE_LISTING_ID, timezone: "America/New_York" };
+  const reads: unknown[][] = [];
+  const db = (coverage: Array<Record<string, unknown>>): MarketServerDeps["db"] => ({
+    query: async (text, values = []) => {
+      reads.push(values);
+      return { rows: (text.includes("listing_split_coverage") ? coverage : [listing]) as never[] };
+    },
+  });
+  const checked_at = new Date("2026-04-21T22:00:00.000Z");
+  const split = { checked_at, source_id: DEV_POLYGON_SOURCE_ID, execution_date: "2020-08-31", split_from: "1", split_to: "4", provider_ref: null };
+  const url = await startServer(t, { ...buildDeps(), db: db([split]) });
+  const res = await fetch(`${url}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    status: "ok",
+    listing_id: APPLE_LISTING_ID,
+    timezone: "America/New_York",
+    checked_at: checked_at.toISOString(),
+    splits: [{ execution_date: "2020-08-31", split_from: "1", split_to: "4", provider_ref: null }],
+  });
+  assert.deepEqual(reads[0], ["listing", APPLE_LISTING_ID, FIXED_NOW.toISOString()], "the listing active at the server's clock");
+
+  const unchecked = await startServer(t, { ...buildDeps(), db: db([]) });
+  const gap = await fetch(`${unchecked}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`);
+  assert.deepEqual([gap.status, await gap.json()], [200, { status: "gap", reason_code: "split_history_missing" }]);
+
+  const failing = await startServer(t, { ...buildDeps(), db: { query: async () => { throw new Error("connection reset"); } } });
+  const failed = await fetch(`${failing}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`);
+  assert.equal(failed.status, 502, "a failed read is an error, never an empty history");
+
+  const issuer = await fetch(`${url}/v1/market/splits?subject_kind=issuer&subject_id=${APPLE_LISTING_ID}`);
+  assert.equal(issuer.status, 404);
 });

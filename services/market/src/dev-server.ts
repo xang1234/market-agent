@@ -8,6 +8,6 @@ export async function buildMarketDevServer(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ server: Server; close: () => Promise<void> }> {
   const { pool, listings, adapter } = createMarketStackFromEnv(env);
-  const server = createMarketServer({ adapter, listings });
+  const server = createMarketServer({ adapter, listings, db: pool });
   return { server, close: () => pool.end() };
 }
