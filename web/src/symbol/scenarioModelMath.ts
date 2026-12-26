@@ -191,12 +191,15 @@ export function computeScenarioModel(
   }
 
   // EV/FCF prices only a positive year-5 FCF: a case with none, or no positive multiple, has no exit value.
+  // A growth, share change or hurdle rate at -100% or below zeroes or flips its compounding factor.
   // The inputs' bounds stop neither a typed value.
   for (const { key, label } of SCENARIO_CASE_ORDER) {
     const a = assumptions[key]
     if (!(a.revenueCagrPct > -100)) missingInputs.push(`a revenue CAGR above -100% (${label})`)
     if (!(a.year5FcfMarginPct > 0)) missingInputs.push(`a positive Year-5 FCF margin (${label})`)
     if (!(a.exitMultiple > 0)) missingInputs.push(`a positive exit multiple (${label})`)
+    if (!(a.annualShareChangePct > -100)) missingInputs.push(`an annual share change above -100% (${label})`)
+    if (!(a.hurdleRatePct > -100)) missingInputs.push(`a hurdle rate above -100% (${label})`)
   }
 
   if (missingInputs.length > 0) {

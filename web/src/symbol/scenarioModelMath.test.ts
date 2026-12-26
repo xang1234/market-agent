@@ -184,4 +184,7 @@ test('computeScenarioModel declines a case with no positive year-5 FCF, since an
 
   const noMultiple = computeScenarioModel(BASELINE, { ...base, bull: { ...base.bull, exitMultiple: 0 } })
   assert.deepEqual(noMultiple.missingInputs, ['a positive exit multiple (Bull)'])
+
+  const flipped = computeScenarioModel(BASELINE, { ...base, base: { ...base.base, annualShareChangePct: -100, hurdleRatePct: -120 } })
+  assert.deepEqual(flipped.missingInputs, ['an annual share change above -100% (Base)', 'a hurdle rate above -100% (Base)'])
 })
