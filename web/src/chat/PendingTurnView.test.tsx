@@ -371,3 +371,28 @@ test('a draft shows an image it writes as its alt text, fetching nothing, until 
   assert.match(draft, /Revenue revenue chart rose\./)
   assert.match(html('completed'), /<img src="https:\/\/img\.example\/r\.png" alt="revenue chart"\/>/)
 })
+
+test('a Pod IC memo shows its opinion header from its first streamed words, dated as the saved block; a factual answer streams without one (#975)', () => {
+  const ids = { thread_id: 'thread-1', run_id: RUN.runId, turn_id: RUN.turnId }
+  const html = (began: Record<string, unknown>) => renderToStaticMarkup(
+    <PendingTurnView
+      turn={{
+        phase: 'streaming',
+        run: RUN,
+        origin: OWN,
+        link: LINK,
+        stop: 'none',
+        stream: ([
+          { ...ids, type: 'turn.started', seq: 1 },
+          { ...ids, type: 'block.began', seq: 2, block_id: 'b1', kind: 'rich_text', ...began },
+          { ...ids, type: 'block.delta', seq: 3, block_id: 'b1', delta: { segment: { type: 'text', text: 'My stance is Long.' } } },
+        ] as ChatSseEvent[]).reduce(applyChatStreamEvent, INITIAL_STREAM_STATE),
+      }}
+      {...handlers}
+    />,
+  )
+  const memo = html({ agent_opinion: true, as_of: '2026-09-01T00:00:00.000Z' })
+  assert.match(memo, /data-agent-opinion="true"[^>]*>Agent opinion · as of 2026-09-01/)
+  assert.ok(memo.indexOf('Agent opinion') < memo.indexOf('My stance is Long.'))
+  assert.doesNotMatch(html({}), /data-agent-opinion/)
+})

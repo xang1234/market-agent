@@ -1147,7 +1147,8 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
 
     // Verify 7-step budget in pod_ic mode (6 tool rounds + 1 answer step succeeds, whereas factual stops at 5).
     const sixToolCalls = Array.from({ length: 6 }, () => () => ({ toolCalls: [call("get_insider_trades", { company: "NVDA" })] }));
-    const deepRouter = scripted([...sixToolCalls, () => ({ text: "Completed deep IC review after six tool rounds." })]);
+    const deepRouter = scripted([...sixToolCalls, () => ({ text: "Completed deep IC review after six tool rounds.", chunks: ["Completed deep IC review", " after six tool rounds."] })]);
+    const began: Array<Record<string, unknown>> = [];
     const deepResult = await agentOf(deepRouter)({
       threadId: randomUUID(),
       runId: randomUUID(),
@@ -1155,12 +1156,18 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
       userId: USER_ID,
       userIntent: "Write an IC memo on NVDA",
       mode: "pod_ic",
+      liveProse: true,
       subjectPreResolutions: await resolvedIn("NVDA"),
-      emit: () => ({ type: "noop" }) as never,
+      emit: (type, payload) => {
+        if (type === "block.began") began.push(payload ?? {});
+        return { type } as never;
+      },
     });
     assert.ok(deepResult !== null && typeof deepResult === "object");
     assert.equal(deepRouter.sent.length, 7);
     assert.match(prose(deepResult.blocks[0]!), /Completed deep IC review/u);
+    // The memo streams under the header it is saved with (#975).
+    assert.deepEqual(began, [{ block_id: deepResult.blocks[0]!.id, kind: "rich_text", agent_opinion: true, as_of: deepResult.blocks[0]!.as_of }]);
   });
 });
 
