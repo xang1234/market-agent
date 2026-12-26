@@ -697,6 +697,19 @@ test("runDriverModelTool: takes net cash from the newest balance sheet on file, 
   assert.equal(netCash.numeric_value, "30000000000", JSON.stringify(netCash)); // 40B − 10B, not the fiscal year's 100B
   const entry = dossier.entries.get(run.inputs_read.net_cash!);
   assert.ok(entry?.kind === "derived" && entry.period === "balance sheet 2026-06-30", JSON.stringify(entry));
+
+  // With the share count withheld (split history not on file), a run that overrides it still reads the 10-Q's net cash (#975).
+  const withheld = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [issuer("ALPHA", { ...ALPHA, fyEnd }, [], { splits: { status: "gap", reason_code: "split_history_missing" } }, laterQuarter), issuer("BETA", { ...BETA, fyEnd }), issuer("GAMMA", { ...GAMMA, fyEnd })],
+  });
+  const valuation = withheld.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.values.shares === undefined && valuation.data.values.enterprise_value === undefined);
+  const overridden = runDriverModelTool(withheld, { ...midcycle, shares: "10000000000" });
+  assert.equal(overridden.status, "ok", JSON.stringify(overridden));
+  assert.equal(overridden.result.inputs.find((item) => item.label === "Net cash / (debt)")!.numeric_value, "30000000000");
+  const read = withheld.entries.get(overridden.inputs_read.net_cash!);
+  assert.ok(read?.kind === "derived" && read.period === "balance sheet 2026-06-30", JSON.stringify(read));
 });
 
 test("a derived amount whose rows name no currency is read in none, never as USD (#975)", () => {
