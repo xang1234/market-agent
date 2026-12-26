@@ -362,7 +362,7 @@ export function ScenarioModelerCard({
           </div>
 
           <p className="text-[11px] text-faint">
-            Year-5 FCF × your exit EV/FCF multiple, plus net cash, over year-5 shares, discounted at your hurdle rate. Interim FCF is not added.
+            Year-5 FCF × your exit EV/FCF multiple, plus net cash, less shares bought back at today's price, over year-5 shares, discounted at your hurdle rate. Interim FCF is not added.
           </p>
         </div>
       )}

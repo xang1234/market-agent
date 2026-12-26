@@ -72,6 +72,23 @@ test('computeScenarioModel computes Year-5 revenue, FCF, PV, conditional price g
   assert.ok(Math.abs(result.riskRewardSkew - expectedSkew) < 0.05)
 })
 
+test('computeScenarioModel charges a modeled buyback its cash, so retiring shares is not free', () => {
+  const flat = { revenueCagrPct: 0, year5FcfMarginPct: 20, exitMultiple: 10, hurdleRatePct: 10 }
+  const run = (annualShareChangePct: number) => {
+    const result = computeScenarioModel(BASELINE, { bear: { ...flat, annualShareChangePct }, base: { ...flat, annualShareChangePct }, bull: { ...flat, annualShareChangePct } })
+    assert.equal(result.valid, true)
+    return result.valid ? result.cases.base : null
+  }
+  // 2000 * 20% * 10x = 4000 EV + 1000 net cash = 5000 equity; at -2% a year, 100M shares fall to 90.39M.
+  const bought = run(-2)!
+  const retired = 100 - 100 * 0.98 ** 5
+  // The retired shares cost today's $100 each: 5000 - 960.8 = 4039.2 equity over 90.39M shares = 44.69.
+  assert.ok(Math.abs(bought.year5EquityValueMillions - (5000 - retired * 100)) < 0.05, `${bought.year5EquityValueMillions}`)
+  assert.ok(Math.abs(bought.exitValuePerShare - (5000 - retired * 100) / (100 - retired)) < 0.05, `${bought.exitValuePerShare}`)
+  // Dilution raises no cash: equity stays 5000 over more shares.
+  assert.ok(Math.abs(run(2)!.year5EquityValueMillions - 5000) < 0.05)
+})
+
 test('computeScenarioModel handles missing baseline, zero bear downside, and negative skew cleanly', () => {
   const missing = computeScenarioModel(
     { ...BASELINE, baseRevenueMillions: null, dilutedSharesMillions: null },

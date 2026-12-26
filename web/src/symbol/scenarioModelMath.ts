@@ -219,7 +219,10 @@ export function computeScenarioModel(
     const year5Shares = Math.max(0.01, shares0 * shareFactor)
 
     const year5Ev = year5Fcf * a.exitMultiple
-    const year5EquityValue = year5Ev + netCash
+    // A buyback is paid for: the shares it retires cost today's price, out of year-5 equity. Dilution raises no cash.
+    // ponytail: priced at today's price, not each year's; a per-year path is the upgrade if buyback-heavy cases matter.
+    const buybackCost = Math.max(0, shares0 - year5Shares) * price
+    const year5EquityValue = year5Ev + netCash - buybackCost
     const exitValuePerShare = year5EquityValue / year5Shares
     const pvValuePerShare = discountFactor > 0 ? exitValuePerShare / discountFactor : exitValuePerShare
 
