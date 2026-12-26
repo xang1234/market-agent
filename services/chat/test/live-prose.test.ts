@@ -101,3 +101,17 @@ test("the analyst's router hands the text hooks to the model call, under the ans
   assert.equal(reply.text, "streamed");
   assert.deepEqual(seen, ["streamed"]);
 });
+
+test("a block begins with the heading it is given, read when its first words arrive, and with none by default", () => {
+  const { emit, events } = recorder();
+  let asOf = "2026-09-01";
+  const prose = liveProse(emit, "memo", () => ({ agent_opinion: true, as_of: asOf }));
+  prose.onTextDelta("  ");
+  asOf = "2026-09-02";
+  prose.onTextDelta("My stance");
+  prose.onTextDelta(" is Long.");
+  assert.deepEqual(events.filter(({ type }) => type === "block.began").map(({ payload }) => payload), [{ block_id: "memo", kind: "rich_text", agent_opinion: true, as_of: "2026-09-02" }]);
+  const plain = recorder();
+  liveProse(plain.emit, "answer").onTextDelta("Revenue rose.");
+  assert.deepEqual(plain.events[0]!.payload, { block_id: "answer", kind: "rich_text" });
+});

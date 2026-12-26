@@ -21,7 +21,7 @@ function StreamingBlockViewInner({ block, snapshotId }: StreamingBlockViewProps)
     if (block.segments.length === 0) {
       return <BlockSkeleton blockId={block.block_id} kind="rich_text" />
     }
-    return <StreamingRichTextBlock blockId={block.block_id} snapshotId={snapshotId ?? ''} segments={block.segments} status={block.status} />
+    return <StreamingRichTextBlock blockId={block.block_id} snapshotId={snapshotId ?? ''} segments={block.segments} status={block.status} opinion={block.opinion} />
   }
   return <BlockSkeleton blockId={block.block_id} kind={block.kind} />
 }
@@ -37,13 +37,14 @@ type StreamingRichTextBlockProps = {
   snapshotId: string
   segments: RichTextBlock['segments']
   status: string
+  opinion?: { as_of: string }
 }
 
 // Memoizes the synthetic RichTextBlock envelope so RichText sees a stable
 // reference across renders that don't change segments — pairs with the memo
 // on StreamingBlockView to keep RichText off the hot path during deltas to
 // other blocks.
-function StreamingRichTextBlock({ blockId, snapshotId, segments, status }: StreamingRichTextBlockProps): ReactElement {
+function StreamingRichTextBlock({ blockId, snapshotId, segments, status, opinion }: StreamingRichTextBlockProps): ReactElement {
   const richTextBlock = useMemo<RichTextBlock>(
     () => ({
       id: blockId,
@@ -51,10 +52,11 @@ function StreamingRichTextBlock({ blockId, snapshotId, segments, status }: Strea
       snapshot_id: snapshotId,
       data_ref: { kind: STREAMING_DATA_REF_KIND, id: blockId },
       source_refs: [],
-      as_of: '',
+      as_of: opinion?.as_of ?? '',
       segments,
+      ...(opinion ? { agent_opinion: true as const } : {}),
     }),
-    [blockId, snapshotId, segments],
+    [blockId, snapshotId, segments, opinion],
   )
   return (
     <div data-testid={`streaming-block-${blockId}`} data-block-status={status}>

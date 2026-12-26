@@ -2,9 +2,10 @@ import { createServer, type Server } from "node:http";
 import { type MarketDataAdapter } from "./adapter.ts";
 import { isAvailable, unavailable, type MarketDataOutcome, type UnavailableEnvelope } from "./availability.ts";
 import type { NormalizedBars } from "./bar.ts";
-import { ListingNotFoundError, type ListingRepository, type ListingRecord } from "./listings.ts";
+import { ListingNotFoundError, type ListingQueryExecutor, type ListingRepository, type ListingRecord } from "./listings.ts";
 import type { NormalizedQuote } from "./quote.ts";
 import { providerNameForMarketSource } from "./provider-sources.ts";
+import { loadSubjectSplitHistory } from "./split-history.ts";
 import { canonicalizeProviderBarRange } from "./range-canonicalization.ts";
 import {
   assertSeriesQueryContract,
@@ -22,6 +23,8 @@ import { errorMessageOr, readJsonBody, respondJson } from "../../shared/src/http
 export type MarketServerDeps = {
   adapter: MarketDataAdapter;
   listings: ListingRepository;
+  // Read for a listing's stored split history.
+  db: ListingQueryExecutor;
   // Optional clock used when synthesizing per-listing unavailable envelopes
   // (e.g., basis mismatch, missing listing). Defaults to wall-clock; tests
   // pin a fixed clock for deterministic envelopes.
@@ -124,6 +127,10 @@ export function createMarketServer(deps: MarketServerDeps): Server {
           respondJson(res, 200, response);
           return;
         }
+        case "get_splits":
+          // A gap (no one common-stock listing, or no history stored) is an answer, not an error.
+          respondJson(res, 200, await loadSubjectSplitHistory(deps.db, { kind: "listing", id: route.subject_id }, clock().toISOString()));
+          return;
         case "get_series": {
           const body = await readJsonBody(req, { maxBytes: MAX_SERIES_BODY_BYTES });
           if (body.kind === "error") {
@@ -269,6 +276,7 @@ type Route =
   | { action: "healthz" }
   | { action: "get_cache_audit" }
   | { action: "get_quote"; subject_id: string }
+  | { action: "get_splits"; subject_id: string }
   | { action: "get_series" };
 
 function matchRoute(method: string, rawUrl: string): Route | null {
@@ -278,12 +286,12 @@ function matchRoute(method: string, rawUrl: string): Route | null {
   if (method === "GET" && pathname === "/healthz") return { action: "healthz" };
   if (method === "GET" && pathname === "/v1/market/cache-audit") return { action: "get_cache_audit" };
 
-  if (method === "GET" && pathname === "/v1/market/quote") {
+  if (method === "GET" && (pathname === "/v1/market/quote" || pathname === "/v1/market/splits")) {
     const subjectKind = searchParams.get("subject_kind");
     const subjectId = searchParams.get("subject_id");
     if (subjectKind !== "listing") return null;
     if (!isUuidV4(subjectId)) return null;
-    return { action: "get_quote", subject_id: subjectId };
+    return { action: pathname === "/v1/market/quote" ? "get_quote" : "get_splits", subject_id: subjectId };
   }
 
   if (method === "POST" && pathname === "/v1/market/series") {

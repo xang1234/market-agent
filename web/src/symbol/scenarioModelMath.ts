@@ -4,6 +4,7 @@
 
 import type { TableRows } from '../blocks/tableCopy.ts'
 import type { QuoteSnapshot } from './quote.ts'
+import type { SplitHistory } from './splitHistory.ts'
 import { findLineValue, type NormalizedStatement } from './statements.ts'
 
 export type ScenarioCaseKey = 'bear' | 'base' | 'bull'
@@ -272,15 +273,16 @@ export function computeScenarioModel(
   }
 }
 
-// Prefills only what the app has as a fact: the quote's price, and revenue from
-// one fiscal year's income statement. Net cash is left for the user, because no
-// certified net cash reaches the web. So are diluted shares: the fiscal year's
-// count is on its filing's split basis, a split since then would price it at
-// today's quote, and no split history reaches the web to restate it.
-// ponytail: prefill shares once the web can read splits after the fiscal year end.
+// Prefills only what the app has as a fact: the quote's price, and revenue and
+// diluted shares from one fiscal year's income statement. Net cash is left for
+// the user, because no certified net cash reaches the web. Shares are restated
+// to the quote's split basis, and left for the user whenever that cannot be
+// done: the split history is loading, failed or a gap.
 export function extractScenarioBaseline(input: {
-  quote: Pick<QuoteSnapshot, 'latest_price' | 'currency'> | null
-  income: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency'> | null
+  quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of'> | null
+  income: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency' | 'reported_at'> | null
+  // Null while it loads or when it failed.
+  splits: SplitHistory | null
 }): { baseline: ScenarioBaselineInputs; sources: ScenarioBaselineSources } {
   const sources: ScenarioBaselineSources = {}
   const currency = input.quote?.currency ?? 'USD'
@@ -295,9 +297,56 @@ export function extractScenarioBaseline(input: {
   const baseRevenueMillions = revenue !== null && revenue > 0 ? revenue / 1e6 : null
   if (baseRevenueMillions !== null) sources.baseRevenueMillions = fyLabel
 
+  const shares = findLineValue(income, 'weighted_average_diluted_shares')
+  const factor = shares !== null && shares > 0 && income && input.quote ? splitFactorSinceFiling(income.reported_at, input.quote.as_of, input.splits) : null
+  const dilutedSharesMillions = shares !== null && factor !== null ? (shares * factor.value) / 1e6 : null
+  if (factor !== null) sources.dilutedSharesMillions = factor.applied ? `${fyLabel}, split-adjusted` : fyLabel
+
   return {
-    baseline: { currentPrice, dilutedSharesMillions: null, netCashMillions: null, baseRevenueMillions, currency },
+    baseline: { currentPrice, dilutedSharesMillions, netCashMillions: null, baseRevenueMillions, currency },
     sources,
+  }
+}
+
+// A filing states its figures on the basis of every split executed by its
+// filing date, so a share count moves by the splits after that date and on or
+// before the quote's, each dated in the listing's time zone
+// (services/financial-core/src/split-adjustment.ts). The period end is not the
+// boundary: WMT's 3-for-1 of 2024-02-23 came after its fiscal year ended on
+// 2024-01-31, and its 10-K, filed in March, already counts post-split shares.
+// Null when the history is missing or was checked before the quote's date, as a
+// split since then may be absent from it.
+function splitFactorSinceFiling(
+  reportedAt: string | null,
+  quoteAsOf: string,
+  history: SplitHistory | null,
+): { value: number; applied: boolean } | null {
+  if (reportedAt === null || history === null || history.status !== 'ok') return null
+  const reference = listingDate(quoteAsOf, history.timezone)
+  // reported_at is the filing date at midnight UTC, not an instant to re-date.
+  const filedOn = reportedAt.slice(0, 10)
+  if (reference === null || filedOn > reference) return null
+  const checkedOn = listingDate(history.checked_at, history.timezone)
+  if (checkedOn === null || checkedOn < reference) return null
+  let value = 1
+  let applied = false
+  for (const split of history.splits) {
+    if (split.execution_date <= filedOn || split.execution_date > reference) continue
+    const ratio = Number(split.split_to) / Number(split.split_from)
+    if (!Number.isFinite(ratio) || ratio <= 0) return null
+    value *= ratio
+    applied = true
+  }
+  return { value, applied }
+}
+
+function listingDate(instant: string, timeZone: string): string | null {
+  try {
+    return new Intl.DateTimeFormat('en-CA', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date(instant))
+  } catch (error) {
+    // An unknown zone or an unparseable instant: the date cannot be told.
+    if (error instanceof RangeError) return null
+    throw error
   }
 }
 

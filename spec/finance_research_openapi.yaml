@@ -113,6 +113,35 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/FactListResponse'
+  /v1/market/splits:
+    get:
+      tags: [Market]
+      summary: Get a listing's stored split history
+      operationId: getSplitHistory
+      description: >-
+        The splits of a common-stock listing active now, as last stored in full.
+        A gap means the listing is not one common-stock listing, or its splits
+        were never fetched; a failed read is an error, never an empty history.
+      parameters:
+        - in: query
+          name: subject_kind
+          required: true
+          schema:
+            type: string
+            enum: [listing]
+        - in: query
+          name: subject_id
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: The listing's split history, or the gap that stands in for it
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SplitHistory'
   /v1/market/series:
     post:
       tags: [Market]
@@ -1644,6 +1673,49 @@ components:
         end:
           type: string
           format: date-time
+    SplitHistory:
+      oneOf:
+        - type: object
+          required: [status, listing_id, timezone, checked_at, splits]
+          properties:
+            status:
+              type: string
+              enum: [ok]
+            listing_id:
+              type: string
+              format: uuid
+            timezone:
+              type: string
+              description: The listing's time zone, in which execution dates are dated
+            checked_at:
+              type: string
+              format: date-time
+            splits:
+              type: array
+              items:
+                type: object
+                required: [execution_date, split_from, split_to, provider_ref]
+                properties:
+                  execution_date:
+                    type: string
+                    format: date
+                  split_from:
+                    type: string
+                    description: Exact decimal text; split_from shares became split_to
+                  split_to:
+                    type: string
+                    description: Exact decimal text
+                  provider_ref:
+                    type: ['string', 'null']
+        - type: object
+          required: [status, reason_code]
+          properties:
+            status:
+              type: string
+              enum: [gap]
+            reason_code:
+              type: string
+              enum: [split_listing_unresolved, split_history_missing]
     SeriesQuery:
       type: object
       required: [subject_refs, range, interval, basis, normalization]
