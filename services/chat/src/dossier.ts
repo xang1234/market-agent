@@ -45,7 +45,7 @@ import { financialBridges, financialBridgesMarkdown, type FinancialBridges } fro
 import { reinvestmentProfile, reinvestmentProfileMarkdown, type ReinvestmentProfile } from "./reinvestment-profile.ts";
 import { changeGrid, changeGridMarkdown, type ChangeGrid } from "./change-grid.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
-import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
+import { baseRateDisclosure, REQUIRED_RETURN, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 import { cashRange, debtRange, type CashRange, type DebtRange, type RangeLine } from "./debt-range.ts";
 import { accountingQualityMarkdown, computeAccountingQuality, type AccountingQualityData, type QualityUnit, type QualityValue } from "./accounting-quality.ts";
 import { marketStructure, marketStructureMarkdown, marketStructureSection, reactionMarket, type MarketBarsRead, type MarketStructureSection } from "./market-structure-section.ts";
@@ -455,7 +455,6 @@ export type TurnDossier = Readonly<{
 
 export const QUARTERS_SHOWN = 8;
 export const YEARS_SHOWN = 5;
-export const REQUIRED_RETURN = "0.1";
 
 // ---------------------------------------------------------------------------
 // Exact arithmetic and display

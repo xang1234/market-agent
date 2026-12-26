@@ -18,7 +18,6 @@ import {
   decimalText,
   displayValue,
   extendTurnDossier,
-  REQUIRED_RETURN,
   type CompanyDossier,
   type DerivedEntry,
   type DerivedProvenance,
@@ -27,6 +26,7 @@ import {
   type TurnDossier,
   type Unnumbered,
 } from "./dossier.ts";
+import { REQUIRED_RETURN } from "./valuation-tool.ts";
 import { buildPeerCompSheet, CALENDAR_DAYS_APART, PEER_COMP_SHEET_VERSION, type CompCell, type PeerCompMetricKey, type PeerCompSheet } from "./peer-comp-sheet.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 
