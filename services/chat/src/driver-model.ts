@@ -18,7 +18,6 @@ import {
   decimalText,
   displayValue,
   extendTurnDossier,
-  REQUIRED_RETURN,
   type CompanyDossier,
   type DerivedEntry,
   type DerivedProvenance,
@@ -27,6 +26,7 @@ import {
   type TurnDossier,
   type Unnumbered,
 } from "./dossier.ts";
+import { REQUIRED_RETURN } from "./valuation-tool.ts";
 import { buildPeerCompSheet, CALENDAR_DAYS_APART, PEER_COMP_SHEET_VERSION, type CompCell, type PeerCompMetricKey, type PeerCompSheet } from "./peer-comp-sheet.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 
@@ -834,11 +834,9 @@ function collectProvenance(dossier: TurnDossier, entryIds: ReadonlyArray<string>
   return { operand_fact_ids: [...factIds], source_ids: [...sourceIds], bindings: [...bindings.values()] };
 }
 
-// The currency an amount on file is in: a fact's own, or a derived amount's as the dossier prints it
-// (a trailing code, or "$" for USD, as peer-comp-sheet.ts reads it); null when it names none.
+// The currency an amount on file is in, as it was booked; null when it names none.
 function amountCurrency(entry: Exclude<DossierEntry, { kind: "claim" }>): string | null {
-  if (entry.kind === "fact") return entry.currency?.trim().toUpperCase() || null;
-  return /\s([A-Z]{3})$/u.exec(entry.value_text)?.[1] ?? (/^-?\$/u.test(entry.value_text) ? "USD" : null);
+  return entry.kind === "series" ? null : entry.currency?.trim().toUpperCase() || null;
 }
 
 export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverModelRequest): DriverModelToolOutput {

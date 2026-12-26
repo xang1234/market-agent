@@ -697,4 +697,45 @@ test("runDriverModelTool: takes net cash from the newest balance sheet on file, 
   assert.equal(netCash.numeric_value, "30000000000", JSON.stringify(netCash)); // 40B − 10B, not the fiscal year's 100B
   const entry = dossier.entries.get(run.inputs_read.net_cash!);
   assert.ok(entry?.kind === "derived" && entry.period === "balance sheet 2026-06-30", JSON.stringify(entry));
+
+  // With the share count withheld (split history not on file), a run that overrides it still reads the 10-Q's net cash (#975).
+  const withheld = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [issuer("ALPHA", { ...ALPHA, fyEnd }, [], { splits: { status: "gap", reason_code: "split_history_missing" } }, laterQuarter), issuer("BETA", { ...BETA, fyEnd }), issuer("GAMMA", { ...GAMMA, fyEnd })],
+  });
+  const valuation = withheld.companies[0]!.valuation;
+  assert.ok(valuation.status === "ok" && valuation.data.values.shares === undefined && valuation.data.values.enterprise_value === undefined);
+  const overridden = runDriverModelTool(withheld, { ...midcycle, shares: "10000000000" });
+  assert.equal(overridden.status, "ok", JSON.stringify(overridden));
+  assert.equal(overridden.result.inputs.find((item) => item.label === "Net cash / (debt)")!.numeric_value, "30000000000");
+  const read = withheld.entries.get(overridden.inputs_read.net_cash!);
+  assert.ok(read?.kind === "derived" && read.period === "balance sheet 2026-06-30", JSON.stringify(read));
+});
+
+test("a derived amount whose rows name no currency is read in none, never as USD (#975)", () => {
+  // ALPHA's balance sheet and cash flow rows name no currency, so its net cash and free cash flow print "$" but name none.
+  const alpha = issuer("ALPHA", ALPHA);
+  const facts = alpha.facts as Extract<CompanyRead["facts"], { status: "ok" }>;
+  const unnamed = new Set(["cash_and_equivalents", "total_debt", "operating_cash_flow", "capex"]);
+  const dossier = buildTurnDossier({
+    as_of: AS_OF,
+    companies: [
+      { ...alpha, facts: { ...facts, data: facts.data.map((row) => (unnamed.has(row.metric_key) ? { ...row, currency: null } : row)) } },
+      issuer("BETA", BETA), issuer("GAMMA", GAMMA),
+    ],
+  });
+  const annual = dossier.companies[0]!.annual_financials;
+  assert.ok(annual.status === "ok");
+  const netCash = dossier.entries.get(annual.data[0]!.values.net_cash!);
+  assert.ok(netCash?.kind === "derived" && netCash.currency === undefined && netCash.value_text.startsWith("$"), JSON.stringify(netCash));
+
+  const run = declineOf(runDriverModelTool(dossier, midcycle));
+  assert.equal(run.status, "declined", JSON.stringify(run));
+  assert.equal(run.reason_code, "incompatible_currency");
+  assert.match(run.text, /Net cash .* is in no named currency/u);
+
+  const sheet = buildPeerCompSheet(dossier, { target: "ALPHA" });
+  assert.equal(sheet.status, "ok");
+  const margin = sheet.metrics.find((metric) => metric.key === "ltm_fcf_margin")!.cells.find((cell) => cell.company === "ALPHA")!;
+  assert.equal(margin.status, "missing", JSON.stringify(margin));
 });

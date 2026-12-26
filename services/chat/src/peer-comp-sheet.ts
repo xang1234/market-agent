@@ -173,12 +173,12 @@ function numericEntry(dossier: TurnDossier, id: string | undefined): NumericEntr
   return entry && entry.kind !== "claim" ? entry : undefined;
 }
 
-function entryCurrency(entry: NumericEntry): string {
+// A fact names its currency or is USD; a derived amount is in the currency it was booked in, and names none when its rows named none.
+function entryCurrency(entry: NumericEntry): string | null {
   if (entry.kind === "fact") return (entry.currency ?? "USD").trim().toUpperCase();
-  // Derived currency entries format non-USD with a trailing currency code ("100.00 EUR").
-  const match = /\s([A-Z]{3})$/u.exec(entry.value_text);
-  return match ? match[1]! : "USD";
+  return entry.kind === "derived" ? entry.currency?.trim().toUpperCase() || null : null;
 }
+const sameCurrency = (a: NumericEntry, b: NumericEntry) => entryCurrency(a) !== null && entryCurrency(a) === entryCurrency(b);
 
 function provenanceOfEntries(entries: ReadonlyArray<NumericEntry>): DerivedProvenance {
   const factIds = new Set<string>();
@@ -421,6 +421,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
     const fromExisting = (input: ResolvedCellInput): Extracted => {
       if (!input.ok) return missing(input.reason);
       const currency = unit === "currency" ? entryCurrency(input.entry) : "USD";
+      if (currency === null) return missing(`${input.entry.label} (${input.entry.period}) names no currency`);
       const prov = provenanceOfEntries([input.entry]);
       return {
         cell: {
@@ -449,7 +450,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
         const pair = pickRatio(dossier, company, "free_cash_flow", "revenue");
         if (!pair.ok) return missing(pair.reason);
         const { num: fcf, den: rev, from, end } = pair;
-        if (entryCurrency(fcf.entry) !== entryCurrency(rev.entry)) return missing(`${from} FCF and ${from} revenue are in different currencies`);
+        if (!sameCurrency(fcf.entry, rev.entry)) return missing(`${from} FCF and ${from} revenue are not in one named currency`);
         const margin = percentOf(fcf.value, rev.value);
         if (margin === null) return missing(`${from} revenue is not positive`);
         const prov = provenanceOfEntries([fcf.entry, rev.entry]);
@@ -491,7 +492,7 @@ export function buildPeerCompSheet(dossier: TurnDossier, options: PeerCompSheetO
         if (!mcapEntry) return missing("market cap is not on file");
         const mcapVal = rational(mcapEntry.numeric_value);
         if (mcapVal === null) return missing("market cap is not a valid decimal");
-        if (entryCurrency(fcf.entry) !== entryCurrency(mcapEntry)) return missing("free cash flow and market cap are in different currencies");
+        if (!sameCurrency(fcf.entry, mcapEntry)) return missing("free cash flow and market cap are not in one named currency");
         const yieldPct = percentOf(fcf.value, mcapVal);
         if (yieldPct === null) return missing("market cap is not positive");
         const prov = provenanceOfEntries([fcf.entry, mcapEntry]);

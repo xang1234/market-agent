@@ -191,7 +191,7 @@ test("a later turn reads a Pod IC answer as the agent's opinion, and a factual a
     })),
   };
   assert.deepEqual(await loadRecentConversation(db, { threadId: THREAD_ID, limit: 6, includeRefs: true }), [
-    { role: "assistant", text: `${AGENT_OPINION} Long NVDA; implied IRR 18%.` },
+    { role: "assistant", text: `${AGENT_OPINION} Long NVDA; implied IRR 18%.`, withoutOpinion: "" },
     { role: "assistant", text: "Revenue was $10B." },
   ]);
 });
