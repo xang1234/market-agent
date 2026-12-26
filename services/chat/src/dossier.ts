@@ -105,6 +105,8 @@ export type DerivedEntry = Readonly<{
   // Exact decimal text (rounded to 10 places when the fraction does not terminate); a percent as its percent number.
   numeric_value: string;
   unit: DossierUnit;
+  // The currency an amount was booked in; absent when its rows named none.
+  currency?: string;
   formula: string;
   // The fact a chip on this value opens; null when it rests on no one filed fact (a price, a release table).
   primary_fact_id: string | null;
@@ -630,7 +632,8 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
       add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
-        value_text: input.value_text ?? displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
+        value_text: input.value_text ?? displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit,
+        ...(input.currency ? { currency: input.currency } : {}), formula: input.formula,
         primary_fact_id: input.primary?.fact_id ?? null,
         ...derivedProvenance(input.operands, input.sources),
         ...(input.label_figures ? { label_figures: input.label_figures } : {}),
