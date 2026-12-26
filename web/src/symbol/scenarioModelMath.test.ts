@@ -174,3 +174,14 @@ test('buildScenarioExportRows labels each baseline source and the scenario as th
   const unconfirmed = buildScenarioExportRows({ subjectLabel: 'NVDA', baseline: BASELINE, sources, assumptions, result: null })
   assert.doesNotMatch(unconfirmed.map((r) => r.join(' | ')).join('\n'), /Outputs|Value \/ Share/)
 })
+
+test('computeScenarioModel declines a case with no positive year-5 FCF, since an EV/FCF multiple prices none', () => {
+  const base = SCENARIO_PRESETS.base.cases
+  const burning = computeScenarioModel(BASELINE, { ...base, bear: { ...base.bear, year5FcfMarginPct: -10 } })
+  assert.equal(burning.valid, false)
+  assert.equal(burning.cases, null)
+  assert.deepEqual(burning.missingInputs, ['a positive Year-5 FCF margin (Bear)'])
+
+  const noMultiple = computeScenarioModel(BASELINE, { ...base, bull: { ...base.bull, exitMultiple: 0 } })
+  assert.deepEqual(noMultiple.missingInputs, ['a positive exit multiple (Bull)'])
+})

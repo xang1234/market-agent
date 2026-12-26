@@ -190,6 +190,15 @@ export function computeScenarioModel(
     missingInputs.push('Base revenue')
   }
 
+  // EV/FCF prices only a positive year-5 FCF: a case with none, or no positive multiple, has no exit value.
+  // The inputs' bounds stop neither a typed value.
+  for (const { key, label } of SCENARIO_CASE_ORDER) {
+    const a = assumptions[key]
+    if (!(a.revenueCagrPct > -100)) missingInputs.push(`a revenue CAGR above -100% (${label})`)
+    if (!(a.year5FcfMarginPct > 0)) missingInputs.push(`a positive Year-5 FCF margin (${label})`)
+    if (!(a.exitMultiple > 0)) missingInputs.push(`a positive exit multiple (${label})`)
+  }
+
   if (missingInputs.length > 0) {
     return {
       valid: false,

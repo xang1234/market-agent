@@ -40,7 +40,7 @@ const ASSUMPTION_ROWS: ReadonlyArray<{
   suffix: string
 }> = [
   { key: 'revenueCagrPct', label: '5Y Revenue CAGR', step: 0.5, min: -40, max: 80, suffix: '%' },
-  { key: 'year5FcfMarginPct', label: 'Year-5 FCF Margin', step: 0.5, min: -30, max: 75, suffix: '%' },
+  { key: 'year5FcfMarginPct', label: 'Year-5 FCF Margin', step: 0.5, min: 0.5, max: 75, suffix: '%' },
   { key: 'annualShareChangePct', label: 'Annual Share Change (+dil / -bb)', step: 0.25, min: -10, max: 15, suffix: '%' },
   { key: 'exitMultiple', label: 'Exit EV/FCF Multiple', step: 0.5, min: 1, max: 100, suffix: '×' },
   { key: 'hurdleRatePct', label: 'Hurdle Rate', step: 0.5, min: 1, max: 40, suffix: '%' },
