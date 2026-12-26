@@ -932,7 +932,8 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     const why = val?.reverse_dcf.kind === "declined" ? val.reverse_dcf.text : "no share count is on file";
     return declined("shares_withheld", `${company.company}'s share count is withheld: ${why}`);
   }
-  const netCash = overridden(request.net_cash, () => onFile("net_cash", annual?.values.net_cash, "reported_fact"));
+  // Net cash from the newest balance sheet on file, a 10-Q's over the fiscal year's, as the valuation's enterprise value takes it.
+  const netCash = overridden(request.net_cash, () => onFile("net_cash", val?.values.ltm_ev_net_cash ?? annual?.values.net_cash, "reported_fact"));
   if (netCash === undefined) return declined("missing_net_cash", `no certified net cash is on file for ${company.company}`);
   const common = { company: company.company, shares, net_cash: netCash, current_price: price };
 

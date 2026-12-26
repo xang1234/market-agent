@@ -349,6 +349,8 @@ export type PeriodRow = Readonly<{ period: string; period_end: IsoDate; values: 
 export const VALUATION_METRICS = [
   "price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "ev_to_revenue", "pe",
   "ltm_pe", "ev_to_ltm_fcf", "ev_to_ltm_ebit", "ev_to_ltm_revenue", "ev_to_ltm_ebitda",
+  // The net cash of a 10-Q's balance sheet newer than the fiscal year's, which the LTM enterprise value takes.
+  "ltm_ev_net_cash",
 ] as const;
 export type ValuationMetric = (typeof VALUATION_METRICS)[number];
 
@@ -1422,6 +1424,11 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
             if (sameCurrency(qRows, priceCurrency)) {
               const qNetCash = sub(qCashSum.value, qDebtSum.value)!;
               const proven = provenAbsent("market cap − net cash", [qCashSum, qDebtSum]);
+              const netProven = provenAbsent("cash and investments − total debt", [qCashSum, qDebtSum]);
+              values.ltm_ev_net_cash = book.derived({
+                company, label: "Net cash", period: `balance sheet ${ltmEnd}`, period_end: ltmEnd, value: qNetCash, unit: "currency", currency: priceCurrency,
+                formula: netProven.formula, primary: qCashSum.rows[0] ?? null, operands: qRows, sources: netProven.sources,
+              });
               ltmEv = {
                 value: sub(marketCapValue, qNetCash)!,
                 balanceRows: qRows,

@@ -681,3 +681,20 @@ test("tagDriverModel: each [D#] figure binds only the filed inputs it depends on
   assert.equal(revenue.source_ids.includes(PRICE_SOURCE), false);
   assert.ok(op.entry(op.result.value_per_share_tag).operand_fact_ids.includes(shares));
 });
+
+test("runDriverModelTool: takes net cash from the newest balance sheet on file, as the valuation's enterprise value does", () => {
+  // A fiscal year ending 2025-12-31 with 100B net cash, then a 10-Q at 2026-06-30 holding 40B cash and 10B debt.
+  const fyEnd = "2025-12-31";
+  const laterQuarter: FactRow[] = [
+    ...quarter("2026-06-30", 2026, "Q2", { revenue: "25000000000" }),
+    fact("cash_and_equivalents", "point", "2026-06-30", "40000000000", { fiscal_year: 2026, fiscal_period: "Q2" }),
+    fact("total_debt", "point", "2026-06-30", "10000000000", { fiscal_year: 2026, fiscal_period: "Q2" }),
+  ];
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [issuer("ALPHA", { ...ALPHA, fyEnd }, [], {}, laterQuarter), issuer("BETA", { ...BETA, fyEnd }), issuer("GAMMA", { ...GAMMA, fyEnd })] });
+  const run = runDriverModelTool(dossier, midcycle);
+  assert.equal(run.status, "ok", JSON.stringify(run));
+  const netCash = run.result.inputs.find((item) => item.label === "Net cash / (debt)")!;
+  assert.equal(netCash.numeric_value, "30000000000", JSON.stringify(netCash)); // 40B − 10B, not the fiscal year's 100B
+  const entry = dossier.entries.get(run.inputs_read.net_cash!);
+  assert.ok(entry?.kind === "derived" && entry.period === "balance sheet 2026-06-30", JSON.stringify(entry));
+});
