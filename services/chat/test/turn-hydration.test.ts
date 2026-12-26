@@ -494,6 +494,30 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     }
   });
 
+  await t.test("two current years of only dividend-adjusted bars are refreshed, since every two-year read is split-adjusted", async () => {
+    const stamp = zonedDateStartUtcIso(lastRegularSessionDate(new Date().toISOString(), "America/New_York"), "America/New_York");
+    const { rows: [range] } = await db.query<{ bar_range_id: string }>(
+      `insert into market_bar_ranges (listing_id, source_id, provider, interval, adjustment_basis, range_start, range_end, as_of, delay_class, currency, fetched_at, expires_at)
+       values ($1, $2, 'polygon', '1d', 'split_and_div_adjusted', $3::timestamptz - interval '3 years', $3::timestamptz + interval '1 day', $3::timestamptz, 'eod', 'USD', $3::timestamptz + interval '16 hours', '2126-02-01')
+       returning bar_range_id::text as bar_range_id`,
+      [LISTING, IDS.sourceV1, stamp],
+    );
+    await db.query(`insert into market_bars (bar_range_id, ts, open, high, low, close, volume) values ($1, $2::timestamptz, 100, 105, 99, 104, 1000)`, [range!.bar_range_id, stamp]);
+    try {
+      const calls: Array<ReadonlyArray<HydrationListing>> = [];
+      const hydrate = createTurnHydrator({
+        db: pool,
+        env: { MARKET_ORIGIN: "http://market.test" },
+        fetchFilings: async () => EMPTY,
+        fetchBars: async (_origin, listings) => { calls.push(listings); return barsOutcomes(listings); },
+      });
+      await hydrate([{ issuer_id: ZETA, label: "ZETA" }], recorder().turn);
+      assert.deepEqual(calls, [[{ id: LISTING, timeZone: "America/New_York" }]]);
+    } finally {
+      await db.query(`delete from market_bar_ranges where listing_id = $1`, [LISTING]);
+    }
+  });
+
   await t.test("current bars stored over a range from less than two years back are fetched once for two years of them; a two-year range holding a recent listing's few months is not fetched again, and reads no one-year return (#940)", async () => {
     const NY = "America/New_York";
     const now = new Date().toISOString();

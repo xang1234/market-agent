@@ -358,7 +358,8 @@ async function benchmarkToPrice(db: QueryExecutor, cutoff: string): Promise<Arra
   return spy === undefined ? null : staleListings(db, [{ id: spy.id, timeZone: spy.timezone, issuer_id: spy.id, label: BENCHMARK_SYMBOL }], cutoff);
 }
 
-// The listings without a usable daily bar on or after the last completed regular session (listingsToPrice).
+// The listings without a usable daily bar on or after the last completed regular session (listingsToPrice). Only
+// split-adjusted ranges count: every two-year read (market structure, beta, reactions, window closes) reads that basis.
 async function staleListings<T extends HydrationListing>(db: QueryExecutor, withZones: ReadonlyArray<T>, cutoff: string): Promise<T[]> {
   const { rows } = await db.query<{ listing_id: string; ts: Date | string; fetched_at: Date | string }>(
     `select listing_id, ts, fetched_at
@@ -370,7 +371,7 @@ async function staleListings<T extends HydrationListing>(db: QueryExecutor, with
            join market_bars b on b.bar_range_id = r.bar_range_id
            join sources s on s.source_id = r.source_id
           where r.interval = '1d'
-            and r.adjustment_basis in ('split_adjusted', 'split_and_div_adjusted')
+            and r.adjustment_basis = 'split_adjusted'
             and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
             and r.range_start <= $3::timestamptz - interval '${BAR_HISTORY_YEARS} years'
             and r.as_of <= $3::timestamptz
