@@ -57,8 +57,8 @@ export function OverviewSection() {
   // under Earnings), matching the reference design — same shared fetch.
   const consensus = useResource(analystConsensus, issuerId)
 
-  // The Scenario Modeler prefills revenue and diluted shares from the latest
-  // fiscal year's income statement. Fiscal years run ahead of the calendar
+  // The Scenario Modeler prefills revenue from the latest fiscal year's income
+  // statement. Fiscal years run ahead of the calendar
   // (NVDA's FY2027 ends in Jan 2027), so the lookback starts a year on.
   const fyLookback = useMemo(() => recentFyPeriods(new Date().getUTCFullYear() + 1, 4), [])
   const incomeRes = useResource(

@@ -137,23 +137,17 @@ test('extractScenarioBaseline prefills only sourced figures, each labelled with 
   assert.deepEqual(baseline, {
     currentPrice: 150,
     baseRevenueMillions: 100_000,
-    dilutedSharesMillions: 2_500, // the reported line, not net income / EPS
+    // The fiscal year's diluted shares are on that filing's split basis, and a
+    // split after it (NVDA's 10-for-1 in June 2024) would price them at today's
+    // quote. The web cannot check splits, so shares are left for the user.
+    dilutedSharesMillions: null,
     netCashMillions: null, // no certified net cash reaches the web
     currency: 'USD',
   })
   assert.deepEqual(sources, {
     currentPrice: 'Quote',
     baseRevenueMillions: 'Reported FY2027',
-    dilutedSharesMillions: 'Reported FY2027',
   })
-
-  // Without the reported shares line, shares are left for the user rather than derived.
-  const noShares = extractScenarioBaseline({
-    quote,
-    income: { ...INCOME, lines: INCOME.lines.filter((l) => l.metric_key !== 'weighted_average_diluted_shares') },
-  })
-  assert.equal(noShares.baseline.dilutedSharesMillions, null)
-  assert.equal(noShares.sources.dilutedSharesMillions, undefined)
 
   // Revenue in another currency than the price is not prefilled.
   const eur = extractScenarioBaseline({ quote, income: { ...INCOME, reporting_currency: 'EUR' } })

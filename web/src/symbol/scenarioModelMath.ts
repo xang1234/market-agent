@@ -260,9 +260,12 @@ export function computeScenarioModel(
   }
 }
 
-// Prefills only what the app has as a fact: the quote's price, and revenue and
-// diluted shares from one fiscal year's income statement. Net cash is left for
-// the user, because no certified net cash reaches the web.
+// Prefills only what the app has as a fact: the quote's price, and revenue from
+// one fiscal year's income statement. Net cash is left for the user, because no
+// certified net cash reaches the web. So are diluted shares: the fiscal year's
+// count is on its filing's split basis, a split since then would price it at
+// today's quote, and no split history reaches the web to restate it.
+// ponytail: prefill shares once the web can read splits after the fiscal year end.
 export function extractScenarioBaseline(input: {
   quote: Pick<QuoteSnapshot, 'latest_price' | 'currency'> | null
   income: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency'> | null
@@ -280,12 +283,8 @@ export function extractScenarioBaseline(input: {
   const baseRevenueMillions = revenue !== null && revenue > 0 ? revenue / 1e6 : null
   if (baseRevenueMillions !== null) sources.baseRevenueMillions = fyLabel
 
-  const shares = findLineValue(income, 'weighted_average_diluted_shares')
-  const dilutedSharesMillions = shares !== null && shares > 0 ? shares / 1e6 : null
-  if (dilutedSharesMillions !== null) sources.dilutedSharesMillions = fyLabel
-
   return {
-    baseline: { currentPrice, dilutedSharesMillions, netCashMillions: null, baseRevenueMillions, currency },
+    baseline: { currentPrice, dilutedSharesMillions: null, netCashMillions: null, baseRevenueMillions, currency },
     sources,
   }
 }
