@@ -20,6 +20,7 @@ export const DEV_INSTITUTIONAL_HOLDERS_INPUTS: ReadonlyArray<InstitutionalHolder
     currency: "USD",
     as_of: APPLE_AS_OF,
     source_id: DEV_HOLDERS_SOURCE_ID,
+    provider: "fixture",
     holders: [
       {
         holder_name: "Vanguard Group Inc",
@@ -97,6 +98,7 @@ export const DEV_INSIDER_HOLDERS_INPUTS: ReadonlyArray<InsiderHoldersEnvelopeInp
     currency: "USD",
     as_of: APPLE_AS_OF,
     source_id: DEV_HOLDERS_SOURCE_ID,
+    provider: "fixture",
     holders: [
       {
         insider_name: "COOK TIMOTHY D",

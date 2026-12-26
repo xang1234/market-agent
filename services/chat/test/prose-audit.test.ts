@@ -219,6 +219,8 @@ test("the audit flags no figure in a saved cached-analyst answer but those prose
       dossier = extendTurnDossier(dossier, { claims: claims.map((row) => ({ row, company: { issuer_id: issuer, label }, category: row.predicate })) }).dossier;
       results.push(JSON.stringify(recent));
     }
+    // The tool definitions stand in for the call arguments the saved answers do not keep (a rerun's
+    // share_change of 0.025 reads as 2.5%); production reads the arguments themselves.
     const known = knownFigures([renderDossierMarkdown(dossier), ...results, JSON.stringify(TOOLS), ...answer.turns.map((turn) => turn.question)]);
     for (const [index, turn] of answer.turns.entries()) {
       const markdown = turn.prose.replace(/(?:\*\*([^*]+)\*\*)?\[(\d+)\]/gu, (chip, value: string | undefined, n: string) => {

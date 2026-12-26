@@ -74,3 +74,10 @@ test("a quarter on file past the year after the latest annual leaves the years u
   assert.equal(consensusFiscalPeriod("next_y", transition, "2026-11-09"), null);
   assert.equal(consensusFiscalPeriod("next_q", transition, "2026-11-09")?.fiscal_period, "FY2027 Q2");
 });
+
+test("a capture 119 days after the last quarter end on file names no quarter or year", () => {
+  // Finviz rolls "next Q" at the 8-K press release, before the 10-Q that would name the quarter is on file.
+  const capturedOn = "2027-01-27"; // 119 days after CALENDAR's Q3 ended 2026-09-30
+  assert.equal(consensusFiscalPeriod("next_q", CALENDAR, capturedOn), null);
+  assert.equal(consensusFiscalPeriod("this_y", CALENDAR, capturedOn), null);
+});

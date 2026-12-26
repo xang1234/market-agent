@@ -39,6 +39,8 @@ export type ValuationInputsText = Readonly<{
   price_date: string;
   currency: string;
   reporting_currency: string;
+  // The same fiscal year's stock-based compensation in the price's currency, when on file and non-negative (ADR 0006 default dilution).
+  stock_based_compensation?: string;
   // A frozen data mode's turn (the golden dataset): its base rates may read the pinned table, though newer than call_date.
   frozen: boolean;
 }>;
@@ -94,6 +96,8 @@ export type ReverseDcf =
     implied_fcf_margin: ImpliedFcfMargin;
     // At today's multiple.
     terminal_growth: TerminalGrowth;
+    // The annual share change d the solve applied, and why.
+    share_change: ShareChange;
   }>
   | Readonly<{ kind: "declined"; outcome: string; reason_code: string | null; text: string }>;
 
@@ -220,19 +224,41 @@ export function fcfBaseRate(revenue: ExactRational, growth: ExactRational, sourc
   return { kind: "value", bucket: rate.bucket.id, n: rate.n, at_or_above: rate.at_or_above, growth: percent(rounded, 2), ...provenance(source, rate) };
 }
 
+// The annual share change d a run applies: the one stated, else ADR 0006's default, last fiscal year's
+// stock-based compensation / market cap at the Call date, whose use as the future rate is judgment.
+export type ShareChange = Readonly<{ value: ExactRational; basis: "stated" | "judgment" | "not_on_file"; text: string }>;
+
+function shareChangeOf(text: ValuationInputsText, inputs: ValuationInputs, stated: ExactRational | null): ShareChange {
+  if (stated !== null) return { value: stated, basis: "stated", text: "as stated" };
+  const sbc = text.stock_based_compensation === undefined || text.reporting_currency.trim().toUpperCase() !== text.currency.trim().toUpperCase()
+    ? null
+    : exact(text.stock_based_compensation);
+  const marketCap = multiplyRationals(inputs.price, inputs.shares)!;
+  if (sbc === null || rationalSign(sbc) < 0 || rationalSign(marketCap) <= 0) {
+    return { value: ZERO, basis: "not_on_file", text: "none: last fiscal year's stock-based compensation is not on file in the price's currency" };
+  }
+  return { value: divideRationals(sbc, marketCap)!, basis: "judgment", text: "last fiscal year's stock-based compensation / market cap at the Call date (ADR 0006); its use as the future rate is judgment" };
+}
+
 /** Today's multiple and the five-year FCF growth the price requires when the exit is at it. */
-export function reverseDcf(text: ValuationInputsText, options: Readonly<{ required_return: string }>): ReverseDcf {
+export function reverseDcf(text: ValuationInputsText, options: Readonly<{ required_return: string; share_change?: string }>): ReverseDcf {
   const inputs = modelInputs(text, exact(options.required_return)!);
   if (inputs === null) return { kind: "declined", outcome: "missing_inputs", reason_code: "missing_input", text: "An input is not an exact decimal." };
+  const stated = options.share_change === undefined ? null : exact(options.share_change);
+  if (options.share_change !== undefined && (stated === null || rationalSign(stated) < 0)) {
+    return { kind: "declined", outcome: "invalid_inputs", reason_code: "ineligible_input", text: "Share change must be a non-negative exact decimal." };
+  }
+  const change = shareChangeOf(text, inputs, stated);
+  const shareChange = change.value;
   const today = todaysMultiple(inputs);
   if (today.kind === "outcome") return { kind: "declined", outcome: today.outcome, reason_code: today.reason_code, text: today.text };
-  const growth = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: today.value });
+  const growth = requiredGrowth(inputs, { share_change: shareChange, exit_multiple: today.value });
   if (growth.kind === "outcome") return { kind: "declined", outcome: growth.outcome, reason_code: growth.reason_code, text: growth.text };
-  const atSolved = valuePerShare(inputs, { share_change: ZERO, exit_multiple: today.value }, growth.growth);
+  const atSolved = valuePerShare(inputs, { share_change: shareChange, exit_multiple: today.value }, growth.growth);
   if (atSolved.kind === "outcome") return { kind: "declined", outcome: atSolved.outcome, reason_code: atSolved.reason_code, text: atSolved.text };
   const exitSensitivity = EXIT_SCALES.map((scale): ExitSensitivity => {
     const exit = multiplyRationals(today.value, exact(scale)!)!;
-    const moved = requiredGrowth(inputs, { share_change: ZERO, exit_multiple: exit });
+    const moved = requiredGrowth(inputs, { share_change: shareChange, exit_multiple: exit });
     return moved.kind === "outcome"
       ? { kind: "declined", scale, exit_multiple: exit, outcome: moved.outcome, reason_code: moved.reason_code, text: moved.text }
       : { kind: "value", scale, exit_multiple: exit, required_growth: moved.growth };
@@ -243,6 +269,7 @@ export function reverseDcf(text: ValuationInputsText, options: Readonly<{ requir
     kind: "value", inputs: text, todays_multiple: today.value, required_growth: growth.growth, base_rate: fcfBaseRate(revenue, growth.growth, table),
     parts: atSolved.parts, exit_sensitivity: exitSensitivity, implied_fcf_margin: impliedFcfMargin(inputs.free_cash_flow, revenue, growth.growth, table),
     terminal_growth: impliedTerminalGrowth(today.value, inputs.required_return),
+    share_change: change,
   };
 }
 
@@ -300,7 +327,15 @@ export type Scenario = Readonly<{
   required_growth: string; required_growth_exact: string; base_rate: ScenarioBaseRate;
 }> & ScenarioTerminalGrowth;
 export type Cell =
-  | Readonly<{ value_per_share: string; value_per_share_exact: string; margin_of_safety: string | null; margin_of_safety_exact: string | null }>
+  | Readonly<{
+    value_per_share: string;
+    value_per_share_exact: string;
+    margin_of_safety: string | null;
+    margin_of_safety_exact: string | null;
+    // Conditional difference vs current price: (V - P) / P, bounded even when V < P or V <= 0.
+    value_vs_price: string;
+    value_vs_price_exact: string;
+  }>
   | Readonly<{ declined: string }>;
 
 export type CompanyValuation =
@@ -314,7 +349,9 @@ export type CompanyValuation =
     price_date: string;
     required_return: string;
     share_change: string;
+    share_change_exact: string;
     share_change_basis: "annual";
+    share_change_from: Readonly<{ basis: ShareChange["basis"]; text: string }>;
     todays_multiple: string;
     at_todays_multiple: Scenario | DeclinedScenario;
     at_exit_multiples: ReadonlyArray<Readonly<{ exit_multiple: string }> & (Scenario | DeclinedScenario)>;
@@ -355,12 +392,12 @@ export function computeValuation(dossier: TurnDossier, request: ValuationRequest
     return invalid(`growth_rates must be an array of 1 to ${MAX_POINTS} decimals above -1`);
   }
   const requiredReturn = decimalArgument(request.required_return ?? "0.1");
-  const shareChange = decimalArgument(request.share_change ?? "0");
+  const shareChange = request.share_change === undefined ? null : decimalArgument(request.share_change);
   const exits = (request.exit_multiples ?? DEFAULT_EXIT_MULTIPLES).map(decimalArgument);
   const growths = (request.growth_rates ?? DEFAULT_GROWTH_RATES).map(decimalArgument);
   if (requiredReturn === null || rationalSign(requiredReturn) <= 0) return invalid("required_return must be a decimal above 0, such as 0.1 for 10%");
-  if (shareChange === null) return invalid("share_change must be an annual decimal of 0 or more for gross share dilution from issuance before buybacks, such as 0.02 for 2%/yr");
-  if (rationalSign(shareChange) < 0) return invalid("share_change cannot be negative: share repurchases are paid from the free cash flow already valued, so shrinking the share count counts that cash twice. Use 0, or a positive annual decimal for gross share dilution from issuance (such as stock-based compensation) without subtracting buybacks (0.02 is 2%/yr).");
+  if (request.share_change !== undefined && shareChange === null) return invalid("share_change must be an annual decimal of 0 or more for gross share dilution from issuance before buybacks, such as 0.02 for 2%/yr");
+  if (shareChange !== null && rationalSign(shareChange) < 0) return invalid("share_change cannot be negative: share repurchases are paid from the free cash flow already valued, so shrinking the share count counts that cash twice. Use 0, or a positive annual decimal for gross share dilution from issuance (such as stock-based compensation) without subtracting buybacks (0.02 is 2%/yr).");
   if (exits.length === 0 || exits.length > MAX_POINTS || exits.some((value) => value === null || rationalSign(value) <= 0)) return invalid(`exit_multiples must be 1 to ${MAX_POINTS} numbers above 0`);
   if (growths.length === 0 || growths.length > MAX_POINTS || growths.some((value) => value === null || compareRationals(value, exact("-1")!) <= 0)) return invalid(`growth_rates must be 1 to ${MAX_POINTS} decimals above -1`);
   const settings = { requiredReturn, shareChange, exits: exits as ExactRational[], growths: growths as ExactRational[] };
@@ -372,7 +409,7 @@ function decimalArgument(value: unknown): ExactRational | null {
   return typeof value === "string" ? exact(value.trim()) : null;
 }
 
-type Settings = Readonly<{ requiredReturn: ExactRational; shareChange: ExactRational; exits: ReadonlyArray<ExactRational>; growths: ReadonlyArray<ExactRational> }>;
+type Settings = Readonly<{ requiredReturn: ExactRational; shareChange: ExactRational | null; exits: ReadonlyArray<ExactRational>; growths: ReadonlyArray<ExactRational> }>;
 
 // The company's run on its certified inputs, or, when those are withheld, one run per end of its approximate range,
 // the conservative end first (an open one declines in its place).
@@ -422,6 +459,7 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
   }
   const today = todaysMultiple(inputs);
   if (today.kind === "outcome") return { ...named, status: "declined", reason_code: today.outcome, text: today.text };
+  const change = shareChangeOf(text, inputs, settings.shareChange);
   const revenue = exact(text.revenue)!;
   const table = baseRateTableAsOf(text);
   const returnText = percent(multiplyRationals(settings.requiredReturn, HUNDRED)!, 2, true);
@@ -439,7 +477,7 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
           ...(flagged ? { terminal_growth_flag: `The ${fixed(roundRational(exit, 2), 2)}x exit implies ${shown} perpetual FCF growth, ${terminalGrowthStanding(terminal, returnText, shown)}.` } : {}),
         };
       })();
-    const growth = requiredGrowth(inputs, { share_change: settings.shareChange, exit_multiple: exit });
+    const growth = requiredGrowth(inputs, { share_change: change.value, exit_multiple: exit });
     if (growth.kind === "outcome") return { status: "declined", reason_code: growth.outcome, text: growth.text, ...terminalFields };
     if (terminal.kind === "declined") return { status: "declined", reason_code: terminal.reason_code, text: terminal.text };
     return {
@@ -451,15 +489,19 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
   };
   const fmtMoney = (amount: string) => (text.currency.toUpperCase() === "USD" ? `$${amount}` : `${amount} ${text.currency.toUpperCase()}`);
   const cells = settings.growths.map((growth) => settings.exits.map((exit): Cell => {
-    const value = valuePerShare(inputs, { share_change: settings.shareChange, exit_multiple: exit }, growth);
+    const value = valuePerShare(inputs, { share_change: change.value, exit_multiple: exit }, growth);
     if (value.kind === "outcome") return { declined: value.text };
     // Margin of safety: how far the price sits below the value, as a share of the value.
     const margin = rationalSign(value.value) > 0 ? multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, value.value)!, HUNDRED) : null;
+    // Conditional difference vs current price: (V - P) / P, bounded for overvalued and negative-equity-value cells.
+    const priceGap = multiplyRationals(divideRationals(subtractRationals(value.value, inputs.price)!, inputs.price)!, HUNDRED)!;
     return {
       value_per_share: fmtMoney(value.text),
       value_per_share_exact: exactText(value.value),
       margin_of_safety: margin === null ? null : percent(margin, 1, true),
       margin_of_safety_exact: margin === null ? null : exactText(margin),
+      value_vs_price: percent(priceGap, 1, true),
+      value_vs_price_exact: exactText(priceGap),
     };
   }));
   return {
@@ -469,8 +511,10 @@ function runValuation(dossier: TurnDossier, query: string, settings: Settings, t
     price: fmtMoney(fixed(roundRational(inputs.price, 2), 2)),
     price_date: text.price_date,
     required_return: returnText,
-    share_change: percent(multiplyRationals(settings.shareChange, HUNDRED)!, 2, true),
+    share_change: percent(multiplyRationals(change.value, HUNDRED)!, 2, true),
+    share_change_exact: exactText(change.value),
     share_change_basis: "annual",
+    share_change_from: { basis: change.basis, text: change.text },
     todays_multiple: today.text,
     at_todays_multiple: solve(today.value),
     at_exit_multiples: settings.exits.map((exit) => ({ exit_multiple: `${fixed(roundRational(exit, 2), 2)}x`, ...solve(exit) })),

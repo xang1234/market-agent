@@ -35,7 +35,7 @@ import {
 import { fixed } from "../../financial-core/src/value-text.ts";
 import type { SubjectSplitHistory } from "../../market/src/split-history.ts";
 import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
-import { priceMoveSection, type PriceMoveSection, type WindowClose } from "./price-move.ts";
+import { priceMoveSection, TTM_SUM, type PriceMoveSection, type WindowClose } from "./price-move.ts";
 import { earningsReactions, earningsReactionsMarkdown, marginHistory, marginHistoryMarkdown, type EarningsReactions, type MarginHistory, type ReactionInputs } from "./lookback.ts";
 import { flagLines, multipleFlags, type FlagInput, type MultipleFlag } from "./multiple-flags.ts";
 import { financeLeasesAt, financeLeaseText, type PlacedLease } from "./finance-leases.ts";
@@ -339,7 +339,10 @@ export type PeriodMetric = (typeof PERIOD_METRICS)[number];
 /** One quarter or fiscal year: each metric's entry id. */
 export type PeriodRow = Readonly<{ period: string; period_end: IsoDate; values: Readonly<Partial<Record<PeriodMetric, string>>> }>;
 
-export const VALUATION_METRICS = ["price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "ev_to_revenue", "pe"] as const;
+export const VALUATION_METRICS = [
+  "price", "shares", "market_cap", "enterprise_value", "ev_to_fcf", "ev_to_ebit", "ev_to_revenue", "pe",
+  "ltm_pe", "ev_to_ltm_fcf", "ev_to_ltm_ebit", "ev_to_ltm_revenue", "ev_to_ltm_ebitda",
+] as const;
 export type ValuationMetric = (typeof VALUATION_METRICS)[number];
 
 export type ValuationData = Readonly<{
@@ -379,7 +382,7 @@ export type ApproximateValuation = Readonly<{
 }>;
 
 export type ReverseDcfSection =
-  | (Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; base_rate: string | null; base_rate_note: string | null }> & ReverseDcfChecks)
+  | (Readonly<{ kind: "value"; required_return: string; todays_multiple: string; required_growth: string; share_change: string; base_rate: string | null; base_rate_note: string | null }> & ReverseDcfChecks)
   | Readonly<{ kind: "declined"; reason_code: string; text: string }>;
 
 type SegmentShare = Readonly<{ revenue: string; share: string | null }>;
@@ -738,6 +741,7 @@ function companyDossier(read: CompanyRead, book: Book, asOf: string, charts: Rea
     margin_history: facts.status === "ok" ? marginHistory(read, facts.data, years, company, book, { annual, returns }) : passThrough(facts),
     earnings_reactions: earningsReactions(read.earnings, {
       quarters: facts.status === "ok" ? periodsOf(facts.data, "fiscal_q") : [], years, zone: basis.zone, asOf, splits: read.splits, company, book,
+      non_gaap: read.non_gaap,
       shown: { quarters: sections.quarterly_financials, consensus: sections.consensus },
     }),
   };
@@ -1165,7 +1169,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     return { status: "ok", data: { values: {}, inputs: null, reverse_dcf: declined(read.price.reason_code, read.price.text), flags: [], notes: [read.price.text] } };
   }
   if (read.price.status !== "ok") return read.price.status === "read_failed" ? read.price : { status: "not_on_file" };
-  const { zone, restate, restateFact } = splitBasis(read, asOf);
+  const basis = splitBasis(read, asOf);
+  const { zone, restate, restateFact } = basis;
   const price = read.price.data;
   const notes: string[] = [];
   const values: Partial<Record<ValuationMetric, string>> = {};
@@ -1188,6 +1193,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     price.kind === "price_observation" ? `latest price observation known by the cutoff, traded ${price.trade_date}` : `close of the ${price.trade_date} session (split-adjusted market bar)`, [], `on ${price.trade_date}`);
 
   const years = periodsOf(rows, "fiscal_y");
+  const quarters = periodsOf(rows, "fiscal_q");
   const latest = years[0];
   const period = `at the ${price.trade_date} price`;
   const facts = latest?.facts;
@@ -1231,6 +1237,8 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   // The price, and any 10-K whose balance sheet proves a dropped line absent: what EV and the reverse DCF rest on beside their facts.
   let evSources: ReadonlyArray<string> = priceSource;
   let netCash: ExactRational | null = null;
+  let fyEv: ExactRational | null = null;
+  let marketCapValue: ExactRational | null = null;
   // Why the 10-K's balance sheet withholds total debt, and with it net cash, EV and the reverse DCF (#886, #949).
   let debtWithheld: string | null = null;
   let approximate: ApproximateValuation | undefined;
@@ -1239,10 +1247,13 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const fcfScopes = conceptScopesOf([ocf, capex]);
   const operating = facts?.get("operating_income");
   const revenue = facts?.get("revenue");
+  const sbc = facts?.get("stock_based_compensation") ?? facts?.get("stock_based_compensation_expense");
+  const sbcText = sbc && rational(sbc.value) !== null && rationalSign(rational(sbc.value)!) >= 0 && sameCurrency([sbc], priceCurrency) ? sbc.value : undefined;
 
   if (shareRow !== null && shares !== null) {
     values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow] });
     const marketCap = mul(priceValue, shares)!;
+    marketCapValue = marketCap;
     values.market_cap = plain("Market cap", marketCap, "currency", "price × shares", [shareRow], period);
 
     const balances = latest ? balancesAt(rows, latest.end) : new Map<string, FactRow>();
@@ -1269,7 +1280,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       if ((debtR || cashR) && debtEnds && cashEnds) {
         approximate = approximateValuation({
           debt: debtR, cash: cashR, debtEnds, cashEnds, end: latest, marketCap, shareRow, shares, priceValue, priceCurrency, price, zone, asOf,
-          ocf, capex, revenue, fcfLabel: fcfScopes.length > 0 ? `EV / ${latest.label} ${figureLabel("free_cash_flow", fcfScopes)}` : `EV / ${latest.label} FCF`,
+          ocf, capex, revenue, sbcText, fcfLabel: fcfScopes.length > 0 ? `EV / ${latest.label} ${figureLabel("free_cash_flow", fcfScopes)}` : `EV / ${latest.label} FCF`,
           // The side left certified may stand on a 10-K's absence proof, a source as the certified valuation's is.
           sources: [...new Set([...priceSource, ...(debtR ? [debtR.face.source_id] : []), ...provenAbsent("", [...(debtR ? [] : [debt!]), ...(cashR ? [] : [cash!])]).sources])],
           years, company, book,
@@ -1280,6 +1291,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     netCash = cash && debt && sameCurrency(balanceRows, cash.rows[0]?.currency?.trim().toUpperCase() ?? "") ? sub(cash.value, debt.value) : null;
     if (balanceCurrencyOk && netCash !== null) {
       const ev = sub(marketCap, netCash)!;
+      fyEv = ev;
       const proven = provenAbsent("market cap − net cash", [cash!, debt!]);
       evSources = [...priceSource, ...proven.sources];
       values.enterprise_value = plain("Enterprise value", ev, "currency", proven.formula, [shareRow, ...balanceRows], period, evSources);
@@ -1352,8 +1364,107 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
     }
   }
 
+  const ltmEnd = quarters[0] && (!latest || quarters[0].end >= latest.end) ? quarters[0].end : latest?.end ?? null;
+  if (ltmEnd !== null) {
+    const uniqueRows = (items: ReadonlyArray<FactRow>) => [...new Map(items.map((row) => [row.fact_id, row])).values()];
+    const ltmEps = ltmFlowAt(rows, "eps_diluted", ltmEnd, basis, priceCurrency);
+    if (ltmEps !== null && rationalSign(ltmEps.value) > 0) {
+      const ltmEpsLabel = ltmEps.scopes.length > 0 ? figureLabel("eps_diluted", ltmEps.scopes)! : "diluted EPS";
+      values.ltm_pe = plain(
+        ltmEps.scopes.length > 0 ? `LTM P/E on ${ltmEpsLabel} (to ${ltmEnd})` : `LTM P/E (to ${ltmEnd})`,
+        div(priceValue, ltmEps.value)!, "multiple", `price / LTM diluted EPS (split-restated); ${ltmEps.rule}`, uniqueRows(ltmEps.rows), period,
+      );
+    }
+    if (shareRow !== null && marketCapValue !== null) {
+      let ltmEv: Readonly<{ value: ExactRational; balanceRows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string>; balanceNote: string }> | null = null;
+      if (ltmEnd !== latest?.end) {
+        const qBalances = balancesAt(rows, ltmEnd);
+        const qDebtRow = qBalances.get("total_debt");
+        const qFace = read.balance_faces?.status === "ok" ? newestFaceRead(read.balance_faces.data, ltmEnd) : undefined;
+        const qDebtAllowed = debtWithheld === null
+          || qDebtRow !== undefined
+          || (qFace !== undefined && qFace.failure === null && (qFace.unread_debt_lines?.length ?? 0) === 0 && (qFace.off_face_debt_lines?.length ?? 0) === 0);
+        if (qDebtAllowed) {
+          const qCashSum = balanceSum(qBalances, "cash", rows, ltmEnd, read.balance_presence);
+          const qDebtSum: BalanceSumResult = qDebtRow
+            ? { status: "ok", value: rational(qDebtRow.value)!, rows: [qDebtRow], absent: [], leases: [] }
+            : balanceSum(qBalances, "debt", rows, ltmEnd, read.balance_presence, read.balance_faces);
+          if (qCashSum.status === "ok" && qDebtSum.status === "ok") {
+            const qRows = [...qCashSum.rows, ...qDebtSum.rows];
+            if (sameCurrency(qRows, priceCurrency)) {
+              const qNetCash = sub(qCashSum.value, qDebtSum.value)!;
+              const proven = provenAbsent("market cap − net cash", [qCashSum, qDebtSum]);
+              ltmEv = {
+                value: sub(marketCapValue, qNetCash)!,
+                balanceRows: qRows,
+                sources: [...priceSource, ...proven.sources],
+                balanceNote: `balance sheet ${ltmEnd}`,
+              };
+            }
+          }
+        }
+      }
+      if (ltmEv === null && fyEv !== null && latest !== undefined) {
+        ltmEv = {
+          value: fyEv,
+          balanceRows,
+          sources: evSources,
+          balanceNote: ltmEnd === latest.end ? `balance sheet ${latest.end}` : `FY balance sheet ${latest.end}`,
+        };
+      }
+      if (ltmEv !== null) {
+        const ltmOcf = ltmFlowAt(rows, "operating_cash_flow", ltmEnd, basis, priceCurrency);
+        const ltmCapex = ltmFlowAt(rows, "capex", ltmEnd, basis, priceCurrency);
+        if (ltmOcf !== null && ltmCapex !== null) {
+          const ltmFcf = sub(ltmOcf.value, ltmCapex.value)!;
+          if (rationalSign(ltmFcf) > 0) {
+            const scopes = conceptScopesOf([...ltmOcf.rows, ...ltmCapex.rows]);
+            const fcfName = scopes.length > 0 ? figureLabel("free_cash_flow", scopes)! : "FCF";
+            values.ev_to_ltm_fcf = plain(
+              `EV / LTM ${fcfName} (to ${ltmEnd}; ${ltmEv.balanceNote})`,
+              div(ltmEv.value, ltmFcf)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / LTM free cash flow; ${ltmOcf.rule}`,
+              uniqueRows([shareRow, ...ltmEv.balanceRows, ...ltmOcf.rows, ...ltmCapex.rows]), period, ltmEv.sources,
+            );
+          }
+        }
+        const ltmEbit = ltmFlowAt(rows, "operating_income", ltmEnd, basis, priceCurrency);
+        if (ltmEbit !== null && rationalSign(ltmEbit.value) > 0) {
+          values.ev_to_ltm_ebit = plain(
+            `EV / LTM operating income (to ${ltmEnd}; ${ltmEv.balanceNote})`,
+            div(ltmEv.value, ltmEbit.value)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / LTM operating income; ${ltmEbit.rule}`,
+            uniqueRows([shareRow, ...ltmEv.balanceRows, ...ltmEbit.rows]), period, ltmEv.sources,
+          );
+        }
+        const ltmRevenue = ltmFlowAt(rows, "revenue", ltmEnd, basis, priceCurrency);
+        if (ltmRevenue !== null && rationalSign(ltmRevenue.value) > 0) {
+          values.ev_to_ltm_revenue = plain(
+            `EV / LTM revenue (to ${ltmEnd}; ${ltmEv.balanceNote})`,
+            div(ltmEv.value, ltmRevenue.value)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / LTM revenue; ${ltmRevenue.rule}`,
+            uniqueRows([shareRow, ...ltmEv.balanceRows, ...ltmRevenue.rows]), period, ltmEv.sources,
+          );
+        }
+        if (ltmEbit !== null) {
+          const ltmDa = ltmFlowAt(rows, "depreciation_and_amortization", ltmEnd, basis, priceCurrency);
+          if (ltmDa !== null) {
+            const ltmEbitda = add(ltmEbit.value, ltmDa.value)!;
+            if (rationalSign(ltmEbitda) > 0) {
+              // A D&A line filed under a narrower concept (depreciation only, depletion left out) is named, so the EBITDA reads as what it adds back.
+              const daScopes = conceptScopesOf(ltmDa.rows);
+              const daLabel = daScopes.length === 0 ? null : figureLabel("depreciation_and_amortization", daScopes);
+              values.ev_to_ltm_ebitda = plain(
+                `EV / LTM EBITDA (${daLabel === null ? "" : `D&A: ${daLabel}; `}to ${ltmEnd}; ${ltmEv.balanceNote})`,
+                div(ltmEv.value, ltmEbitda)!, "multiple", `enterprise value (${ltmEv.balanceNote}) / (LTM operating income + LTM ${daLabel ?? "depreciation and amortization"}); ${ltmEbit.rule}`,
+                uniqueRows([shareRow, ...ltmEv.balanceRows, ...ltmEbit.rows, ...ltmDa.rows]), period, ltmEv.sources,
+              );
+            }
+          }
+        }
+      }
+    }
+  }
+
   const flags = multipleFlags({
-    company, book, years, quarters: periodsOf(rows, "fiscal_q"), price: { value: priceValue, currency: priceCurrency, period, source_ids: priceSource }, pe, ev_to_fcf: values.ev_to_fcf,
+    company, book, years, quarters, price: { value: priceValue, currency: priceCurrency, period, source_ids: priceSource }, pe, ev_to_fcf: values.ev_to_fcf,
     restate_shares: (row) => {
       const restated = restateFact(row, "share_count_average");
       return restated.status === "ok" ? restated.value : null;
@@ -1380,6 +1491,7 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
       price_date: price.trade_date,
       currency: priceCurrency,
       reporting_currency: reportingCurrency,
+      ...(sbcText === undefined ? {} : { stock_based_compensation: sbcText }),
       frozen: price.frozen === true,
     }
     : null;
@@ -1408,13 +1520,78 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   };
 }
 
+// LTM flow ending `end` in `currency`: the fiscal year ending then, else prior FY + YTD - prior YTD (TTM_SUM),
+// else the sum of four consecutive quarters ending `end`. Diluted EPS is split-restated to the cutoff's basis.
+function ltmFlowAt(
+  rows: ReadonlyArray<FactRow>,
+  metric: string,
+  end: IsoDate,
+  basis: SplitBasis,
+  currency: string,
+): Readonly<{ value: ExactRational; rows: ReadonlyArray<FactRow>; scopes: ReadonlyArray<ConceptScopeV1["kind"]>; rule: string }> | null {
+  const table = (kind: "fiscal_q" | "fiscal_y") => {
+    const length = kind === "fiscal_q" ? "quarter" : "annual";
+    const found = new Map<IsoDate, FactRow | null>();
+    for (const row of [...rows].sort(byIdentity)) {
+      if (row.metric_key !== metric || row.period_kind !== kind || row.period_end === null) continue;
+      if (row.period_start !== null && classifyDuration({ kind: "duration", start: row.period_start, end: row.period_end, fiscal_year: null, fiscal_period: null, calendar_version: null }) !== length) continue;
+      const seen = found.get(row.period_end);
+      found.set(row.period_end, seen === undefined ? row : seen !== null && sameFactFigure(seen, row) ? seen : null);
+    }
+    return new Map([...found].sort(([a], [b]) => b.localeCompare(a)));
+  };
+  const quarters = table("fiscal_q");
+  const years = table("fiscal_y");
+  const atSteps = (map: ReadonlyMap<IsoDate, FactRow | null>, target: IsoDate, steps: number): FactRow | null => {
+    for (const [date, row] of map) if (steps === 0 ? date === target : endsQuartersApart(target, date, steps)) return row;
+    return null;
+  };
+  type Term = Readonly<{ row: FactRow; sign: 1 | -1 }>;
+  let terms: Term[] | null = null;
+  let rule = TTM_SUM;
+  const exactYear = atSteps(years, end, 0);
+  if (exactYear !== null) {
+    terms = [{ row: exactYear, sign: 1 }];
+  } else {
+    for (const k of [1, 2, 3]) {
+      const priorYear = atSteps(years, end, k);
+      if (priorYear === null) continue;
+      const now = Array.from({ length: k }, (_, step) => atSteps(quarters, end, step));
+      const ago = now.map((quarter) => (quarter === null ? null : atSteps(quarters, quarter.period_end!, 4)));
+      if (![...now, ...ago].some((row) => row === null)) {
+        terms = [{ row: priorYear, sign: 1 }, ...now.map((row) => ({ row: row!, sign: 1 as const })), ...ago.map((row) => ({ row: row!, sign: -1 as const }))];
+        break;
+      }
+    }
+    if (terms === null) {
+      const four = [0, 1, 2, 3].map((step) => atSteps(quarters, end, step));
+      if (!four.some((row) => row === null)) {
+        terms = four.map((row) => ({ row: row!, sign: 1 as const }));
+        rule = `sum of the four consecutive fiscal quarters to ${end}`;
+      }
+    }
+  }
+  if (terms === null) return null;
+  const used = terms.map((term) => term.row);
+  if (used.some((row) => (row.currency ?? "").trim().toUpperCase() !== currency)) return null;
+  const scopeKeys = new Set(used.map((row) => conceptScopesOf([row]).join(",")));
+  if (scopeKeys.size > 1) return null;
+  let total = rational("0")!;
+  for (const term of terms) {
+    const amount = metric === "eps_diluted" ? basis.restateFact(term.row, "per_share") : { status: "ok" as const, value: rational(term.row.value) };
+    if (amount.status !== "ok" || amount.value === null) return null;
+    total = (term.sign === 1 ? add(total, amount.value) : sub(total, amount.value))!;
+  }
+  return { value: total, rows: used, scopes: conceptScopesOf(used), rule };
+}
+
 type RangeEnds = Readonly<{ low: ExactRational | null; high: ExactRational | null; rows: ReadonlyArray<FactRow> }>;
 
 // Each end of the ranges priced as the certified valuation is, every entry labelled approximate.
 function approximateValuation(input: Readonly<{
   debt: DebtRange | null; cash: CashRange | null; debtEnds: RangeEnds; cashEnds: RangeEnds; end: Period; marketCap: ExactRational;
   shareRow: FactRow; shares: ExactRational; priceValue: ExactRational; priceCurrency: string; price: Readonly<{ trade_date: IsoDate; frozen?: boolean }>;
-  zone: string; asOf: string; ocf: FactRow | undefined; capex: FactRow | undefined; revenue: FactRow | undefined; fcfLabel: string;
+  zone: string; asOf: string; ocf: FactRow | undefined; capex: FactRow | undefined; revenue: FactRow | undefined; sbcText: string | undefined; fcfLabel: string;
   sources: ReadonlyArray<string>; years: ReadonlyArray<Period>; company: Company; book: Book;
 }>): ApproximateValuation {
   const { debt, cash, debtEnds, cashEnds, end, shareRow, priceCurrency, ocf, capex, revenue, sources, company, book } = input;
@@ -1452,7 +1629,7 @@ function approximateValuation(input: Readonly<{
       ? {
         call_date: localDateOf(Date.parse(input.asOf), input.zone), listing_timezone: input.zone, free_cash_flow: decimalText(fcf), fcf_period_end: end.end,
         revenue: revenue.value, shares: decimalText(input.shares), net_cash: decimalText(net), price: decimalText(input.priceValue), price_date: input.price.trade_date,
-        currency: priceCurrency, reporting_currency: reportingCurrency, frozen: input.price.frozen === true,
+        currency: priceCurrency, reporting_currency: reportingCurrency, ...(input.sbcText === undefined ? {} : { stock_based_compensation: input.sbcText }), frozen: input.price.frozen === true,
       }
       : null;
     const open = [
@@ -1511,7 +1688,7 @@ function approximateLines(approximate: ApproximateValuation, named: (id: string)
   }
   for (const [word, section] of [[approximate.end_labels.conservative, approximate.reverse_dcf.conservative], [approximate.end_labels.optimistic, approximate.reverse_dcf.optimistic]] as const) {
     if (section === null) continue;
-    if (section.kind === "value") out.push(`  - ${named(section.todays_multiple)}`, `  - ${named(section.required_growth)}`);
+    if (section.kind === "value") out.push(`  - ${named(section.todays_multiple)}`, `  - ${named(section.required_growth)}`, `  - Share change the solve applies: ${section.share_change}`);
     else out.push(`  - Reverse DCF (${word}): ${section.text}`);
   }
   return out;
@@ -1530,7 +1707,9 @@ function reverseDcfSection(result: ReverseDcf, years: ReadonlyArray<Period>, com
     kind: "value",
     required_return: REQUIRED_RETURN,
     todays_multiple: entry("Today's EV / FCF (reverse DCF)", result.todays_multiple, "multiple", "(price × shares − net cash) / free cash flow"),
-    required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price"),
+    required_growth: entry("FCF growth the price requires (5 years, exit at today's multiple, 10% return)", mul(result.required_growth, HUNDRED)!, "percent", "growth g where value per share at g equals the price, shares changing as the share change line says"),
+    // The annual share change d the solve applied (ADR 0006), and its basis.
+    share_change: `${fixed(roundRational(mul(result.share_change.value, HUNDRED)!, 2), 2)}% a year, ${result.share_change.text}`,
     base_rate: rate.kind === "value"
       ? book.derived({
         company, label: `Share of ${rate.n} five-year windows (${rate.bucket}) whose FCF grew at least ${rate.growth} a year`, period: `SEC filers' history, ${rate.archive_date} archive`,
@@ -2095,7 +2274,7 @@ export function renderDossierMarkdown(dossier: TurnDossier): string {
       out.push("", "### Valuation");
       for (const metric of VALUATION_METRICS) if (v.values[metric]) out.push(`- ${named(v.values[metric])}`);
       if (v.reverse_dcf.kind === "value") {
-        out.push(`- ${named(v.reverse_dcf.todays_multiple)}`, `- ${named(v.reverse_dcf.required_growth)}`);
+        out.push(`- ${named(v.reverse_dcf.todays_multiple)}`, `- ${named(v.reverse_dcf.required_growth)}`, `- Share change the solve applies: ${v.reverse_dcf.share_change}`);
         if (v.reverse_dcf.base_rate) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}: ${tagged(v.reverse_dcf.base_rate)}`);
         else if (v.reverse_dcf.base_rate_note) out.push(`- Base rate: ${v.reverse_dcf.base_rate_note}`);
         out.push(...reverseDcfCheckLines(v.reverse_dcf, named, tagged));

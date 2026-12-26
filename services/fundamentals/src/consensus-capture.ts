@@ -4,9 +4,10 @@
 // dossier's window (hydrateIssuerConsensus, #876). Dev only: Finviz is read
 // through the dev-providers sidecar.
 //
-// A ticker that two issuers list, or an issuer with more than one active US
-// listing, is never fetched. A capture is dated by the UTC day of its retrieval,
-// and a second one the same day inserts nothing.
+// A ticker that two issuers list is never fetched. An issuer with more than one
+// active US listing captures on its single canonical primary US listing. A
+// capture is dated by the UTC day of its retrieval, and a second one the same
+// day inserts nothing.
 
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import { US_EQUITY_MICS } from "../../shared/src/identifiers.ts";
@@ -26,7 +27,15 @@ export type ConsensusSidecar = (listing: { ticker: string; mic: string }) => Pro
 
 export type CaptureOutcome = { inserted: number; failures: number; blocked: boolean };
 
-type Listing = { issuer_id: string; listing_id: string; ticker: string; mic: string };
+type Listing = {
+  issuer_id: string;
+  listing_id: string;
+  ticker: string;
+  mic: string;
+  asset_type?: string;
+  share_class?: string | null;
+  is_target?: boolean;
+};
 
 type Cell = {
   field_key: string;
@@ -55,8 +64,7 @@ export async function captureConsensus(
     outcome.failures += 1;
     log.error(`${ticker}: no active US common stock or ADR listing on file`);
   }
-  const requested = options.tickers ? all.filter((listing) => options.tickers!.includes(listing.ticker)) : all;
-  const { listings, ambiguous } = unambiguousListings(all, requested);
+  const { listings, ambiguous } = canonicalListings(all, options.tickers);
   for (const message of ambiguous) {
     outcome.failures += 1;
     log.error(message);
@@ -113,10 +121,17 @@ export async function hydrateIssuerConsensus(
   const issuerId = input.issuerId.toLowerCase();
   if (FROZEN_ISSUER_IDS.has(issuerId)) return { status: "empty", reason: "frozen_issuer" };
   const all = await usListings(db, issuerId);
-  const requested = all.filter((listing) => listing.issuer_id === issuerId);
-  if (requested.length === 0) return { status: "empty", reason: "no_us_listing" };
-  const { listings: [listing], ambiguous } = unambiguousListings(all, requested);
-  return listing ? captureListing(db, sidecar, listing, input.now) : { status: "empty", reason: ambiguous.join("; ") };
+  const own = all.filter((listing) => listing.is_target ?? listing.issuer_id === issuerId);
+  if (own.length === 0) return { status: "empty", reason: "no_us_listing" };
+  const issuersByTicker = groupIssuersByTicker(all);
+  const candidates = own.filter((listing) => (issuersByTicker.get(listing.ticker)?.size ?? 0) === 1);
+  if (candidates.length > 0) {
+    const canonical = [...candidates].sort(compareCanonicalListing)[0]!;
+    return captureListing(db, sidecar, canonical, input.now);
+  }
+  const sharedTickers = [...new Set(own.map((listing) => listing.ticker))].sort((a, b) => a.localeCompare(b));
+  const reasons = sharedTickers.map((ticker) => multiIssuerMessage(ticker, issuersByTicker.get(ticker)!));
+  return { status: "empty", reason: reasons.join("; ") };
 }
 
 // The capture ids written; empty when Finviz has no page for the ticker or the
@@ -186,36 +201,109 @@ export function pacedConsensusSidecar(
 async function usListings(db: QueryExecutor, issuerId: string | null = null): Promise<Listing[]> {
   const { rows } = await db.query<Listing>(
     `with us as (
-       select ins.issuer_id::text as issuer_id, l.listing_id::text as listing_id, l.ticker, l.mic
-         from listings l join instruments ins on ins.instrument_id = l.instrument_id
-        where l.mic = any($1::text[]) and l.active_to is null and ins.asset_type in ('common_stock', 'adr')
+       select ins.issuer_id::text as issuer_id,
+              l.listing_id::text as listing_id,
+              l.ticker,
+              l.mic,
+              ins.asset_type::text as asset_type,
+              ins.share_class,
+              ($2::uuid is not null and ins.issuer_id = current_issuer_id($2::uuid)) as is_target
+         from listings l
+         join instruments ins on ins.instrument_id = l.instrument_id
+        where l.mic = any($1::text[])
+          and l.active_to is null
+          and ins.asset_type in ('common_stock', 'adr')
      )
      select * from us
       where $2::uuid is null
-         or issuer_id = $2::uuid::text
-         or ticker in (select ticker from us where issuer_id = $2::uuid::text)
-      order by ticker, issuer_id`,
+         or is_target
+         or ticker in (select ticker from us where is_target)
+      order by ticker, issuer_id, listing_id`,
     [US_EQUITY_MICS, issuerId],
   );
   return rows;
 }
 
-// Finviz keys its page by ticker alone and the table keys a day's capture by
-// issuer, so a ticker two issuers list would write one page under both, and an
-// issuer with two listings (share classes with different per-share figures)
-// would record whichever one the run asked for that day.
-function unambiguousListings(all: ReadonlyArray<Listing>, requested: ReadonlyArray<Listing>): { listings: Listing[]; ambiguous: string[] } {
-  const byTicker = Map.groupBy(all, (listing) => listing.ticker);
-  const byIssuer = Map.groupBy(all, (listing) => listing.issuer_id);
-  const listings: Listing[] = [];
-  const ambiguous = new Set<string>();
-  for (const listing of requested) {
-    const issuers = [...new Set(byTicker.get(listing.ticker)!.map((other) => other.issuer_id))].sort();
-    const tickers = [...new Set(byIssuer.get(listing.issuer_id)!.map((other) => other.ticker))].sort();
-    if (issuers.length > 1) ambiguous.add(`${listing.ticker}: active US listings belong to more than one issuer (${issuers.join(", ")}); captured for none`);
-    else if (byIssuer.get(listing.issuer_id)!.length > 1) ambiguous.add(`${tickers.join(", ")}: issuer ${listing.issuer_id} has more than one active US listing; captured for none`);
-    else listings.push(listing);
+function groupIssuersByTicker(all: ReadonlyArray<Listing>): Map<string, Set<string>> {
+  const map = new Map<string, Set<string>>();
+  for (const listing of all) {
+    const issuers = map.get(listing.ticker);
+    if (issuers) issuers.add(listing.issuer_id);
+    else map.set(listing.ticker, new Set([listing.issuer_id]));
   }
+  return map;
+}
+
+function multiIssuerMessage(ticker: string, issuers: ReadonlySet<string>): string {
+  const sorted = [...issuers].sort((a, b) => a.localeCompare(b));
+  return `${ticker}: active US listings belong to more than one issuer (${sorted.join(", ")}); captured for none`;
+}
+
+function shareClassRank(shareClass: string | null | undefined): number {
+  const trimmed = shareClass?.trim() ?? "";
+  if (trimmed.length === 0) return 1;
+  return /^(?:common(?:\s+stock)?|ordinary(?:\s+shares)?|class\s+a)\b/iu.test(trimmed) ? 0 : 2;
+}
+
+function micRank(mic: string): number {
+  if (mic === "XNYS" || mic === "XNAS") return 0;
+  if (mic === "XASE" || mic === "ARCX") return 1;
+  return 2;
+}
+
+function compareCanonicalListing(a: Listing, b: Listing): number {
+  const assetDiff = (a.asset_type === "adr" ? 1 : 0) - (b.asset_type === "adr" ? 1 : 0);
+  if (assetDiff !== 0) return assetDiff;
+  const classDiff = shareClassRank(a.share_class) - shareClassRank(b.share_class);
+  if (classDiff !== 0) return classDiff;
+  const micDiff = micRank(a.mic) - micRank(b.mic);
+  if (micDiff !== 0) return micDiff;
+  return (
+    a.ticker.localeCompare(b.ticker) ||
+    a.mic.localeCompare(b.mic) ||
+    a.listing_id.localeCompare(b.listing_id)
+  );
+}
+
+// Finviz keys its page by ticker alone and consensus_captures keys a day's
+// capture by issuer, so a ticker two issuers list cannot be attributed to one,
+// while an issuer with multiple active US listings resolves deterministically
+// to one canonical primary listing.
+function canonicalListings(
+  all: ReadonlyArray<Listing>,
+  requestedTickers: ReadonlyArray<string> | null,
+): { listings: Listing[]; ambiguous: string[] } {
+  const issuersByTicker = groupIssuersByTicker(all);
+  const byIssuer = Map.groupBy(all, (listing) => listing.issuer_id);
+  const targetIssuers = new Set<string>();
+  const ambiguous = new Set<string>();
+
+  if (requestedTickers !== null) {
+    for (const ticker of requestedTickers) {
+      const issuers = issuersByTicker.get(ticker);
+      if (!issuers) continue;
+      if (issuers.size > 1) ambiguous.add(multiIssuerMessage(ticker, issuers));
+      else for (const issuerId of issuers) targetIssuers.add(issuerId);
+    }
+  } else {
+    const tickers = [...issuersByTicker.keys()].sort((a, b) => a.localeCompare(b));
+    for (const ticker of tickers) {
+      const issuers = issuersByTicker.get(ticker)!;
+      if (issuers.size > 1) ambiguous.add(multiIssuerMessage(ticker, issuers));
+    }
+    for (const issuerId of byIssuer.keys()) targetIssuers.add(issuerId);
+  }
+
+  const listings: Listing[] = [];
+  for (const issuerId of targetIssuers) {
+    const candidates = (byIssuer.get(issuerId) ?? []).filter(
+      (listing) => (issuersByTicker.get(listing.ticker)?.size ?? 0) === 1,
+    );
+    if (candidates.length > 0) {
+      listings.push([...candidates].sort(compareCanonicalListing)[0]!);
+    }
+  }
+  listings.sort((a, b) => a.ticker.localeCompare(b.ticker) || a.issuer_id.localeCompare(b.issuer_id));
   return { listings, ambiguous: [...ambiguous] };
 }
 

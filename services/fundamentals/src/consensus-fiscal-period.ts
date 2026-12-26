@@ -4,7 +4,10 @@
 // then no later period can have ended and gone unreported, so Finviz cannot
 // have rolled past it. The windows are the shortest a fiscal year (52 weeks)
 // and a fiscal quarter (12 weeks, as Costco's) can last. Outside them the
-// label stays unnamed rather than guessed. The years also stay unnamed when a
+// label stays unnamed rather than guessed: Finviz rolls "next Q" and "this Y" at
+// the earnings press release (8-K), before the 10-Q or 10-K the label is read
+// from is on file, so a filing-lag window would name the period Finviz has
+// already left. The years also stay unnamed when a
 // quarter on file after the latest annual period belongs to a later fiscal year
 // than the one after it, as after a shortened transition year.
 

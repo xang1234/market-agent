@@ -1,8 +1,10 @@
 import { useMemo, useState, type ReactElement } from 'react'
-import { ArrowDown, ArrowUp } from 'lucide-react'
+import { ArrowDown, ArrowUp, Download } from 'lucide-react'
 import type { MetricsComparisonBlock, MetricsComparisonCell, SubjectRef } from './types.ts'
 import { formatSubjectRefShort } from './subjectRef.ts'
 import { BODY_CELL_CLASS, HEAD_CELL_CLASS, parseFigure, STICKY_CELL_CLASS, TABLE_CARD_CLASS, TABLE_CLASS } from './table.ts'
+import { CopyButton } from './CopyButton.tsx'
+import { downloadCsv, provenanceRow, toTsv, type TableRows } from './tableCopy.ts'
 import { NEGATIVE_CLASS, POSITIVE_CLASS } from '../symbol/signedColor.ts'
 import { InspectableRef } from '../evidence/InspectableRef.tsx'
 
@@ -43,9 +45,47 @@ function rowOrder(block: MetricsComparisonBlock, sort: Sort): number[] {
 const nextSort = (sort: Sort, column: number): Sort =>
   sort?.column !== column ? { column, descending: true } : sort.descending ? { column, descending: false } : null
 
+function buildComparisonRows(block: MetricsComparisonBlock, order: ReadonlyArray<number>): TableRows {
+  const header = ['Subject', ...block.metrics]
+  const body = order.map((rowIndex) => {
+    const subject = block.subjects[rowIndex]
+    const label = block.subject_labels?.[rowIndex] ?? formatSubjectRefShort(subject)
+    const cells = block.metrics.map((_, cellIndex) => block.cells?.[rowIndex]?.[cellIndex]?.format ?? '—')
+    return [label, ...cells]
+  })
+  return [header, ...body, provenanceRow(block)]
+}
+
+function csvFilename(title: string | undefined, fallbackId: string): string {
+  const slug = (title ?? fallbackId).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '')
+  return `${slug || 'comparison'}.csv`
+}
+
 export function MetricsComparison({ block }: MetricsComparisonProps): ReactElement {
   const [sort, setSort] = useState<Sort>(null)
   const order = useMemo(() => rowOrder(block, sort), [block, sort])
+  const exportLabel = block.title ?? 'this comparison table'
+  const exportRows = () => buildComparisonRows(block, order)
+  const toolbar = (
+    <div className="flex shrink-0 items-center gap-1">
+      <CopyButton
+        label="Copy TSV"
+        what={exportLabel}
+        purpose="for a spreadsheet"
+        text={() => toTsv(exportRows())}
+      />
+      <button
+        type="button"
+        data-testid="metrics-comparison-export-csv"
+        onClick={() => downloadCsv(csvFilename(block.title, block.id), exportRows())}
+        aria-label={`Export ${exportLabel} as CSV`}
+        className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-muted hover:bg-surface-hover hover:text-fg"
+      >
+        <Download aria-hidden="true" className="h-3 w-3" strokeWidth={1.8} />
+        Export CSV
+      </button>
+    </div>
+  )
   return (
     <figure
       data-testid={`block-metrics-comparison-${block.id}`}
@@ -53,10 +93,15 @@ export function MetricsComparison({ block }: MetricsComparisonProps): ReactEleme
       className={`${TABLE_CARD_CLASS} shadow-sm`}
     >
       {block.title ? (
-        <figcaption className="border-b border-line px-4 py-3 text-sm font-semibold tracking-tight text-fg">
-          {block.title}
+        <figcaption className="flex items-center justify-between gap-2 border-b border-line px-4 py-2.5">
+          <span className="text-sm font-semibold tracking-tight text-fg">{block.title}</span>
+          {toolbar}
         </figcaption>
-      ) : null}
+      ) : (
+        <div className="flex justify-end border-b border-line px-1.5 py-1">
+          {toolbar}
+        </div>
+      )}
       <div className="scroll-edge overflow-x-auto">
         <table className={`${TABLE_CLASS} text-left text-sm`}>
           <thead>

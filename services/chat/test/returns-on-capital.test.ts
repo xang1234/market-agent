@@ -76,11 +76,10 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
   // 4,000 against FY2024's 3,900 is under 5% growth: no return on so small a change.
   assert.deepEqual(declinedText(ROIIC(data, 1)), ["small_capital_change", "ROIIC over 1 year is not computed: invested capital grew less than 5% from FY2024 to FY2025, too little for a return on the change to mean anything."]);
   assert.deepEqual(data.returns.trajectory, { kind: "falling", roiic: three.id });
-  // (150 + 250) / (900 − 100), then 20% × (1 − 50%)
+  // (150 + 250) / (900 − 100) = 50%; FCF 800 equals NOPAT 800, so 1 − FCF / NOPAT is no reinvestment rate.
   assert.equal(data.payout.kind, "value");
   assert.equal(value(data.payout.id).numeric_value, "50");
-  assert.equal(data.sustainable_growth.kind, "value");
-  assert.equal(value(data.sustainable_growth.id).numeric_value, "10");
+  assert.deepEqual(declinedText(data.sustainable_growth), ["incompatible_basis", "Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope."]);
 
   const section = markdown.slice(markdown.indexOf("### Returns on capital"), markdown.indexOf("- Basis:"));
   assert.equal(section, [
@@ -93,7 +92,7 @@ test("NOPAT, invested capital, ROIC, ROIIC over one, three and five years, the p
     `- ROIIC over 5 years, FY2020 to FY2025: 13.33% [${five.id}]`,
     `- ROIIC over three years 16.00% [${three.id}] is below ROIC 20.00% [${data.returns.roic}]: returns on new capital are below the current return, so ROIC is falling.`,
     `- Reinvestment payout, FY2025: 50.00% [${data.payout.id}]`,
-    `- Sustainable growth, FY2025: 10.00% [${data.sustainable_growth.id}]`,
+    "- Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope.",
     "",
   ].join("\n"));
   assert.match(markdown, /^- Basis: NOPAT is operating income × \(1 − income tax expense \/ pretax income, or pretax income before equity-method income when only that is filed\); invested capital is stockholders' equity \+ total debt − cash and current investments, the average of opening and closing balances; ROIIC is the change in NOPAT over the change in invested capital, earlier years found by end date\.$/mu);
@@ -103,7 +102,6 @@ test("a payout line filed for every class of equity computes, and the basis name
   const scoped = replaced(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { concept_scopes: ["all_classes_dividends"] }), "share_repurchases", "2025-12-31", M(250), { concept_scopes: ["all_equity_repurchases"] });
   const { data, value, markdown } = returnsOf(scoped);
   assert.equal(data.payout.kind === "value" && value(data.payout.id).numeric_value, "50");
-  assert.equal(data.sustainable_growth.kind === "value" && value(data.sustainable_growth.id).numeric_value, "10");
   assert.match(markdown, /; the reinvestment payout reads Dividends paid \(all classes, may include preferred and noncontrolling-interest dividends\), Share repurchases \(all equity, may include preferred stock\)\.$/mu);
   assert.doesNotMatch(returnsOf(rows()).markdown, /the reinvestment payout reads/u);
 });
@@ -182,7 +180,6 @@ test("ROIC declines with its reason, never as zero: the latest year's NOPAT or i
     ["a missing tax line", without(rows(), "income_tax_expense", "2025-12-31"), {}, "missing_input", "FY2025 income tax expense is not on file"],
     ["no tax line or pretax income", without(without(rows(), "income_tax_expense", "2025-12-31"), "pretax_income", "2025-12-31"), {}, "missing_input", "FY2025 income tax expense and pretax income are not on file"],
     ["a pretax loss", replaced(rows(), "pretax_income", "2025-12-31", "-10000000"), {}, "nonpositive_denominator", "FY2025 pretax income is not positive, so it has no effective tax rate"],
-    ["a net tax benefit", replaced(rows(), "income_tax_expense", "2025-12-31", "-50000000"), {}, "tax_rate_out_of_range", "the FY2025 effective tax rate (income tax expense / pretax income) is negative, a net tax benefit"],
     ["tax above pretax income", replaced(rows(), "income_tax_expense", "2025-12-31", M(1200)), {}, "tax_rate_out_of_range", "FY2025 income tax expense exceeds pretax income"],
     ["tax in another currency", replaced(rows(), "income_tax_expense", "2025-12-31", M(200), { currency: "EUR" }), {}, "incompatible_currency", "FY2025 operating income, income tax expense and pretax income are not in one currency"],
     ["no equity at the close", without(rows(), "total_equity", "2025-12-31"), {}, "missing_input", "stockholders' equity at 2025-12-31 is not on file"],
@@ -249,7 +246,8 @@ test("each ROIIC window declines on its own reason, and the trajectory declines 
     ["no cash at the opening three years back", without(rows(), "cash_and_equivalents", "2021-12-31"), 3, "missing_input", "cash at 2021-12-31 is not on file"],
     ["no balance sheet a year before the window's start", without(rows(), "total_equity", "2019-12-31"), 5, "missing_input", "no balance sheet a year before 2020-12-31 is on file"],
     ["capital at or below zero three years back", rows({ ...CAPITAL, "2022-12-31": -100, "2021-12-31": -100 }), 3, "nonpositive_denominator", "invested capital for FY2022 is not positive"],
-    ["capital that fell", rows({ ...CAPITAL, "2020-12-31": 4500, "2019-12-31": 4500 }), 5, "nonpositive_denominator", "invested capital did not grow from FY2020 to FY2025"],
+    ["capital that fell while NOPAT grew (capital-light expansion)", rows({ ...CAPITAL, "2020-12-31": 4500, "2019-12-31": 4500 }), 5, "capital_light_expansion", "invested capital shrank while NOPAT grew from FY2020 to FY2025 (capital-light expansion)"],
+    ["capital that fell while NOPAT fell", replaced(replaced(replaced(rows({ ...CAPITAL, "2020-12-31": 4500, "2019-12-31": 4500 }), "operating_income", "2020-12-31", M(1200)), "pretax_income", "2020-12-31", M(1200)), "income_tax_expense", "2020-12-31", M(240)), 5, "nonpositive_denominator", "invested capital did not grow from FY2020 to FY2025"],
     ["a year in another currency", rows().map((row) => (row.period_end === "2022-12-31" || row.period_end === "2021-12-31" ? { ...row, currency: "EUR" } : row)), 3, "incompatible_currency", "FY2022 and FY2025 figures are not in one currency"],
   ];
   for (const [name, facts, years, code, why] of cases) {
@@ -261,20 +259,70 @@ test("each ROIIC window declines on its own reason, and the trajectory declines 
   }
 });
 
-test("the reinvestment payout and sustainable growth decline with their reason, while ROIC still computes", () => {
-  const cases: ReadonlyArray<readonly [string, FactRow[], string, string]> = [
-    ["no dividends or buybacks on file", without(without(rows(), "dividends_paid", "2025-12-31"), "share_repurchases", "2025-12-31"), "missing_input", "FY2025 dividends paid and share repurchases are not on file"],
-    ["no capex on file", without(rows(), "capex", "2025-12-31"), "missing_input", "FY2025 capex is not on file"],
-    ["negative free cash flow", replaced(rows(), "capex", "2025-12-31", M(950)), "nonpositive_denominator", "FY2025 free cash flow is not positive"],
-    ["cash flows in two currencies", replaced(rows(), "dividends_paid", "2025-12-31", M(150), { currency: "EUR" }), "incompatible_currency", "FY2025 cash flow figures are not in one currency"],
-  ];
-  for (const [name, facts, code, why] of cases) {
-    const { data, value } = returnsOf(facts);
-    assert.deepEqual(declinedText(data.payout), [code, `The reinvestment payout is not computed: ${why}.`], name);
-    assert.deepEqual(declinedText(data.sustainable_growth), [code, "Sustainable growth is not computed: the reinvestment payout is not computed."], name);
-    assert.equal(data.returns.kind, "value");
-    assert.equal(value(data.returns.roic).numeric_value, "20", name);
-  }
+test("the reinvestment payout declines when neither dividends nor buybacks are on file or FCF is non-positive, while sustainable growth uses ROIC × (1 − FCF / NOPAT)", () => {
+  // Non-dividend, non-buyback company (e.g. AMZN/TSLA/PLTR): payout declines, but sustainable growth still computes!
+  // OCF 900, capex 500 -> FCF 400; NOPAT 800; reinvestment rate = 1 - 400/800 = 50%; ROIC 20% -> g = 10%.
+  const noPayout = replaced(without(without(rows(), "dividends_paid", "2025-12-31"), "share_repurchases", "2025-12-31"), "capex", "2025-12-31", M(500));
+  const nonPayer = returnsOf(noPayout);
+  assert.deepEqual(declinedText(nonPayer.data.payout), ["missing_input", "The reinvestment payout is not computed: FY2025 dividends paid and share repurchases are not on file."]);
+  assert.equal(nonPayer.data.sustainable_growth.kind, "value");
+  assert.equal(nonPayer.value(nonPayer.data.sustainable_growth.id).numeric_value, "10");
+  assert.equal(nonPayer.value(nonPayer.data.sustainable_growth.id).formula, "ROIC × (1 − FCF / NOPAT)");
+
+  // Buybacks-only company (dividends not on file) computes labelled component ratio.
+  const buybacksOnly = returnsOf(without(rows(), "dividends_paid", "2025-12-31"));
+  assert.equal(buybacksOnly.data.payout.kind, "value");
+  assert.equal(buybacksOnly.value(buybacksOnly.data.payout.id).label, "Share repurchases / FCF (dividends not on file)");
+  assert.equal(buybacksOnly.value(buybacksOnly.data.payout.id).numeric_value, "31.25");
+
+  // Dividends-only company (share repurchases not on file) computes labelled component ratio.
+  const dividendsOnly = returnsOf(without(rows(), "share_repurchases", "2025-12-31"));
+  assert.equal(dividendsOnly.data.payout.kind, "value");
+  assert.equal(dividendsOnly.value(dividendsOnly.data.payout.id).label, "Dividends paid / FCF (share repurchases not on file)");
+  assert.equal(dividendsOnly.value(dividendsOnly.data.payout.id).numeric_value, "18.75");
+
+  // Negative FCF declines payout, while sustainable growth reflects >100% reinvestment rate (ROIC × (1 − (-50)/800) = 21.25%).
+  const negativeFcf = returnsOf(replaced(rows(), "capex", "2025-12-31", M(950)));
+  assert.deepEqual(declinedText(negativeFcf.data.payout), ["nonpositive_denominator", "The reinvestment payout is not computed: FY2025 free cash flow is not positive."]);
+  assert.equal(negativeFcf.data.sustainable_growth.kind, "value");
+  assert.equal(negativeFcf.value(negativeFcf.data.sustainable_growth.id).numeric_value, "21.25");
+
+  // Missing capex declines both payout and sustainable growth, while ROIC still computes.
+  const noCapex = returnsOf(without(rows(), "capex", "2025-12-31"));
+  assert.deepEqual(declinedText(noCapex.data.payout), ["missing_input", "The reinvestment payout is not computed: FY2025 capex is not on file."]);
+  assert.deepEqual(declinedText(noCapex.data.sustainable_growth), ["missing_input", "Sustainable growth is not computed: FY2025 capex is not on file."]);
+  assert.equal(noCapex.data.returns.kind, "value");
+  assert.equal(noCapex.value(noCapex.data.returns.roic).numeric_value, "20");
+
+  // Mixed currency in dividends declines payout while sustainable growth (which reads OCF/capex/NOPAT) still computes.
+  const euroDiv = returnsOf(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { currency: "EUR" }));
+  assert.deepEqual(declinedText(euroDiv.data.payout), ["incompatible_currency", "The reinvestment payout is not computed: FY2025 cash flow figures are not in one currency."]);
+  assert.equal(returnsOf(replaced(replaced(rows(), "dividends_paid", "2025-12-31", M(150), { currency: "EUR" }), "capex", "2025-12-31", M(500))).data.sustainable_growth.kind, "value");
+
+  // Mixed currency in capex declines both.
+  const euroCapex = returnsOf(replaced(rows(), "capex", "2025-12-31", M(100), { currency: "EUR" }));
+  assert.deepEqual(declinedText(euroCapex.data.sustainable_growth), ["incompatible_currency", "Sustainable growth is not computed: FY2025 cash flow and NOPAT figures are not in one currency."]);
+
+  // FCF above NOPAT: OCF 1,400 − capex 100 = 1,300 against NOPAT 800 would give 1 − 1,300 / 800 = −62.5% and growth of −12.50%.
+  const fcfAboveNopat = returnsOf(replaced(rows(), "operating_cash_flow", "2025-12-31", M(1400)));
+  assert.equal(fcfAboveNopat.data.returns.kind, "value");
+  assert.deepEqual(declinedText(fcfAboveNopat.data.sustainable_growth), ["incompatible_basis", "Sustainable growth is not computed: FY2025 free cash flow is at or above NOPAT, so 1 − FCF / NOPAT is no reinvestment rate: levered free cash flow and unlevered NOPAT differ in scope."]);
+
+  // Non-positive NOPAT declines sustainable growth even when ROIC computes (negative operating income with positive pretax income).
+  const negOpInc = returnsOf(replaced(rows(), "operating_income", "2025-12-31", M(-100)));
+  assert.equal(negOpInc.data.returns.kind, "value");
+  assert.deepEqual(declinedText(negOpInc.data.sustainable_growth), ["nonpositive_denominator", "Sustainable growth is not computed: FY2025 NOPAT is not positive."]);
+});
+
+test("a net tax benefit with positive pretax income floors the effective tax rate at 0% and discloses it in the basis", () => {
+  const { data, value, markdown } = returnsOf(replaced(rows(), "income_tax_expense", "2025-12-31", "-50000000"));
+  assert.equal(value(data.nopat).numeric_value, "1000000000");
+  assert.match(value(data.nopat).formula, /tax benefit floored at 0% effective tax/u);
+  assert.equal(data.returns.kind, "value");
+  // 1,000 / 4,000 = 25%
+  assert.equal(value(data.returns.roic).numeric_value, "25");
+  assert.match(data.basis, /tax benefit floored at 0% effective tax/u);
+  assert.match(markdown, /tax benefit floored at 0% effective tax/u);
 });
 
 test("with no fiscal year on file, returns on capital are not on file", () => {

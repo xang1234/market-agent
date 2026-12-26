@@ -807,6 +807,35 @@ test("turn hydration", { timeout: 300_000 }, async (t) => {
     assert.deepEqual(golden.calls, []);
   });
 
+  await t.test("fetches analyst consensus for dual-class issuers with multiple active US listings", async (st) => {
+    const dualIssuer = randomUUID();
+    const classAInst = randomUUID();
+    const classCInst = randomUUID();
+    const classAListing = randomUUID();
+    const classCListing = randomUUID();
+    await db.query(`insert into issuers (issuer_id, legal_name) values ($1, 'Dual Class Search Inc.')`, [dualIssuer]);
+    await db.query(
+      `insert into instruments (instrument_id, issuer_id, asset_type, share_class) values ($1, $3, 'common_stock', 'Class A'), ($2, $3, 'common_stock', 'Class C')`,
+      [classAInst, classCInst, dualIssuer],
+    );
+    await db.query(
+      `insert into listings (listing_id, instrument_id, mic, ticker, trading_currency, timezone)
+       values ($1, $2, 'XNAS', 'DCSA', 'USD', 'America/New_York'), ($3, $4, 'XNAS', 'DCSC', 'USD', 'America/New_York')`,
+      [classAListing, classAInst, classCListing, classCInst],
+    );
+    st.after(async () => {
+      await db.query(`delete from issuers where issuer_id = $1`, [dualIssuer]);
+    });
+    const consensus = consensusFetch();
+    const { events, turn } = recorder();
+    await createTurnHydrator({ db: pool, env: DEV, ...fakes(), ...consensus })(
+      [{ issuer_id: dualIssuer, label: "DCSA" }],
+      { ...turn, ytdCutoff: "2026-11-17T05:51:00.000Z" },
+    );
+    assert.deepEqual(consensus.calls, [dualIssuer]);
+    assert.equal(events.filter((e) => e.tool_name === "fetch_consensus").length, 2);
+  });
+
   const SPLITS = { POLYGON_API_KEY: "pk" };
   // Stamps a listing's split history as checked at `checkedAt`, as syncListingSplits does.
   const cover = (listing: string, checkedAt: string) => db.query(
@@ -1128,12 +1157,28 @@ test("issuersWithoutFilings flags issuers with stale share counts for SEC refres
   };
 
   const cutoff = "2026-12-08T05:10:00.000Z";
+  const ninetySixDaysOldIssuer = randomUUID();
+  const ninetyFourDaysOldIssuer = randomUUID();
+  await db.query(
+    `insert into issuers (issuer_id, legal_name) values ($1::uuid, 'Ninety Six Days Co'), ($2::uuid, 'Ninety Four Days Co')`,
+    [ninetySixDaysOldIssuer, ninetyFourDaysOldIssuer],
+  );
   await seed(staleIssuer, "2026-02-18", "2026-11-11T00:00:00.000Z");
+  await seed(ninetySixDaysOldIssuer, "2026-09-03", "2026-11-11T00:00:00.000Z");
+  await seed(ninetyFourDaysOldIssuer, "2026-09-05", "2026-11-11T00:00:00.000Z");
   await seed(freshIssuer, "2026-10-30", "2026-11-11T00:00:00.000Z");
   await seed(recentlyFetchedIssuer, "2026-02-18", "2026-12-08T03:00:00.000Z");
 
-  const due = await issuersWithoutFilings(pool, [IDS.issuerA, staleIssuer, freshIssuer, recentlyFetchedIssuer], cutoff);
-  assert.deepEqual([...due], [staleIssuer], "only the issuer whose shares_outstanding is >130 days old and not recently fetched is queued");
+  const due = await issuersWithoutFilings(
+    pool,
+    [IDS.issuerA, staleIssuer, ninetySixDaysOldIssuer, ninetyFourDaysOldIssuer, freshIssuer, recentlyFetchedIssuer],
+    cutoff,
+  );
+  assert.deepEqual(
+    [...due].sort((a, b) => a.localeCompare(b)),
+    [staleIssuer, ninetySixDaysOldIssuer].sort((a, b) => a.localeCompare(b)),
+    "issuers whose cover-page shares_outstanding is >95 days old and past the 6h cooldown are queued for SEC refresh",
+  );
 
   // If a stale-share SEC refresh finishes without inserting a newer share count, it cools down for 6 hours instead of retrying every 60s.
   let clock = 50_000_000;
@@ -1274,4 +1319,153 @@ test("an SEC outage that kept the newest 10-K's balance sheet unread is fetched 
     );
   }
   assert.equal(await turnAt("2026-12-09T06:00:00.000Z"), 0, "stale source_id, private sources, and non-SEC sources never trigger public SEC retries");
+});
+
+test("turn hydrator bounds in-memory fetches and noBarsAt maps with TTL eviction and max-size cap without evicting running fetches", async () => {
+  const c1 = "5f000000-0000-4000-8000-000000000001";
+  const c2 = "5f000000-0000-4000-8000-000000000002";
+  const c3 = "5f000000-0000-4000-8000-000000000003";
+  const l1 = "6f000000-0000-4000-8000-000000000001";
+  const l2 = "6f000000-0000-4000-8000-000000000002";
+  const l3 = "6f000000-0000-4000-8000-000000000003";
+  const listingOf: Record<string, string> = { [c1]: l1, [c2]: l2, [c3]: l3 };
+
+  const fakeDb = {
+    async query(text: string, values?: unknown[]) {
+      if (text.includes("from facts")) {
+        const ids = (values?.[0] as string[]) ?? [];
+        return { rows: ids.map((issuer_id) => ({ issuer_id })) };
+      }
+      if (text.includes("left join lateral")) {
+        const ids = (values?.[0] as string[]) ?? [];
+        return {
+          rows: ids.map((issuer_id) => ({
+            issuer_id,
+            listing_id: listingOf[issuer_id] ?? null,
+            ticker: issuer_id.slice(-2),
+            timezone: "America/New_York",
+            legal_name: "Test Co",
+          })),
+        };
+      }
+      if (text.includes("market_bar_ranges")) return { rows: [] };
+      throw new Error(`unexpected query: ${text}`);
+    },
+  } as unknown as Parameters<typeof createTurnHydrator>[0]["db"];
+
+  let clock = 1_000_000;
+  const secCalls: string[] = [];
+  let finishRunning!: () => void;
+  const runningHydrator = createTurnHydrator({
+    db: fakeDb,
+    env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+    now: () => clock,
+    budgetMs: 10,
+    maxCacheEntries: 2,
+    fetchFilings: (id) => {
+      secCalls.push(id);
+      if (id === c1 && secCalls.filter((x) => x === c1).length === 1) {
+        return new Promise((resolve) => {
+          finishRunning = () => resolve(EMPTY);
+        });
+      }
+      return Promise.resolve(EMPTY);
+    },
+    fetchBars: async () => new Map(),
+  });
+
+  await runningHydrator([{ issuer_id: c1, label: "C1" }], recorder().turn);
+  clock += 70_000;
+  await runningHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
+  clock += 70_000;
+  await runningHydrator([{ issuer_id: c3, label: "C3" }], recorder().turn);
+  await runningHydrator([{ issuer_id: c1, label: "C1" }], recorder().turn);
+  assert.equal(secCalls.filter((x) => x === c1).length, 1, "in-flight fetch is never evicted while running");
+
+  finishRunning();
+  await new Promise((resolve) => setImmediate(resolve));
+  clock += 70_000;
+  await runningHydrator([{ issuer_id: c3, label: "C3" }], recorder().turn);
+  assert.equal(secCalls.filter((x) => x === c3).length, 1, "newest settled entry stays cached");
+  await runningHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
+  assert.equal(secCalls.filter((x) => x === c2).length, 2, "oldest settled entry was evicted by maxCacheEntries cap");
+
+  let barClock = 10_000_000;
+  const barCalls: string[] = [];
+  const barHydrator = createTurnHydrator({
+    db: fakeDb,
+    env: { MARKET_ORIGIN: "http://market.test" },
+    now: () => barClock,
+    maxCacheEntries: 2,
+    fetchFilings: async () => EMPTY,
+    fetchBars: async (_origin, listings) => {
+      for (const l of listings) barCalls.push(l.id);
+      return barsOutcomes(listings, listings.map((l) => l.id));
+    },
+  });
+
+  await barHydrator([{ issuer_id: c1, label: "C1" }], recorder().turn);
+  barClock += 70_000;
+  await barHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
+  barClock += 70_000;
+  await barHydrator([{ issuer_id: c3, label: "C3" }], recorder().turn);
+  barClock += 70_000;
+  await barHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
+  assert.equal(barCalls.filter((x) => x === l2).length, 1, "recent noBarsAt entry stays held");
+  await barHydrator([{ issuer_id: c1, label: "C1" }], recorder().turn);
+  assert.equal(barCalls.filter((x) => x === l1).length, 2, "evicted oldest noBarsAt entry is refetched within 6h");
+
+  let ttlClock = 50_000_000;
+  const ttlCalls: string[] = [];
+  const ttlHydrator = createTurnHydrator({
+    db: fakeDb,
+    env: { MARKET_ORIGIN: "http://market.test" },
+    now: () => ttlClock,
+    maxCacheEntries: 2,
+    fetchFilings: async () => EMPTY,
+    fetchBars: async (_origin, listings) => {
+      for (const l of listings) ttlCalls.push(l.id);
+      return barsOutcomes(listings, listings.map((l) => l.id));
+    },
+  });
+  await ttlHydrator([{ issuer_id: c1, label: "C1" }], recorder().turn);
+  ttlClock += 5 * 60 * 60_000;
+  await ttlHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
+  ttlClock += 60 * 60_000 + 1;
+  await ttlHydrator([{ issuer_id: c3, label: "C3" }], recorder().turn);
+  ttlClock += 70_000;
+  await ttlHydrator([{ issuer_id: c2, label: "C2" }], recorder().turn);
+  assert.equal(ttlCalls.filter((x) => x === l2).length, 1, "TTL sweep evicted expired l1 rather than fresh l2");
+});
+
+test("a fetch that failed is retried after the hydrator's six-hour sweep, though what it stored leaves nothing lacking", async () => {
+  const issuer = "5f000000-0000-4000-8000-0000000000aa";
+  let lacking = true;
+  const fakeDb = {
+    async query(text: string, values?: unknown[]) {
+      if (text.includes("from facts")) return { rows: lacking ? ((values?.[0] as string[]) ?? []).map((issuer_id) => ({ issuer_id })) : [] };
+      throw new Error(`unexpected query: ${text}`);
+    },
+  } as unknown as Parameters<typeof createTurnHydrator>[0]["db"];
+  let clock = 1_000_000;
+  const calls: string[] = [];
+  const hydrator = createTurnHydrator({
+    db: fakeDb,
+    env: { SEC_EDGAR_USER_AGENT: "test-agent" },
+    now: () => clock,
+    budgetMs: 10,
+    // The first fetch stores part of the filings and then fails.
+    fetchFilings: async (id) => {
+      calls.push(id);
+      return calls.length === 1 ? failed(new Error("SEC 503 after the first filing")) : EMPTY;
+    },
+    fetchBars: async () => new Map(),
+    logger: { warn: () => {} },
+  });
+  await hydrator([{ issuer_id: issuer, label: "PART" }], recorder().turn);
+  await new Promise((resolve) => setImmediate(resolve));
+  lacking = false;
+  clock += 7 * 60 * 60_000;
+  await hydrator([{ issuer_id: issuer, label: "PART" }], recorder().turn);
+  assert.deepEqual(calls, [issuer, issuer], "the failed fetch is fetched again, not forgotten by age");
 });

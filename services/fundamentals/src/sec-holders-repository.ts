@@ -39,10 +39,8 @@ type InstitutionalRow = {
   source_id: string;
 };
 
-// SEC-backed insider holders, reading the Form 4 read model (insider_transactions,
-// owned by the evidence plane — same Postgres, shared-schema convention). Returns
-// null for "institutional" and when there is no insider coverage, so the caller
-// falls through to the (yfinance) dev provider.
+export const SEC_INSTITUTIONAL_HOLDERS_LIMIT = 50;
+
 export function createSecHoldersRepository(db: HoldersQueryExecutor): HoldersRepository {
   return {
     async find(issuer_id: UUID, kind: HolderKind): Promise<HoldersEnvelope | null> {
@@ -85,6 +83,7 @@ export function createSecHoldersRepository(db: HoldersQueryExecutor): HoldersRep
         holders,
         as_of: new Date(newestFiled.filed_at).toISOString(),
         source_id: newestFiled.source_id as UUID,
+        provider: "sec",
       });
     },
   };
@@ -117,7 +116,7 @@ async function findInstitutional(db: HoldersQueryExecutor, issuer_id: UUID): Pro
        from institutional_holdings ih, latest
       where ih.issuer_id = $1 and ih.filing_period = latest.p
       order by ih.value_usd desc, ih.filer_name
-      limit 50`,
+      limit ${SEC_INSTITUTIONAL_HOLDERS_LIMIT}`,
     [issuer_id],
   );
   if (rows.length === 0) return null;
@@ -140,5 +139,6 @@ async function findInstitutional(db: HoldersQueryExecutor, issuer_id: UUID): Pro
     holders,
     as_of: `${latest.filing_period}T00:00:00.000Z`,
     source_id: latest.source_id as UUID,
+    provider: "sec",
   });
 }

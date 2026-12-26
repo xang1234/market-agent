@@ -9,7 +9,7 @@
 // not hold is dropped, never shown.
 
 import { parseDerivedDecimalText } from "../../financial-core/src/exact-decimal.ts";
-import { compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
+import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, rationalSign, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { stableUuid } from "./chat-ids.ts";
 import type { DroppedClaims } from "./coordinator.ts";
 import type { DossierEntry, DossierUnit, FactBinding, TurnDossier } from "./dossier.ts";
@@ -29,7 +29,15 @@ export type CitationWarning = Readonly<{
 
 // A figure in the writer's Markdown that a tag bound to its entry, at its offsets there.
 // "unit_changed": the writer's unit was not the entry's, so the corrected chip changed what the sentence states.
-export type BoundFigure = Readonly<{ start: number; end: number; id: string; correction: "none" | "same_unit" | "unit_changed" }>;
+// "same_unit" with material=true: the written figure's size drifted materially from the dossier's (>5% relative, a percent past one unit of its last printed decimal, >1x multiple).
+export type BoundFigure = Readonly<{
+  start: number;
+  end: number;
+  id: string;
+  correction: "none" | "same_unit" | "unit_changed";
+  material?: boolean;
+  expected?: string;
+}>;
 
 export type ResolvedCitations = Readonly<{
   segments: ReadonlyArray<CitationSegment>;
@@ -186,6 +194,8 @@ function exact(text: string): ExactRational | null {
 }
 
 const HUNDRED = exact("100")!;
+const ONE = exact("1")!;
+const TWENTY = exact("20")!;
 
 type Written = Readonly<{ token: string; trail: string; value: ExactRational; halfUnit: ExactRational; kind: "percent" | "pp" | "multiple" | "money" | "plain"; paren: boolean; dollar: boolean }>;
 
@@ -262,14 +272,30 @@ function labelStates(written: Written, numeric: ReadonlyArray<Numeric>, lead: st
     writtenMatches(written, figure) && LABEL_CONTEXT[figure.unit]?.(lead, rest) === true));
 }
 
-function labelReplacement(entry: Numeric, written: Written, lead: string, rest: string): string | null {
+function labelTarget(entry: Numeric, written: Written, lead: string, rest: string): { value_text: string; numeric_value: string; unit: DossierUnit } | null {
   if (entry.kind !== "derived") return null;
   const hit = (entry.label_figures ?? []).find((figure) =>
     figure.value_text !== undefined &&
     !(figure.unit === "shares" && written.dollar) &&
     LABEL_CONTEXT[figure.unit]?.(lead, rest) === true);
   if (!hit?.value_text) return null;
-  return hit.unit === "shares" && SHARE_WORD.test(rest) ? hit.value_text.replace(/\s+shares$/iu, "") : hit.value_text;
+  const value_text = hit.unit === "shares" && SHARE_WORD.test(rest) ? hit.value_text.replace(/\s+shares$/iu, "") : hit.value_text;
+  return { value_text, numeric_value: hit.numeric_value, unit: hit.unit };
+}
+
+// Sizes compare without sign: "an operating loss of $134M" for −134M states it, and the chip shows the sign.
+// A percent drifts materially past one unit of its last printed decimal (74.3% for 74.396% is a slip, 1.2% for 0.4% is not).
+function isMaterialMismatch(written: Written, actual: ExactRational, unit: DossierUnit): boolean {
+  const size = abs(actual);
+  const diff = abs(subtractRationals(abs(written.value), size)!);
+  if (unit === "percent" || unit === "percentage_points") return compareRationals(diff, addRationals(written.halfUnit, written.halfUnit)!) > 0;
+  if (unit === "multiple" && compareRationals(diff, ONE) > 0) return true;
+  return rationalSign(size) === 0 ? rationalSign(written.value) !== 0 : compareRationals(multiplyRationals(diff, TWENTY)!, size) > 0;
+}
+
+function sameUnitMaterial(written: Written, target: Readonly<{ numeric_value: string; unit: DossierUnit }>): boolean {
+  const actual = exact(target.numeric_value);
+  return actual !== null && isMaterialMismatch(written, actual, target.unit);
 }
 
 function leadOf(before: string, written: Written): string {
@@ -447,11 +473,14 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // is corrected in place rather than surviving unchecked or being duplicated at the tag.
         const wrong = clause.unmatched;
         const owner = numeric[0]!;
-        if (!COMPATIBLE[owner.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
-        figures.push({ start: at + wrong.start, end: at + wrong.end, id: owner.id, correction: incompatibleNumericCorrection ? "unit_changed" : "same_unit" });
         const prefix = before.slice(0, wrong.start);
         const tail = before.slice(wrong.end);
-        const expected = labelReplacement(owner, wrong.written, prefix, tail) ?? owner.value_text;
+        const target = labelTarget(owner, wrong.written, prefix, tail) ?? owner;
+        if (!COMPATIBLE[target.unit].includes(wrong.written.kind)) incompatibleNumericCorrection = wrong.written;
+        const correction = incompatibleNumericCorrection ? "unit_changed" : "same_unit";
+        const material = correction === "same_unit" && sameUnitMaterial(wrong.written, target);
+        const expected = target.value_text;
+        figures.push({ start: at + wrong.start, end: at + wrong.end, id: owner.id, correction, ...(material ? { material: true, expected } : {}) });
         warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${wrong.written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         const trimmedTail = /^[\s]*[.,;:!?)]/u.test(markdown.slice(after)) || after === markdown.length || quoted.length === 0 ? tail.trimEnd() : tail;
         before = prefix;
@@ -486,17 +515,20 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
         // The number belongs to the first entry it states; else to the first entry, which corrects it.
         const owner = (written && numeric.find(matchesAtTag)) ?? numeric[0]!;
         const holds = matchesAtTag(owner);
+        const lead = written ? leadOf(before, written) : before;
+        const target = written && !holds ? (labelTarget(owner, written, lead, "") ?? owner) : owner;
+        const expected = target.value_text;
         if (written) {
-          const start = at + leadOf(before, written).length;
-          const correction = holds ? "none" : COMPATIBLE[owner.unit].includes(written.kind) ? "same_unit" : "unit_changed";
-          figures.push({ start, end: start + written.token.length, id: owner.id, correction });
-          before = leadOf(before, written);
+          const start = at + lead.length;
+          const correction = holds ? "none" : COMPATIBLE[target.unit].includes(written.kind) ? "same_unit" : "unit_changed";
+          const material = correction === "same_unit" && sameUnitMaterial(written, target);
+          figures.push({ start, end: start + written.token.length, id: owner.id, correction, ...(material ? { material: true, expected } : {}) });
+          before = lead;
         } else {
           figures.push({ start: match.index, end: after, id: owner.id, correction: "none" });
         }
-        const expected = written && !holds ? (labelReplacement(owner, written, before, "") ?? owner.value_text) : owner.value_text;
         if (written && !holds) {
-          if (!COMPATIBLE[owner.unit].includes(written.kind)) incompatibleNumericCorrection = written;
+          if (!COMPATIBLE[target.unit].includes(written.kind)) incompatibleNumericCorrection = written;
           warnings.push({ kind: "corrected", id: owner.id, detail: `wrote ${written.token} for ${owner.label}, ${owner.period}; the dossier holds ${expected}` });
         }
         out.push(numericSegment(owner, holds ? written!.token.trim() : expected));
@@ -588,6 +620,23 @@ export function resolveDossierCitations(markdown: string, dossier: TurnDossier, 
     provenance_series_specs: [...specs.values()],
     warnings,
   };
+}
+
+export type MaterialDrift = Readonly<{ kind: "material_figure_mismatch"; figure: string; detail: string }>;
+
+// Each figure written in its entry's unit whose size drifted materially from the entry (sameUnitMaterial).
+// The chip already shows the dossier's value; this fails the answer so repair rewrites the prose too.
+export function materialDrifts(markdown: string, resolved: ResolvedCitations, dossier: TurnDossier): MaterialDrift[] {
+  return resolved.figures.flatMap((figure) => {
+    const entry = dossier.entries.get(figure.id);
+    if (figure.correction !== "same_unit" || !figure.material || entry === undefined || entry.kind === "claim") return [];
+    const raw = markdown.slice(figure.start, figure.end).trim();
+    const text = raw.startsWith("[") ? entry.value_text : raw;
+    const company = dossier.companies.find((held) => held.issuer_id === entry.issuer_id);
+    const ticker = (company?.profile.status === "ok" ? company.profile.data.ticker : null) ?? company?.company ?? entry.issuer_id;
+    const expected = figure.expected ?? entry.value_text;
+    return [{ kind: "material_figure_mismatch", figure: text, detail: `${text} [${figure.id}] is ${ticker}'s ${entry.label} (${entry.period}), ${expected}; wrote ${text}, which differs materially.` }];
+  });
 }
 
 export type DossierBlockInput = Readonly<{

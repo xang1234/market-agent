@@ -25,6 +25,7 @@ function institutionalInput(
     currency: "USD",
     as_of: AS_OF,
     source_id: SOURCE_ID,
+    provider: "sec",
     holders: [validInstitutional()],
     ...overrides,
   };
@@ -50,6 +51,7 @@ function insiderInput(
     currency: "USD",
     as_of: AS_OF,
     source_id: SOURCE_ID,
+    provider: "sec",
     holders: [validInsider()],
     ...overrides,
   };
@@ -129,6 +131,12 @@ test("freezeInstitutionalHoldersEnvelope rejects percent outside [0, 100]", () =
       ),
     /percent_of_shares_outstanding/,
   );
+});
+
+test("an envelope names its provider, and an unknown one is refused", () => {
+  assert.equal(freezeInstitutionalHoldersEnvelope(institutionalInput({ provider: "yfinance" })).provider, "yfinance");
+  assert.equal(freezeInsiderHoldersEnvelope(insiderInput()).provider, "sec");
+  assert.throws(() => freezeInstitutionalHoldersEnvelope(institutionalInput({ provider: "finviz" as never })), /institutionalHolders\.provider/);
 });
 
 test("freezeInstitutionalHoldersEnvelope rejects a malformed UUID source_id", () => {

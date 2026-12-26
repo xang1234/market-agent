@@ -355,7 +355,12 @@ async function fetchConsensusOutcome(
   clock: () => Date,
   subject_id: UUID,
 ): Promise<FundamentalsOutcome<AnalystConsensusEnvelope>> {
-  const envelope = await deps.consensus.find(subject_id);
+  let envelope: AnalystConsensusEnvelope | null;
+  try {
+    envelope = await deps.consensus.find(subject_id);
+  } catch (error) {
+    return unavailableForError(deps, subject_id, clock().toISOString(), error);
+  }
   if (!envelope) {
     return missingCoverage(
       deps,

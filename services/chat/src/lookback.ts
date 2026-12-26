@@ -5,6 +5,7 @@
 // before the release. Exact rationals, periods found by end date, every value an entry.
 // dossier.ts builds both sections with its entry book; dossier-loaders.ts reads the releases, bars
 // and captures (loadEarningsReactionInputs).
+import type { NonGaapHistory, NonGaapQuarter } from "../../evidence/src/non-gaap-history.ts";
 import { figureLabel } from "../../financial-core/src/definitions.ts";
 import { dayNumber, endsQuartersApart } from "../../financial-core/src/periods.ts";
 import {
@@ -203,6 +204,11 @@ export type ReactionInputs = Readonly<{
 }>;
 
 type Declined = Readonly<{ kind: "declined"; text: string }>;
+export type CallBasis = "non_gaap_vs_street" | "gaap_vs_street";
+export type ReactionCall =
+  | Readonly<{ kind: "beat" | "miss" | "in_line"; consensus: string; basis: "non_gaap_vs_street"; reported_eps: string }>
+  | Readonly<{ kind: "beat" | "in_line" | "gaap_below_consensus"; consensus: string; basis: "gaap_vs_street"; basis_note: string }>
+  | Declined;
 export type ReactionRow = Readonly<{
   filed_on: IsoDate;
   quarter: string | null;
@@ -210,7 +216,7 @@ export type ReactionRow = Readonly<{
   // The quarter's figures, declined as one when its quarter is not on file as a quarter.
   figures: Readonly<{ kind: "value"; eps: string | Declined; revenue_growth: string | Declined }> | Declined;
   // Null when no capture for the quarter predates the release, so nothing is called.
-  call: Readonly<{ kind: "beat" | "miss" | "in_line"; consensus: string }> | Declined | null;
+  call: ReactionCall | null;
 }>;
 export type EarningsReactions = Readonly<{
   rows: ReadonlyArray<ReactionRow>;
@@ -258,6 +264,8 @@ export type ReactionContext = Readonly<{
   splits: CompanyRead["splits"];
   company: Company;
   book: Book;
+  // Reported non-GAAP reconciliations by quarter end when on file, so Street consensus compares against non-GAAP EPS first.
+  non_gaap?: SectionStatus<NonGaapHistory>;
   // The quarterly rows' revenue growth and the consensus section's captures: the same figure keeps their entry.
   shown: Readonly<{ quarters: SectionStatus<ReadonlyArray<PeriodRow>>; consensus: SectionStatus<ConsensusData> }>;
 }>;
@@ -335,20 +343,69 @@ function reactionRow(release: ReleaseRow, end: IsoDate | null, ranges: ReadonlyA
     quarter: `${quarter.label} (ended ${end})`,
     move,
     figures: { kind: "value", eps: eps === undefined ? declined("not on file") : book.fact(eps, company), revenue_growth: revenueGrowth },
-    call: callOf(release, revenue, eps, captures, context),
+    call: callOf(release, quarter, revenue, eps, captures, context),
   };
 }
 
+const GAAP_VS_STREET_NOTE = "GAAP EPS vs Street consensus; basis may differ from non-GAAP";
+
 // A beat or a miss against the latest "EPS next Q" capture for the quarter made before the release.
+// Compares reported non-GAAP diluted EPS when reconciled for the quarter; otherwise compares GAAP
+// diluted EPS and labels the basis explicitly rather than calling GAAP < Street a miss.
 // A capture names its quarter only by label (consensus-fiscal-period.ts reads it from the reported
 // periods' labels), so the quarter found by end date is matched to it by that label.
-function callOf(release: ReleaseRow, revenue: FactRow, eps: FactRow | undefined, captures: ReadonlyArray<ConsensusRow>, context: ReactionContext): ReactionRow["call"] {
+function callOf(release: ReleaseRow, quarter: Period, revenue: FactRow, eps: FactRow | undefined, captures: ReadonlyArray<ConsensusRow>, context: ReactionContext): ReactionRow["call"] {
   if (revenue.fiscal_year === null || revenue.fiscal_period === null) return null;
   const label = `FY${revenue.fiscal_year} ${revenue.fiscal_period}`;
   const capture = captures
     .filter((row) => row.field_key === "eps_next_q" && row.fiscal_period === label && row.captured_on < release.filed_on && consensusValue(row) !== null)
     .sort((a, b) => b.captured_on.localeCompare(a.captured_on) || a.source_id.localeCompare(b.source_id) || a.capture_id.localeCompare(b.capture_id))[0];
   if (capture === undefined) return null;
+
+  const splits = context.splits;
+  const consensus = consensusValue(capture)!;
+  const printed = capture.raw_value.replace(/[%,$\s]/gu, "").split(".")[1]?.length ?? 0;
+  const consensusId = () => {
+    const shown = context.shown.consensus.status === "ok" ? context.shown.consensus.data.ids[capture.capture_id] : undefined;
+    return shown ?? context.book.derived({
+      company: context.company, label: `Analyst consensus: ${capture.raw_label} (${capture.fiscal_period})`, period: `captured ${capture.captured_on}`,
+      value: consensus, unit: "per_share", formula: "attributed consensus as captured (eps_next_q); Finviz does not state its EPS basis; never a model input",
+      primary: null, operands: [], sources: [capture.source_id],
+    });
+  };
+
+  // Prefer reported non-GAAP diluted EPS for the same quarter end when reconciled, by the release the move
+  // answered: a later 8-K/A reconciles figures the market had not seen, so that quarter keeps to GAAP.
+  const nonGaapQuarter: NonGaapQuarter | undefined = context.non_gaap?.status === "ok"
+    ? context.non_gaap.data.quarters.find((row) => row.quarter_end === quarter.end && row.filed_on <= release.filed_on && row.reconciled && row.eps !== null)
+    : undefined;
+  if (nonGaapQuarter?.eps != null) {
+    const nonGaapVal = rational(String(nonGaapQuarter.eps.non_gaap));
+    if (nonGaapVal !== null) {
+      const filedOn = nonGaapQuarter.filed_on;
+      if (splits?.status !== "ok" || !splitHistoryCovers(splits.checked_at, filedOn, context.zone)) return declined(`the split history is not verified through ${filedOn}`);
+      if (splits.splits.some((split) => split.execution_date >= capture.captured_on && split.execution_date <= filedOn)) return declined(`a stock split executed from ${capture.captured_on} to ${filedOn}`);
+      const reportingCurrency = (eps?.currency ?? revenue.currency ?? "").trim().toUpperCase();
+      if (reportingCurrency !== "USD") return declined("diluted EPS is not in dollars, the consensus's unit");
+      const reported = rationalFromDecimal(roundRational(nonGaapVal, printed))!;
+      const order = compareRationals(reported, consensus);
+      const reportedEpsId = context.book.derived({
+        company: context.company,
+        label: "Non-GAAP diluted EPS",
+        period: quarter.label,
+        period_end: quarter.end,
+        value: nonGaapVal,
+        unit: "per_share",
+        currency: "USD",
+        formula: `non-GAAP diluted EPS as reported in earnings release filed ${filedOn}`,
+        primary: null,
+        operands: [],
+        sources: [nonGaapQuarter.source_id],
+      });
+      return { kind: order > 0 ? "beat" : order < 0 ? "miss" : "in_line", consensus: consensusId(), basis: "non_gaap_vs_street", reported_eps: reportedEpsId };
+    }
+  }
+
   if (eps === undefined) return declined("diluted EPS is not on file");
   // The release reported the quarter's figure as first filed; a later filing restating it to another is not what the move answered (#941).
   if (eps.first_reported !== undefined) {
@@ -359,33 +416,37 @@ function callOf(release: ReleaseRow, revenue: FactRow, eps: FactRow | undefined,
   // Each figure is on its own date's share count, so a split between the capture and the EPS filing makes them incomparable.
   if (eps.adjustment_basis != null && eps.adjustment_basis !== "as_filed") return declined("diluted EPS is not on its as-filed share basis");
   const filedOn = eps.as_filed_on ?? eps.reported_at?.slice(0, 10) ?? null;
-  const splits = context.splits;
   if (filedOn === null) return declined("the diluted EPS filing date is not on file");
   if (splits?.status !== "ok" || !splitHistoryCovers(splits.checked_at, filedOn, context.zone)) return declined(`the split history is not verified through ${filedOn}`);
   if (splits.splits.some((split) => split.execution_date >= capture.captured_on && split.execution_date <= filedOn)) return declined(`a stock split executed from ${capture.captured_on} to ${filedOn}`);
   if ((eps.currency ?? "").trim().toUpperCase() !== "USD") return declined("diluted EPS is not in dollars, the consensus's unit");
-  const consensus = consensusValue(capture)!;
   // The reported figure at the capture's printed precision: equal there is in line.
-  const printed = capture.raw_value.replace(/[%,$\s]/gu, "").split(".")[1]?.length ?? 0;
   const reported = rationalFromDecimal(roundRational(rational(eps.value)!, printed))!;
   const order = compareRationals(reported, consensus);
-  const shown = context.shown.consensus.status === "ok" ? context.shown.consensus.data.ids[capture.capture_id] : undefined;
-  const id = shown ?? context.book.derived({
-    company: context.company, label: `Analyst consensus: ${capture.raw_label} (${capture.fiscal_period})`, period: `captured ${capture.captured_on}`,
-    value: consensus, unit: "per_share", formula: "attributed consensus as captured (eps_next_q); Finviz does not state its EPS basis; never a model input",
-    primary: null, operands: [], sources: [capture.source_id],
-  });
-  return { kind: order > 0 ? "beat" : order < 0 ? "miss" : "in_line", consensus: id };
+  return {
+    kind: order > 0 ? "beat" : order < 0 ? "gaap_below_consensus" : "in_line",
+    consensus: consensusId(),
+    basis: "gaap_vs_street",
+    basis_note: GAAP_VS_STREET_NOTE,
+  };
 }
 
 /** The section as the writer reads it: one line per release, newest first, then where the bars stop. */
 export function earningsReactionsMarkdown(data: EarningsReactions, tagged: (id: string) => string | null): string[] {
   const part = (figure: string | Declined, name: string) => (typeof figure === "string" ? `${name} ${tagged(figure)}` : `${name}: ${figure.text}`);
+  const formatCall = (call: ReactionRow["call"]): string => {
+    if (call === null) return "";
+    if (call.kind === "declined") return `; no beat or miss: ${call.text}`;
+    if (call.basis === "non_gaap_vs_street") {
+      return `; ${call.kind.replace("_", " ")} vs consensus ${tagged(call.consensus)} (non-GAAP diluted EPS ${tagged(call.reported_eps)})`;
+    }
+    const verdict = call.kind === "gaap_below_consensus" ? "GAAP EPS below consensus" : `${call.kind.replace("_", " ")} vs consensus`;
+    return `; ${verdict} ${tagged(call.consensus)} (${call.basis_note})`;
+  };
   const lines = data.rows.map((row) => {
     const move = row.move.kind === "value" ? `move ${tagged(row.move.id)} (close ${row.move.from} to close ${row.move.to})` : `move not measured: ${row.move.text}`;
     const figures = row.figures.kind === "value" ? `${part(row.figures.eps, "diluted EPS")}; ${part(row.figures.revenue_growth, "revenue growth")}` : row.figures.text;
-    const call = row.call === null ? "" : row.call.kind === "declined" ? `; no beat or miss: ${row.call.text}` : `; ${row.call.kind.replace("_", " ")} vs consensus ${tagged(row.call.consensus)}`;
-    return `- 8-K filed ${row.filed_on}${row.quarter ? `, ${row.quarter}` : ""}: ${move}; ${figures}${call}.`;
+    return `- 8-K filed ${row.filed_on}${row.quarter ? `, ${row.quarter}` : ""}: ${move}; ${figures}${formatCall(row.call)}.`;
   });
   const stop = data.unmeasured;
   const stopLine = stop === null
@@ -394,7 +455,7 @@ export function earningsReactionsMarkdown(data: EarningsReactions, tagged: (id: 
   const called = data.rows.some((row) => row.call !== null && row.call.kind !== "declined");
   return [
     "### Earnings-day reactions (8-K Item 2.02 releases, newest first; each move runs from the close before the filing date to the close of the first session after it, as the release's time of day is not on file; a beat or miss only against a consensus captured before the release)",
-    ...(called ? ["- Consensus is Finviz's \"EPS next Q\", whose EPS basis Finviz does not state (often adjusted); the reported figure is GAAP diluted EPS."] : []),
+    ...(called ? ["- Consensus is Finviz's \"EPS next Q\" (basis unstated, typically adjusted); compared against reported non-GAAP diluted EPS where reconciled, else GAAP diluted EPS with basis noted."] : []),
     ...lines,
     ...stopLine,
   ];

@@ -58,7 +58,7 @@ test("the reverse DCF solves the growth whose value per share is the price, and 
   assert.equal(solved.kind, "value");
   assert.equal(required_growth, `${(Number(roundRational(solved.required_growth, 3).coefficient) / 10).toFixed(1)}%`);
   const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
-  const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
+  const atSolved = valuePerShare(inputs, { share_change: solved.share_change.value, exit_multiple: solved.todays_multiple }, solved.required_growth);
   assert.equal(atSolved.kind, "value");
   assert.ok(Math.abs(Number(atSolved.text) - 178.4) < 0.05, atSolved.text);
   // The odds are the pinned table's own count for FY2026 revenue of $200B at that growth, with the table named and its archive after the cutoff said.
@@ -145,25 +145,31 @@ test("compute_valuation's output names the table each base rate read, and the wi
 });
 
 test("the sensitivity matrix values each growth and exit multiple exactly, with the margin of safety against the price", () => {
-  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["acme"], growth_rates: [0, 0.1, "0.2"], exit_multiples: [10, 20, 25] });
+  // Stated as no share change, so the hand-checked values below hold.
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["acme"], growth_rates: [0, 0.1, "0.2"], exit_multiples: [10, 20, 25], share_change: 0 });
   assert.equal(result.status, "ok");
   const acme = result.companies[0]!;
   assert.equal(acme.status, "ok");
   assert.deepEqual(acme.sensitivity.growth_rates, ["0.00%", "10.00%", "20.00%"]);
   assert.deepEqual(acme.sensitivity.exit_multiples, ["10.00x", "20.00x", "25.00x"]);
   // Checked independently with exact fractions: V(0, 10x) = 34.2387, V(10%, 20x) = 83.6214, V(20%, 25x) = 150.0144.
-  const shown = (cell: (typeof acme.sensitivity.cells)[number][number]) => ("declined" in cell ? cell : { value_per_share: cell.value_per_share, margin_of_safety: cell.margin_of_safety });
-  assert.deepEqual(shown(acme.sensitivity.cells[0]![0]!), { value_per_share: "$34.24", margin_of_safety: "-421.0%" });
-  assert.deepEqual(shown(acme.sensitivity.cells[1]![1]!), { value_per_share: "$83.62", margin_of_safety: "-113.3%" });
-  assert.deepEqual(shown(acme.sensitivity.cells[2]![2]!), { value_per_share: "$150.01", margin_of_safety: "-18.9%" });
-  // Each figure carries its exact decimal: the model's own value, and the margin on it.
+  const shown = (cell: (typeof acme.sensitivity.cells)[number][number]) => ("declined" in cell ? cell : { value_per_share: cell.value_per_share, margin_of_safety: cell.margin_of_safety, value_vs_price: cell.value_vs_price });
+  assert.deepEqual(shown(acme.sensitivity.cells[0]![0]!), { value_per_share: "$34.24", margin_of_safety: "-421.0%", value_vs_price: "-80.8%" });
+  assert.deepEqual(shown(acme.sensitivity.cells[1]![1]!), { value_per_share: "$83.62", margin_of_safety: "-113.3%", value_vs_price: "-53.1%" });
+  assert.deepEqual(shown(acme.sensitivity.cells[2]![2]!), { value_per_share: "$150.01", margin_of_safety: "-18.9%", value_vs_price: "-15.9%" });
+  // Each figure carries its exact decimal: the model's own value, the margin on it, and the conditional difference vs price.
   const valuation = DOSSIER.companies[0]!.valuation;
   assert.ok(valuation.status === "ok");
   const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
   const model = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: exact("20") }, exact("0.1"));
   assert.ok(model.kind === "value");
   const margin = multiplyRationals(divideRationals(addRationals(model.value, exact("-178.4"))!, model.value)!, exact("100"))!;
-  assert.deepEqual(acme.sensitivity.cells[1]![1], { value_per_share: "$83.62", value_per_share_exact: decimalText(model.value), margin_of_safety: "-113.3%", margin_of_safety_exact: decimalText(margin) });
+  const gap = multiplyRationals(divideRationals(subtractRationals(model.value, exact("178.4"))!, exact("178.4"))!, exact("100"))!;
+  assert.deepEqual(acme.sensitivity.cells[1]![1], {
+    value_per_share: "$83.62", value_per_share_exact: decimalText(model.value),
+    margin_of_safety: "-113.3%", margin_of_safety_exact: decimalText(margin),
+    value_vs_price: "-53.1%", value_vs_price_exact: decimalText(gap),
+  });
   assert.deepEqual(acme.at_exit_multiples.map((row) => row.exit_multiple), ["10.00x", "20.00x", "25.00x"]);
 });
 
@@ -267,7 +273,7 @@ test("at the growth solved for, the value splits into its three terms, and the e
   const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
   assert.ok(solved.kind === "value");
   const inputs = { call_date: "2026-08-31", listing_timezone: "America/New_York", free_cash_flow: exact("80000000000"), period_end: "2026-01-25", shares: exact("24300000000"), net_cash: exact("32000000000"), price: exact("178.4"), price_date: "2026-08-31", currency: { reporting: "USD", price: "USD" }, required_return: exact("0.1") };
-  const atSolved = valuePerShare(inputs, { share_change: exact("0"), exit_multiple: solved.todays_multiple }, solved.required_growth);
+  const atSolved = valuePerShare(inputs, { share_change: solved.share_change.value, exit_multiple: solved.todays_multiple }, solved.required_growth);
   assert.ok(atSolved.kind === "value");
   const { cash_flows, exit, net_cash } = solved.parts;
   assert.deepEqual(addRationals(addRationals(cash_flows, exit)!, net_cash), atSolved.value, "the three terms are V at the required growth, exactly");
@@ -286,7 +292,7 @@ test("at the growth solved for, the value splits into its three terms, and the e
 test("the year-5 FCF margin the price requires grows revenue at the median five-year revenue growth of its base-rate bucket", () => {
   const valuation = FROZEN.companies[0]!.valuation;
   assert.ok(valuation.status === "ok");
-  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1" });
+  const solved = reverseDcf(valuation.data.inputs!, { required_return: "0.1", share_change: "0" });
   assert.ok(solved.kind === "value" && solved.implied_fcf_margin.kind === "value");
   const median = growthBaseRate(PINNED, "revenue", exact("200000000000"), exact("0"));
   assert.ok(median.kind === "value");
@@ -487,4 +493,66 @@ test("a conservative end the liabilities ceiling closes is loose: it decides not
   const lines = computeValuation(withheldDossier(faceRead({ off_face_debt_lines: ["LongTermDebtCurrent"] })), { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
   const [summed] = lines.status === "ok" ? lines.companies : [];
   assert.ok(summed?.status === "ok" && summed.approximate_note!.includes("judge on this end"), JSON.stringify(summed));
+});
+
+test("value_vs_price uses price as the denominator so overvalued and negative-equity-value cells do not diverge", () => {
+  // Net debt larger than operating value produces a negative V per share; margin_of_safety is null while value_vs_price stays bounded.
+  const levered = ROWS.map((row) => (row.metric_key === "long_term_debt_noncurrent" ? { ...row, value: "5000000000000" } : row));
+  const dossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(levered, { price: PRICE, splits: SPLITS })] });
+  const result = computeValuation(dossier, { tickers_or_issuers: ["ACME"], growth_rates: [0], exit_multiples: [10] });
+  assert.equal(result.status, "ok");
+  const acme = result.companies[0]!;
+  assert.equal(acme.status, "ok");
+  const cell = acme.sensitivity.cells[0]![0]!;
+  assert.ok(!("declined" in cell));
+  assert.equal(cell.margin_of_safety, null);
+  assert.equal(cell.margin_of_safety_exact, null);
+  assert.ok(Number(cell.value_per_share_exact) < 0);
+  // (V - P) / P < -100% and finite.
+  assert.ok(Number(cell.value_vs_price_exact) < -100);
+  assert.match(cell.value_vs_price, /^-\d+\.\d%$/u);
+});
+
+test("an omitted share_change defaults to last fiscal year's SBC / market cap at the Call date, basis judgment (ADR 0006)", () => {
+  const result = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
+  assert.equal(result.status, "ok");
+  const acme = result.companies[0]!;
+  assert.equal(acme.status, "ok");
+  // SBC = $4B, market cap = $178.40 * 24.3B = $4,335.12B -> 0.0922696488% a year.
+  const expectedDilution = divideRationals(exact("4000000000"), multiplyRationals(exact("178.4"), exact("24300000000"))!)!;
+  assert.equal(acme.share_change, "0.09%");
+  assert.equal(acme.share_change_exact, decimalText(expectedDilution));
+  assert.equal(acme.share_change_from.basis, "judgment");
+  assert.ok(!("default_share_change" in acme), "the applied value is reported, not a separate suggestion");
+
+  // A stated share_change, 0 included, is applied as stated.
+  const stated = computeValuation(DOSSIER, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20], share_change: 0 });
+  assert.equal(stated.status, "ok");
+  const statedAcme = stated.companies[0]!;
+  assert.equal(statedAcme.status, "ok");
+  assert.equal(statedAcme.share_change, "0.00%");
+  assert.equal(statedAcme.share_change_from.basis, "stated");
+  const dilutedCell = acme.sensitivity.cells[0]![0]!;
+  const undilutedCell = statedAcme.sensitivity.cells[0]![0]!;
+  assert.ok(!("declined" in dilutedCell) && !("declined" in undilutedCell));
+  assert.ok(Number(dilutedCell.value_per_share_exact) < Number(undilutedCell.value_per_share_exact));
+
+  // The dossier's reverse DCF applies the same default.
+  const solved = reverseDcf(acme.inputs, { required_return: "0.1" });
+  assert.equal(solved.kind, "value");
+  assert.deepEqual([solved.share_change.value, solved.share_change.basis], [expectedDilution, "judgment"]);
+  const undiluted = reverseDcf(acme.inputs, { required_return: "0.1", share_change: "0" });
+  assert.equal(undiluted.kind, "value");
+  assert.equal(undiluted.share_change.basis, "stated");
+  assert.equal(compareRationals(solved.required_growth, undiluted.required_growth), 1);
+
+  // Without SBC on file the default is no share change, and it says why.
+  const noSbcDossier = buildTurnDossier({ as_of: AS_OF, companies: [companyRead(ROWS.filter((row) => row.metric_key !== "stock_based_compensation"), { price: PRICE, splits: SPLITS })] });
+  const noSbc = computeValuation(noSbcDossier, { tickers_or_issuers: ["ACME"], growth_rates: [0.1], exit_multiples: [20] });
+  assert.equal(noSbc.status, "ok");
+  const noSbcAcme = noSbc.companies[0]!;
+  assert.equal(noSbcAcme.status, "ok");
+  assert.equal(noSbcAcme.share_change, "0.00%");
+  assert.equal(noSbcAcme.share_change_from.basis, "not_on_file");
+  assert.match(noSbcAcme.share_change_from.text, /stock-based compensation/u);
 });

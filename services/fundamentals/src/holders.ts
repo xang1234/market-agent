@@ -45,6 +45,11 @@ export type InsiderTransaction = {
   value: number | null;
 };
 
+// Who supplied an envelope's rows: SEC filings (13F institutional, Form 4 insider), the yfinance
+// dev provider, or the dev fixtures. One envelope holds one provider's rows.
+export const HOLDERS_PROVIDERS = ["sec", "yfinance", "fixture"] as const;
+export type HoldersProvider = (typeof HOLDERS_PROVIDERS)[number];
+
 export type InstitutionalHoldersEnvelope = {
   subject: IssuerSubjectRef;
   family: "holders";
@@ -53,6 +58,7 @@ export type InstitutionalHoldersEnvelope = {
   holders: ReadonlyArray<InstitutionalHolder>;
   as_of: string;
   source_id: UUID;
+  provider: HoldersProvider;
 };
 
 export type InsiderHoldersEnvelope = {
@@ -63,6 +69,7 @@ export type InsiderHoldersEnvelope = {
   holders: ReadonlyArray<InsiderTransaction>;
   as_of: string;
   source_id: UUID;
+  provider: HoldersProvider;
 };
 
 export type HoldersEnvelope = InstitutionalHoldersEnvelope | InsiderHoldersEnvelope;
@@ -73,6 +80,7 @@ export type InstitutionalHoldersEnvelopeInput = {
   holders: ReadonlyArray<InstitutionalHolder>;
   as_of: string;
   source_id: UUID;
+  provider: HoldersProvider;
 };
 
 export type InsiderHoldersEnvelopeInput = {
@@ -81,6 +89,7 @@ export type InsiderHoldersEnvelopeInput = {
   holders: ReadonlyArray<InsiderTransaction>;
   as_of: string;
   source_id: UUID;
+  provider: HoldersProvider;
 };
 
 export function freezeInstitutionalHoldersEnvelope(
@@ -90,6 +99,9 @@ export function freezeInstitutionalHoldersEnvelope(
   assertCurrency(input.currency, "institutionalHolders.currency");
   assertIso8601Utc(input.as_of, "institutionalHolders.as_of");
   assertUuid(input.source_id, "institutionalHolders.source_id");
+  if (!(HOLDERS_PROVIDERS as ReadonlyArray<string>).includes(input.provider)) {
+    throw new Error(`institutionalHolders.provider: must be one of ${HOLDERS_PROVIDERS.join(", ")}`);
+  }
   if (!Array.isArray(input.holders)) {
     throw new Error("institutionalHolders.holders: must be an array");
   }
@@ -125,6 +137,7 @@ export function freezeInstitutionalHoldersEnvelope(
     holders: Object.freeze(frozen),
     as_of: input.as_of,
     source_id: input.source_id,
+    provider: input.provider,
   });
 }
 
@@ -135,6 +148,9 @@ export function freezeInsiderHoldersEnvelope(
   assertCurrency(input.currency, "insiderHolders.currency");
   assertIso8601Utc(input.as_of, "insiderHolders.as_of");
   assertUuid(input.source_id, "insiderHolders.source_id");
+  if (!(HOLDERS_PROVIDERS as ReadonlyArray<string>).includes(input.provider)) {
+    throw new Error(`insiderHolders.provider: must be one of ${HOLDERS_PROVIDERS.join(", ")}`);
+  }
   if (!Array.isArray(input.holders)) {
     throw new Error("insiderHolders.holders: must be an array");
   }
@@ -152,6 +168,7 @@ export function freezeInsiderHoldersEnvelope(
     holders: Object.freeze(frozen),
     as_of: input.as_of,
     source_id: input.source_id,
+    provider: input.provider,
   });
 }
 

@@ -143,16 +143,24 @@ test("capture:consensus writes one dated row per field, appends nothing on a sam
   const errors: string[] = [];
   const logged = { ...quiet, error: (message: string) => errors.push(message) };
   for (const tickers of [null, ["NEW", "TWOB"]]) {
+    await db.query(`delete from consensus_captures`);
     fetched.length = 0;
     errors.length = 0;
     const ambiguous = await captureConsensus(db, sidecar("2.90"), { ...options, log: logged, tickers });
-    assert.deepEqual(fetched, tickers ? [] : ["AAPL:XNAS", "CAL:XNYS"], "an ambiguous ticker or issuer is never fetched");
-    assert.deepEqual(ambiguous, { inserted: tickers ? 0 : 14, failures: 2, blocked: false });
+    assert.deepEqual(
+      fetched,
+      tickers ? ["TWOA:XNYS"] : ["AAPL:XNAS", "CAL:XNYS", "TWOA:XNYS"],
+      "a multi-issuer ticker is never fetched, while a dual-class issuer captures on its canonical listing",
+    );
+    assert.deepEqual(ambiguous, { inserted: tickers ? 7 : 21, failures: 1, blocked: false });
     assert.deepEqual(errors, [
       "NEW: active US listings belong to more than one issuer (36000000-0000-4000-8000-000000000003, 36000000-0000-4000-8000-000000000006); captured for none",
-      "TWOA, TWOB: issuer 36000000-0000-4000-8000-000000000007 has more than one active US listing; captured for none",
     ]);
-    assert.deepEqual([...new Set((await rows()).map((row) => row.ticker))], ["AAPL", "CAL"], "the unambiguous issuers are captured");
+    assert.deepEqual(
+      [...new Set((await rows()).map((row) => row.ticker))],
+      tickers ? ["TWOA"] : ["AAPL", "CAL", "TWOA"],
+      "dual-class issuers capture on their canonical primary listing",
+    );
   }
 });
 
@@ -194,14 +202,18 @@ test("a turn's consensus fetch captures its one issuer's listing for the day, an
   assert.equal((await hydrate(1, new Date("2026-11-10T00:00:01Z"))).status, "stored", "the next day's is its own capture");
 
   fetched.length = 0;
-  for (const n of [2, 4]) {
-    const outcome = await hydrate(n);
-    assert.equal(outcome.status, "empty");
-    assert.match(outcome.status === "empty" ? outcome.reason : "", /captured for none/u);
-  }
+  const dualClassOutcome = await hydrate(4);
+  assert.equal(dualClassOutcome.status, "stored");
+  assert.equal(dualClassOutcome.status === "stored" && dualClassOutcome.rows.length, 7);
+  assert.deepEqual(fetched, ["TWOA"], "a dual-class issuer hydrates on its canonical primary US listing");
+
+  fetched.length = 0;
+  const dupOutcome = await hydrate(2);
+  assert.equal(dupOutcome.status, "empty");
+  assert.match(dupOutcome.status === "empty" ? dupOutcome.reason : "", /captured for none/u);
   assert.deepEqual(await hydrate(5), { status: "empty", reason: "no_us_listing" });
   assert.deepEqual(await hydrateIssuerConsensus(db, sidecar, { issuerId: GOLDEN_ISSUER_IDS.AAPL, now: () => NOW }), { status: "empty", reason: "frozen_issuer" });
-  assert.deepEqual(fetched, [], "an ambiguous, unlisted or frozen issuer is never fetched");
+  assert.deepEqual(fetched, [], "a multi-issuer ticker, unlisted or frozen issuer is never fetched");
 
   await db.query(`delete from consensus_captures`);
   answer = async () => ({ status: "unavailable", reason: "missing_coverage", retryable: false, detail: "finviz: no page for ZVIA" });

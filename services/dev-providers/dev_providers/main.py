@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,17 +17,47 @@ from .yfinance_provider import YFinanceProvider
 
 PROVIDER_TIMEOUT_SECONDS = 4
 NEGATIVE_TTL_SECONDS = 60
+DEFAULT_MAX_WORKERS = 2
+DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES = 1024
 # finvizfinance retries a Cloudflare wall, a 429 and 5xx itself (4 attempts, backoff
 # capped at 8s), so a consensus read waits past that before it calls Finviz down.
 FINVIZ_CONSENSUS_TIMEOUT_SECONDS = 75
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        parsed = int(raw.strip())
+    except ValueError:
+        return default
+    return parsed if parsed >= 1 else default
+
+
+def _max_workers(provider_env_name: str, default: int = DEFAULT_MAX_WORKERS) -> int:
+    if os.environ.get(provider_env_name, "").strip():
+        return _positive_int_env(provider_env_name, default)
+    return _positive_int_env("DEV_PROVIDERS_MAX_WORKERS", default)
+
+
+NEGATIVE_CACHE_MAX_ENTRIES = _positive_int_env(
+    "DEV_PROVIDERS_NEGATIVE_CACHE_MAX_ENTRIES",
+    DEFAULT_NEGATIVE_CACHE_MAX_ENTRIES,
+)
+
 app = FastAPI(title="market-agent dev providers")
 _provider = YFinanceProvider()
 _finviz_provider = FinvizProvider()
 _provider_executors = {
-    "yfinance": ThreadPoolExecutor(max_workers=2, thread_name_prefix="dev-provider-yfinance"),
-    "finviz": ThreadPoolExecutor(max_workers=2, thread_name_prefix="dev-provider-finviz"),
+    "yfinance": ThreadPoolExecutor(
+        max_workers=_max_workers("DEV_PROVIDERS_YFINANCE_MAX_WORKERS"),
+        thread_name_prefix="dev-provider-yfinance",
+    ),
+    "finviz": ThreadPoolExecutor(
+        max_workers=_max_workers("DEV_PROVIDERS_FINVIZ_MAX_WORKERS"),
+        thread_name_prefix="dev-provider-finviz",
+    ),
 }
 _negative_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
@@ -323,18 +354,32 @@ def _unavailable(exc: ProviderUnavailable) -> dict[str, Any]:
     }
 
 
+def _prune_negative_cache(now: float) -> None:
+    cap = max(1, NEGATIVE_CACHE_MAX_ENTRIES)
+    expired = [key for key, (expires_at, _) in _negative_cache.items() if expires_at <= now]
+    for key in expired:
+        _negative_cache.pop(key, None)
+    while len(_negative_cache) > cap:
+        oldest = next(iter(_negative_cache))
+        _negative_cache.pop(oldest, None)
+
+
 def _negative_cache_get(key: str) -> dict[str, Any] | None:
+    now = time.monotonic()
     entry = _negative_cache.get(key)
     if not entry:
         return None
     expires_at, envelope = entry
-    if expires_at <= time.monotonic():
-        _negative_cache.pop(key, None)
+    if expires_at <= now:
+        _prune_negative_cache(now)
         return None
     return envelope
 
 
 def _cache_unavailable(key: str, exc: ProviderUnavailable) -> dict[str, Any]:
+    now = time.monotonic()
     envelope = _unavailable(exc)
-    _negative_cache[key] = (time.monotonic() + NEGATIVE_TTL_SECONDS, envelope)
+    _negative_cache.pop(key, None)
+    _negative_cache[key] = (now + NEGATIVE_TTL_SECONDS, envelope)
+    _prune_negative_cache(now)
     return envelope

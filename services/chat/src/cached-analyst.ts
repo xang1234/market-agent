@@ -20,7 +20,7 @@ import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import type { JsonObject, JsonValue } from "../../shared/src/json.ts";
 import { isUuid } from "./chat-ids.ts";
-import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId, resolveDossierCitations } from "./citation-resolver.ts";
+import { buildDossierRichTextBlock, chartSeriesRefs, dossierAnswerBlockId, materialDrifts, resolveDossierCitations, type MaterialDrift } from "./citation-resolver.ts";
 import {
   ANALYST_AGENT_BUNDLE_ID,
   labelList,
@@ -80,7 +80,7 @@ export const ANALYST_REASONING_LEVELS: ReadonlyArray<LlmReasoningLevel> = Object
 
 export function resolveAnalystReasoning(env: Record<string, string | undefined> = process.env): LlmReasoningLevel {
   const raw = env.CHAT_ANALYST_REASONING?.trim().toLowerCase();
-  if (!raw) return "low";
+  if (!raw) return "medium";
   if ((ANALYST_REASONING_LEVELS as ReadonlyArray<string>).includes(raw)) return raw as LlmReasoningLevel;
   throw new Error(`CHAT_ANALYST_REASONING must be one of ${ANALYST_REASONING_LEVELS.join(", ")} (got ${JSON.stringify(env.CHAT_ANALYST_REASONING)})`);
 }
@@ -195,7 +195,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
   const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
-  const reasoning = deps.reasoning?.() ?? "low";
+  const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);
   const request = {
@@ -232,26 +232,37 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   checkSignal(signal);
   const dossier = turn.live();
   // A figure the model restates from what it read this turn is not made up: its dossier, the
-  // conversation, the tools and each call's arguments and result.
+  // conversation, and each tool call's arguments and result.
   const known = knownFigures([
-    dossierText, JSON.stringify(TOOLS), question, ...earlier.map((message) => message.text),
+    dossierText, question, ...earlier.map((message) => message.text),
     ...loop.steps.flatMap((taken) => [
       JSON.stringify((taken.reply.toolCalls ?? []).map((item) => ({ name: item.name, arguments: item.arguments }))),
       ...taken.results.map((result) => result.content),
     ]),
   ]);
-  const audit = (draft: string) => (draft ? auditAnswerProse({ markdown: draft, dossier, resolved: resolveDossierCitations(draft, dossier), known }) : []);
+  const audit = (draft: string): AnswerFailure[] => {
+    if (!draft) return [];
+    const resolved = resolveDossierCitations(draft, dossier);
+    return [...auditAnswerProse({ markdown: draft, dossier, resolved, known }), ...materialDrifts(draft, resolved, dossier)];
+  };
   // A loop stopped at its step cap last asked for tools, so its text is no answer.
   const draft = loop.stop === "step_cap" ? "" : loop.steps.at(-1)?.reply.text.trim() ?? "";
   let answer = { written: draft, truncated: loop.stop === "truncated", failures: audit(draft), by: loop.steps.at(-1)?.reply.deployment, steps: loop.steps };
   if (answer.failures.length > 0) {
-    const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, prose, signal);
+    // Clear the failed draft from the live stream immediately, buffer the repair response,
+    // and only emit repaired prose once the audit passes with zero failures.
+    prose?.onTextReset();
+    const reply = await repairDraft(router, { ...request, messages: loop.messages }, answer.failures, signal);
     if (reply !== null) {
       const steps = [...loop.steps, { reply, results: [] }];
       const text = reply.text.trim();
-      answer = text && !reply.truncated && !reply.toolCalls?.length
-        ? { written: text, truncated: false, failures: audit(text), by: reply.deployment, steps }
-        : { ...answer, steps };
+      if (text && !reply.truncated && !reply.toolCalls?.length) {
+        const failures = audit(text);
+        answer = { written: text, truncated: false, failures, by: reply.deployment, steps };
+        if (failures.length === 0) prose?.onTextDelta(text);
+      } else {
+        answer = { ...answer, steps };
+      }
     }
   }
 
@@ -270,8 +281,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const readCalls = toolCalls.filter((entry) => entry.status === "ok").map((entry) => entry.tool_call_id);
   const charted = chartSeriesRefs(charts);
   const namedIssuerIds = new Set(companies.named.map((company) => company.issuer_id));
+  const primarySubjectRefs = companies.named.map((company) => ({ kind: "issuer", id: company.issuer_id }));
   const blocksOf = (dropped?: DroppedClaims) => {
-    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
+    const built = buildDossierRichTextBlock({ snapshot_id: snapshotId, as_of: finalAsOf, markdown, dossier, subject_refs: primarySubjectRefs, ...(dropped ? { dropped } : {}), includeSeriesRefs: charted, tool_call_ids: readCalls });
     if (dropped === undefined && built.warnings.length > 0) {
       console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
     }
@@ -289,7 +301,6 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   if (deps.logToolCalls) await raceSignal(signal, deps.logToolCalls(context.threadId, toolCalls));
 
   checkSignal(signal);
-  const named = new Map(companies.named.map((company) => [company.issuer_id, company.label]));
   const scope = scoping
     ? await raceSignal(signal, scoping)
       .catch((reason: unknown) => {
@@ -310,8 +321,9 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     ...(prose?.began() ? { streamed_block_id: answerBlockId } : {}),
     ...(last ? { answered_by: `${last.channel}/${last.model}` } : {}),
     answer_usage: answerUsage(answer.steps),
-    // A peer the model read is carried as an auto-selected one, with no label (research-scope.ts).
-    ...(scope ? { research_scope: { ...scope, companies: dossier.companies.map((company) => (named.has(company.issuer_id) ? { issuer_id: company.issuer_id, label: named.get(company.issuer_id)! } : { issuer_id: company.issuer_id })) } } : {}),
+    // Keep research_scope.companies focused on the primary companies the user asked about,
+    // so mid-turn auto-fetched peers do not leak into subsequent turns.
+    ...(scope ? { research_scope: { ...scope, companies: companies.named.map((company) => ({ issuer_id: company.issuer_id, label: company.label })) } } : {}),
   };
 }
 
@@ -418,24 +430,27 @@ const INSTRUCTIONS = [
   "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
+// What fails a draft: a figure its prose misstates (prose-audit.ts), or one whose size drifted from its tag (citation-resolver.ts).
+type AnswerFailure = AuditFailure | MaterialDrift;
+
+// How a rerun's tag labels name the share change it applied (valuation-tool.ts, ShareChange).
+const SHARE_CHANGE_BASIS = { stated: "as stated", judgment: "last fiscal year's SBC / market cap, judgment", not_on_file: "SBC not on file" } as const;
+
 // One more call on the same cached prefix, the draft and what the audit found in it, for a draft
-// without those failures. A failed call leaves the draft and its failures as they are.
+// without those failures. Buffered completely so unverified repair tokens never stream to the reader.
 async function repairDraft(
   router: ControlledRouter,
   request: LlmChatRequest,
-  failures: ReadonlyArray<AuditFailure>,
-  prose: ReturnType<typeof liveProse> | null,
+  failures: ReadonlyArray<AnswerFailure>,
   signal: AbortSignal,
 ): Promise<LlmRouterResult | null> {
-  // The reader stops seeing the draft the audit failed.
-  prose?.onTextReset();
   const note = [
     "Your answer states figures that no tag or source backs:",
     ...failures.map((failure) => `- ${failure.detail}`),
-    "Rewrite the whole answer. Give each figure the tag of the entry it comes from, with that entry's company and period, or say it is your own estimate, or leave it out. Call no tools.",
+    "Rewrite the whole answer. Give each figure the exact value and tag of the entry it comes from, with that entry's company, period, and matching prose, or say it is your own estimate, or leave it out. Call no tools.",
   ].join("\n");
   try {
-    return await raceSignal(signal, router.complete({ ...request, messages: [...request.messages, { role: "user", content: note }] }, prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : undefined));
+    return await raceSignal(signal, router.complete({ ...request, messages: [...request.messages, { role: "user", content: note }] }));
   } catch (reason) {
     if (!(reason instanceof LlmRouterError || reason instanceof LlmProviderError)) throw reason;
     console.warn("[chat] the analyst's repair call failed; the draft keeps its audit failures", reason);
@@ -464,7 +479,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
         tickers_or_issuers: { type: "array", items: { type: "string" }, minItems: 1, maxItems: MAX_DOSSIER_COMPANIES, description: "Companies in the dossier, by ticker." },
         exit_multiples: numbers("Year-5 exit multiples of FCF, e.g. [15, 20]."),
         required_return: { type: "number", description: "Annual hurdle rate as a fraction: 0.1 is 10%." },
-        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
+        share_change: { type: "number", minimum: 0, description: "Annual gross share dilution from issuance (such as stock-based compensation) as a fraction compounded over five years, before subtracting any buybacks: 0 is none, 0.02 is 2%/yr issuance. Omitted, it is last fiscal year's stock-based compensation / market cap at the price date (ADR 0006, judgment), or none when that is not on file; each run says the share change it applied and why. Buybacks are paid from the FCF already valued, so never net buybacks against issuance and never pass a negative value." },
         growth_rates: numbers("Annual FCF growth rates as fractions for the grid, e.g. [0, 0.1, 0.2]."),
       },
       required: ["tickers_or_issuers"],
@@ -557,7 +572,7 @@ export function tagValuation(dossier: TurnDossier, result: Extract<ValuationTool
     const ends = held.valuation.data.approximate?.end_labels;
     const suffix = certified || !ends ? "" : `, approximate (${company.basis === "approximate_conservative" ? ends.conservative : ends.optimistic})`;
     const period = `at the ${company.price_date} price`;
-    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change`;
+    const assumptions = `5 years, ${company.required_return} required return, ${company.share_change} a year share change, ${SHARE_CHANGE_BASIS[company.share_change_from.basis]}`;
     const entry = (label: string, entryPeriod: string, value_text: string, numeric_value: string, unit: DossierUnit, formula: string, restsOn: DerivedProvenance = provenance) => tag({
       kind: "derived", company: company.company, issuer_id: company.issuer_id, label: `${label}${suffix}`, period: entryPeriod, value_text, numeric_value, unit,
       formula: `${VALUATION_MODEL_VERSION}: ${formula}`, primary_fact_id: null, ...restsOn,
