@@ -482,7 +482,7 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
     return declined("numeric_limit_exceeded", "valuation outputs exceeded exact-arithmetic limits");
   }
 
-  const impliedIrr = solveImpliedIrr(discountAt, currentPrice);
+  const impliedIrr = solveImpliedIrr(discountAt, currentPrice, projectedCashFlowsPerShare);
 
   const inputs: DriverValue[] = [
     givenValue("Base revenue", req.base_revenue, baseRevenue, "currency", currency),
@@ -524,7 +524,13 @@ function computeOperatingDrivers(req: OperatingDriversRequest): OperatingDrivers
 function solveImpliedIrr(
   discountAt: (rate: ExactRational) => Readonly<{ vps: ExactRational }> | null,
   currentPrice: ExactRational,
+  cashFlows: ReadonlyArray<ExactRational>,
 ): ImpliedIrrResult {
+  // With every flow non-negative (the exit value is positive), V(r) falls as r rises, so one root at most. A negative
+  // year can make V dip and recover between the bracket's ends, which comparing the ends cannot see.
+  if (cashFlows.some((flow) => rationalSign(flow) < 0)) {
+    return { status: "declined", reason_code: "non_monotonic", text: "A projected year's cash flow is negative, so value need not fall as the discount rate rises and no single IRR applies." };
+  }
   const atLow = discountAt(IRR_LOW);
   const atHigh = discountAt(IRR_HIGH);
   if (atLow === null || atHigh === null) {

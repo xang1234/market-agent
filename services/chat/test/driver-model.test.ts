@@ -120,6 +120,31 @@ test("operating_drivers: 5-year exact-rational projection with flat margins, zer
   assert.ok(Math.abs(Number(atFair.implied_irr.irr.numeric_value) - 10) <= 0.01);
 });
 
+test("operating_drivers: a path with a negative year's cash flow declines its IRR, since value need not fall as the rate rises", () => {
+  // Capex at 30% of revenue: FCF = 15% + 5% - 30% = -10% of revenue each year, while the EBITDA exit stays positive.
+  const burning = computeDriverModel({
+    mode: "operating_drivers",
+    horizon_years: 5,
+    base_revenue: filed("100"),
+    revenue_growth: "0.10",
+    target_operating_margin: "0.20",
+    operating_margin_fade: "flat",
+    da_pct_revenue: "0.05",
+    capex_pct_revenue: "0.30",
+    cash_tax_rate: "0.25",
+    exit_metric: "ev_to_ebitda",
+    exit_multiple: assumed("10"),
+    shares: filed("10"),
+    net_cash: filed("25"),
+    current_price: observed("20"),
+  });
+  assert.equal(burning.status, "ok");
+  if (burning.status !== "ok" || burning.mode !== "operating_drivers") return;
+  assert.ok(Number(burning.years[0]!.fcf.numeric_value) < 0);
+  assert.equal(burning.implied_irr.status, "declined");
+  assert.equal(burning.implied_irr.status === "declined" ? burning.implied_irr.reason_code : null, "non_monotonic");
+});
+
 test("operating_drivers: 3-year per-year growth path, linear margin fade, share dilution, and the FCF exit", () => {
   const result = computeDriverModel({
     mode: "operating_drivers",
