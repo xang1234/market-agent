@@ -59,6 +59,7 @@ import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures, requestedListingsOf } from "./perf-block.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from "./subjects.ts";
+import type { ConversationMessage } from "./thread-context.ts";
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
 import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
@@ -76,7 +77,7 @@ export type CachedAnalystDeps = Readonly<{
   asOf: () => string;
   // The frozen data modes' prices, charted whatever their age (perf-block.ts).
   frozenPrices?: boolean;
-  conversation?: (threadId: string) => Promise<ReadonlyArray<{ role: string; text: string }>>;
+  conversation?: (threadId: string) => Promise<ReadonlyArray<ConversationMessage>>;
   logToolCalls?: (threadId: string, calls: ReadonlyArray<ChatAnalystToolCall>) => Promise<void>;
   reasoning?: () => LlmReasoningLevel;
   turnMs?: number;
@@ -248,9 +249,10 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   checkSignal(signal);
   const dossier = turn.live();
   // A figure the model restates from what it read this turn is not made up: its dossier, the
-  // conversation, and each tool call's arguments and result.
+  // conversation, and each tool call's arguments and result. An earlier Pod IC memo's figures are
+  // the agent's opinion (ADR 0007): only another Pod IC turn may restate them.
   const known = knownFigures([
-    dossierText, question, ...earlier.map((message) => message.text),
+    dossierText, question, ...earlier.map((message) => (podIc ? message.text : message.withoutOpinion ?? message.text)),
     ...loop.steps.flatMap((taken) => [
       JSON.stringify((taken.reply.toolCalls ?? []).map((item) => ({ name: item.name, arguments: item.arguments }))),
       ...taken.results.map((result) => result.content),

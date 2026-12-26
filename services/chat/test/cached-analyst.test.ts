@@ -13,7 +13,7 @@ import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
 import { cachedAnalystRunner, POD_IC_TOOLS, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
-import { AGENT_OPINION, conversationText } from "../src/thread-context.ts";
+import { AGENT_OPINION, conversationMessage, conversationText } from "../src/thread-context.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import { buildTurnDossier } from "../src/dossier.ts";
@@ -1161,6 +1161,27 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.ok(deepResult !== null && typeof deepResult === "object");
     assert.equal(deepRouter.sent.length, 7);
     assert.match(prose(deepResult.blocks[0]!), /Completed deep IC review/u);
+  });
+
+  await t.test("a figure from an earlier Pod IC memo is not known to a factual follow-up, and is to a Pod IC one (#975)", async () => {
+    const memo = [{ kind: "rich_text", segments: [{ type: "text", text: "Long NVDA: value per share $987.65, implied IRR 23.4%." }], agent_opinion: true }];
+    const question = "What is NVDA worth per share?";
+    const restated = () => ({ text: "NVDA is worth $987.65 per share, with an implied IRR of 23.4%." });
+    const followUp = async (mode: ChatTurnRunContext["mode"]) => {
+      const router = scripted([restated, restated]);
+      const result = await agentOf(router, {
+        conversation: async () => [{ role: "user", text: "Pitch NVDA" }, conversationMessage("assistant", memo), { role: "user", text: question }],
+      })({
+        threadId: randomUUID(), runId: randomUUID(), turnId: randomUUID(), userId: USER_ID, userIntent: question, mode,
+        subjectPreResolutions: await resolvedIn("NVDA"), emit: () => ({ type: "noop" }) as never,
+      });
+      assert.ok(result !== null && typeof result === "object");
+      return result.verification;
+    };
+    const factual = await followUp(undefined);
+    assert.equal(factual.ok, false);
+    assert.deepEqual((factual as { failures: ReadonlyArray<Record<string, unknown>> }).failures.map((failure) => [failure.kind, failure.figure]), [["untagged_figure", "$987.65"], ["untagged_figure", "23.4%"]]);
+    assert.deepEqual(await followUp("pod_ic"), { ok: true });
   });
 });
 
