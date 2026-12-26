@@ -397,3 +397,13 @@ test("replay matches a live_prose=1 request against a capture recorded before li
   const resumed = attachReplay({ method: "GET", path: `/v1/chat/threads/${THREAD}/stream`, query: resumedQuery, body: "" });
   assert.equal(resumed?.status, 200);
 });
+
+test("replay matches a turn that names its factual mode against a capture recorded before turns named one (ADR 0007)", () => {
+  const replay = createReplay(FIXTURE);
+  replay({ method: "POST", path: "/v1/chat/threads", query: "", body: json({ title: "" }) });
+  const myMsg = randomUUID();
+  const posted = replay({ method: "POST", path: `/v1/chat/threads/${THREAD}/messages`, query: "", body: json({ message_id: myMsg, content: intent, mode: "factual" }) });
+  assert.equal(posted?.status, 201);
+  const query = new URLSearchParams({ run_id: randomUUID(), turn_id: myMsg, user_intent: intent, mode: "factual", user_id: USER, live_prose: "1" }).toString();
+  assert.equal(replay({ method: "GET", path: `/v1/chat/threads/${THREAD}/stream`, query, body: "" })?.status, 200);
+});

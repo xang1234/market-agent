@@ -165,7 +165,8 @@ npm test         # contract + AAPL FY2024 income statement verification
   capex one is, later filings included. Interest expense is certified from
   `InterestExpense`, or from `InterestExpenseNonoperating` (added in the 2024
   taxonomy) for a filing that tags only that, with a
-  `nonoperating_interest_expense` inference. Depreciation and amortization is
+  `nonoperating_interest_expense` inference, or from `InterestExpenseDebt`
+  (interest on debt alone) with a `debt_interest_expense` inference. Depreciation and amortization is
   the cash flow add-back, `DepreciationDepletionAndAmortization`, or for a
   filing that tags only a narrower line, `DepreciationAndAmortization` (MCD)
   with a `without_depletion_da` inference or `Depreciation` (UNP) with a

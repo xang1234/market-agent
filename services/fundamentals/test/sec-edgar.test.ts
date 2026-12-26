@@ -1499,3 +1499,132 @@ test("SEC_METRIC_KEYS_BY_FAMILY places every mapped metric_key in exactly one fa
     assert.equal(families.length, 1, `expected "${metricKey}" in exactly one family`);
   }
 });
+
+test("extractStatement extracts expanded opex, working capital, EV-bridge, operating lease, and acquisitions metrics", () => {
+  const flow = (val: number, accn = "0000001001-26-000001") => ({
+    start: "2025-01-01",
+    end: "2025-12-31",
+    val,
+    val_token: String(val),
+    accn,
+    fy: 2025,
+    fp: "FY",
+    form: "10-K",
+    filed: "2026-02-20",
+  });
+  const instant = (val: number, end = "2025-12-31", accn = "0000001001-26-000001") => ({
+    end,
+    val,
+    val_token: String(val),
+    accn,
+    fy: 2025,
+    fp: "FY",
+    form: "10-K",
+    filed: "2026-02-20",
+  });
+  const concept = (values: ReadonlyArray<ReturnType<typeof flow> | ReturnType<typeof instant>>) => ({
+    label: "",
+    description: "",
+    units: { USD: values },
+  });
+
+  const facts: SecCompanyFacts = {
+    cik: 1001,
+    entityName: "Expanded Accounting Corp.",
+    facts: {
+      "us-gaap": {
+        Revenues: concept([flow(10_000_000)]),
+        ResearchAndDevelopmentExpense: concept([flow(1_500_000)]),
+        SellingGeneralAndAdministrativeExpense: concept([flow(2_200_000)]),
+        InterestExpenseDebt: concept([flow(320_000)]),
+        NetCashProvidedByUsedInOperatingActivities: concept([flow(2_400_000)]),
+        PaymentsToAcquireBusinessesNetOfCashAcquired: concept([flow(450_000)]),
+        Assets: concept([instant(25_000_000)]),
+        AccountsReceivableNetCurrent: concept([instant(1_800_000)]),
+        InventoryNet: concept([instant(900_000)]),
+        AccountsPayableCurrent: concept([instant(700_000)]),
+        ContractWithCustomerLiabilityCurrent: concept([instant(1_100_000)]),
+        DeferredRevenueCurrent: concept([instant(950_000)]),
+        Goodwill: concept([instant(4_000_000)]),
+        IntangibleAssetsNetExcludingGoodwill: concept([instant(1_200_000)]),
+        PropertyPlantAndEquipmentNet: concept([instant(5_500_000)]),
+        PreferredStockValue: concept([instant(300_000)]),
+        MinorityInterest: concept([instant(180_000)]),
+        OperatingLeaseLiability: concept([instant(640_000)]),
+      },
+    },
+  };
+
+  const base = {
+    subject: aaplIssuer,
+    facts,
+    fiscal_year: 2025,
+    fiscal_period: "FY" as const,
+    source_id: SEC_SOURCE_ID,
+    as_of: "2026-03-01T00:00:00.000Z",
+  };
+  const income = extractStatementWithTokens({ ...base, family: "income" });
+  assert.equal(income.statement.lines.find((l) => l.metric_key === "research_and_development")?.value_num, 1_500_000);
+  assert.equal(income.statement.lines.find((l) => l.metric_key === "sga_expense")?.value_num, 2_200_000);
+  assert.equal(income.statement.lines.find((l) => l.metric_key === "interest_expense")?.value_num, 320_000);
+  assert.equal(income.tokens.get("interest_expense")?.concept, "InterestExpenseDebt");
+
+  const cashflow = extractStatementWithTokens({ ...base, family: "cashflow" });
+  assert.equal(cashflow.statement.lines.find((l) => l.metric_key === "acquisitions_cash")?.value_num, 450_000);
+  assert.equal(cashflow.tokens.get("acquisitions_cash")?.concept, "PaymentsToAcquireBusinessesNetOfCashAcquired");
+
+  const balance = extractStatementWithTokens({ ...base, family: "balance" });
+  const bal = (key: string) => balance.statement.lines.find((l) => l.metric_key === key)?.value_num;
+  assert.equal(bal("accounts_receivable"), 1_800_000);
+  assert.equal(bal("inventory"), 900_000);
+  assert.equal(bal("accounts_payable"), 700_000);
+  assert.equal(bal("deferred_revenue"), 1_100_000, "ASC 606 ContractWithCustomerLiabilityCurrent precedes legacy DeferredRevenueCurrent");
+  assert.equal(balance.tokens.get("deferred_revenue")?.concept, "ContractWithCustomerLiabilityCurrent");
+  assert.equal(bal("goodwill"), 4_000_000);
+  assert.equal(bal("intangible_assets"), 1_200_000);
+  assert.equal(bal("ppe_net"), 5_500_000);
+  assert.equal(bal("preferred_stock"), 300_000);
+  assert.equal(bal("noncontrolling_interest"), 180_000);
+  assert.equal(bal("operating_lease_liabilities"), 640_000);
+  assert.equal(balance.tokens.get("operating_lease_liabilities")?.concept, "OperatingLeaseLiability");
+
+  // Current + noncurrent parts without the reported total store no total: a sum of tags is not a reported figure (#594).
+  const splitLeaseFacts: SecCompanyFacts = {
+    ...facts,
+    facts: {
+      "us-gaap": {
+        Assets: concept([instant(25_000_000)]),
+        OperatingLeaseLiabilityCurrent: concept([instant(140_000)]),
+        OperatingLeaseLiabilityNoncurrent: concept([instant(500_000)]),
+      },
+    },
+  };
+  const splitBalance = extractStatementWithTokens({ ...base, facts: splitLeaseFacts, family: "balance" });
+  assert.equal(splitBalance.statement.lines.find((l) => l.metric_key === "operating_lease_liabilities"), undefined);
+
+  const partialLeaseFacts: SecCompanyFacts = {
+    ...facts,
+    facts: {
+      "us-gaap": {
+        Assets: concept([instant(25_000_000)]),
+        OperatingLeaseLiabilityNoncurrent: concept([instant(500_000)]),
+      },
+    },
+  };
+  const partialBalance = extractStatementWithTokens({ ...base, facts: partialLeaseFacts, family: "balance" });
+  assert.equal(partialBalance.statement.lines.find((l) => l.metric_key === "operating_lease_liabilities"), undefined);
+
+  // Off-period optional line is dropped alone and never fails the statement.
+  const offPeriodFacts: SecCompanyFacts = {
+    ...facts,
+    facts: {
+      "us-gaap": {
+        Assets: concept([instant(25_000_000, "2025-12-31")]),
+        Goodwill: concept([instant(4_000_000, "2025-06-30")]),
+      },
+    },
+  };
+  const offPeriodBalance = extractStatementWithTokens({ ...base, facts: offPeriodFacts, family: "balance" });
+  assert.equal(offPeriodBalance.statement.lines.find((l) => l.metric_key === "total_assets")?.value_num, 25_000_000);
+  assert.equal(offPeriodBalance.statement.lines.find((l) => l.metric_key === "goodwill"), undefined);
+});

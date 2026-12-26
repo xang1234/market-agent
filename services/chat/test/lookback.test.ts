@@ -5,6 +5,7 @@ import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, renderDossierMarkdown, type CompanyRead, type ConsensusRow, type DerivedEntry, type FactRow } from "../src/dossier.ts";
 import type { BarRow, ReactionInputs, ReleaseRow } from "../src/lookback.ts";
 import { AS_OF, companyRead, fact, LISTING, ok, quarter, year } from "./dossier-fixtures.ts";
+import { compounded, marketBars, SPY_SOURCE, spyReturn, TARGET_SOURCE, weekdays } from "./market-structure-fixtures.ts";
 
 const M = (millions: number) => `${millions}000000`;
 
@@ -235,6 +236,7 @@ test("each release's move brackets its filing date, beside its quarter's EPS and
     `- 8-K filed 2026-02-05, the period ended 2025-12-28: move 10.00% [${ids[2]}] (close 2026-02-04 to close 2026-02-06); the quarter ended 2025-12-28 is not on file as a quarter, only as a fiscal year.`,
     `- 8-K filed 2025-11-06: move 0.00% [${ids[3]}] (close 2025-11-05 to close 2025-11-07); no fiscal quarter on file ends in the 84 days before the filing.`,
     "- Not measured: 2 earlier releases filed 2025-05-01 to 2025-08-01, since stored daily bars start 2025-11-05; this Polygon key serves at most the last two years.",
+    "- No move is split into market-implied and idiosyncratic parts: beta to SPY is not computed: no daily bars of this listing are read.",
   ]);
   assert.equal(entry(first.call.consensus).formula, "attributed consensus as captured (eps_next_q); Finviz does not state its EPS basis; never a model input");
 });
@@ -423,3 +425,34 @@ function shuffled<T>(items: ReadonlyArray<T>, seed: number): T[] {
   }
   return out;
 }
+
+test("with beta to SPY computed, a reaction splits into its market-implied and idiosyncratic moves on SPY's closes for the same sessions", () => {
+  const dates = weekdays("2025-06-02", "2026-08-31");
+  const { company, section, entry } = reactions({}, { market_bars: ok(marketBars(dates, dates)) });
+  assert.ok(company.earnings_reactions.status === "ok");
+  const latest = company.earnings_reactions.data.rows[0]!;
+  assert.ok(latest.move.kind === "value" && latest.move.split?.kind === "value");
+  // The fixture's target moves exactly twice SPY, so beta is 2; SPY's closes are its own series on those dates.
+  const spy = compounded(400, spyReturn);
+  const spyMove = spy(dates.indexOf("2026-07-31")) / spy(dates.indexOf("2026-07-29")) - 1;
+  const implied = Number(entry(latest.move.split.implied).numeric_value);
+  const idiosyncratic = Number(entry(latest.move.split.idiosyncratic).numeric_value);
+  assert.ok(Math.abs(implied - 2 * spyMove * 100) < 1e-6, `implied ${implied} vs ${2 * spyMove * 100}`);
+  assert.ok(Math.abs(idiosyncratic - (12 - 2 * spyMove * 100)) < 1e-6);
+  assert.equal(entry(latest.move.split.implied).period, "close 2026-07-29 to close 2026-07-31");
+  // Sealed on the reaction's range, the bars beta was fitted on, SPY's bars and the release.
+  for (const id of [latest.move.split.implied, latest.move.split.idiosyncratic]) assert.deepEqual(entry(id).source_ids, [RANGE_SOURCE, TARGET_SOURCE, SPY_SOURCE, RELEASES[0]!.source_id]);
+  assert.match(section("- 8-K filed 2026-07-30")[0]!, /move 12\.00% \[D\d+\] \(close 2026-07-29 to close 2026-07-31\), market-implied -?\d+\.\d\d% \[D\d+\], idiosyncratic -?\d+\.\d\d% \[D\d+\];/);
+  assert.ok(!section("### Earnings-day reactions").some((line) => line.startsWith("- No move is split")));
+});
+
+test("a reaction session SPY has no close for keeps the raw move and says no market adjustment was possible", () => {
+  const dates = weekdays("2025-06-02", "2026-08-31");
+  const { company, section } = reactions({}, { market_bars: ok(marketBars(dates, dates.filter((date) => date !== "2026-07-31"))) });
+  assert.ok(company.earnings_reactions.status === "ok");
+  const [latest, prior] = company.earnings_reactions.data.rows;
+  assert.ok(latest!.move.kind === "value");
+  assert.deepEqual(latest!.move.split, { kind: "declined", text: "SPY has no stored close for 2026-07-31, so no market adjustment was possible" });
+  assert.ok(prior!.move.kind === "value" && prior!.move.split?.kind === "value");
+  assert.match(section("- 8-K filed 2026-07-30")[0]!, /\(close 2026-07-29 to close 2026-07-31\), SPY has no stored close for 2026-07-31, so no market adjustment was possible;/);
+});

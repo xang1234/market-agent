@@ -1816,8 +1816,9 @@ export const SEC_CERTIFIED_CONCEPTS: Readonly<Record<string, string>> = {
 // quality_flags: productive assets may include purchased intangibles, and a
 // continuing-operations line excludes discontinued operations. So do dividends
 // and repurchases a filer tags for every class of equity instead of common
-// stock (#910), interest expense a filer tags only as nonoperating, and D&A a
-// filer tags without depletion (MCD) or as depreciation alone (UNP, #932).
+// stock (#910), interest expense a filer tags only as nonoperating or as interest
+// on debt, and D&A a filer tags without depletion (MCD) or as depreciation alone
+// (UNP, #932).
 // Extraction reads a filing that tags both as its reviewed concept
 // (US_GAAP_TO_METRIC_KEY's order).
 function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | null {
@@ -1828,6 +1829,7 @@ function secConceptScope(metricKey: string, concept: string): ConceptScopeV1 | n
   if (metricKey === "dividends_paid" && concept === "PaymentsOfDividends") return { kind: "all_classes_dividends", concept };
   if (metricKey === "share_repurchases" && concept === "PaymentsForRepurchaseOfEquity") return { kind: "all_equity_repurchases", concept };
   if (metricKey === "interest_expense" && concept === "InterestExpenseNonoperating") return { kind: "nonoperating_interest_expense", concept };
+  if (metricKey === "interest_expense" && concept === "InterestExpenseDebt") return { kind: "debt_interest_expense", concept };
   if (metricKey === "depreciation_and_amortization" && concept === "DepreciationAndAmortization") return { kind: "without_depletion_da", concept };
   if (metricKey === "depreciation_and_amortization" && concept === "Depreciation") return { kind: "depreciation_only_da", concept };
   return null;

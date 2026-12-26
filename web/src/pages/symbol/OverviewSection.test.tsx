@@ -168,6 +168,7 @@ test('Overview price card toggles 1M to 6M and back, rendering the cached 1M cha
     })
     const doc = dom.window.document
     assert.ok(doc.querySelector('[data-testid="overview-hero-chart"]'), 'cached 1M chart renders on return')
+    assert.ok(doc.querySelector('[data-testid="scenario-modeler-card"]'), 'pod scenario modeler renders on overview')
     assert.doesNotMatch(doc.body.textContent ?? '', /Loading price history/)
 
     await act(async () => {
@@ -225,6 +226,61 @@ test('Overview cards that fail together are announced once, joined, and a repeat
     await waitFor(() => assert.match(doc.body.textContent ?? '', /Couldn't load the company profile\./))
     await wait()
     assert.deepEqual(heard.slice(1), ['', "Couldn't load the company profile."])
+  } finally {
+    if (root !== null) {
+      await act(async () => root?.unmount())
+    }
+    dom.window.close()
+    globalThis.fetch = originalFetch
+    restoreGlobals()
+  }
+})
+
+test('Overview starts a new symbol\'s scenario modeler over, never with the last symbol\'s inputs', async () => {
+  const dom = new JSDOM('<!doctype html><html><body><div id="root"></div></body></html>')
+  const restoreGlobals = installDomGlobals(dom.window as unknown as Window)
+  const originalFetch = globalThis.fetch
+  const subjectOf = (id: string, name: string): ResolvedSubject => ({ subject_ref: { kind: 'issuer', id }, display_name: name, confidence: 1 })
+  const nvda = subjectOf('22222222-2222-4222-a222-222222222222', 'NVIDIA Corp.')
+  const aapl = subjectOf('33333333-3333-4333-a333-333333333333', 'Apple Inc.')
+  let root: Root | null = null
+  try {
+    globalThis.fetch = async () => new Response('{}', { status: 503, headers: { 'content-type': 'application/json' } })
+    const mountedRoot = createRoot(dom.window.document.getElementById('root')!)
+    root = mountedRoot
+    // The shell keeps one Overview mounted across symbols: only its subject changes.
+    const show = (subject: ResolvedSubject) => act(async () => {
+      mountedRoot.render(
+        <MemoryRouter initialEntries={['/symbol/x/overview']}>
+          <Routes>
+            <Route element={<SubjectOutlet subject={subject} />}>
+              <Route path="/symbol/x/overview" element={<OverviewSection />} />
+            </Route>
+          </Routes>
+        </MemoryRouter>,
+      )
+    })
+    const doc = dom.window.document
+    const card = () => doc.querySelector('[data-testid="scenario-modeler-card"]')?.textContent ?? ''
+    await show(nvda)
+    await waitFor(() => assert.match(card(), /No value is shown until these assumptions are yours/))
+    // Picking a preset makes the assumptions the user's (React here sees clicks, not typed input).
+    await act(async () => doc.querySelector<HTMLButtonElement>('[data-testid="scenario-preset-base"]')!.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })))
+    assert.match(card(), /above to compute your scenario/)
+
+    await show(aapl)
+    assert.match(card(), /No value is shown until these assumptions are yours/, "Apple's card does not start from NVIDIA's confirmed assumptions")
+
+    // Two listings of one issuer, as GOOG and GOOGL or an ADR and its home listing, each start over too.
+    const listingOf = (id: string, name: string): ResolvedSubject => ({
+      subject_ref: { kind: 'listing', id }, display_name: name, confidence: 1,
+      context: { issuer: { subject_ref: { kind: 'issuer', id: '44444444-4444-4444-a444-444444444444' }, legal_name: 'Alphabet Inc.' } },
+    })
+    await show(listingOf('55555555-5555-4555-a555-555555555555', 'GOOG'))
+    await act(async () => doc.querySelector<HTMLButtonElement>('[data-testid="scenario-preset-base"]')!.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })))
+    assert.match(card(), /above to compute your scenario/)
+    await show(listingOf('66666666-6666-4666-a666-666666666666', 'GOOGL'))
+    assert.match(card(), /No value is shown until these assumptions are yours/, "GOOGL's card does not start from GOOG's")
   } finally {
     if (root !== null) {
       await act(async () => root?.unmount())

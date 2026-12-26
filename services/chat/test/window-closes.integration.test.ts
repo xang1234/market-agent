@@ -51,6 +51,8 @@ test("each window's start close is the latest stored split-adjusted close in the
   await range("split_and_div_adjusted", "2026-08-31T22:00:00Z", [["2021-08-31", 777]]);
   // An overnight-stamped bar (20:30 EDT on Aug 30 is the Aug 31 session) fetched at 11:00 EDT that day: still forming, not a close.
   await range("split_adjusted", "2021-08-31T15:00:00Z", [["2021-08-31T00:30:00.000Z", 555], ["2021-08-20", 1]]);
+  // So is a bar stamped at New York midnight for that session, fetched at the same hour.
+  await range("split_adjusted", "2021-08-31T15:00:00Z", [["2021-08-31", 556], ["2021-08-19", 2]]);
 
   const closes = await loadWindowCloses(db, READ, LISTING, "2026-08-31");
   assert.deepEqual(closes, [

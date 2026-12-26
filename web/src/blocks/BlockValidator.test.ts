@@ -22,6 +22,14 @@ test('validateBlock accepts analyst commentary citing an engine result, and no o
   assert.equal(validateBlock({ ...commentary, segments: [{ ...commentary.segments[0], ref_kind: 'calculation' }] }).valid, false)
 })
 
+test('validateBlock accepts a Pod IC memo and a Pod IC question, and no other value of either mark (ADR 0007)', () => {
+  for (const block of [{ ...richTextFixture, agent_opinion: true }, { ...richTextFixture, analyst_mode: 'pod_ic' }]) {
+    assert.deepEqual(validateBlock(block), { valid: true, block })
+  }
+  assert.equal(validateBlock({ ...richTextFixture, agent_opinion: false }).valid, false)
+  assert.equal(validateBlock({ ...richTextFixture, analyst_mode: 'factual' }).valid, false)
+})
+
 test('validateBlock accepts a linked figure and a struck one, and a derivation only with its operands (#800)', () => {
   const result = { ref_kind: 'result', ref_id: '91111111-1111-4111-9111-111111111111', format: '$62.1B', period: 'Q4 FY2026' }
   const growth = { type: 'figure', text: '58%', sources: [result, { ...result, format: '$39.3B', period: 'Q4 FY2025' }], derivation: 'growth', operands: [{ add: [1], subtract: [], over: null }, { add: [0], subtract: [], over: null }] }

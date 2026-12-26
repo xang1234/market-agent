@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
-import { tenKSections, type TenKSection } from "../src/sec-10k-sections.ts";
+import { tenKAnalystSections, tenKSections, tenQSections, type TenKSection } from "../src/sec-10k-sections.ts";
 import { verifyStatement } from "../src/sec-earnings-release-extraction.ts";
 
 const fixture = (ticker: string) => readFileSync(new URL(`./fixtures/sec-10k/${ticker}.htm`, import.meta.url), "utf8");
@@ -362,4 +362,100 @@ test("6,000 table rows that omit </tr> read about as fast as 6,000 that close it
   const closed = fastest(`<table>${"<tr><td>Region</td><td>12</td></tr>".repeat(6_000)}</table>`);
   const unclosed = fastest(`<table>${"<tr><td>Region</td><td>12</td>".repeat(6_000)}</table>`);
   assert.ok(unclosed < 4 * closed, `unclosed ${Math.round(unclosed)} ms, closed ${Math.round(closed)} ms`);
+});
+
+test("tenKAnalystSections reads Items 1, 1A, 7, 7A and 8 of real 10-Ks, Items 1 and 1A as tenKSections reads them", () => {
+  for (const ticker of ["aapl", "mu", "nvda"] as const) {
+    const html = fixture(ticker);
+    const legacy = tenKSections(html);
+    const { "1": business, "1A": risks, "7": mdna, "7A": marketRisk, "8": statements } = tenKAnalystSections(html);
+    assert.ok(!("error" in business) && !("error" in risks) && !("error" in mdna) && !("error" in marketRisk) && !("error" in statements), ticker);
+    assert.equal(business.text, (legacy["1"] as TenKSection).text, `${ticker} Item 1`);
+    assert.equal(risks.text, (legacy["1A"] as TenKSection).text, `${ticker} Item 1A`);
+    assert.equal(mdna.title, "Management's Discussion and Analysis of Financial Condition and Results of Operations");
+
+    assert.match(mdna.text.slice(0, 120), /^Item 7\.\s*Management's Discussion and Analysis/i, ticker);
+    assert.doesNotMatch(mdna.text, /Item 7A\.\s*Quantitative and Qualitative/i, `${ticker} Item 7 stops at Item 7A`);
+    assert.match(marketRisk.text.slice(0, 120), /^Item 7A\.\s*Quantitative and Qualitative Disclosures About Market Risk/i, ticker);
+    assert.ok(statements.text.length > 40_000, `${ticker} Item 8 holds the statements and notes (${statements.text.length} chars)`);
+    assert.match(statements.text, /Note 1\b/i, `${ticker} Item 8 holds the notes`);
+    assert.ok(!statements.text.includes("Exhibit Index"), `${ticker} Item 8 stops before the exhibit index`);
+    for (const section of [business, risks, mdna, marketRisk, statements]) {
+      assert.equal(section.endOffset - section.startOffset, section.text.length, `${ticker} Item ${section.type} span`);
+    }
+    assert.ok(business.endOffset <= risks.startOffset && risks.endOffset <= mdna.startOffset && mdna.endOffset <= marketRisk.startOffset, `${ticker} items in Form order`);
+  }
+
+  // mcd.htm prints its items in its annual report's order, labelled only in a cross-reference index.
+  const mcd = tenKAnalystSections(fixture("mcd"));
+  assert.ok(!("error" in mcd["7"]) && !("error" in mcd["8"]));
+  assert.match(mcd["7"].text.slice(0, 90), /^MANAGEMENT'S DISCUSSION AND ANALYSIS/i);
+  assert.match(mcd["8"].text, /DEBT OBLIGATIONS/);
+});
+
+test("an Item 8 that points to statements printed under Item 15 is read from the auditor's report to the exhibit index", () => {
+  const statements = paragraphs("consolidated statements of income and notes", 12);
+  const html = [
+    `<p>Item 7. Management's Discussion and Analysis of Financial Condition and Results of Operations</p>${paragraphs("results", 12)}`,
+    "<p>Item 8. Financial Statements and Supplementary Data</p><p>The information required by this item is included in Item 15 of this report.</p>",
+    "<p>Item 9. Changes in and Disagreements With Accountants on Accounting and Financial Disclosure</p><p>None.</p>",
+    `<p>Item 15. Exhibits and Financial Statement Schedules</p><p>Report of Independent Registered Public Accounting Firm</p>${statements}`,
+    "<p>Exhibit Index</p><p>3.1 Restated Certificate of Incorporation.</p>",
+  ].join("");
+  const item8 = tenKAnalystSections(html)["8"];
+  assert.ok(!("error" in item8));
+  assert.match(item8.text, /^Report of Independent Registered Public Accounting Firm consolidated statements of income and notes paragraph 0/);
+  assert.match(item8.text, /notes paragraph 11/);
+  assert.ok(!item8.text.includes("Exhibit Index"));
+});
+
+test("NVIDIA's Item 8, printed under Item 15, starts at the auditor's report past Item 15's index of the statements", () => {
+  // The index row reads "Report of Independent Registered Public Accounting Firm (PCAOB ID: 238 )" with its page, 49, in the next block.
+  const item8 = tenKAnalystSections(fixture("nvda"))["8"];
+  assert.ok(!("error" in item8));
+  assert.match(item8.text.slice(0, 120), /^Report of Independent Registered Public Accounting Firm To the Board of Directors/);
+});
+
+test("tenQSections tells Part I Items 1 and 2 from Part II Items 1, 1A and 2, past a contents table", () => {
+  const html = [
+    "<div>FORM 10-Q TABLE OF CONTENTS</div><table>",
+    ...[
+      ["PART I. FINANCIAL INFORMATION", ""],
+      ["Item 1. Financial Statements (Unaudited)", "3"],
+      ["Item 2. Management's Discussion and Analysis of Financial Condition and Results of Operations", "22"],
+      ["Item 3. Quantitative and Qualitative Disclosures About Market Risk", "36"],
+      ["PART II. OTHER INFORMATION", ""],
+      ["Item 1. Legal Proceedings", "38"],
+      ["Item 1A. Risk Factors", "39"],
+      ["Item 2. Unregistered Sales of Equity Securities and Use of Proceeds", "44"],
+    ].map(([title, page]) => `<tr><td>${title}</td><td>${page}</td></tr>`),
+    "</table><div>PART I - FINANCIAL INFORMATION</div>",
+    `<div>Item 1. Condensed Consolidated Financial Statements (Unaudited)</div>${paragraphs("condensed consolidated balance sheets", 20)}`,
+    `<div>Item 2. Management's Discussion and Analysis of Financial Condition and Results of Operations</div>${paragraphs("quarterly revenue discussion", 20)}`,
+    "<div>Item 3. Quantitative and Qualitative Disclosures About Market Risk</div><p>There have been no material changes in our market risk exposures.</p>",
+    "<div>PART II - OTHER INFORMATION</div>",
+    "<div>Item 1. Legal Proceedings</div><p>We are involved in various patent and commercial legal proceedings arising in the ordinary course of business.</p>",
+    `<div>Item 1A. Risk Factors</div>${paragraphs("export control risk", 10)}`,
+    `<div>Item 2. Unregistered Sales of Equity Securities and Use of Proceeds</div>${paragraphs("share repurchases", 8)}`,
+    "<div>SIGNATURES</div><p>Pursuant to the requirements of the Securities Exchange Act of 1934.</p>",
+  ].join("");
+  const { part1_item2: mdna, part2_item1: legal, part2_item1a: risks } = tenQSections(html);
+  assert.ok(!("error" in mdna) && !("error" in legal) && !("error" in risks));
+  assert.match(mdna.text, /^Item 2\. Management's Discussion and Analysis .* quarterly revenue discussion paragraph 19: [^:]*\.$/);
+  assert.match(legal.text, /^Item 1\. Legal Proceedings We are involved in various patent and commercial legal proceedings arising in the ordinary course of business\.$/);
+  assert.match(risks.text, /^Item 1A\. Risk Factors export control risk paragraph 0: .* paragraph 9: [^:]*\.$/);
+  assert.equal(risks.title, "Part II, Item 1A. Risk Factors");
+});
+
+test("tenQSections finds no Part II Item 1 that reads only \"None.\", and no Item 1A the 10-Q omits", () => {
+  const sections = tenQSections([
+    "<div>PART I</div>",
+    `<div>Item 2. Management's Discussion and Analysis of Financial Condition and Results of Operations</div>${paragraphs("mda", 15)}`,
+    "<div>PART II</div>",
+    "<div>Item 1. Legal Proceedings</div><p>None.</p>",
+    "<div>Item 2. Issuer Purchases of Equity Securities</div><p>No shares were repurchased during the third quarter.</p>",
+  ].join(""));
+  assert.ok(!("error" in sections.part1_item2));
+  assert.deepEqual(sections.part2_item1, { type: "part2_item1", error: "section_not_found" });
+  assert.deepEqual(sections.part2_item1a, { type: "part2_item1a", error: "section_not_found" });
 });

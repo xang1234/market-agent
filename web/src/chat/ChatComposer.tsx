@@ -1,6 +1,6 @@
-import { memo, useEffect, useImperativeHandle, useState, type FormEvent, type ReactElement, type Ref } from 'react'
+import { memo, useEffect, useImperativeHandle, useRef, useState, type FormEvent, type KeyboardEvent, type ReactElement, type Ref } from 'react'
 
-import { handleComposerKeyDownEvent } from './composer.ts'
+import { formatOutgoingPrompt, handleComposerKeyDownEvent, type ChatResearchMode } from './composer.ts'
 import { flushDrafts, readDraft, writeDraftSoon } from './composerDrafts.ts'
 import { ThreadColumn } from './turnLayout.tsx'
 
@@ -25,9 +25,16 @@ type ChatComposerProps = {
   onRemoveQueued: () => void
 }
 
+const MODE_OPTIONS: ReadonlyArray<{ value: ChatResearchMode; label: string }> = [
+  { value: 'factual', label: 'Factual' },
+  { value: 'pod_ic', label: 'Pod IC' },
+]
+
 // Memoized: every prop holds still while an answer streams.
 export const ChatComposer = memo(function ChatComposer({ ref, draftScope, canAsk, onAsk, stop, onStop, queued, onSendQueued, onRemoveQueued }: ChatComposerProps): ReactElement {
   const [prompt, setPromptState] = useState(() => readDraft(draftScope))
+  const [mode, setMode] = useState<ChatResearchMode>('factual')
+  const modeButtonsRef = useRef<Array<HTMLButtonElement | null>>([])
   // Stays mounted across threads, so focus survives; each thread brings its own draft.
   const [shownScope, setShownScope] = useState(draftScope)
   const [carryScope, setCarryScope] = useState<string | null>(null)
@@ -46,7 +53,17 @@ export const ChatComposer = memo(function ChatComposer({ ref, draftScope, canAsk
 
   const submit = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
-    if (onAsk(prompt)) setPrompt('')
+    if (onAsk(formatOutgoingPrompt(prompt, mode))) setPrompt('')
+  }
+
+  const handleModeKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    if (event.key === 'ArrowRight' || event.key === 'ArrowDown' || event.key === 'ArrowLeft' || event.key === 'ArrowUp') {
+      event.preventDefault()
+      const delta = event.key === 'ArrowRight' || event.key === 'ArrowDown' ? 1 : -1
+      const nextIndex = (currentIndex + delta + MODE_OPTIONS.length) % MODE_OPTIONS.length
+      setMode(MODE_OPTIONS[nextIndex].value)
+      modeButtonsRef.current[nextIndex]?.focus()
+    }
   }
 
   return (
@@ -79,7 +96,11 @@ export const ChatComposer = memo(function ChatComposer({ ref, draftScope, canAsk
             onKeyDown={handleComposerKeyDownEvent}
             rows={2}
             className="field-sizing-content max-h-60 min-h-10 min-w-0 flex-1 resize-none border-none bg-transparent text-sm text-fg outline-none placeholder:text-faint"
-            placeholder="Ask about a company, theme, screen, or prior artifact"
+            placeholder={
+              mode === 'pod_ic'
+                ? 'Ask for a Pod IC memo, skew, pair trade, or red flags (/ic)'
+                : 'Ask about a company, theme, screen, or prior artifact'
+            }
           />
           {stop === 'none' ? (
             <button
@@ -105,7 +126,38 @@ export const ChatComposer = memo(function ChatComposer({ ref, draftScope, canAsk
             </button>
           )}
         </div>
-        <p className="mt-1.5 text-[11px] text-faint">Press <span className="font-medium text-muted">Enter</span> to send · <span className="font-medium text-muted">Shift+Enter</span> for a newline</p>
+        <div className="mt-1.5 flex flex-wrap items-center justify-between gap-2">
+          <p className="text-[11px] text-faint">Press <span className="font-medium text-muted">Enter</span> to send · <span className="font-medium text-muted">Shift+Enter</span> for a newline</p>
+          <div
+            role="radiogroup"
+            aria-label="Research mode"
+            className="inline-flex overflow-hidden rounded-md border border-line bg-surface"
+          >
+            {MODE_OPTIONS.map((opt, index) => {
+              const active = opt.value === mode
+              return (
+                <button
+                  key={opt.value}
+                  ref={(el) => { modeButtonsRef.current[index] = el }}
+                  type="button"
+                  role="radio"
+                  aria-checked={active}
+                  tabIndex={active ? 0 : -1}
+                  data-testid={`chat-mode-${opt.value}`}
+                  onClick={() => setMode(opt.value)}
+                  onKeyDown={(event) => handleModeKeyDown(event, index)}
+                  className={
+                    active
+                      ? 'bg-accent-soft px-2 py-0.5 text-[11px] font-medium text-accent-ink'
+                      : 'px-2 py-0.5 text-[11px] font-medium text-muted hover:text-fg'
+                  }
+                >
+                  {opt.label}
+                </button>
+              )
+            })}
+          </div>
+        </div>
       </ThreadColumn>
     </form>
   )

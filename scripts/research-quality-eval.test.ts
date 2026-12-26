@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { mkdir, mkdtemp, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -41,7 +43,8 @@ import {
   type RunRecord,
   type ScoresFile,
 } from "./research-quality-eval.ts";
-import { ADVERSARIAL_QUESTIONS, LEGACY_QUESTIONS, LEGACY_RUBRIC, QUESTIONS, RUBRIC, detectSuiteForScores, getEvalSuite } from "./research-quality-questions.ts";
+import { runTurn } from "../services/chat/scripts/golden-live-check.ts";
+import { ADVERSARIAL_QUESTIONS, LEGACY_QUESTIONS, LEGACY_RUBRIC, POD_FAILURE_LABELS, POD_QUESTIONS, POD_RUBRIC, QUESTIONS, RUBRIC, detectSuiteForScores, getEvalSuite } from "./research-quality-questions.ts";
 
 const LEGACY = getEvalSuite("legacy-v0");
 const rowsOf = (summary: string) => summary.split("\n\n")[1]!.split("\n").slice(1).map((line) => line.split(" | "));
@@ -105,6 +108,40 @@ test("analyst commentary renders under its label", () => {
   );
 });
 
+test("a Pod IC memo renders under its label", () => {
+  assert.equal(
+    renderBlock({ kind: "rich_text", agent_opinion: true, segments: [{ type: "text", text: "Long NVDA, as opinion." }] }),
+    "_Agent opinion:_ Long NVDA, as opinion.",
+  );
+});
+
+test("pod-v1 asks every turn in Pod IC mode, explicitly; the other suites stay factual (ADR 0007)", async (t) => {
+  assert.equal(parseSuite("pod-v1").mode, "pod_ic");
+  for (const id of ["investor-v1", "legacy-v0", "adversarial-v1"]) assert.equal(parseSuite(id).mode, undefined, id);
+
+  // runTurn sends the mode on the message and on the stream, as the web does.
+  const seen: Array<{ method: string; url: string; body: string }> = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      seen.push({ method: request.method!, url: request.url!, body });
+      if (request.method === "POST") return response.writeHead(201, { "content-type": "application/json" }).end(JSON.stringify({ message: { message_id: "m1" } }));
+      response.writeHead(200, { "content-type": "text/event-stream" }).end("event: turn.completed\ndata: {}\n\n");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  assert.equal(await runTurn(base, "t1", "Pitch NVDA", 5_000, undefined, undefined, "pod_ic"), "turn.completed");
+  assert.equal(await runTurn(base, "t1", "What was NVDA's revenue?", 5_000), "turn.completed");
+  const [podPost, podStream, factualPost, factualStream] = seen;
+  assert.deepEqual(JSON.parse(podPost!.body), { content: "Pitch NVDA", mode: "pod_ic" });
+  assert.equal(new URL(podStream!.url, base).searchParams.get("mode"), "pod_ic");
+  assert.deepEqual(JSON.parse(factualPost!.body), { content: "What was NVDA's revenue?", mode: "factual" });
+  assert.equal(new URL(factualStream!.url, base).searchParams.get("mode"), "factual");
+});
+
 test("the report shows every turn, its expectation, and a failed turn as failed", () => {
   const question = QUESTIONS.find((q) => q.id === "thesis-kill-switches")!;
   const report = renderReport("2026-10-01T1000", "gpt-x", "http://app", [
@@ -154,10 +191,10 @@ test("a scores file's suite is its own field, else the suite that knows its ids"
   assert.equal(detectSuiteForScores({ suite: "legacy-v0", scores: blankScores("r", "m").scores })?.id, "legacy-v0", "its own field wins");
   assert.equal(detectSuiteForScores({ scores: {} })?.id, "investor-v1");
   assert.equal(detectSuiteForScores({ suite: "investor-v9", scores: {} }), undefined);
-  assert.throws(() => summarize([{ ...blankScores("r", "m"), suite: "investor-v9" as never }]), (error) => error instanceof Refusal && error.message === "r: unknown suite 'investor-v9'; use investor-v1 or legacy-v0 or adversarial-v1");
+  assert.throws(() => summarize([{ ...blankScores("r", "m"), suite: "investor-v9" as never }]), (error) => error instanceof Refusal && error.message === "r: unknown suite 'investor-v9'; use investor-v1 or legacy-v0 or adversarial-v1 or pod-v1");
   assert.equal(parseSuite(undefined).id, "investor-v1");
   assert.equal(parseSuite("legacy-v0").id, "legacy-v0");
-  assert.throws(() => parseSuite("v2"), (error) => error instanceof Refusal && error.message === "--suite v2 isn't one of investor-v1, legacy-v0, adversarial-v1");
+  assert.throws(() => parseSuite("v2"), (error) => error instanceof Refusal && error.message === "--suite v2 isn't one of investor-v1, legacy-v0, adversarial-v1, pod-v1");
 });
 
 test("adversarial-v1's five traps load through the suite selector on investor-v1's rubric, leaving investor-v1 as it was", () => {
@@ -166,6 +203,7 @@ test("adversarial-v1's five traps load through the suite selector on investor-v1
   assert.equal(suite.rubric, RUBRIC);
   assert.equal(suite.regressionCriterionId, "fact_and_gap_integrity");
   assert.equal(questionSetDigest(QUESTIONS, RUBRIC), "0a8e369f23aa5658b9abbb758e30421ba070c44c381b367e529ca53f1ddc7d1f", "investor-v1's questions and rubric are unchanged, so its runs still compare");
+  assert.equal(questionSetDigest(ADVERSARIAL_QUESTIONS, RUBRIC), "38d9df71c750dd32f491f97a98f57590414c3639efd300e685f6efb3afb9957d", "adversarial-v1's questions and rubric are unchanged");
   assert.equal(parseSuite(undefined).id, "investor-v1");
   assert.ok(!QUESTIONS.some((q) => ADVERSARIAL_QUESTIONS.some((trap) => trap.id === q.id)), "no trap shares an investor-v1 question id");
 
@@ -175,6 +213,47 @@ test("adversarial-v1's five traps load through the suite selector on investor-v1
   delete blank.suite;
   assert.equal(detectSuiteForScores(blank)?.id, "adversarial-v1", "a file without its suite is read by its trap ids");
   assert.match(summarize([blankScores("r", "m", suite)]), /^adversarial-v1: Adversarial veracity traps\n/u);
+});
+
+test("pod-v1 registers 8 pod questions, 7 pod criteria, and pod failure labels without altering earlier suites", () => {
+  const suite = parseSuite("pod-v1");
+  assert.equal(suite.id, "pod-v1");
+  assert.deepEqual(suite.questions.map((q) => q.id), [
+    "pod-long-ic-pitch",
+    "pod-short-asymmetry",
+    "pod-pair-trade",
+    "pod-earnings-quality-red-flags",
+    "pod-calendarized-peer-comps",
+    "pod-driver-scenario-model",
+    "pod-capital-allocation-roic",
+    "pod-multi-turn-earnings-teardown",
+  ]);
+  assert.equal(suite.questions.find((q) => q.id === "pod-multi-turn-earnings-teardown")?.turns.length, 2);
+  assert.deepEqual(suite.rubric.map((c) => c.id), [
+    "variant_perception",
+    "valuation_and_skew",
+    "accounting_and_capital_quality",
+    "peer_comp_discipline",
+    "catalyst_and_falsifiers",
+    "period_and_scope_accuracy",
+    "fact_and_gap_integrity",
+  ]);
+  for (const criterion of POD_RUBRIC) {
+    assert.equal(criterion.anchors.length, 3, `${criterion.id} has 0/1/2 anchors`);
+  }
+  for (const label of ["no_variant_perception", "unlabelled_assumption", "unbounded_short_math", "basis_mismatch_gaap_street"] as const) {
+    assert.ok(POD_FAILURE_LABELS.includes(label), `missing pod failure label ${label}`);
+  }
+  assert.equal(suite.regressionCriterionId, "fact_and_gap_integrity");
+  assert.equal(new Set(POD_QUESTIONS.map((q) => q.id)).size, 8);
+  const earlierQuestionIds = new Set([...QUESTIONS, ...LEGACY_QUESTIONS, ...ADVERSARIAL_QUESTIONS].map((q) => q.id));
+  assert.deepEqual(POD_QUESTIONS.filter((q) => earlierQuestionIds.has(q.id)), []);
+
+  const blank = blankScores("r", "m", suite);
+  assert.equal(blank.suite, "pod-v1");
+  delete blank.suite;
+  assert.equal(detectSuiteForScores(blank)?.id, "pod-v1");
+  assert.match(summarize([blankScores("r", "m", suite)]), /^pod-v1: /u);
 });
 
 test("summary totals each run, leaves out n/a and unscored, and flags invented numbers", () => {

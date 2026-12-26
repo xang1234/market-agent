@@ -928,6 +928,12 @@ paths:
                   description: Ignored. The server seals the message's user-input snapshot under a new id, returned as message.snapshot_id.
                 content:
                   type: string
+                  description: The question. A leading `/ic` asks for Pod IC and is not saved as part of it.
+                mode:
+                  type: string
+                  enum: [factual, pod_ic]
+                  description: The mode the question asks for (ADR 0007). Absent is factual; no word in
+                    `content` changes it. A Pod IC question is saved with `analyst_mode` on its block.
                 attachments:
                   type: array
                   items:
@@ -993,9 +999,18 @@ paths:
           required: false
           description: Natural-language prompt text for the analyst turn. This
             is intentionally separate from `subject` so normal prompts do not
-            trigger subject pre-resolution.
+            trigger subject pre-resolution. A leading `/ic` asks for Pod IC and is stripped.
           schema:
             type: string
+        - in: query
+          name: mode
+          required: false
+          description: The mode a turn this request starts answers in (ADR 0007). Absent is
+            factual, and no word of `user_intent` changes it; `pod_ic` answers as the agent's
+            opinion, saved with `agent_opinion` on its prose block. Any other value is 400.
+          schema:
+            type: string
+            enum: [factual, pod_ic]
         - in: query
           name: attach
           required: false

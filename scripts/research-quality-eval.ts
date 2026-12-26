@@ -237,7 +237,7 @@ export function renderBlock(block: Block, cite?: (segment: RefSegment, block: Bl
       : s.type === "figure" ? `**${s.text ?? ""}**${cited(s.sources)}`
       : s.type === "struck" ? `~~${s.text ?? ""}~~ (${s.reason ?? ""})`
       : `[${s.type} segment not shown]`)).join("");
-    return block.analyst_commentary === true ? `_Analyst commentary:_ ${text}` : text;
+    return block.analyst_commentary === true ? `_Analyst commentary:_ ${text}` : block.agent_opinion === true ? `_Agent opinion:_ ${text}` : text;
   }
   if (block.kind === "disclosure") {
     return ((block.items ?? []) as string[]).map((item) => `> ${item}`).join("\n");
@@ -791,7 +791,7 @@ async function run(base: string, stackDir: string, blind: boolean, suite: EvalSu
         usage = (data.answer_usage as AnswerUsage | undefined) ?? null;
         const report = data.assertion_report as AssertionReport | undefined;
         assertions = report ? { status: report.status, accepted: report.accepted, rejected: report.rejected, ...(report.rendered === undefined ? {} : { rendered: report.rendered }) } : null;
-      });
+      }, suite.mode ?? "factual");
       const elapsedMs = Date.now() - startedAt;
       const { messages } = await api<{ messages: Message[] }>(base, "GET", `/v1/chat/threads/${threadId}/messages`);
       const answers = messages.filter((m) => m.role === "assistant");

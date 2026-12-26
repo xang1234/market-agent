@@ -3,6 +3,7 @@ import { destroyAfterFailedRollback, logPoolErrors, withPoolClient } from "../..
 
 import { loadVerifierFactsForRefs, loadVerifierRowsForRefs, lockCitableClaims } from "../../evidence/src/local-runtime-evidence.ts";
 import { hydrateIssuerRecent8k } from "../../evidence/src/sec-8k-backfill.ts";
+import { createS3Client, S3ObjectStore } from "../../evidence/src/s3-object-store.ts";
 import { SecEdgarClient } from "../../evidence/src/sec-edgar.ts";
 import { hashJsonValue, toolCallArgsDigest } from "../../observability/src/tool-call.ts";
 import { serializeJsonValue, type JsonValue } from "../../observability/src/types.ts";
@@ -41,6 +42,7 @@ import { createPolygonHttpFetcher } from "../../market/src/adapters/polygon.ts";
 import { syncListingSplits } from "../../market/src/split-repository.ts";
 import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { createTurnHydrator } from "./turn-hydration.ts";
+import { BENCHMARK_SYMBOL } from "./market-structure-section.ts";
 import { analystAgentRouter } from "./turn-deadline.ts";
 import { createLlmThreadTitleModel, createThreadTitleGenerationJob } from "./thread-title.ts";
 
@@ -110,6 +112,8 @@ const hydrateTurn = createTurnHydrator({
     const splits = await syncListingSplits(pool(), polygonSplitsFetcher(), listing);
     return { status: "stored", rows: [{ listing_id: listing.listing_id, splits }] };
   },
+  // SPY only, for beta: resolved as a ticker named in chat is, so discovery stores its listing.
+  resolveBenchmark: () => preResolveSubject({ text: BENCHMARK_SYMBOL }),
 });
 
 let cachedSplitsFetcher: { key: string; fetcher: ReturnType<typeof createPolygonHttpFetcher> } | null = null;
@@ -183,6 +187,25 @@ function companiesOf(subjects: ReadonlyArray<ChatResolvedSubjectPreResolution>):
 export const resolveMention = (mention: string) => preResolveSubject({ text: mention });
 
 // One prompt-cached conversation per turn over the Company Dossier (cached-analyst.ts); its router gives each step its own deadline.
+// The evidence blob store, where the filings backfills keep each 10-K's and 10-Q's bytes, read-only here for
+// the analyst's filing text tools. Configured by the S3_* variables the evidence CLIs read (.env.dev); without
+// them chat reads no filing text and its tools say so. The chat dev profile parks MinIO, so there a read fails and says so.
+const filingStore = process.env.S3_BUCKET && process.env.S3_REGION
+  ? new S3ObjectStore({
+    bucket: process.env.S3_BUCKET,
+    client: createS3Client({
+      region: process.env.S3_REGION,
+      endpoint: process.env.S3_ENDPOINT,
+      forcePathStyle: process.env.S3_FORCE_PATH_STYLE === "true",
+      ...(process.env.S3_ACCESS_KEY_ID && process.env.S3_SECRET_ACCESS_KEY
+        ? { credentials: { accessKeyId: process.env.S3_ACCESS_KEY_ID, secretAccessKey: process.env.S3_SECRET_ACCESS_KEY } }
+        : {}),
+      // A parked or stalled store fails the read within a turn's budget.
+      timeouts: { connectionMs: 2_000, requestMs: 10_000 },
+    }),
+  })
+  : null;
+
 export const analystAgent = cachedAnalystRunner({
   db: pool,
   resolveMention,
@@ -194,6 +217,7 @@ export const analystAgent = cachedAnalystRunner({
   conversation: (threadId) => loadRecentConversation(pool(), { threadId, limit: CONVERSATION_MESSAGES, includeRefs: true }),
   logToolCalls: writeLocalToolCallLogs,
   reasoning: () => resolveAnalystReasoning(process.env),
+  objectStore: filingStore,
 });
 
 export const persistAssistantMessage: ChatAssistantMessagePersistence = async (message) =>

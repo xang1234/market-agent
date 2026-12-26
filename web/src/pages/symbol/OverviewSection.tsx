@@ -20,6 +20,15 @@ import { ConsensusBody, PriceTargetBody } from '../../symbol/consensusViews.tsx'
 import { buildKeyStatsGrid } from './keyStatsGrid.ts'
 import { KeyStatsGrid } from './KeyStatsGrid.tsx'
 import { SECTION_STACK_CLASS } from '../../symbol/surfaceStyles.ts'
+import {
+  financialStatements,
+  recentFyPeriods,
+  type GetStatementsResponse,
+  type NormalizedStatement,
+} from '../../symbol/statements.ts'
+import { extractScenarioBaseline } from '../../symbol/scenarioModelMath.ts'
+import { ScenarioModelerCard } from '../../symbol/ScenarioModelerCard.tsx'
+import { subjectDisplayName } from '../../symbol/quote.ts'
 
 const PRICE_WINDOW_OPTIONS: ReadonlyArray<{ value: PriceWindow; label: string }> = [
   { value: '5D', label: '5D' },
@@ -47,6 +56,25 @@ export function OverviewSection() {
   // Analyst consensus + price target are surfaced on the landing tab (not only
   // under Earnings), matching the reference design — same shared fetch.
   const consensus = useResource(analystConsensus, issuerId)
+
+  // The Scenario Modeler prefills revenue from the latest fiscal year's income
+  // statement. Fiscal years run ahead of the calendar
+  // (NVDA's FY2027 ends in Jan 2027), so the lookback starts a year on.
+  const fyLookback = useMemo(() => recentFyPeriods(new Date().getUTCFullYear() + 1, 4), [])
+  const incomeRes = useResource(
+    financialStatements,
+    issuerId === null
+      ? null
+      : { subject_ref: { kind: 'issuer', id: issuerId }, statement: 'income', periods: fyLookback, basis: 'as_reported' },
+  )
+  const scenarioBaseline = useMemo(
+    () =>
+      extractScenarioBaseline({
+        quote,
+        income: latestStatement(incomeRes.status === 'ready' ? incomeRes.data : null),
+      }),
+    [quote, incomeRes],
+  )
 
   // The dense stats grid renders from whatever's loaded — prev close/currency
   // from the shared quote, intraday cells from the latest bars, fundamentals
@@ -146,8 +174,24 @@ export function OverviewSection() {
           }
         </FetchStateView>
       </Card>
+      {/* Keyed by subject: another symbol's card starts over, never with the last one's inputs. */}
+      <ScenarioModelerCard
+        key={listingId ?? issuerId ?? subjectDisplayName(subject) ?? 'symbol'}
+        subjectLabel={subjectDisplayName(subject) ?? 'Symbol'}
+        initialBaseline={scenarioBaseline.baseline}
+        sources={scenarioBaseline.sources}
+      />
     </div>
   )
+}
+
+function latestStatement(response: GetStatementsResponse | null): NormalizedStatement | null {
+  let latest: NormalizedStatement | null = null
+  for (const entry of response?.results ?? []) {
+    if (entry.outcome.outcome !== 'available') continue
+    if (latest === null || entry.outcome.data.period_end > latest.period_end) latest = entry.outcome.data
+  }
+  return latest
 }
 
 function ProfileBody({ profile }: { profile: IssuerProfile }) {

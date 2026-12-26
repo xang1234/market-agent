@@ -20,9 +20,11 @@ import {
 } from "../../financial-core/src/rational.ts";
 import { isSessionDate } from "../../financial-core/src/session-calendar.ts";
 import { splitHistoryCovers } from "../../financial-core/src/split-adjustment.ts";
+import { computeIdiosyncraticMove } from "../../market/src/market-structure.ts";
 import { lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import {
   consensusValue,
+  decimalText,
   growthPercent,
   percentOf,
   rational,
@@ -37,6 +39,7 @@ import {
   type PeriodRow,
   type SectionStatus,
 } from "./dossier.ts";
+import { BENCHMARK_SYMBOL, type ReactionMarket } from "./market-structure-section.ts";
 import { roicHistory, type ReturnsOnCapital, type YearRoic } from "./returns-on-capital.ts";
 
 type IsoDate = string;
@@ -212,7 +215,8 @@ export type ReactionCall =
 export type ReactionRow = Readonly<{
   filed_on: IsoDate;
   quarter: string | null;
-  move: Readonly<{ kind: "value"; id: string; from: IsoDate; to: IsoDate }> | Declined;
+  // The move, and when beta to SPY is computed its market-implied and idiosyncratic parts, or why not.
+  move: Readonly<{ kind: "value"; id: string; from: IsoDate; to: IsoDate; split: Readonly<{ kind: "value"; implied: string; idiosyncratic: string }> | Declined | null }> | Declined;
   // The quarter's figures, declined as one when its quarter is not on file as a quarter.
   figures: Readonly<{ kind: "value"; eps: string | Declined; revenue_growth: string | Declined }> | Declined;
   // Null when no capture for the quarter predates the release, so nothing is called.
@@ -222,6 +226,8 @@ export type EarningsReactions = Readonly<{
   rows: ReadonlyArray<ReactionRow>;
   // Releases filed before the stored bars begin, which no move is measured for.
   unmeasured: Readonly<{ count: number; first: IsoDate; last: IsoDate; bars_from: IsoDate | null }> | null;
+  // Why no move is split into market and idiosyncratic parts; null when beta to SPY is computed.
+  unadjusted: string | null;
 }>;
 
 // A fiscal quarter lasts at least 12 weeks, so a release filed within that of a quarter's end reports
@@ -268,6 +274,8 @@ export type ReactionContext = Readonly<{
   non_gaap?: SectionStatus<NonGaapHistory>;
   // The quarterly rows' revenue growth and the consensus section's captures: the same figure keeps their entry.
   shown: Readonly<{ quarters: SectionStatus<ReadonlyArray<PeriodRow>>; consensus: SectionStatus<ConsensusData> }>;
+  // Beta to SPY and SPY's closes (market-structure-section.ts); absent, no move is split.
+  market?: ReactionMarket;
 }>;
 
 /** Each release's move and its quarter's figures, newest first, and where the stored bars stop. */
@@ -297,6 +305,7 @@ export function earningsReactions(inputs: SectionStatus<ReactionInputs> | undefi
     data: {
       rows: measured.map(({ release, end }) => reactionRow(release, end, ranges, lastSession, captures, context)).reverse(),
       unmeasured: before.length === 0 ? null : { count: before.length, first: before[0]!.release.filed_on, last: before.at(-1)!.release.filed_on, bars_from: barsFrom },
+      unadjusted: context.market === undefined ? `beta to ${BENCHMARK_SYMBOL} is not read` : context.market.kind === "none" ? context.market.text : null,
     },
   };
 }
@@ -310,13 +319,15 @@ function reactionRow(release: ReleaseRow, end: IsoDate | null, ranges: ReadonlyA
     const range = ranges.find((candidate) => candidate.closes.get(from) && candidate.closes.get(to));
     if (range === undefined) return declined(`no stored range holds closes for both ${from} and ${to}`);
     const value = multiplyRationals(subtractRationals(divideRationals(range.closes.get(to)!, range.closes.get(from)!)!, rational("1")!)!, HUNDRED)!;
+    const period = `close ${from} to close ${to}`;
     return {
       kind: "value", from, to,
       id: book.derived({
-        company, label: `Earnings-day move (Item 2.02 8-K filed ${release.filed_on})`, period: `close ${from} to close ${to}`, value, unit: "percent",
+        company, label: `Earnings-day move (Item 2.02 8-K filed ${release.filed_on})`, period, value, unit: "percent",
         formula: "close / prior close − 1, from one stored split-adjusted daily range; the closes bracket the filing date, since the release's time of day is not on file",
         primary: null, operands: [], sources: [range.source_id, release.source_id],
       }),
+      split: marketSplit(value, from, to, period, release, range.source_id, context),
     };
   })();
   if (end === null) {
@@ -344,6 +355,27 @@ function reactionRow(release: ReleaseRow, end: IsoDate | null, ranges: ReadonlyA
     move,
     figures: { kind: "value", eps: eps === undefined ? declined("not on file") : book.fact(eps, company), revenue_growth: revenueGrowth },
     call: callOf(release, quarter, revenue, eps, captures, context),
+  };
+}
+
+// The move's part beta to SPY explains and the rest, on SPY's closes for the same two sessions.
+function marketSplit(movePercent: ExactRational, from: IsoDate, to: IsoDate, period: string, release: ReleaseRow, sourceId: string, context: ReactionContext): NonNullable<Extract<ReactionRow["move"], { kind: "value" }>["split"]> | null {
+  const market = context.market;
+  if (market === undefined || market.kind === "none") return null;
+  const start = market.closes.get(from);
+  const end = market.closes.get(to);
+  if (start === undefined || end === undefined) return declined(`${BENCHMARK_SYMBOL} has no stored close for ${start === undefined ? from : to}, so no market adjustment was possible`);
+  const split = computeIdiosyncraticMove({ targetReturn: Number(decimalText(movePercent)) / 100, benchmarkReturn: end / start - 1, beta: market.beta });
+  if (!split.ok) return declined(`no market adjustment was possible: ${split.detail}`);
+  // ponytail: today's beta splits every past reaction; a beta to each release's date is the upgrade if old ones mislead.
+  const part = (label: string, fraction: number, formula: string) => context.book.derived({
+    company: context.company, label: `${label} (Item 2.02 8-K filed ${release.filed_on})`, period, value: rational((fraction * 100).toFixed(10))!, unit: "percent",
+    formula, primary: null, operands: [], sources: [...new Set([sourceId, market.target_source_id, market.source_id, release.source_id])],
+  });
+  return {
+    kind: "value",
+    implied: part("Market-implied earnings-day move", split.market_implied_move, `beta to ${BENCHMARK_SYMBOL} ${market.beta.toFixed(2)} (${market.window}) × ${BENCHMARK_SYMBOL}'s close-to-close return over the same sessions`),
+    idiosyncratic: part("Idiosyncratic earnings-day move", split.idiosyncratic_move, "earnings-day move − market-implied move"),
   };
 }
 
@@ -444,7 +476,9 @@ export function earningsReactionsMarkdown(data: EarningsReactions, tagged: (id: 
     return `; ${verdict} ${tagged(call.consensus)} (${call.basis_note})`;
   };
   const lines = data.rows.map((row) => {
-    const move = row.move.kind === "value" ? `move ${tagged(row.move.id)} (close ${row.move.from} to close ${row.move.to})` : `move not measured: ${row.move.text}`;
+    const split = row.move.kind !== "value" || row.move.split === null ? ""
+      : row.move.split.kind === "value" ? `, market-implied ${tagged(row.move.split.implied)}, idiosyncratic ${tagged(row.move.split.idiosyncratic)}` : `, ${row.move.split.text}`;
+    const move = row.move.kind === "value" ? `move ${tagged(row.move.id)} (close ${row.move.from} to close ${row.move.to})${split}` : `move not measured: ${row.move.text}`;
     const figures = row.figures.kind === "value" ? `${part(row.figures.eps, "diluted EPS")}; ${part(row.figures.revenue_growth, "revenue growth")}` : row.figures.text;
     return `- 8-K filed ${row.filed_on}${row.quarter ? `, ${row.quarter}` : ""}: ${move}; ${figures}${formatCall(row.call)}.`;
   });
@@ -458,5 +492,6 @@ export function earningsReactionsMarkdown(data: EarningsReactions, tagged: (id: 
     ...(called ? ["- Consensus is Finviz's \"EPS next Q\" (basis unstated, typically adjusted); compared against reported non-GAAP diluted EPS where reconciled, else GAAP diluted EPS with basis noted."] : []),
     ...lines,
     ...stopLine,
+    ...(data.unadjusted !== null && data.rows.some((row) => row.move.kind === "value") ? [`- No move is split into market-implied and idiosyncratic parts: ${data.unadjusted}.`] : []),
   ];
 }

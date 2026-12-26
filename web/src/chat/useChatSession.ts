@@ -254,11 +254,7 @@ export function useChatSession({ userId, threadId, navigate, onThreadCreated }: 
     }
     let message: ChatMessage
     try {
-      message = await persistUserChatTurn({
-        threadId: sendThreadId,
-        userId,
-        content: turn.text,
-      })
+      message = await persistUserChatTurn({ threadId: sendThreadId, userId, content: turn.text })
     } catch (caught) {
       fail(caught)
       return

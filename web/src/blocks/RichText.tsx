@@ -32,10 +32,23 @@ export function RichText({ block, unverified, streaming }: RichTextProps): React
     >
       {/* Its figures are the answer's; its words are not verified. */}
       {block.analyst_commentary ? <p data-analyst-commentary className="text-xs font-medium text-muted">Analyst commentary</p> : null}
+      {/* The agent's opinion (ADR 0007): its filing figures keep their chips; its stance, IRR and skew are judgment. */}
+      {block.agent_opinion ? (
+        <p data-agent-opinion className="text-xs font-medium text-muted">
+          Agent opinion · as of {block.as_of.slice(0, 10)}
+          <span className="font-normal"> · stance, scenarios, IRR and skew are judgment, not verified facts</span>
+        </p>
+      ) : null}
+      {block.analyst_mode === 'pod_ic' ? <PodIcPill /> : null}
       <Markdown text={markdownParts(block, block.segments, citationNumbers(block.segments))} unverified={unverified} streaming={streaming} />
       {block.clarification_choices ? <OfferedChoices blockId={block.id} choices={block.clarification_choices} /> : null}
     </div>
   )
+}
+
+// A question asked in Pod IC mode.
+export function PodIcPill(): ReactElement {
+  return <span data-analyst-mode="pod_ic" className={`${PILL_CLASS} mb-1 border-line-strong bg-surface-2 text-fg-soft`}>Pod IC</span>
 }
 
 // Segments as Markdown source, each ref an inspectable value. key keeps the

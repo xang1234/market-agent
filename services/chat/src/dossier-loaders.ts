@@ -22,7 +22,7 @@ import { MISLABELED_POLYGON_RANGE_SQL } from "../../market/src/cache-repository.
 import { readPriceObservations } from "../../market/src/price-observations.ts";
 import { selectPrice } from "../../market/src/select-price.ts";
 import { loadSubjectSplitHistory, type SubjectSplitHistory } from "../../market/src/split-history.ts";
-import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, isCurrentEnd, lastRegularSessionDate, sessionDate, shiftDate } from "../../market/src/ytd-window.ts";
+import { completedSessionsEnd, dailyBarSessionDate, isCompletedSession, isCurrentEnd, lastRegularSessionDate, shiftDate } from "../../market/src/ytd-window.ts";
 import { isDatabaseError } from "../../shared/src/database-error.ts";
 import type { QueryExecutor } from "../../shared/src/http.ts";
 import {
@@ -50,7 +50,10 @@ import {
 import { loadPricePerformance, perfDisclosureBlocks, priceFigures } from "./perf-block.ts";
 import { OWN_LOW_YEARS, type DailyClose } from "./floor-math.ts";
 import type { ReactionInputs } from "./lookback.ts";
+import { BENCHMARK_SYMBOL, type MarketBarsRead, type StoredDailyBars } from "./market-structure-section.ts";
+import type { FilingForm, StoredFiling } from "./filing-text.ts";
 import { PRICE_MOVE_YEARS, yearsBefore, type WindowClose } from "./price-move.ts";
+import { BAR_HISTORY_YEARS } from "./ytd-hydration.ts";
 
 export type IssuerRead = Readonly<{ issuer_id: string; as_of: string; user_id: string | null; listing_id?: string | null }>;
 
@@ -72,6 +75,10 @@ export const DOSSIER_METRICS = [
   "income_tax_expense", "pretax_income", "pretax_income_before_equity_method", "total_equity", "dividends_paid", "share_repurchases",
   "interest_expense", "depreciation_and_amortization",
   ...BALANCE_COMPONENTS.map((component) => component.metric_key), ...FINANCE_LEASE_KEYS, "total_debt",
+  // The accounting quality section's lines (accounting-quality.ts).
+  "cost_of_revenue", "research_and_development", "sga_expense", "acquisitions_cash", "accounts_receivable", "inventory", "accounts_payable", "deferred_revenue",
+  "remaining_performance_obligations", "goodwill", "intangible_assets", "ppe_net", "preferred_stock", "noncontrolling_interest",
+  "operating_lease_liabilities", "total_assets",
 ];
 
 const TEN_K_PREDICATES = ["business.description", "business.products", "business.customers", "business.competition", "risk.factor"];
@@ -254,7 +261,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
   const priceRead = Promise.all([listingRead, splitsRead]).then(([{ listing }, history]) => (listing === null
     ? { status: "not_on_file" } as const
     : section(() => loadLatestPrice(db, read, listing, turn.frozen_prices ?? false, history.status === "ok" ? history.data : undefined))));
-  const [{ company, listing }, profile, facts, splits, price, window_closes, daily_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings] = await Promise.all([
+  const [{ company, listing }, profile, facts, splits, price, window_closes, daily_closes, perf, filing_claims, balance_presence, balance_faces, segments, guidance, non_gaap, insiders, holders, events, consensus, earnings, market_bars] = await Promise.all([
     listingRead,
     profileRead,
     factsRead,
@@ -272,7 +279,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     section(async () => listed(await loadFilingClaims(db, read, factsRead.then((read) => (read.status === "ok" ? latestQuarterEnds(read.data) : []))))),
     section(async (): Promise<SectionStatus<BalanceComponentPresence>> => ({ status: "ok", data: await loadBalanceComponentPresence(db, read) })),
     section(async (): Promise<SectionStatus<ReadonlyArray<BalanceFaceRead>>> => ({ status: "ok", data: await loadBalanceFaceReads(db, read) })),
-    section(async () => listed(await loadIssuerSegments(db, read))),
+    section(async (): Promise<SectionStatus<SegmentReads>> => ({ status: "ok", data: await loadIssuerSegments(db, read) })),
     section(() => loadIssuerGuidance(db, read)),
     section(async (): Promise<SectionStatus<NonGaapHistory>> => {
       const history = await loadNonGaapHistory(db, read);
@@ -285,6 +292,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     listingRead.then(({ listing }) => (listing === null
       ? { status: "not_on_file" } as const
       : section(async (): Promise<SectionStatus<ReactionInputs>> => ({ status: "ok", data: await loadEarningsReactionInputs(db, read, listing) })))),
+    listingRead.then(({ listing }) => (listing === null ? { status: "not_on_file" } as const : section(() => loadMarketBars(db, read, listing)))),
   ] as const);
   return {
     issuer_id: read.issuer_id,
@@ -293,7 +301,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     facts,
     balance_presence,
     balance_faces,
-    segments,
+    ...segmentSections(segments),
     price,
     splits: splits.status === "ok" ? splits.data : null,
     perf,
@@ -307,6 +315,7 @@ async function loadCompanyRead(db: QueryExecutor, read: IssuerRead, turn: TurnDo
     window_closes,
     daily_closes,
     earnings,
+    market_bars,
   };
 }
 
@@ -432,8 +441,11 @@ function earliestPublicAvailability(
   return { status: anyKnown ? "not_yet_public" : "unknown" };
 }
 
+// Currency lines the dossier reads that financial-core defines no metric for.
+const UNDEFINED_CURRENCY_METRICS: ReadonlySet<string> = new Set(["total_debt", "cost_of_revenue"]);
+
 function unitMatchesMetric(metricKey: string, unit: string, currency: string | null): boolean {
-  const unitKind = metricKey === "total_debt" ? "currency" : resolveMetricDefinition(metricKey)?.unit_kind ?? null;
+  const unitKind = UNDEFINED_CURRENCY_METRICS.has(metricKey) ? "currency" : resolveMetricDefinition(metricKey)?.unit_kind ?? null;
   if (unitKind === "currency" || unitKind === "currency_per_share") {
     return unit === unitKind && currency !== null && /^[A-Z]{3}$/u.test(currency);
   }
@@ -772,21 +784,26 @@ export async function loadIssuerFacts(db: QueryExecutor, read: IssuerRead): Prom
   return out;
 }
 
-/** Business-segment revenue (top-level segments) known by the cutoff, precision-attested, publication-proven, one fact per segment and period. */
-export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentFactRow[]> {
-  const { rows } = await db.query<FactDbRow & { segment_name: string; definition_as_of: Date }>(
-    `select ${FACT_COLUMNS}, sg.name as segment_name, sg.definition_as_of,
+export type SegmentReads = Readonly<{ revenue: SegmentFactRow[]; operating_income: SegmentFactRow[]; geographic_revenue: SegmentFactRow[] }>;
+
+/**
+ * Top-level business segments' revenue and operating income, and geographic regions' revenue, known by the cutoff,
+ * precision-attested, publication-proven, one fact per segment, metric and period; each in its own list.
+ */
+export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): Promise<SegmentReads> {
+  const { rows } = await db.query<FactDbRow & { segment_name: string; axis: string; definition_as_of: Date }>(
+    `select ${FACT_COLUMNS}, sg.name as segment_name, sg.axis, sg.definition_as_of,
             ${factActiveSql("f", "$3::timestamptz")} as active,
             coalesce((${PRECISION_ELIGIBLE_SQL}), false) as eligible
        from segments sg
        join facts f on f.subject_kind = 'segment' and f.subject_id = sg.segment_id
-       join metrics m on m.metric_id = f.metric_id and m.metric_key = 'revenue'
+       join metrics m on m.metric_id = f.metric_id
        join sources s on s.source_id = f.source_id
        left join current_fact_precision_attestations prec on prec.fact_id = f.fact_id
        left join fact_financial_contexts ctx on ctx.fact_id = f.fact_id
        ${PUBLICATION_LATERAL_SQL}
       where sg.issuer_id = any(issuer_family_ids($1::uuid))
-        and sg.axis = 'business'
+        and ((sg.axis = 'business' and m.metric_key in ('revenue', 'operating_income')) or (sg.axis = 'geography' and m.metric_key = 'revenue'))
         and sg.parent_segment_id is null
         and sg.definition_as_of <= $3::timestamptz
         and f.value_num is not null
@@ -797,18 +814,30 @@ export async function loadIssuerSegments(db: QueryExecutor, read: IssuerRead): P
         and s.kind = 'filing'
         and (s.user_id is null or s.user_id = $2::uuid)
         and ${factVisibleAtSql("f", "$3::timestamptz")}
-      order by sg.name, f.period_kind, f.period_end, f.period_start, sg.definition_as_of desc, ${FACT_PRIORITY}`,
+      order by sg.axis, m.metric_key, sg.name, f.period_kind, f.period_end, f.period_start, sg.definition_as_of desc, ${FACT_PRIORITY}`,
     [read.issuer_id, read.user_id, read.as_of],
   );
-  const { groups, ancestry } = partitionVisibleFacts(rows, read.as_of, (row) => `${row.segment_name}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`);
-  const out: SegmentFactRow[] = [];
+  const { groups, ancestry } = partitionVisibleFacts(rows, read.as_of, (row) => `${row.axis}|${row.metric_key}|${row.segment_name}|${row.period_kind}|${row.period_end}|${row.period_start ?? ""}`);
+  const out: { revenue: SegmentFactRow[]; operating_income: SegmentFactRow[]; geographic_revenue: SegmentFactRow[] } = { revenue: [], operating_income: [], geographic_revenue: [] };
   for (const group of groups.values()) {
     const newestDef = Math.max(...group.map((row) => Date.parse(iso(row.definition_as_of))));
     const activeDefRows = group.filter((row) => Date.parse(iso(row.definition_as_of)) === newestDef);
     const resolved = resolveFactGroup(activeDefRows, ancestry, read.as_of);
-    if (resolved !== null) out.push({ ...factRow(resolved), segment_name: resolved.segment_name });
+    if (resolved === null) continue;
+    const list = resolved.axis === "geography" ? out.geographic_revenue : resolved.metric_key === "operating_income" ? out.operating_income : out.revenue;
+    list.push({ ...factRow(resolved), segment_name: resolved.segment_name });
   }
   return out;
+}
+
+// One read, three sections: a failed read fails all three.
+function segmentSections(read: SectionStatus<SegmentReads> | Readonly<{ status: "read_failed"; reason: string }>) {
+  const of = (pick: (reads: SegmentReads) => SegmentFactRow[]): SectionStatus<ReadonlyArray<SegmentFactRow>> => (read.status === "ok" ? listed(pick(read.data)) : read);
+  return {
+    segments: of((reads) => reads.revenue),
+    segment_operating_income: of((reads) => reads.operating_income),
+    geographic_revenue: of((reads) => reads.geographic_revenue),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -919,19 +948,17 @@ export async function loadLatestPrice(db: QueryExecutor, read: IssuerRead, listi
     .map((row) => {
       const barIso = iso(row.ts);
       const tradeDate = dailyBarSessionDate(barIso, listing.timezone);
-      const overnightStamped = sessionDate(barIso, listing.timezone) !== tradeDate;
       return {
         row,
         barIso,
         tradeDate,
-        overnightStamped,
         basisDate: localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), listing.timezone),
       };
     })
     .find((entry) =>
       entry.basisDate <= referenceDate
       && isCompletedSession(entry.barIso, read.as_of, listing.timezone)
-      && (!entry.overnightStamped || isCompletedSession(entry.barIso, iso(entry.row.fetched_at), listing.timezone)),
+      && isCompletedSession(entry.barIso, iso(entry.row.fetched_at), listing.timezone),
     );
   if (picked === undefined) return noUsableBar();
   const tradeDate = picked.tradeDate;
@@ -1039,14 +1066,13 @@ async function storedCloses(db: QueryExecutor, read: IssuerRead, listing: Listin
 }
 
 // A stored daily bar's session and the date its split basis is as of, when the session closed by the
-// cutoff and the basis is no later than the cutoff's reference date; else null. An overnight-stamped
-// bar fetched before its session closed was still forming, as loadOneYearCloses reads it.
+// cutoff and the basis is no later than the cutoff's reference date; else null. A bar fetched before its
+// session closed was still forming, however the provider stamped it: an intraday chart fetch stores today's.
 function storedClose(row: Readonly<{ ts: Date | string; range_as_of: Date | string; fetched_at: Date | string }>, asOf: string, timezone: string): { date: string; basis: string } | null {
   const barIso = iso(row.ts);
   const basis = localDateOf(Math.max(Date.parse(barIso), Date.parse(iso(row.range_as_of)), Date.parse(iso(row.fetched_at))), timezone);
   const date = dailyBarSessionDate(barIso, timezone);
-  const overnightStamped = sessionDate(barIso, timezone) !== date;
-  const completed = isCompletedSession(barIso, asOf, timezone) && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), timezone));
+  const completed = isCompletedSession(barIso, asOf, timezone) && isCompletedSession(barIso, iso(row.fetched_at), timezone);
   return completed && basis <= splitReferenceDate(asOf, timezone) ? { date, basis } : null;
 }
 
@@ -1100,6 +1126,104 @@ export async function loadEarningsReactionInputs(db: QueryExecutor, read: Issuer
   };
 }
 
+// SPY's listing active at the cutoff, if one is on file: resolver discovery stores it once SPY is resolved.
+// Of several, one trading in dollars first, then one with a public split-adjusted daily range stored by then.
+export async function benchmarkListing(db: Pick<QueryExecutor, "query">, asOf: string): Promise<{ id: string; timezone: string } | undefined> {
+  const { rows } = await db.query<{ id: string; timezone: string }>(
+    `select l.listing_id::text as id, l.timezone from listings l
+      where l.ticker = $1 and (l.active_from is null or l.active_from <= $2::timestamptz) and (l.active_to is null or l.active_to > $2::timestamptz)
+      order by l.trading_currency = 'USD' desc,
+               exists (select 1 from market_bar_ranges r join sources s on s.source_id = r.source_id
+                        where r.listing_id = l.listing_id and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+                          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+                          and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz and s.user_id is null) desc,
+               l.mic, l.listing_id
+      limit 1`,
+    [BENCHMARK_SYMBOL, asOf],
+  );
+  return rows[0];
+}
+
+// The market structure section's bars: the listing's, and SPY's from stored bars (turn hydration fetches
+// them with a company's own), else why beta has no benchmark. Not on file when the listing has none.
+export async function loadMarketBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<SectionStatus<MarketBarsRead>> {
+  const target = await storedDailyBars(db, read, listing);
+  if (target === null) return { status: "not_on_file" };
+  const spy = await benchmarkListing(db, read.as_of);
+  const bars = spy === undefined ? null : await storedDailyBars(db, read, { ...spy, label: BENCHMARK_SYMBOL });
+  const benchmark = bars ?? {
+    ok: false, reason: "benchmark_not_on_file",
+    detail: spy === undefined ? `no ${BENCHMARK_SYMBOL} listing is on file` : `no ${BENCHMARK_SYMBOL} split-adjusted daily bars are stored by the cutoff`,
+  } as const;
+  return { status: "ok", data: { target, benchmark } };
+}
+
+// Every completed bar in the BAR_HISTORY_YEARS to the cutoff of one stored split-adjusted daily range, so
+// all share one split basis. A range is judged by its completed bars in that window, never by its end or
+// fetch time, which a short range fetched later outruns: of the ranges whose last completed session is the
+// last regular one by the cutoff (staleListings' rule), the one whose bars start first, then the one fetched
+// last; with none that current, the one ending latest, then starting first. A range stored before a split
+// executed by the cutoff is on another basis than the cutoff's (splitFactor), so none is read.
+// ponytail: one range, never stitched; a window longer than the newest range is the upgrade if beta needs it.
+async function storedDailyBars(db: QueryExecutor, read: IssuerRead, listing: Listing): Promise<StoredDailyBars | null> {
+  const barWindow = `b.ts <= $2::timestamptz and b.ts > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'`;
+  // Each candidate range's first bar before the completed sessions' end, and its last two, as staleListings reads them.
+  const { rows: tails } = await db.query<{ bar_range_id: string; ts: Date | string; first_ts: Date | string; range_as_of: Date | string; fetched_at: Date | string }>(
+    `with ranges as (
+       select r.bar_range_id, r.as_of, r.fetched_at
+         from market_bar_ranges r join sources s on s.source_id = r.source_id
+        where r.listing_id = $1::uuid and r.interval = '1d' and r.adjustment_basis = 'split_adjusted'
+          and not ${MISLABELED_POLYGON_RANGE_SQL.replaceAll("source_id", "r.source_id").replaceAll("adjustment_basis", "r.adjustment_basis")}
+          and r.as_of <= $2::timestamptz and r.fetched_at <= $2::timestamptz
+          and (s.user_id is null or ($3::uuid is not null and s.user_id = $3::uuid))
+          and least(r.range_end, r.fetched_at) > $2::timestamptz - interval '${BAR_HISTORY_YEARS} years'
+          and not exists (select 1 from listing_splits sp where sp.listing_id = r.listing_id
+                            and sp.execution_date > (greatest(r.as_of, r.fetched_at) at time zone $4)::date
+                            and sp.execution_date <= ($2::timestamptz at time zone $4)::date)
+     ),
+     bars as (
+       select b.bar_range_id, b.ts, min(b.ts) over w as first_ts, row_number() over (w order by b.ts desc) as rn
+         from market_bars b join ranges using (bar_range_id)
+        where ${barWindow} and b.ts < $5::timestamptz
+       window w as (partition by b.bar_range_id)
+     )
+     select b.bar_range_id::text as bar_range_id, b.ts, b.first_ts, r.as_of as range_as_of, r.fetched_at
+       from bars b join ranges r using (bar_range_id)
+      where b.rn <= 2`,
+    [listing.id, read.as_of, read.user_id, listing.timezone, completedSessionsEnd(read.as_of, listing.timezone)],
+  );
+  const ranges = new Map<string, { id: string; first: string; last: string; fetched_at: string }>();
+  for (const row of tails) {
+    const last = storedClose(row, read.as_of, listing.timezone)?.date;
+    const prev = ranges.get(row.bar_range_id);
+    if (last !== undefined && (prev === undefined || last > prev.last)) {
+      ranges.set(row.bar_range_id, { id: row.bar_range_id, first: iso(row.first_ts), last, fetched_at: iso(row.fetched_at) });
+    }
+  }
+  const lastSession = lastRegularSessionDate(read.as_of, listing.timezone);
+  const current = (range: { last: string }) => range.last >= lastSession;
+  const [picked] = [...ranges.values()].sort((a, b) =>
+    Number(current(b)) - Number(current(a))
+    || (current(a) ? 0 : b.last.localeCompare(a.last))
+    || a.first.localeCompare(b.first)
+    || b.fetched_at.localeCompare(a.fetched_at)
+    || a.id.localeCompare(b.id));
+  if (picked === undefined) return null;
+  const { rows } = await db.query<{ ts: Date | string; high: string; low: string; close: string; volume: string; source_id: string; currency: string; range_as_of: Date | string; fetched_at: Date | string }>(
+    `select b.ts, b.high::text as high, b.low::text as low, b.close::text as close, b.volume::text as volume,
+            r.source_id::text as source_id, r.currency, r.as_of as range_as_of, r.fetched_at
+       from market_bars b join market_bar_ranges r using (bar_range_id)
+      where b.bar_range_id = $1::uuid and ${barWindow}
+      order by b.ts`,
+    [picked.id, read.as_of],
+  );
+  const bars = rows.flatMap((row) => {
+    const bar = storedClose(row, read.as_of, listing.timezone);
+    return bar === null ? [] : [{ ts: iso(row.ts), date: bar.date, high: row.high, low: row.low, close: row.close, volume: row.volume }];
+  });
+  return bars.length === 0 ? null : { source_id: rows[0]!.source_id, timezone: listing.timezone, currency: rows[0]!.currency, bars };
+}
+
 // How far before the cutoff a stored range must start to hold a one-year
 // return's start close: a year, and the week that close may fall in. Turn
 // hydration asks for two years (barsRequestRange).
@@ -1134,9 +1258,7 @@ async function loadOneYearCloses(db: QueryExecutor, listing: Listing, asOf: stri
   const closes = rows.flatMap((row) => {
     const barIso = iso(row.ts);
     const date = dailyBarSessionDate(barIso, listing.timezone);
-    const overnightStamped = sessionDate(barIso, listing.timezone) !== date;
-    const completed = isCompletedSession(barIso, asOf, listing.timezone)
-      && (!overnightStamped || isCompletedSession(barIso, iso(row.fetched_at), listing.timezone));
+    const completed = isCompletedSession(barIso, asOf, listing.timezone) && isCompletedSession(barIso, iso(row.fetched_at), listing.timezone);
     return completed ? [{ date, close: row.close, source_id: row.source_id }] : [];
   });
   const end = closes[0];
@@ -1532,4 +1654,24 @@ export async function searchFilingClaims(db: QueryExecutor, read: IssuerRead & R
     [FILING_SEARCH_FORMS, words.map((word) => `%${likeEscaped(word)}%`), `%${likeEscaped(words.join(" "))}%`],
     bounded(read.limit, FILING_SEARCH_LIMIT),
     "c.text_canonical ilike $7::text desc");
+}
+
+/** The company's latest stored filings of a form, filed and stored by the cutoff and visible to the user, newest first: on one day, by accession. */
+export async function loadStoredFilings(db: QueryExecutor, read: IssuerRead, form: FilingForm, limit: number): Promise<StoredFiling[]> {
+  const { rows } = await db.query<Omit<StoredFiling, "filed_on"> & { published_at: Date | string }>(
+    `select d.document_id::text as document_id, d.source_id::text as source_id, d.title as form, d.published_at,
+            d.provider_doc_id as accession, s.canonical_url as url, d.raw_blob_id
+       from documents d
+       join sources s on s.source_id = d.source_id
+      where exists (select 1 from mentions m where m.document_id = d.document_id and m.subject_kind = 'issuer' and m.prominence in ('headline', 'lead')
+                      and m.subject_id = any(issuer_family_ids($1::uuid)) and m.created_at <= $2::timestamptz)
+        and d.kind = 'filing' and d.title = $4
+        and d.deleted_at is null and d.parse_status <> 'superseded'
+        and d.created_at <= $2::timestamptz and d.published_at <= $2::timestamptz
+        and (s.user_id is null or s.user_id = $3::uuid)
+      order by d.published_at desc, d.provider_doc_id desc nulls last, d.document_id
+      limit $5::int`,
+    [read.issuer_id, read.as_of, read.user_id, form, limit],
+  );
+  return rows.map(({ published_at, ...row }) => ({ ...row, filed_on: utcDate(iso(published_at)) }));
 }

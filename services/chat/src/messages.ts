@@ -141,6 +141,8 @@ export type PersistUserChatMessageInput = {
   thread_id: string;
   user_id: string;
   content: string;
+  // A question asked in Pod IC mode (ADR 0007); a factual question's block is saved without it.
+  analyst_mode?: "pod_ic";
 };
 
 export type ChatMessagePersistenceFactoryInput = {
@@ -439,6 +441,7 @@ export async function persistUserChatMessage(
       source_refs: [],
       as_of: asOf,
       segments: [{ type: "text", text: input.content }],
+      ...(input.analyst_mode ? { analyst_mode: input.analyst_mode } : {}),
     },
   ] satisfies JsonValue[];
   const contentHash = hashJson(blocks);

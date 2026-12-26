@@ -28,6 +28,7 @@ import {
 import { workSummaryRecorder, type ChatWorkSummarySave } from "./work-summary.ts";
 import type { ResearchScope } from "./research-scope.ts";
 import { ChatTurnStoppedError, claimAnswerSave, TurnStop } from "./turn-stop.ts";
+import type { AnalystMode } from "./pod-ic-mode.ts";
 
 // The claims an answer quoted that its seal left out, by claim id (#557):
 // withdrawn, no longer citable; unchecked, being changed by another session,
@@ -42,6 +43,8 @@ export type ChatTurnInput = {
   userIntent?: string;
   userId?: string;
   liveProse?: boolean;
+  // Pod IC only on explicit request (ADR 0007); absent is factual.
+  mode?: AnalystMode;
 };
 
 export type ChatTurnEmit = (
@@ -885,6 +888,7 @@ function normalizeTurnInput(input: ChatTurnInput): NormalizedChatTurnInput {
     ...(userIntent ? { userIntent } : {}),
     ...(input.userId ? { userId: input.userId } : {}),
     ...(input.liveProse ? { liveProse: true } : {}),
+    ...(input.mode === "pod_ic" ? { mode: "pod_ic" as const } : {}),
   };
 }
 
@@ -899,7 +903,8 @@ function assertSameTurnInput(existing: ChatTurnInput, incoming: ChatTurnInput) {
     existing.turnId !== incoming.turnId ||
     existing.subjectText !== incoming.subjectText ||
     existing.userIntent !== incoming.userIntent ||
-    existing.userId !== incoming.userId
+    existing.userId !== incoming.userId ||
+    existing.mode !== incoming.mode
   ) {
     throw new ChatTurnInputMismatchError();
   }

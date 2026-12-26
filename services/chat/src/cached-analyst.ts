@@ -33,7 +33,7 @@ import {
   type DroppedClaims,
 } from "./coordinator.ts";
 import { buildDossierVisualBlocks } from "./dossier-visuals.ts";
-import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type TurnDossier, type Unnumbered } from "./dossier.ts";
+import { extendTurnDossier, numericOf, renderComparisonMarkdown, renderDossierMarkdown, type ClaimRow, type CompanyDossier, type DerivedEntry, type DerivedProvenance, type DossierUnit, type SegmentFactRow, type TurnDossier, type Unnumbered } from "./dossier.ts";
 import {
   CATALYST_LIMIT,
   CATALYST_LOOKBACK_DAYS,
@@ -45,11 +45,14 @@ import {
   loadIssuerProfiles,
   loadIssuerSegments,
   loadRecentCatalysts,
+  loadStoredFilings,
   loadTurnDossier,
   searchFilingClaims,
   searchIssuerDocuments,
   type IssuerRead,
 } from "./dossier-loaders.ts";
+import type { ObjectStore } from "../../evidence/src/object-store.ts";
+import { FILING_FORMS, FILING_SECTION_NAMES, FILING_SECTIONS, filingDisclosures, readFilingText, searchFilingTexts, type FilingForm, type FilingSectionName, type FilingText, type StoredFiling } from "./filing-text.ts";
 import { liveProse } from "./live-prose.ts";
 import { auditAnswerProse, knownFigures, type AuditFailure } from "./prose-audit.ts";
 import { structuredRefsFromHandoff } from "./local-runtime-structured.ts";
@@ -59,6 +62,9 @@ import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from 
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
 import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
+import { DRIVER_MODEL_TOOL, runDriverModelTool, tagDriverModel, type DossierDriverModelRequest } from "./driver-model.ts";
+import { buildPeerCompSheet, PEER_COMP_SHEET_TOOL, renderPeerCompSheetMarkdown, tagPeerCompSheet, type PeerCompSheetOptions } from "./peer-comp-sheet.ts";
+import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS } from "./pod-ic-mode.ts";
 
 export type CachedAnalystDeps = Readonly<{
   // The dossier's and the tools' reads: a pg Pool reads a turn's sections in parallel (dossier-loaders.ts).
@@ -74,6 +80,8 @@ export type CachedAnalystDeps = Readonly<{
   logToolCalls?: (threadId: string, calls: ReadonlyArray<ChatAnalystToolCall>) => Promise<void>;
   reasoning?: () => LlmReasoningLevel;
   turnMs?: number;
+  // The evidence object store holding stored filings' bytes; null when chat has none, so filing text is unread and says so.
+  objectStore?: ObjectStore | null;
 }>;
 
 export const ANALYST_REASONING_LEVELS: ReadonlyArray<LlmReasoningLevel> = Object.freeze(["off", "minimal", "low", "medium", "high"]);
@@ -126,7 +134,10 @@ function checkSignal(signal: AbortSignal): void {
 }
 
 export function cachedAnalystRunner(deps: CachedAnalystDeps): ChatAnalystAgent {
-  return (context) => withTurnDeadline(deps.turnMs ?? TURN_MS, (signal) => analystTurn(deps, context, signal));
+  return (context) => {
+    const deadlineMs = deps.turnMs ?? (context.mode === "pod_ic" ? POD_IC_TURN_MS : TURN_MS);
+    return withTurnDeadline(deadlineMs, (signal) => analystTurn(deps, context, signal));
+  };
 }
 
 async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
@@ -144,6 +155,8 @@ async function analystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext,
 async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunContext, signal: AbortSignal): ReturnType<ChatAnalystAgent> {
   if (!context.userId || !isUuid(context.threadId)) return null;
   checkSignal(signal);
+  // The turn's mode is what the user asked for (ADR 0007): the question's words never switch it.
+  const podIc = context.mode === "pod_ic";
   const question = context.userIntent ?? "";
   const routing = deps.router();
   void routing.catch(() => {});
@@ -198,13 +211,16 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);
+  const instructions = podIc ? POD_IC_INSTRUCTIONS : INSTRUCTIONS;
+  const tools = podIc ? POD_IC_TOOLS : TOOLS;
+  const maxSteps = podIc ? POD_IC_MAX_STEPS : MAX_STEPS;
   const request = {
     messages: [
-      { role: "system", content: `${INSTRUCTIONS}\n\n${dossierText}` },
+      { role: "system", content: `${instructions}\n\n${dossierText}` },
       ...history(earlier, question),
       { role: "user", content: notes.length > 0 ? `${question}\n\nNote for this turn: ${notes.join(" ")}` : question },
     ],
-    tools: TOOLS,
+    tools,
     reasoning,
     maxTokens,
     cacheRetention: "short",
@@ -214,7 +230,7 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     loop = await runToolLoop({
       router,
       policy: localReads(LOCAL_READS),
-      maxSteps: MAX_STEPS,
+      maxSteps,
       ...(prose ? { onTextDelta: prose.onTextDelta, onTextReset: prose.onTextReset } : {}),
       execute: (call) => step(call.name, stepLabel(call, turn.live()), call.arguments, async () => {
         checkSignal(signal);
@@ -287,7 +303,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
     if (dropped === undefined && built.warnings.length > 0) {
       console.warn("[chat] citation resolver warnings", { turn_id: turnId, snapshot_id: snapshotId, warnings: built.warnings });
     }
-    const prose = built.block;
+    // A Pod IC memo is the agent's opinion (ADR 0007): its own block, never labelled verified.
+    const prose = podIc ? { ...built.block, agent_opinion: true } : built.block;
     // An unfinished turn shows its notice alone, and non-financial answers (no cited fact/series and no chart) omit KPI strips.
     const citesNumeric = charted.size > 0 || (Array.isArray(prose.segments) && prose.segments.some((segment) => {
       const s = segment as Record<string, unknown>;
@@ -424,10 +441,11 @@ const INSTRUCTIONS = [
   "- A valuation rerun returns a tag beside each figure it computes (required_growth_tag, base_rate_tag, terminal_growth_tag, value_per_share_tag, margin_of_safety_tag). Cite every scenario figure from a rerun with its own tag, as the rerun shows it: `$93.21 per share [D12]`.",
   "- Cite a stored claim inline at the end of a qualitative paraphrase (\"Export controls drove inventory charges in Q2 FY2025 [C1].\"), or quote it verbatim at a sentence boundary (\"Management said: [C1]\") when the claim's exact wording or figure matters. Never use a claim tag as a noun or the object of a preposition (\"in [C1]\").",
   "- Use only tags the dossier or a tool result gave you. When something is not on file, say so plainly in one sentence instead of estimating it.",
+  "- A filing passage carries no tag: quote it verbatim in quotation marks and name its form, filing date and section.",
   "- Keep cited facts apart from your judgment: label assumptions and inferences as yours.",
   "- Never name a tool or function (compute_valuation, get_segments, get_recent_catalysts and the like) or say you ran or did not run one. Name the investor concept instead: the reverse DCF, the segment breakdown, recent filings and catalysts.",
   "",
-  "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings and quotable 10-K claims; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
+  "Tools: the dossier below already holds each named company's financials, valuation, segments, price performance, guidance record, non-GAAP history, insider trades, 13F holders, 8-K events, 10-K claims and consensus. When it holds what the question needs, answer at once without calling a tool. Otherwise call tools, several in one step when you can: get_company_dossier adds a company (a peer, a competitor) with its own tags; get_peer_set lists industry peers; get_price_performance charts week, month or year-to-date returns; search_filings finds filings, quotable 10-K claims and verbatim passages of the latest stored 10-K and 10-Q; get_filing_disclosures reads the latest 10-K's footnote topics and risk-factor changes; get_recent_catalysts reads the latest earnings commentary, guidance changes, 10-Q and 8-K claims, corporate events, press releases, transcripts and news, with tags to quote; compute_valuation reruns the reverse DCF and value-per-share grid. You have at most four rounds of tool calls before you must answer.",
 ].join("\n");
 
 // What fails a draft: a figure its prose misstates (prose-audit.ts), or one whose size drifted from its tag (citation-resolver.ts).
@@ -492,7 +510,7 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
     description: "Lists a dossier company's industry peers, largest annual revenue first. Add one with get_company_dossier to compare it.",
     parameters: { type: "object", properties: { company, limit: { type: "integer", minimum: 1, maximum: PEERS_SHOWN } }, required: ["company"], additionalProperties: false },
   },
-  { name: "get_segments", description: "A company's business-segment revenue facts known at the cutoff.", parameters: companyOnly },
+  { name: "get_segments", description: "A company's business-segment revenue and operating income, and its revenue by geographic region, as filed facts known at the cutoff.", parameters: companyOnly },
   { name: "get_guidance_record", description: "A company's guidance against what it then reported, and its hit rate per metric.", parameters: companyOnly },
   { name: "get_non_gaap_history", description: "A company's GAAP to non-GAAP reconciliations over its last 8 quarters: EPS and margin spreads, SBC share, recurring add-backs.", parameters: companyOnly },
   { name: "get_insider_trades", description: "Officers' and directors' open-market buys and sells of $100k or more in the 365 days to the cutoff (Form 4).", parameters: companyOnly },
@@ -514,13 +532,24 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
   {
     name: "search_filings",
-    description: "Searches a company's filings and releases published by the cutoff. With a query: documents whose title holds it, and the stored claims from its 10-K, 10-Q and 8-K filings and press releases holding every query word (MD&A commentary, risks, guidance, segments, material events), exact phrase first, then newest, each with a tag to quote. Without one: its latest filings and its latest 10-K's business, competition, customer and risk claims.",
+    description: "Searches a company's filings and releases published by the cutoff. With a query: documents whose title holds it, the stored claims from its 10-K, 10-Q and 8-K filings and press releases holding every query word (each with a tag to quote), and passages of the full text of its latest stored 10-K and 10-Q that best answer the query, each quoted verbatim with its form, filing date, section and document id. Without one: its latest filings and its latest 10-K's business, competition, customer and risk claims.",
     parameters: {
       type: "object",
-      properties: { company, query: { type: "string", description: "Words in the filing's title or claim text, e.g. 8-K, customer concentration, debt maturities." }, limit: { type: "integer", minimum: 1, maximum: 20 } },
+      properties: {
+        company,
+        query: { type: "string", description: "Words in the filing's title, claim text or full text, e.g. 8-K, customer concentration, debt maturities." },
+        section: { type: "string", enum: [...FILING_SECTION_NAMES], description: "With a query: search only this section of the full text." },
+        form: { type: "string", enum: [...FILING_FORMS], description: "With a query: search only the latest stored filing of this form; default both." },
+        limit: { type: "integer", minimum: 1, maximum: 20 },
+      },
       required: ["company"],
       additionalProperties: false,
     },
+  },
+  {
+    name: "get_filing_disclosures",
+    description: "From a company's latest stored 10-K: the footnote passages disclosing debt maturities, leases, revenue disaggregation, customer concentration, contingencies, acquisitions and goodwill, stock compensation and income taxes; and its risk factors against the 10-K before it, as added, removed and materially changed paragraphs. Each quoted verbatim with its form, filing date and document id.",
+    parameters: companyOnly,
   },
   {
     name: "get_price_performance",
@@ -534,6 +563,13 @@ export const TOOLS: ReadonlyArray<LlmTool> = [
   },
 ];
 
+// Pod IC's tools: the factual ones but the valuation rerun, whose grid capitalizes at multiples nothing anchors
+// (ADR 0007), then the driver model and the peer comp sheet.
+export const POD_IC_TOOLS: ReadonlyArray<LlmTool> = [
+  ...TOOLS.filter((tool) => tool.name !== VALUATION_TOOL),
+  ...POD_IC_TOOLS_EXTRA,
+];
+
 type TurnState = Readonly<{
   dossier: TurnDossier;
   read: Readonly<{ as_of: string; user_id: string; snapshot_id: string; frozen_prices?: boolean }>;
@@ -544,6 +580,10 @@ type TurnState = Readonly<{
 
 const json = (status: string, body: JsonObject = {}): ToolAnswer => ({ status, content: JSON.stringify({ status, ...body }) });
 const invalid = (reason: string) => json("invalid_arguments", { reason });
+// The filings whose text read failed, each with its cause: what they hold is unknown, never absent.
+const readFailures = (texts: ReadonlyArray<FilingText>) => texts.flatMap((text) => (text.kind === "unreadable" && text.failed
+  ? [{ form: text.filing.form, filed_on: text.filing.filed_on, document_id: text.filing.document_id, reason: text.reason }]
+  : []));
 const isOptionalInteger = (value: unknown): value is number | undefined => value === undefined || Number.isInteger(value);
 
 // A dossier company by ticker, label, legal name or issuer id.
@@ -634,6 +674,13 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
   const charts: Block[] = [];
   const adding = new Map<string, Promise<ToolAnswer>>();
   const lateLoading = new Set<string>();
+  // One read of a filing a turn, shared by every call that needs it. readFilingText never rejects: a failed read is its answer.
+  // Keyed by document: a read carries its filing's form, date and sections, and two filings can share one blob.
+  const filingTexts = new Map<string, Promise<FilingText>>();
+  const readText = (filing: StoredFiling): Promise<FilingText> => {
+    if (!filingTexts.has(filing.document_id)) filingTexts.set(filing.document_id, readFilingText(deps.objectStore ?? null, filing));
+    return filingTexts.get(filing.document_id)!;
+  };
   const advanceAsOf = () => {
     const next = deps.asOf();
     if (Date.parse(next) > Date.parse(currentAsOf)) currentAsOf = next;
@@ -716,6 +763,26 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       // so identical reruns in one turn hash identically while any cell or input change alters the hash.
       return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: result as unknown as JsonObject };
     },
+    [DRIVER_MODEL_TOOL]: async (args) => {
+      const output = runDriverModelTool(live, args as unknown as DossierDriverModelRequest);
+      // A decline is logged with its reason, as the model reads it.
+      if (output.status !== "ok") return { ...json(output.status, output as unknown as JsonObject), logged: output as unknown as JsonObject };
+      const tagged = tagDriverModel(live, output);
+      live = tagged.dossier;
+      return { status: "ok", content: JSON.stringify({ status: "ok", ...tagged.result }), logged: output.result as unknown as JsonObject };
+    },
+    [PEER_COMP_SHEET_TOOL]: async (args) => {
+      const opts: PeerCompSheetOptions = {
+        ...(typeof args.target === "string" && args.target.trim() !== "" ? { target: args.target.trim() } : {}),
+        ...(Array.isArray(args.companies) ? { companies: args.companies.filter((c): c is string => typeof c === "string") } : {}),
+      };
+      const sheet = buildPeerCompSheet(live, opts);
+      if (sheet.status !== "ok") return json(sheet.status, sheet as unknown as JsonObject);
+      const tagged = tagPeerCompSheet(live, sheet);
+      live = tagged.dossier;
+      const markdown = renderPeerCompSheetMarkdown(tagged.sheet);
+      return { status: "ok", content: JSON.stringify({ ...tagged.sheet, markdown }), logged: sheet as unknown as JsonObject };
+    },
     get_company_dossier: forCompany(async (found) => {
       const held = companyIn(live, found.issuer_id);
       if (held) return { status: "ok", content: section(live, held) };
@@ -741,7 +808,16 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
         in_dossier: companyIn(live, peer.id) !== undefined,
       })), "peers");
     }),
-    get_segments: forCompany(async (found) => rows(found, (await loadIssuerSegments(db, issuerRead(found.issuer_id))).map((row) => ({ segment: row.segment_name, period_end: row.period_end, period_kind: row.period_kind, revenue: row.value })), "segments")),
+    get_segments: forCompany(async (found) => {
+      const reads = await loadIssuerSegments(db, issuerRead(found.issuer_id));
+      const at = (row: SegmentFactRow) => ({ period_end: row.period_end, period_kind: row.period_kind });
+      // Each row's keys say what it is: a segment's revenue or operating income, or a region's revenue.
+      return rows(found, [
+        ...reads.revenue.map((row) => ({ segment: row.segment_name, ...at(row), revenue: row.value })),
+        ...reads.operating_income.map((row) => ({ segment: row.segment_name, ...at(row), operating_income: row.value })),
+        ...reads.geographic_revenue.map((row) => ({ region: row.segment_name, ...at(row), revenue: row.value })),
+      ], "segments");
+    }),
     get_guidance_record: forCompany(async (found) => {
       const guidance = await loadIssuerGuidance(db, issuerRead(found.issuer_id));
       return guidance.status === "ok"
@@ -780,11 +856,29 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       const trimmed = typeof args.query === "string" ? args.query.trim() : "";
       const query = trimmed !== "" ? trimmed : undefined;
       const limit = typeof args.limit === "number" ? args.limit : undefined;
+      if (args.section !== undefined && !FILING_SECTION_NAMES.includes(args.section as FilingSectionName)) return invalid(`section is one of ${FILING_SECTION_NAMES.join(", ")}`);
+      if (args.form !== undefined && !FILING_FORMS.includes(args.form as FilingForm)) return invalid(`form is one of ${FILING_FORMS.join(", ")}`);
+      if (query === undefined && (args.section !== undefined || args.form !== undefined)) return invalid("section and form filter a full-text query, so they need a query");
       const read = { ...issuerRead(found.issuer_id), ...(limit === undefined ? {} : { limit }) };
       if (query !== undefined) {
-        const [documents, matched] = await Promise.all([searchIssuerDocuments(db, { ...read, query }), searchFilingClaims(db, { ...read, query })]);
-        if (documents.length + matched.length === 0) {
-          return json("not_on_file", { company: found.label, query, reason: "no stored filing title matches the query phrase and no extracted claim holds every query word; the filings' full text is not searched, so this says nothing of what they disclose" });
+        // With a section and no form, only the forms that hold that section are read: a 10-Q's read never decides a business section.
+        const section = args.section as FilingSectionName | undefined;
+        const forms = args.form !== undefined ? [args.form as FilingForm] : FILING_FORMS.filter((form) => section === undefined || form in FILING_SECTIONS[section]);
+        const [documents, matched, stored] = await Promise.all([
+          searchIssuerDocuments(db, { ...read, query }),
+          searchFilingClaims(db, { ...read, query }),
+          Promise.all(forms.map((form) => loadStoredFilings(db, read, form, 1))),
+        ]);
+        const filings = stored.flat();
+        const texts = await Promise.all(filings.map(readText));
+        const { passages, notes } = searchFilingTexts(texts, query, section);
+        const fullText = filings.length === 0
+          ? [`no ${forms.join(" or ")} of ${found.label} is stored, so no full text was searched; filings are not fetched from SEC here`]
+          : passages.length === 0 && texts.some((text) => text.kind === "text") ? [...notes, "no passage of the stored full text read holds a query word"] : notes;
+        if (documents.length + matched.length + passages.length === 0) {
+          const failed = readFailures(texts);
+          if (failed.length > 0) return json("read_failed", { company: found.label, query, reason: "no stored filing title or extracted claim matches, and a filing's full text could not be read, so whether it holds the query is unknown", filings: failed });
+          return json("not_on_file", { company: found.label, query, reason: `no stored filing title matches the query phrase and no extracted claim holds every query word. ${fullText.join(" ")}` });
         }
         const quoted = quotable(found, matched, (predicate) => predicate);
         return json("ok", {
@@ -792,6 +886,9 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
           query,
           documents: documents.map(({ title, kind, published_at, accession, url }) => ({ title, kind, published_at, accession, url })),
           claims: matched.map((row, index) => ({ ...quoted[index]!, predicate: row.predicate, title: row.document_title, url: row.url, ...(row.source_disclosure ? { source_disclosure: row.source_disclosure } : {}) })),
+          // Passages carry no tag: quote one verbatim in quotation marks and name its form, filing date and section.
+          passages: passages as unknown as JsonValue,
+          ...(fullText.length > 0 ? { full_text_notes: fullText } : {}),
         });
       }
       const [documents, tenK] = await Promise.all([
@@ -808,6 +905,17 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
       return documents.length + claims.length === 0
         ? json("not_on_file", { company: found.label })
         : json("ok", { company: found.label, documents: documents.map(({ title, kind, published_at, accession, url }) => ({ title, kind, published_at, accession, url })), claims });
+    }),
+    get_filing_disclosures: forCompany(async (found) => {
+      const tenKs = await loadStoredFilings(db, issuerRead(found.issuer_id), "10-K", 2);
+      if (tenKs.length === 0) return json("not_on_file", { company: found.label, reason: `no 10-K of ${found.label} is stored; filings are not fetched from SEC here` });
+      const texts = await Promise.all(tenKs.map(readText));
+      const disclosures = filingDisclosures(texts);
+      const failed = readFailures(texts);
+      if (failed.length > 0 && "unavailable" in disclosures.footnotes && "unavailable" in disclosures.risk_factors) {
+        return json("read_failed", { company: found.label, reason: "a 10-K's text could not be read, so its footnotes and risk factors are unknown", filings: failed });
+      }
+      return json("ok", { company: found.label, ...(disclosures as unknown as JsonObject), how_to_cite: "Quote a passage verbatim in quotation marks and name its form, filing date and section; these quotes carry no tag." });
     }),
     get_price_performance: async (args) => {
       if (!isPricePeriod(args.period)) return invalid(`period is one of ${PRICE_PERIODS.join(", ")}`);
@@ -876,6 +984,8 @@ function turnTools(deps: CachedAnalystDeps, db: QueryExecutor, state: TurnState,
 // Labels stream to the reader before anything is checked, so they show only the tool and the dossier's own company labels.
 const TOOL_WORDS: Readonly<Record<string, (who: string) => string>> = {
   [VALUATION_TOOL]: (who) => `Running the valuation for ${who}`,
+  [DRIVER_MODEL_TOOL]: (who) => `Running the driver model for ${who}`,
+  [PEER_COMP_SHEET_TOOL]: (who) => `Building the peer comp sheet for ${who}`,
   get_company_dossier: () => "Reading another company's dossier",
   get_peer_set: (who) => `Finding ${who}'s industry peers`,
   get_segments: (who) => `Reading ${who}'s segments`,
@@ -886,11 +996,12 @@ const TOOL_WORDS: Readonly<Record<string, (who: string) => string>> = {
   get_material_events: (who) => `Reading ${who}'s 8-K events`,
   get_recent_catalysts: (who) => `Reading ${who}'s recent catalysts`,
   search_filings: (who) => `Searching ${who}'s filings`,
+  get_filing_disclosures: (who) => `Reading ${who}'s 10-K notes and risk factors`,
   get_price_performance: (who) => `Charting ${who}'s price returns`,
 };
 
 function stepLabel(call: LlmToolCall, dossier: TurnDossier): string {
-  const names = [call.arguments.company, ...(Array.isArray(call.arguments.companies) ? call.arguments.companies : []), ...(Array.isArray(call.arguments.tickers_or_issuers) ? call.arguments.tickers_or_issuers : [])];
+  const names = [call.arguments.company, call.arguments.target, ...(Array.isArray(call.arguments.companies) ? call.arguments.companies : []), ...(Array.isArray(call.arguments.tickers_or_issuers) ? call.arguments.tickers_or_issuers : [])];
   const who = labelList([...new Set(names.flatMap((name) => {
     const entry = companyIn(dossier, name);
     return entry ? [labelOf(entry)] : [];

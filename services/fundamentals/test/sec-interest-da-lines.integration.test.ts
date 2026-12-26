@@ -1,6 +1,6 @@
 // Interest expense certifies from InterestExpense, or from
-// InterestExpenseNonoperating (2024 taxonomy) for a filer that tags only that,
-// with that concept recorded. D&A certifies from the cash flow add-back,
+// InterestExpenseNonoperating (2024 taxonomy) or InterestExpenseDebt for a filer
+// that tags only that, with that concept recorded. D&A certifies from the cash flow add-back,
 // DepreciationDepletionAndAmortization. Stored rows never depend on the order
 // companyfacts lists values or concepts in.
 
@@ -15,6 +15,7 @@ import { secCompanyFetcher } from "./fakes.ts";
 const ISSUER_ID = "34920000-0000-4000-8000-000000000001";
 const SOURCE_ID = "34920000-0000-4000-8000-000000000003";
 const NONOPERATING = { kind: "nonoperating_interest_expense", concept: "InterestExpenseNonoperating" };
+const DEBT_ONLY = { kind: "debt_interest_expense", concept: "InterestExpenseDebt" };
 
 type Value = { start: string; end: string; val: number; accn: string; fy: number; fp: string; form: string; filed: string };
 
@@ -60,6 +61,11 @@ test("interest expense and D&A certify from their reviewed concepts, the nonoper
   await t.test("the nonoperating line certifies with its concept recorded", async (t) => {
     const rows = await storedAfterIngest(t, "fin-interest-nonoperating", [["InterestExpenseNonoperating", [year(2024, 2024, 65)]]]);
     assert.deepEqual(unproved(rows), [{ metric_key: "interest_expense", method: "reported", value: "65", flags: [NONOPERATING], certified: true, proved: true }]);
+  });
+
+  await t.test("the debt-only line certifies with its concept recorded", async (t) => {
+    const rows = await storedAfterIngest(t, "fin-interest-debt-only", [["InterestExpenseDebt", [year(2024, 2024, 58)]]]);
+    assert.deepEqual(unproved(rows), [{ metric_key: "interest_expense", method: "reported", value: "58", flags: [DEBT_ONLY], certified: true, proved: true }]);
   });
 
   // The FY2024 10-K's own figures and the FY2025 10-K's restatement of them, in each order, with the concepts listed in each order.

@@ -10,6 +10,8 @@ insert into metrics (metric_key, display_name, unit_class, aggregation, interpre
   ('cost_of_revenue',       'Cost of Revenue',            'currency', 'sum',          'lower_is_better',  'gaap',    1, 'Direct costs attributable to goods or services sold.'),
   ('gross_profit',          'Gross Profit',               'currency', 'sum',          'higher_is_better', 'gaap',    1, 'Revenue less cost of revenue.'),
   ('operating_expenses',    'Operating Expenses',         'currency', 'sum',          'lower_is_better',  'gaap',    1, 'Operating expenses excluding cost of revenue.'),
+  ('research_and_development', 'Research and Development', 'currency', 'sum',         'neutral',          'gaap',    1, 'Research and development expense for the period (us-gaap ResearchAndDevelopmentExpense).'),
+  ('sga_expense',           'Selling, General and Administrative Expense', 'currency', 'sum', 'lower_is_better', 'gaap', 1, 'Selling, general, and administrative expense for the period (us-gaap SellingGeneralAndAdministrativeExpense).'),
   ('operating_income',      'Operating Income',           'currency', 'sum',          'higher_is_better', 'gaap',    1, 'Income from operations (revenue minus cost of revenue and opex).'),
   ('net_income',            'Net Income',                 'currency', 'sum',          'higher_is_better', 'gaap',    1, 'Net income attributable to common shareholders.'),
   ('net_income_consolidated', 'Net Income Including Noncontrolling Interest', 'currency', 'sum', 'higher_is_better', 'gaap', 1, 'Consolidated net income (us-gaap ProfitLoss), including the share attributable to noncontrolling interest.'),
@@ -60,6 +62,16 @@ insert into metrics (metric_key, display_name, unit_class, aggregation, interpre
   ('available_for_sale_debt_securities_excluding_accrued_interest_current', 'Available-for-Sale Debt Securities, Excluding Accrued Interest (Current)', 'currency', 'point_in_time', 'higher_is_better', 'gaap', 1, 'Available-for-sale debt securities, excluding accrued interest, classified as current at period end (us-gaap DebtSecuritiesAvailableForSaleExcludingAccruedInterestCurrent).'),
   ('available_for_sale_debt_securities_excluding_accrued_interest_noncurrent', 'Available-for-Sale Debt Securities, Excluding Accrued Interest (Noncurrent)', 'currency', 'point_in_time', 'higher_is_better', 'gaap', 1, 'Available-for-sale debt securities, excluding accrued interest, classified as noncurrent at period end (us-gaap DebtSecuritiesAvailableForSaleExcludingAccruedInterestNoncurrent).'),
   ('remaining_performance_obligations', 'Remaining Performance Obligations', 'currency', 'point_in_time', 'higher_is_better', 'gaap', 1, 'Contracted revenue not yet recognized at period end.'),
+  ('accounts_receivable',   'Accounts Receivable',        'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Trade accounts receivable, net of allowance, classified as current at period end (us-gaap AccountsReceivableNetCurrent).'),
+  ('inventory',             'Inventory',                  'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Net inventory at period end (us-gaap InventoryNet).'),
+  ('accounts_payable',      'Accounts Payable',           'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Trade accounts payable classified as current at period end (us-gaap AccountsPayableCurrent).'),
+  ('deferred_revenue',      'Deferred Revenue',           'currency', 'point_in_time', 'higher_is_better','gaap',    1, 'Current contract liabilities or deferred revenue at period end (us-gaap ContractWithCustomerLiabilityCurrent or DeferredRevenueCurrent).'),
+  ('goodwill',              'Goodwill',                   'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Goodwill at period end (us-gaap Goodwill).'),
+  ('intangible_assets',     'Intangible Assets (Net)',    'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Intangible assets, net of amortization, excluding goodwill at period end (us-gaap IntangibleAssetsNetExcludingGoodwill).'),
+  ('ppe_net',               'Property, Plant and Equipment (Net)', 'currency', 'point_in_time', 'neutral', 'gaap',   1, 'Property, plant, and equipment, net of accumulated depreciation, at period end (us-gaap PropertyPlantAndEquipmentNet).'),
+  ('preferred_stock',       'Preferred Stock',            'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Carrying value of preferred stock at period end (us-gaap PreferredStockValue).'),
+  ('noncontrolling_interest', 'Noncontrolling Interest',  'currency', 'point_in_time', 'neutral',         'gaap',    1, 'Equity attributable to noncontrolling interest at period end (us-gaap MinorityInterest).'),
+  ('operating_lease_liabilities', 'Operating Lease Liabilities', 'currency', 'point_in_time', 'lower_is_better', 'gaap', 1, 'Operating lease liabilities at period end (us-gaap OperatingLeaseLiability, or sum of current and noncurrent parts).'),
   ('total_debt',            'Total Debt',                 'currency', 'point_in_time', 'lower_is_better', 'gaap',    1, 'Short-term plus long-term interest-bearing debt.'),
 
   -- Cash flow
@@ -69,6 +81,7 @@ insert into metrics (metric_key, display_name, unit_class, aggregation, interpre
   ('depreciation_and_amortization', 'Depreciation and Amortization', 'currency', 'sum', 'neutral', 'gaap', 1, 'Depreciation, depletion and amortization added back in operating cash flow (us-gaap DepreciationDepletionAndAmortization).'),
   ('dividends_paid',        'Dividends Paid',             'currency', 'sum',          'neutral',          'gaap',    1, 'Cash dividends paid on common stock (us-gaap PaymentsOfDividendsCommonStock), or on every class of equity (PaymentsOfDividends) for a filer that tags only that.'),
   ('share_repurchases',     'Share Repurchases',          'currency', 'sum',          'neutral',          'gaap',    1, 'Cash paid to repurchase common stock (us-gaap PaymentsForRepurchaseOfCommonStock), or any equity (PaymentsForRepurchaseOfEquity) for a filer that tags only that.'),
+  ('acquisitions_cash',     'Acquisitions (Cash Paid)',   'currency', 'sum',          'neutral',          'gaap',    1, 'Cash paid to acquire businesses, net of cash acquired (us-gaap PaymentsToAcquireBusinessesNetOfCashAcquired).'),
   ('free_cash_flow',        'Free Cash Flow',             'currency', 'derived',      'higher_is_better', 'derived', 1, 'Operating cash flow less capex.'),
 
   -- Margins

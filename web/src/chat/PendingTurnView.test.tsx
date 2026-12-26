@@ -154,6 +154,8 @@ test('PendingTurnView shows the optimistic question while it is being saved', ()
   assert.match(html, /Analyze NVDA/)
   assert.match(html, /Starting…/)
   assert.doesNotMatch(html, /data-testid="streaming-turn"/)
+  const podIc = renderToStaticMarkup(<PendingTurnView turn={{ phase: 'persisting', turn: { ...TURN, text: '/ic Analyze NVDA' } }} {...handlers} />)
+  assert.match(podIc, />Pod IC<\/span><p[^>]*>Analyze NVDA<\/p>/, 'the question as it is saved, its mode apart')
 })
 
 test('an opened stream shows Starting… until turn.started, which no other event precedes (#398)', () => {

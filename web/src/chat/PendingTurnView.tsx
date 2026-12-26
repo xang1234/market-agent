@@ -3,9 +3,11 @@ import type { ReactElement, ReactNode } from 'react'
 
 import { BlockView } from '../blocks/BlockView.tsx'
 import { UNPROVEN } from '../blocks/blockProof.ts'
+import { PodIcPill } from '../blocks/RichText.tsx'
 import { AgentPlanPanel } from './AgentPlanPanel.tsx'
 import { AssistantBlocks } from './MessageItem.tsx'
 import type { StreamLink, TurnState } from './chatSession.ts'
+import { turnRequest } from './composer.ts'
 import type { ChatMessage } from './messageTypes.ts'
 import { StreamingBlockView } from './StreamingBlockView.tsx'
 import type { StreamState, UnverifiedTurn } from './streamReducer.ts'
@@ -162,10 +164,13 @@ function TurnNotice({ message, action, onAction }: { message: string; action: st
 // `askedRun` marks a question being sent now, each send its own run, so the
 // thread can pin it to the top; a question that failed to send has none.
 function OptimisticUserBubble({ text, askedRun }: { text: string; askedRun?: string }): ReactElement {
+  // Shown as it will be saved: the question, and its mode apart from it.
+  const asked = turnRequest(text)
   return (
     <div data-role="pending-user" data-asked-run={askedRun} className="flex flex-col items-end">
       <div className={USER_BUBBLE_CLASS}>
-        <p className="whitespace-pre-wrap text-sm">{text}</p>
+        {asked.mode === 'pod_ic' ? <PodIcPill /> : null}
+        <p className="whitespace-pre-wrap text-sm">{asked.content}</p>
       </div>
     </div>
   )

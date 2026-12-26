@@ -8,9 +8,12 @@ import test, { type TestContext } from "node:test";
 
 import { bootstrapDatabase, connectedClient, connectedPool, dockerAvailable } from "../../../db/test/docker-pg.ts";
 import { LlmProviderError, type ControlledRouter, type LlmChatRequest, type LlmToolCall, type LlmUsage } from "../../llm/src/router.ts";
+import { MemoryObjectStore, type ObjectStore } from "../../evidence/src/object-store.ts";
+import { tenKAnalystSections } from "../../evidence/src/sec-10k-sections.ts";
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
-import { cachedAnalystRunner, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { cachedAnalystRunner, POD_IC_TOOLS, resolveAnalystReasoning, shippedCharts, tagValuation, TOOLS, type CachedAnalystDeps } from "../src/cached-analyst.ts";
+import { AGENT_OPINION, conversationText } from "../src/thread-context.ts";
 import { buildDossierRichTextBlock, chartSeriesRefs } from "../src/citation-resolver.ts";
 import { createChatCoordinator, type ChatAnalystAnswer, type ChatAnalystToolCall, type ChatTurnRunContext } from "../src/coordinator.ts";
 import { buildTurnDossier } from "../src/dossier.ts";
@@ -18,6 +21,7 @@ import { loadTurnDossier } from "../src/dossier-loaders.ts";
 import type { ChatSubjectPreResolution } from "../src/subjects.ts";
 import { AMD, NVDA, OTHER_USER, seedNvdaRows, USER_ID } from "./dossier-db-fixtures.ts";
 import { AS_OF, ytdChart, ytdCompany } from "./dossier-fixtures.ts";
+import { RISKS_2026, tenKHtml } from "./filing-text-fixtures.ts";
 import { GOLDEN_AS_OF, seedGoldenDataset } from "./golden/dataset.ts";
 
 type Reply = { text?: string; chunks?: string[]; toolCalls?: LlmToolCall[]; truncated?: boolean; deployment?: { channel: string; model: string } };
@@ -316,6 +320,129 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     assert.equal(padded?.status, "ok", "leading and trailing spaces in query are trimmed for title search");
     assert.equal(padded?.query, "10-K");
     assert.ok((padded?.documents?.length ?? 0) > 0);
+  });
+
+  await t.test("search_filings searches the latest stored 10-K's text, each passage a verbatim slice with its document and source ids; unread or unstored text says so plainly", async (st) => {
+    type Passage = { document_id: string; source_id: string; form: string; filed_on: string; section: string; start_offset: number; end_offset: number; quote: string };
+    type Searched = { status: string; reason?: string; passages?: Passage[]; full_text_notes?: string[] };
+    const { rows: [tenK] } = await client.query<{ document_id: string; source_id: string; filed_on: string }>(
+      `select d.document_id::text as document_id, d.source_id::text as source_id, to_char(d.published_at at time zone 'UTC', 'YYYY-MM-DD') as filed_on
+         from documents d join mentions m on m.document_id = d.document_id
+        where m.subject_id = $1::uuid and d.title = '10-K' and d.published_at <= $2::timestamptz order by d.published_at desc limit 1`,
+      [NVDA, GOLDEN_AS_OF],
+    );
+    const html = tenKHtml(RISKS_2026);
+    const store = new MemoryObjectStore();
+    const { blob } = await store.put(new TextEncoder().encode(html));
+    const { rows: [{ previous }] } = await client.query<{ previous: string }>(`select raw_blob_id as previous from documents where document_id = $1::uuid`, [tenK!.document_id]);
+    await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, blob.raw_blob_id]);
+    st.after(() => client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, previous]));
+
+    const results: Record<string, Searched> = {};
+    const asked = {
+      risks: call("search_filings", { company: "NVDA", query: "wafer capacity constraints", section: "risk_factors", form: "10-K" }),
+      amd: call("search_filings", { company: "AMD", query: "wafer capacity" }),
+      amdNotes: call("get_filing_disclosures", { company: "AMD" }),
+      nvdaNotes: call("get_filing_disclosures", { company: "NVDA" }),
+      sectionOnly: call("search_filings", { company: "NVDA", section: "risk_factors" }),
+      formOnly: call("search_filings", { company: "NVDA", form: "10-Q" }),
+    };
+    const router = (extra: string) => scripted([
+      () => ({ toolCalls: Object.values(asked) }),
+      (request) => {
+        for (const [key, toolCall] of Object.entries(asked)) results[`${key}${extra}`] = JSON.parse(request.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCall.id)!.content);
+        return { text: "Its 10-K names foundry capacity as a supply risk." };
+      },
+    ]);
+    const gets = new Map<string, number>();
+    const counting: ObjectStore = { put: (bytes) => store.put(bytes), has: (id) => store.has(id), delete: (id) => store.delete(id), get: (id) => {
+      gets.set(id, (gets.get(id) ?? 0) + 1);
+      return store.get(id);
+    } };
+    await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: counting });
+    assert.equal(gets.get(blob.raw_blob_id), 1, "two tools reading one filing in a turn read it from the store once");
+    assert.ok([...gets.values()].every((count) => count === 1), JSON.stringify([...gets]));
+    assert.equal(results.sectionOnly!.status, "invalid_arguments", "a section filters a full-text query, so it needs one");
+    assert.equal(results.formOnly!.status, "invalid_arguments", "a form filters a full-text query, so it needs one");
+    const section = tenKAnalystSections(html)["1A"];
+    assert.ok(!("error" in section));
+    const passages = results.risks!.passages!;
+    assert.ok(passages.length > 0, JSON.stringify(results.risks));
+    for (const passage of passages) {
+      assert.equal(passage.quote, section.text.slice(passage.start_offset, passage.end_offset));
+      assert.deepEqual([passage.document_id, passage.source_id, passage.form, passage.filed_on, passage.section], [tenK!.document_id, tenK!.source_id, "10-K", tenK!.filed_on, "risk_factors"]);
+    }
+    assert.deepEqual(results.amd, { status: "not_on_file", company: "AMD", query: "wafer capacity", reason: "no stored filing title matches the query phrase and no extracted claim holds every query word. no 10-K or 10-Q of AMD is stored, so no full text was searched; filings are not fetched from SEC here" } as unknown as Searched);
+    assert.deepEqual(results.amdNotes, { status: "not_on_file", company: "AMD", reason: "no 10-K of AMD is stored; filings are not fetched from SEC here" } as unknown as Searched);
+
+    // No object store: the text is unread, and the answer says so rather than that the filing holds nothing.
+    await ask(router(":none"), "What does NVDA's 10-K say about wafer capacity?");
+    assert.equal(results["risks:none"]!.status, "not_on_file", "no store is a known limit, kept as its reason");
+    assert.match(results["risks:none"]!.reason!, /the 10-K filed \d{4}-\d{2}-\d{2} was not read: chat has no object store configured/u);
+    assert.doesNotMatch(results["risks:none"]!.reason!, /no passage/u, "no text was read, so none is said to lack a query word");
+
+    // The store fails: the read failed, and neither tool answers that the filing holds nothing.
+    const down: ObjectStore = { ...counting, get: async () => { throw new Error("connect ECONNREFUSED 127.0.0.1:9000"); } };
+    await ask(router(":down"), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: down });
+    for (const key of ["risks:down", "nvdaNotes:down"]) {
+      const failed = results[key] as Searched & { filings?: Array<{ form: string; filed_on: string; reason: string }> };
+      assert.equal(failed.status, "read_failed", JSON.stringify(failed));
+      assert.ok(failed.filings!.some((filing) => filing.form === "10-K" && filing.filed_on === tenK!.filed_on && /the object store read failed \(connect ECONNREFUSED/u.test(filing.reason)), JSON.stringify(failed));
+    }
+  });
+
+  await t.test("search_filings reads each stored filing as itself, though two share one blob, and with a section and no form reads only the forms holding it", async (st) => {
+    type Searched = { status: string; passages?: Array<{ document_id: string; form: string; section: string; start_offset: number }> };
+    const { rows: [tenK] } = await client.query<{ document_id: string; previous: string }>(
+      `select d.document_id::text as document_id, d.raw_blob_id as previous
+         from documents d join mentions m on m.document_id = d.document_id
+        where m.subject_id = $1::uuid and d.title = '10-K' and d.published_at <= $2::timestamptz order by d.published_at desc limit 1`,
+      [NVDA, GOLDEN_AS_OF],
+    );
+    const store = new MemoryObjectStore();
+    const { blob } = await store.put(new TextEncoder().encode(tenKHtml(RISKS_2026)));
+    await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, blob.raw_blob_id]);
+    // A 10-Q of NVDA beside it, whose bytes are not in the store.
+    const tenQ = randomUUID();
+    await client.query(
+      `insert into documents select (jsonb_populate_record(null::documents, to_jsonb(d) || jsonb_build_object(
+         'document_id', $2::text, 'title', '10-Q', 'provider_doc_id', d.provider_doc_id || '-q', 'content_hash', d.content_hash || '-q', 'raw_blob_id', 'sha256:' || repeat('a', 64)))).*
+         from documents d where d.document_id = $1::uuid`,
+      [tenK!.document_id, tenQ],
+    );
+    await client.query(
+      `insert into mentions select (jsonb_populate_record(null::mentions, to_jsonb(m) || jsonb_build_object('mention_id', gen_random_uuid()::text, 'document_id', $2::text))).*
+         from mentions m where m.document_id = $1::uuid`,
+      [tenK!.document_id, tenQ],
+    );
+    st.after(async () => {
+      await client.query(`delete from mentions where document_id = $1::uuid`, [tenQ]);
+      await client.query(`delete from documents where document_id = $1::uuid`, [tenQ]);
+      await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenK!.document_id, tenK!.previous]);
+    });
+
+    const results: Record<string, Searched> = {};
+    const asked = {
+      business: call("search_filings", { company: "NVDA", query: "zeppelin", section: "business" }),
+      all: call("search_filings", { company: "NVDA", query: "wafer capacity constraints" }),
+    };
+    const router = (extra: string) => scripted([
+      () => ({ toolCalls: Object.values(asked) }),
+      (request) => {
+        for (const [key, toolCall] of Object.entries(asked)) results[`${key}${extra}`] = JSON.parse(request.messages.find((message) => message.role === "toolResult" && message.toolCallId === toolCall.id)!.content);
+        return { text: "Its 10-K names foundry capacity as a supply risk." };
+      },
+    ]);
+    await ask(router(""), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    assert.equal(results.business!.status, "not_on_file", `a 10-Q has no business section, so its failed read decides nothing: ${JSON.stringify(results.business)}`);
+
+    // The 10-Q's bytes are the 10-K's: each filing is still read and cited as itself.
+    await client.query(`update documents set raw_blob_id = $2 where document_id = $1::uuid`, [tenQ, blob.raw_blob_id]);
+    await ask(router(":shared"), "What does NVDA's 10-K say about wafer capacity?", false, { objectStore: store });
+    const passages = results["all:shared"]!.passages ?? [];
+    assert.ok(passages.some((passage) => passage.document_id === tenK!.document_id), JSON.stringify(results["all:shared"]));
+    assert.ok(passages.every((passage) => (passage.document_id === tenQ) === (passage.form === "10-Q")), JSON.stringify(passages));
+    assert.equal(new Set(passages.map((passage) => `${passage.document_id}:${passage.section}:${passage.start_offset}`)).size, passages.length, "no passage is the other filing's, twice");
   });
 
   const nvdaInputsRestOn = async () => {
@@ -953,6 +1080,98 @@ test("the prompt-cached analyst", { skip: !dockerAvailable(), timeout: 300_000 }
     const prose = segmentsOf(result.blocks[0]!).filter((segment) => segment.type === "text").map((segment) => segment.text).join("");
     assert.match(prose, /Filings for AMD are still loading; ask again in a minute\./u);
   });
+
+  await t.test("pod_ic mode, sent explicitly, offers the driver model and peer sheet, declines an unanchored multiple, and marks its answer as opinion that a factual follow-up reads as such", async () => {
+    const results = (request: LlmChatRequest, name: string) =>
+      request.messages.filter((message) => message.role === "toolResult" && message.toolName === name).map((message) => JSON.parse(message.content as string) as Record<string, unknown>);
+    const router = scripted([
+      () => ({ toolCalls: [call("get_company_dossier", { company: "AMD" })] }),
+      () => ({
+        toolCalls: [
+          call("get_peer_comp_sheet", { target: "NVDA" }),
+          // Not offered in Pod IC: its value grid capitalizes at multiples nothing anchors.
+          call("compute_valuation", { tickers_or_issuers: ["NVDA"], exit_multiples: [40] }),
+          // One peer loaded, so an EV/EBIT exit has no range to sit in.
+          call("run_driver_model", {
+            company: "NVDA", mode: "operating_drivers", horizon_years: 3, revenue_growth: 0.2, target_operating_margin: 0.6,
+            da_pct_revenue: 0.03, capex_pct_revenue: 0.04, cash_tax_rate: 0.15, exit_metric: "ev_to_ebit", exit_multiple: 20,
+          }),
+          call("run_driver_model", { company: "NVDA", mode: "risk_reward_skew", bull: 250, base: 180, bear: 120 }),
+        ],
+      }),
+      (request) => {
+        const comp = results(request, "get_peer_comp_sheet")[0] as { status: string; metrics: Array<{ key: string; peer_median?: { value_text: string } | null; peer_median_tag?: string }> };
+        const [drivers, skew] = results(request, "run_driver_model") as [{ status: string; reason_code: string }, { status: string; bull_vs_price: { value_text: string }; bull_vs_price_tag: string }];
+        assert.equal(comp.status, "ok");
+        assert.deepEqual([drivers.status, drivers.reason_code], ["declined", "no_peer_anchor"]);
+        const valuation = request.messages.filter((message) => message.role === "toolResult" && message.toolName === "compute_valuation").map((message) => String(message.content));
+        assert.deepEqual(valuation, ['refused (unknown_tool) no tool named "compute_valuation"'], "no unanchored value grid in Pod IC");
+        assert.equal(skew.status, "ok");
+        // NVDA's revenue ends 2026-01-25 and AMD's 2026-06-27, so their margins share no peer median; FY growth to 2025-12 and 2026-01 does.
+        const growth = comp.metrics.find((m) => m.key === "ltm_revenue_growth_yoy")!;
+        return {
+          text: `**Executive Verdict & Position Framing:** My stance is Long, as opinion: the bull case sits ${skew.bull_vs_price.value_text} [${skew.bull_vs_price_tag}] above the price, and the peer median revenue growth is ${growth.peer_median!.value_text} [${growth.peer_median_tag}]. With one peer loaded there is no exit-multiple range, so the operating model is left out.`,
+        };
+      },
+    ]);
+    const context: ChatTurnRunContext = {
+      threadId: randomUUID(),
+      runId: randomUUID(),
+      turnId: randomUUID(),
+      userId: USER_ID,
+      userIntent: "Pitch NVDA vs peers",
+      mode: "pod_ic",
+      subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" }) as never,
+    };
+    const result = await agentOf(router)(context);
+    assert.ok(result !== null && typeof result === "object");
+    assert.equal(result.verification.ok, true, JSON.stringify(result.verification));
+    assert.deepEqual(router.sent[0]!.tools!.map((t) => t.name), POD_IC_TOOLS.map((t) => t.name));
+    assert.match(system(router.sent[0]!), /Executive Verdict & Position Framing/u);
+    assert.equal(router.sent[0]!.messages.at(-1)!.content, "Pitch NVDA vs peers");
+    assert.equal(result.blocks[0]!.agent_opinion, true, "the memo is the agent's opinion");
+    assert.ok(logged.some((entry) => entry.tool_name === "get_peer_comp_sheet" && entry.status === "ok"));
+    const driverRuns = logged.filter((entry) => entry.tool_name === "run_driver_model").map((entry) => (entry.result as { status?: string; reason_code?: string }));
+    assert.deepEqual(driverRuns.map((run) => [run.status, run.reason_code]), [["declined", "no_peer_anchor"], ["ok", undefined]]);
+
+    // The next turn, factual, reads that memo as opinion and answers with the factual prompt and tools.
+    const followUp = "What was NVDA's latest quarterly revenue?";
+    const factual = scripted([() => ({ text: "Not on file in this test." })]);
+    await agentOf(factual, {
+      conversation: async () => [{ role: "user", text: "Pitch NVDA vs peers" }, { role: "assistant", text: conversationText(result.blocks) }, { role: "user", text: followUp }],
+    })({ ...context, runId: randomUUID(), turnId: randomUUID(), userIntent: followUp, mode: undefined });
+    assert.doesNotMatch(system(factual.sent[0]!), /Executive Verdict/u);
+    assert.deepEqual(factual.sent[0]!.tools!.map((t) => t.name), TOOLS.map((t) => t.name));
+    assert.ok(String(factual.sent[0]!.messages[2]!.content).startsWith(AGENT_OPINION), "the earlier memo reads as the agent's opinion");
+
+    // Verify 7-step budget in pod_ic mode (6 tool rounds + 1 answer step succeeds, whereas factual stops at 5).
+    const sixToolCalls = Array.from({ length: 6 }, () => () => ({ toolCalls: [call("get_insider_trades", { company: "NVDA" })] }));
+    const deepRouter = scripted([...sixToolCalls, () => ({ text: "Completed deep IC review after six tool rounds." })]);
+    const deepResult = await agentOf(deepRouter)({
+      threadId: randomUUID(),
+      runId: randomUUID(),
+      turnId: randomUUID(),
+      userId: USER_ID,
+      userIntent: "Write an IC memo on NVDA",
+      mode: "pod_ic",
+      subjectPreResolutions: await resolvedIn("NVDA"),
+      emit: () => ({ type: "noop" }) as never,
+    });
+    assert.ok(deepResult !== null && typeof deepResult === "object");
+    assert.equal(deepRouter.sent.length, 7);
+    assert.match(prose(deepResult.blocks[0]!), /Completed deep IC review/u);
+  });
+});
+
+test("factual TOOLS stays untouched while POD_IC_TOOLS drops compute_valuation and appends run_driver_model and get_peer_comp_sheet", () => {
+  assert.ok(!TOOLS.some((t) => t.name === "run_driver_model" || t.name === "get_peer_comp_sheet"));
+  const properties = (tool: (typeof TOOLS)[number]) => Object.keys((tool.parameters as { properties: object }).properties);
+  assert.ok(properties(TOOLS.find((t) => t.name === "compute_valuation")!).includes("required_return"));
+  // compute_valuation's grid capitalizes at multiples nothing anchors, so Pod IC does not offer it (ADR 0007).
+  const factual = TOOLS.filter((t) => t.name !== "compute_valuation");
+  assert.deepEqual(POD_IC_TOOLS.slice(0, factual.length), factual);
+  assert.deepEqual(POD_IC_TOOLS.slice(factual.length).map((t) => t.name), ["run_driver_model", "get_peer_comp_sheet"]);
 });
 
 test("compute_valuation's schema offers no negative share change and excludes netting buybacks against issuance (#916)", () => {
