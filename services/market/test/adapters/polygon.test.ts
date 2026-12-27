@@ -111,6 +111,37 @@ test("polygon HTTP fetcher retries HTTP 429 with backoff, honors Retry-After, an
   assert.deepEqual(startTimes, [1000, 1200, 1400]);
 });
 
+// #983: undici's default waits 300 s on a hung call, and a /splits refresh shares that wait.
+test("polygon HTTP fetcher gives up on a call that hangs, and the quote reads as a retryable failure", async () => {
+  let calls = 0;
+  const hanging: typeof fetch = (_url, init) => {
+    calls += 1;
+    return new Promise((_resolve, reject) => {
+      // Fails the test, rather than hanging it, when nothing aborts the call.
+      const guard = setTimeout(() => reject(new Error("never aborted")), 2_000);
+      init?.signal?.addEventListener("abort", () => {
+        clearTimeout(guard);
+        reject(init.signal?.reason);
+      });
+    });
+  };
+  const fetcher = createPolygonHttpFetcher({ apiKey: "k", baseUrl: "https://polygon.test", timeoutMs: 20, fetchImpl: hanging });
+  await assert.rejects(() => fetcher("/v3/reference/splits?ticker=S"), (error: unknown) => error instanceof Error && error.name === "TimeoutError");
+  assert.equal(calls, 1, "a timeout is not retried in place like a 429");
+
+  const adapter = createPolygonAdapter({
+    sourceId: POLYGON_SOURCE_ID,
+    delayClass: POLYGON_DELAY_CLASS,
+    fetcher,
+    resolveListing: async () => aaplCtx,
+    clock: fixedClock,
+  });
+  const outcome = await adapter.getQuote({ listing: aaplListing });
+  assert.ok(isUnavailable(outcome), "a timed-out quote is never served");
+  assert.equal(outcome.reason, "provider_error");
+  assert.equal(outcome.retryable, true);
+});
+
 test("polygon adapter normalizes a snapshot payload into a NormalizedQuote with move math", async () => {
   const adapter = createPolygonAdapter({
     sourceId: POLYGON_SOURCE_ID,
