@@ -134,7 +134,7 @@ const INCOME: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_cur
 }
 
 test('extractScenarioBaseline prefills only sourced figures, each labelled with its fiscal year', () => {
-  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of'> = { latest_price: 150, currency: 'USD', as_of: '2027-06-01T19:00:00.000Z' }
+  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of' | 'served_at'> = { latest_price: 150, currency: 'USD', as_of: '2027-06-01T19:00:00.000Z', served_at: '2027-06-01T19:05:00.000Z' }
   const splits: SplitHistory = { status: 'ok', listing_id: 'l-1', timezone: 'America/New_York', checked_at: '2027-06-01T12:00:00.000Z', splits: [] }
   const { baseline, sources } = extractScenarioBaseline({ quote, income: INCOME, splits })
   assert.deepEqual(baseline, {
@@ -157,7 +157,7 @@ test('extractScenarioBaseline prefills only sourced figures, each labelled with 
 })
 
 test('extractScenarioBaseline restates diluted shares by the splits after the filing and by the quote, and leaves them unset when it cannot (#975)', () => {
-  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of'> = { latest_price: 180, currency: 'USD', as_of: '2026-12-24T21:00:00.000Z' }
+  const quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of' | 'served_at'> = { latest_price: 180, currency: 'USD', as_of: '2026-12-24T21:00:00.000Z', served_at: '2026-12-24T22:00:00.000Z' }
   const history = (splits: ReadonlyArray<[string, string, string]>, checked_at = '2026-12-24T23:00:00.000Z'): SplitHistory => ({
     status: 'ok',
     listing_id: 'l-1',
@@ -180,12 +180,20 @@ test('extractScenarioBaseline restates diluted shares by the splits after the fi
 
   // A split announced for after the quote's date has not moved today's price.
   assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10'], ['2027-01-15', '1', '2']])), [24_940, 'Reported FY2024, split-adjusted'])
-  // A split executed after the quote's date but by the check: Polygon's bar fallback can date a
-  // post-split price to the prior session, so the price's split basis cannot be told.
-  const exDate = { ...quote, as_of: '2024-06-07T20:00:00.000Z' }
+  // A split executed after the quote's date but by the day it was served: Polygon's bar fallback
+  // serves a post-split close fetched on the ex-date and can date it to the prior session (#983),
+  // so the price's split basis cannot be told.
+  const exDate = { ...quote, as_of: '2024-06-07T20:00:00.000Z', served_at: '2024-06-10T14:00:00.000Z' }
   assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2024-06-10T13:00:00.000Z'), exDate), [null, null])
+  // #983: the ex-date's refresh failed, so the history is the one checked 06-07, the day the quote is dated.
+  // Listed ahead or not, the split may be in a price served on the ex-date.
+  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2024-06-07T22:00:00.000Z'), exDate), [null, null], 'split listed ahead')
+  assert.deepEqual(shares(nvda, history([], '2024-06-07T22:00:00.000Z'), exDate), [null, null], 'split not yet listed')
+  // A price served before the split is on the pre-split basis, however late the history was checked.
+  const beforeSplit = { ...exDate, served_at: '2024-06-07T21:00:00.000Z' }
+  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2024-06-10T13:00:00.000Z'), beforeSplit), [2_494, 'Reported FY2024'])
   // The quote's day is the listing's: 2026-12-25 01:00 UTC is still 2026-12-24 in New York, and the history was checked that day.
-  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2026-12-24T15:00:00.000Z'), { ...quote, as_of: '2026-12-25T01:00:00.000Z' }), [24_940, 'Reported FY2024, split-adjusted'])
+  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2026-12-24T15:00:00.000Z'), { ...quote, as_of: '2026-12-25T01:00:00.000Z', served_at: '2026-12-25T01:00:00.000Z' }), [24_940, 'Reported FY2024, split-adjusted'])
 
   // Unset, never read as "no splits": loading or failed, a gap, a history checked before the quote's date, no filing date, a bad ratio.
   for (const [splits, income, why] of [

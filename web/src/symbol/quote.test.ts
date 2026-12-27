@@ -73,6 +73,7 @@ const baseWireResponse = {
     source_id: POLYGON_SOURCE_ID,
   },
   listing_context: { ticker: 'AAPL', mic: 'XNAS', timezone: 'America/New_York' },
+  served_at: '2026-04-22T15:31:00.000Z',
 }
 
 test('snapshotFromWire converts a backend GetQuoteResponse into a QuoteSnapshot', () => {
@@ -90,6 +91,7 @@ test('snapshotFromWire converts a backend GetQuoteResponse into a QuoteSnapshot'
   assert.equal(snapshot.currency, 'USD')
   assert.equal(snapshot.delay_class, 'delayed_15m')
   assert.equal(snapshot.session_state, 'regular')
+  assert.equal(snapshot.served_at, '2026-04-22T15:31:00.000Z')
   // Verification clause: the live source_id surfaces in the snapshot.
   assert.equal(snapshot.source_id, POLYGON_SOURCE_ID)
   assert.notEqual(snapshot.source_id, 'p1.1-stub')

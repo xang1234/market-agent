@@ -77,6 +77,8 @@ test("GET /v1/market/quote returns a normalized quote with the live source_id", 
     delay_class: "delayed_15m",
     as_of: body.quote.as_of,
   });
+  // When the route answered: the price was fetched by then, whatever as_of says (#983).
+  assert.equal(body.served_at, FIXED_NOW.toISOString());
 
   assert.deepEqual(body.listing_context, {
     ticker: "AAPL",

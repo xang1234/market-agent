@@ -21,6 +21,7 @@ const APPLE_QUOTE: QuoteSnapshot = {
   percent_move: 0.997,
   currency: 'USD',
   as_of: '2026-04-27T20:00:00Z',
+  served_at: '2026-04-27T20:01:00Z',
   delay_class: 'delayed_15m',
   session_state: 'regular',
   source_id: '00000000-0000-4000-a000-000000000001',
