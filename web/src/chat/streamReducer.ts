@@ -21,6 +21,8 @@ export type StreamingRichTextBlock = {
   status: StreamingBlockStatus
   segments: ReadonlyArray<RichTextSegment>
   draft?: true
+  // A Pod IC memo (ADR 0007) streams under its opinion header from block.began.
+  opinion?: { as_of: string }
 }
 
 export type StreamingOpaqueBlock = {
@@ -183,7 +185,7 @@ function applyBlockBegan(state: StreamState, event: ChatSseEvent): StreamState {
   const draft = state.snapshot_id === null ? ({ draft: true as const }) : {}
   const block: StreamingBlock =
     kind === 'rich_text'
-      ? { block_id, kind: 'rich_text', status: 'pending', segments: [], ...draft }
+      ? { block_id, kind: 'rich_text', status: 'pending', segments: [], ...draft, ...opinionOf(event) }
       : { block_id, kind, status: 'pending', ...draft }
 
   const blocks_by_id = new Map(state.blocks_by_id)
@@ -194,6 +196,11 @@ function applyBlockBegan(state: StreamState, event: ChatSseEvent): StreamState {
     block_order: [...state.block_order, block_id],
     plan_steps: planStepsForBlockBegan(state.plan_steps),
   }
+}
+
+function opinionOf(event: ChatSseEvent): { opinion?: { as_of: string } } {
+  const as_of = readString(event.as_of)
+  return event.agent_opinion === true && as_of !== null ? { opinion: { as_of } } : {}
 }
 
 function applyBlockDelta(state: StreamState, event: ChatSseEvent): StreamState {

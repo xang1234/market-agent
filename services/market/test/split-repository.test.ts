@@ -5,7 +5,7 @@ import { GOLDEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { PolygonFetchError, type PolygonFetcher } from "../src/adapters/polygon.ts";
 import { POLYGON_MARKET_SOURCE_ID } from "../src/provider-sources.ts";
 import { loadListingSplits } from "../src/split-history.ts";
-import { syncListingSplits } from "../src/split-repository.ts";
+import { refreshListingSplits, syncListingSplits } from "../src/split-repository.ts";
 import { syncSplits } from "../src/split-sync-cli.ts";
 
 const SEC_EDGAR_FILING_SOURCE_ID = "00000000-0000-4000-a000-000000000001";
@@ -192,6 +192,16 @@ test("listing splits sync and the split sync CLI", { timeout: 180_000 }, async (
       source_id: POLYGON_MARKET_SOURCE_ID,
       splits: [],
     });
+  });
+
+  await t.test("the market route's refresh syncs at the server's clock and skips the golden dataset", async () => {
+    const fetched: string[] = [];
+    const fetcher = polygonSplits({ AMD: [], NVDG: [] }, fetched);
+    await refreshListingSplits(db, fetcher, { listing_id: LISTINGS.amd, ticker: "AMD" }, new Date("2026-10-07T12:00:00.000Z"));
+    assert.equal((await loadListingSplits(db, LISTINGS.amd)).checked_at, "2026-10-07T12:00:00.000Z");
+    await refreshListingSplits(db, fetcher, { listing_id: LISTINGS.golden, ticker: "NVDG" }, new Date("2026-10-07T12:00:00.000Z"));
+    assert.deepEqual(fetched, ["/v3/reference/splits?ticker=AMD&limit=1000"]);
+    assert.deepEqual(await loadListingSplits(db, LISTINGS.golden), { checked_at: null });
   });
 
   await t.test("the CLI syncs active listings with SEC facts, skips the golden dataset, and counts failures", async () => {

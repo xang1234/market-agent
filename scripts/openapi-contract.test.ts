@@ -29,6 +29,7 @@ const FRONTEND_V1_ROUTES = [
   "/v1/fundamentals/stats",
   "/v1/market/quote",
   "/v1/market/series",
+  "/v1/market/splits",
   "/v1/run-activities/stream",
   "/v1/subjects/resolve",
   "/v1/watchlists",

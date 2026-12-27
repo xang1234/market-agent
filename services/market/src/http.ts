@@ -2,9 +2,11 @@ import { createServer, type Server } from "node:http";
 import { type MarketDataAdapter } from "./adapter.ts";
 import { isAvailable, unavailable, type MarketDataOutcome, type UnavailableEnvelope } from "./availability.ts";
 import type { NormalizedBars } from "./bar.ts";
-import { ListingNotFoundError, type ListingRepository, type ListingRecord } from "./listings.ts";
+import { ListingNotFoundError, type ListingQueryExecutor, type ListingRepository, type ListingRecord } from "./listings.ts";
 import type { NormalizedQuote } from "./quote.ts";
 import { providerNameForMarketSource } from "./provider-sources.ts";
+import { loadSubjectSplitHistory, type SubjectSplitHistory } from "./split-history.ts";
+import { sessionDate } from "./ytd-window.ts";
 import { canonicalizeProviderBarRange } from "./range-canonicalization.ts";
 import {
   assertSeriesQueryContract,
@@ -22,6 +24,11 @@ import { errorMessageOr, readJsonBody, respondJson } from "../../shared/src/http
 export type MarketServerDeps = {
   adapter: MarketDataAdapter;
   listings: ListingRepository;
+  // Read for a listing's stored split history.
+  db: ListingQueryExecutor;
+  // Fetches and stores a listing's splits checked at `at` (syncListingSplits).
+  // Without it, a split history is answered as stored.
+  refreshSplits?: (listing: ListingRecord, at: Date) => Promise<void>;
   // Optional clock used when synthesizing per-listing unavailable envelopes
   // (e.g., basis mismatch, missing listing). Defaults to wall-clock; tests
   // pin a fixed clock for deterministic envelopes.
@@ -70,6 +77,7 @@ export type GetCacheAuditResponse = {
 };
 
 const MAX_SERIES_BODY_BYTES = 64 * 1024;
+const SPLIT_RETRY_MS = 10 * 60_000;
 const DEFAULT_SERIES_CACHE_AUDIT_MAX_EVENTS = 1_000;
 const DEFAULT_SERIES_CACHE_MAX_ENTRIES = 256;
 
@@ -81,6 +89,42 @@ export function createMarketServer(deps: MarketServerDeps): Server {
     deps.seriesCacheMaxEntries ?? DEFAULT_SERIES_CACHE_MAX_ENTRIES;
   const seriesCacheAuditEvents: SeriesCacheAuditEvent[] = [];
   const seriesResponseCache = new Map<string, GetSeriesResponse>();
+  // The refresh of each listing's splits for the listing's current date: at
+  // most one a day once it succeeds, shared by concurrent requests. A failed
+  // one (a Polygon 502, a 429 burst) is retried after SPLIT_RETRY_MS, so it
+  // does not blank the prefill until midnight. ponytail: one entry per
+  // listing ever asked about, which the listings table bounds.
+  const splitRefreshes = new Map<string, { day: string; done: Promise<void>; failedAt?: number }>();
+
+  // A history checked before the listing's current date may lack a split since,
+  // so it is refreshed first. A refresh that fails leaves the stored history
+  // (or gap) as the answer: only a check that ran stamps a new checked_at.
+  async function splitHistory(listingId: string): Promise<SubjectSplitHistory> {
+    const subject = { kind: "listing", id: listingId } as const;
+    const now = clock();
+    const stored = await loadSubjectSplitHistory(deps.db, subject, now.toISOString());
+    const refresh = deps.refreshSplits;
+    const stale = stored.status === "ok"
+      ? sessionDate(stored.checked_at, stored.timezone) < sessionDate(now.toISOString(), stored.timezone)
+      : stored.reason_code === "split_history_missing";
+    if (!refresh || !stale) return stored;
+    const record = await deps.listings.find(listingId);
+    if (!record) return stored;
+    const day = sessionDate(now.toISOString(), record.timezone);
+    let attempt = splitRefreshes.get(listingId);
+    const retry = attempt?.failedAt !== undefined && now.getTime() - attempt.failedAt >= SPLIT_RETRY_MS;
+    if (attempt?.day !== day || retry) {
+      const next: { day: string; done: Promise<void>; failedAt?: number } = { day, done: Promise.resolve() };
+      next.done = refresh(record, now).catch((error: unknown) => {
+        next.failedAt = now.getTime();
+        console.error(`split refresh failed for listing ${listingId}`, error);
+      });
+      attempt = next;
+      splitRefreshes.set(listingId, attempt);
+    }
+    await attempt.done;
+    return loadSubjectSplitHistory(deps.db, subject, now.toISOString());
+  }
 
   return createServer(async (req, res) => {
     try {
@@ -124,6 +168,10 @@ export function createMarketServer(deps: MarketServerDeps): Server {
           respondJson(res, 200, response);
           return;
         }
+        case "get_splits":
+          // A gap (no one common-stock listing, or no history stored) is an answer, not an error.
+          respondJson(res, 200, await splitHistory(route.subject_id));
+          return;
         case "get_series": {
           const body = await readJsonBody(req, { maxBytes: MAX_SERIES_BODY_BYTES });
           if (body.kind === "error") {
@@ -269,6 +317,7 @@ type Route =
   | { action: "healthz" }
   | { action: "get_cache_audit" }
   | { action: "get_quote"; subject_id: string }
+  | { action: "get_splits"; subject_id: string }
   | { action: "get_series" };
 
 function matchRoute(method: string, rawUrl: string): Route | null {
@@ -278,12 +327,12 @@ function matchRoute(method: string, rawUrl: string): Route | null {
   if (method === "GET" && pathname === "/healthz") return { action: "healthz" };
   if (method === "GET" && pathname === "/v1/market/cache-audit") return { action: "get_cache_audit" };
 
-  if (method === "GET" && pathname === "/v1/market/quote") {
+  if (method === "GET" && (pathname === "/v1/market/quote" || pathname === "/v1/market/splits")) {
     const subjectKind = searchParams.get("subject_kind");
     const subjectId = searchParams.get("subject_id");
     if (subjectKind !== "listing") return null;
     if (!isUuidV4(subjectId)) return null;
-    return { action: "get_quote", subject_id: subjectId };
+    return { action: pathname === "/v1/market/quote" ? "get_quote" : "get_splits", subject_id: subjectId };
   }
 
   if (method === "POST" && pathname === "/v1/market/series") {

@@ -27,7 +27,8 @@ export function readyProse(text: string): { ready: string; held: string } {
   }
 }
 
-export function liveProse(emit: ChatTurnEmit, blockId: string) {
+// heading: what the block's header needs from its first token, read when the block begins (a Pod IC memo's opinion header, ADR 0007).
+export function liveProse(emit: ChatTurnEmit, blockId: string, heading: () => Record<string, unknown> = () => ({})) {
   let began = false;
   let held = "";
   return {
@@ -36,7 +37,7 @@ export function liveProse(emit: ChatTurnEmit, blockId: string) {
       const next = readyProse(held + delta);
       held = next.held;
       if ((began ? next.ready : next.ready.trim()) === "") return;
-      if (!began) emit("block.began", { block_id: blockId, kind: "rich_text" });
+      if (!began) emit("block.began", { block_id: blockId, kind: "rich_text", ...heading() });
       began = true;
       emit("block.delta", { block_id: blockId, delta: { segment: { type: "text", text: next.ready } } });
     },

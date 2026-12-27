@@ -30,8 +30,11 @@ function buildDeps(): MarketServerDeps {
     fetcher: createDevPolygonFetcher({ clock: () => FIXED_NOW }),
     resolveListing: listingResolverFromRepository(listings),
   });
-  return { adapter, listings, clock: () => FIXED_NOW };
+  return { adapter, listings, db: noSplitsDb, clock: () => FIXED_NOW };
 }
+
+// No listing is a common-stock listing with stored splits unless a test says so.
+const noSplitsDb: MarketServerDeps["db"] = { query: async () => ({ rows: [] }) };
 
 async function startServer(t: TestContext, deps: MarketServerDeps): Promise<string> {
   const server = createMarketServer(deps);
@@ -117,7 +120,7 @@ test("GET /v1/market/quote returns 502 when the upstream adapter throws", async 
     },
     resolveListing: listingResolverFromRepository(listings),
   });
-  const url = await startServer(t, { adapter, listings });
+  const url = await startServer(t, { adapter, listings, db: noSplitsDb });
   const res = await fetch(
     `${url}/v1/market/quote?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`,
   );
@@ -357,7 +360,7 @@ test("POST /v1/market/series surfaces adapter failures as per-listing unavailabl
     },
     resolveListing: listingResolverFromRepository(listings),
   });
-  const url = await startServer(t, { adapter, listings, clock: () => FIXED_NOW });
+  const url = await startServer(t, { adapter, listings, db: noSplitsDb, clock: () => FIXED_NOW });
 
   const res = await postSeries(url, validSeriesQuery());
   assert.equal(res.status, 200);
@@ -379,7 +382,7 @@ test("POST /v1/market/series does not cache retryable unavailable outcomes", asy
       throw new Error("polygon: synthetic upstream failure");
     },
   };
-  const url = await startServer(t, { adapter, listings, clock: () => FIXED_NOW });
+  const url = await startServer(t, { adapter, listings, db: noSplitsDb, clock: () => FIXED_NOW });
   const query = validSeriesQuery();
 
   assert.equal((await postSeries(url, query)).status, 200);
@@ -480,4 +483,126 @@ test("GET /v1/market/cache-audit bounds retained runtime audit events", async (t
   assert.equal(body.dashboard.total, 2);
   assert.equal(body.dashboard.hits, 2);
   assert.equal(body.dashboard.misses, 0);
+});
+
+test("GET /v1/market/splits returns a listing's stored splits, a gap when none are stored, and a 502 when the read fails", async (t) => {
+  const listing = { listing_id: APPLE_LISTING_ID, timezone: "America/New_York" };
+  const reads: unknown[][] = [];
+  const db = (coverage: Array<Record<string, unknown>>): MarketServerDeps["db"] => ({
+    query: async (text, values = []) => {
+      reads.push(values);
+      return { rows: (text.includes("listing_split_coverage") ? coverage : [listing]) as never[] };
+    },
+  });
+  const checked_at = new Date("2026-04-21T22:00:00.000Z");
+  const split = { checked_at, source_id: DEV_POLYGON_SOURCE_ID, execution_date: "2020-08-31", split_from: "1", split_to: "4", provider_ref: null };
+  const url = await startServer(t, { ...buildDeps(), db: db([split]) });
+  const res = await fetch(`${url}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`);
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), {
+    status: "ok",
+    listing_id: APPLE_LISTING_ID,
+    timezone: "America/New_York",
+    checked_at: checked_at.toISOString(),
+    splits: [{ execution_date: "2020-08-31", split_from: "1", split_to: "4", provider_ref: null }],
+  });
+  assert.deepEqual(reads[0], ["listing", APPLE_LISTING_ID, FIXED_NOW.toISOString()], "the listing active at the server's clock");
+
+  const unchecked = await startServer(t, { ...buildDeps(), db: db([]) });
+  const gap = await fetch(`${unchecked}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`);
+  assert.deepEqual([gap.status, await gap.json()], [200, { status: "gap", reason_code: "split_history_missing" }]);
+
+  const failing = await startServer(t, { ...buildDeps(), db: { query: async () => { throw new Error("connection reset"); } } });
+  const failed = await fetch(`${failing}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`);
+  assert.equal(failed.status, 502, "a failed read is an error, never an empty history");
+
+  const issuer = await fetch(`${url}/v1/market/splits?subject_kind=issuer&subject_id=${APPLE_LISTING_ID}`);
+  assert.equal(issuer.status, 404);
+});
+
+test("GET /v1/market/splits refreshes a history checked before today's session once per listing per day, and never answers a failed refresh as fresh", async (t) => {
+  // FIXED_NOW is 2026-04-22 in New York; the stored history was checked on 2026-04-21.
+  const stale = new Date("2026-04-21T22:00:00.000Z");
+  const store = (checkedAt: Date | null) => {
+    const state = { checkedAt, splits: [] as Array<Record<string, unknown>> };
+    const db: MarketServerDeps["db"] = {
+      query: async (text) => ({
+        rows: (text.includes("listing_split_coverage")
+          ? state.checkedAt === null
+            ? []
+            : [{ checked_at: state.checkedAt, source_id: DEV_POLYGON_SOURCE_ID, execution_date: null, split_from: "", split_to: "", provider_ref: null }, ...state.splits]
+          : [{ listing_id: APPLE_LISTING_ID, timezone: "America/New_York" }]) as never[],
+      }),
+    };
+    return { state, db };
+  };
+  const get = async (url: string) => (await fetch(`${url}/v1/market/splits?subject_kind=listing&subject_id=${APPLE_LISTING_ID}`)).json();
+
+  // Stale: one refresh, dated by the server's clock, then the fresh history.
+  const fresh = store(stale);
+  const calls: Array<[string, string]> = [];
+  const url = await startServer(t, {
+    ...buildDeps(),
+    db: fresh.db,
+    refreshSplits: async (listing, at) => {
+      calls.push([listing.ticker, at.toISOString()]);
+      fresh.state.checkedAt = at;
+      fresh.state.splits = [{ checked_at: at, source_id: DEV_POLYGON_SOURCE_ID, execution_date: "2020-08-31", split_from: "1", split_to: "4", provider_ref: null }];
+    },
+  });
+  const body = await get(url);
+  assert.equal(body.checked_at, FIXED_NOW.toISOString());
+  assert.deepEqual(body.splits, [{ execution_date: "2020-08-31", split_from: "1", split_to: "4", provider_ref: null }]);
+  await get(url);
+  assert.deepEqual(calls, [["AAPL", FIXED_NOW.toISOString()]], "fresh after one refresh");
+
+  // A refresh that throws answers the stale history, and is retried only after a pause, not on every request.
+  const failing = store(stale);
+  let failures = 0;
+  let failingNow = FIXED_NOW;
+  const failingUrl = await startServer(t, {
+    ...buildDeps(),
+    db: failing.db,
+    clock: () => failingNow,
+    refreshSplits: async () => {
+      failures += 1;
+      throw new Error("polygon: HTTP 429");
+    },
+  });
+  for (let i = 0; i < 2; i += 1) {
+    const answer = await get(failingUrl);
+    assert.equal(answer.status, "ok");
+    assert.equal(answer.checked_at, stale.toISOString(), "the stale history, never a fresh empty one");
+  }
+  assert.equal(failures, 1, "no retry on every request");
+  // Ten minutes on, the same day: one failure (a Polygon 502 or 429 burst) does not blank the prefill until midnight.
+  failingNow = new Date(FIXED_NOW.getTime() + 10 * 60_000);
+  await get(failingUrl);
+  assert.equal(failures, 2, "a failed refresh is retried after the pause");
+
+  // Never fetched: refreshed like a stale one; a failure stays a gap.
+  const missing = store(null);
+  const missingUrl = await startServer(t, { ...buildDeps(), db: missing.db, refreshSplits: async () => { throw new Error("polygon: HTTP 500"); } });
+  assert.deepEqual(await get(missingUrl), { status: "gap", reason_code: "split_history_missing" });
+
+  // Concurrent requests share one in-flight refresh.
+  const concurrent = store(stale);
+  let fetches = 0;
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const concurrentUrl = await startServer(t, {
+    ...buildDeps(),
+    db: concurrent.db,
+    refreshSplits: async (_listing, at) => {
+      fetches += 1;
+      await gate;
+      concurrent.state.checkedAt = at;
+    },
+  });
+  const pending = [get(concurrentUrl), get(concurrentUrl), get(concurrentUrl)];
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  release();
+  const answers = await Promise.all(pending);
+  assert.equal(fetches, 1);
+  assert.deepEqual(answers.map((answer) => answer.checked_at), Array(3).fill(FIXED_NOW.toISOString()));
 });

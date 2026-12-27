@@ -3,7 +3,7 @@ import { logPoolErrors } from "../../shared/src/pool-client.ts";
 
 import type { MarketDataAdapter } from "./adapter.ts";
 import { createDevProvidersMarketDataAdapter } from "./adapters/dev-providers.ts";
-import { createPolygonAdapter, createPolygonHttpFetcher } from "./adapters/polygon.ts";
+import { createPolygonAdapter, createPolygonHttpFetcher, type PolygonFetcher } from "./adapters/polygon.ts";
 import { createStooqMarketDataAdapter } from "./adapters/stooq.ts";
 import { createCachedMarketDataAdapter } from "./cached-adapter.ts";
 import {
@@ -28,6 +28,8 @@ export type MarketStack = {
   listings: ReturnType<typeof createPostgresListingRepository>;
   cache: MarketCacheRepository;
   adapter: MarketDataAdapter;
+  // The paced Polygon client the adapter uses, null without POLYGON_API_KEY.
+  polygonFetcher: PolygonFetcher | null;
 };
 
 // Builds the market provider stack (pool, listing repo, cache, cached adapter)
@@ -45,15 +47,18 @@ export function createMarketStackFromEnv(env: NodeJS.ProcessEnv): MarketStack {
   const unofficialDevProvidersEnabled = env.ENABLE_UNOFFICIAL_DEV_PROVIDERS === "true";
   const devProvidersBaseUrl = env.DEV_PROVIDERS_BASE_URL ?? env.DEV_PROVIDERS_ORIGIN;
   const stooqConfig = stooqMarketProviderConfigFromEnv(env);
-  const polygonProvider = polygonApiKey
+  const polygonFetcher = polygonApiKey
+    ? createPolygonHttpFetcher({
+        apiKey: polygonApiKey,
+        baseUrl: env.POLYGON_API_BASE_URL,
+        minIntervalMs: 150,
+      })
+    : null;
+  const polygonProvider = polygonFetcher
     ? createPolygonAdapter({
         sourceId: POLYGON_MARKET_SOURCE_ID,
         delayClass: "delayed_15m",
-        fetcher: createPolygonHttpFetcher({
-          apiKey: polygonApiKey,
-          baseUrl: env.POLYGON_API_BASE_URL,
-          minIntervalMs: 150,
-        }),
+        fetcher: polygonFetcher,
         resolveListing: listingResolverFromRepository(listings),
       })
     : createUnavailableMarketDataAdapter({
@@ -103,5 +108,5 @@ export function createMarketStackFromEnv(env: NodeJS.ProcessEnv): MarketStack {
       })
     : polygonProvider;
   const adapter = createCachedMarketDataAdapter({ provider, cache });
-  return { pool, listings, cache, adapter };
+  return { pool, listings, cache, adapter, polygonFetcher };
 }

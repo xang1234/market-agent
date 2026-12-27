@@ -207,7 +207,8 @@ async function runAnalystTurn(deps: CachedAnalystDeps, context: ChatTurnRunConte
   checkSignal(signal);
   const turn = turnTools(deps, db, { dossier: initial, read, notes, emit: context.emit, turnId }, signal);
   const answerBlockId = dossierAnswerBlockId(snapshotId);
-  const prose = context.liveProse ? liveProse(context.emit, answerBlockId) : null;
+  // A Pod IC memo streams under its opinion header, dated as the saved block is.
+  const prose = context.liveProse ? liveProse(context.emit, answerBlockId, podIc ? () => ({ agent_opinion: true, as_of: turn.asOf() }) : undefined) : null;
   const reasoning = deps.reasoning?.() ?? "medium";
   const maxTokens = reasoning === "medium" || reasoning === "high" ? 16384 : 8192;
   const dossierText = renderDossierMarkdown(initial);

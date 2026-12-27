@@ -27,6 +27,7 @@ import {
   type NormalizedStatement,
 } from '../../symbol/statements.ts'
 import { extractScenarioBaseline } from '../../symbol/scenarioModelMath.ts'
+import { listingSplitHistory } from '../../symbol/splitHistory.ts'
 import { ScenarioModelerCard } from '../../symbol/ScenarioModelerCard.tsx'
 import { subjectDisplayName } from '../../symbol/quote.ts'
 
@@ -57,8 +58,9 @@ export function OverviewSection() {
   // under Earnings), matching the reference design — same shared fetch.
   const consensus = useResource(analystConsensus, issuerId)
 
-  // The Scenario Modeler prefills revenue from the latest fiscal year's income
-  // statement. Fiscal years run ahead of the calendar
+  // The Scenario Modeler prefills revenue and diluted shares from the latest
+  // fiscal year's income statement, shares restated by the listing's splits
+  // since that filing. Fiscal years run ahead of the calendar
   // (NVDA's FY2027 ends in Jan 2027), so the lookback starts a year on.
   const fyLookback = useMemo(() => recentFyPeriods(new Date().getUTCFullYear() + 1, 4), [])
   const incomeRes = useResource(
@@ -67,13 +69,15 @@ export function OverviewSection() {
       ? null
       : { subject_ref: { kind: 'issuer', id: issuerId }, statement: 'income', periods: fyLookback, basis: 'as_reported' },
   )
+  const splitsRes = useResource(listingSplitHistory, listingId)
   const scenarioBaseline = useMemo(
     () =>
       extractScenarioBaseline({
         quote,
         income: latestStatement(incomeRes.status === 'ready' ? incomeRes.data : null),
+        splits: splitsRes.status === 'ready' ? splitsRes.data : null,
       }),
-    [quote, incomeRes],
+    [quote, incomeRes, splitsRes],
   )
 
   // The dense stats grid renders from whatever's loaded — prev close/currency
