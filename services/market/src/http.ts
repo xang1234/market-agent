@@ -77,6 +77,7 @@ export type GetCacheAuditResponse = {
 };
 
 const MAX_SERIES_BODY_BYTES = 64 * 1024;
+const SPLIT_RETRY_MS = 10 * 60_000;
 const DEFAULT_SERIES_CACHE_AUDIT_MAX_EVENTS = 1_000;
 const DEFAULT_SERIES_CACHE_MAX_ENTRIES = 256;
 
@@ -89,9 +90,11 @@ export function createMarketServer(deps: MarketServerDeps): Server {
   const seriesCacheAuditEvents: SeriesCacheAuditEvent[] = [];
   const seriesResponseCache = new Map<string, GetSeriesResponse>();
   // The refresh of each listing's splits for the listing's current date: at
-  // most one a day, shared by concurrent requests. ponytail: one entry per
+  // most one a day once it succeeds, shared by concurrent requests. A failed
+  // one (a Polygon 502, a 429 burst) is retried after SPLIT_RETRY_MS, so it
+  // does not blank the prefill until midnight. ponytail: one entry per
   // listing ever asked about, which the listings table bounds.
-  const splitRefreshes = new Map<string, { day: string; done: Promise<void> }>();
+  const splitRefreshes = new Map<string, { day: string; done: Promise<void>; failedAt?: number }>();
 
   // A history checked before the listing's current date may lack a split since,
   // so it is refreshed first. A refresh that fails leaves the stored history
@@ -109,13 +112,14 @@ export function createMarketServer(deps: MarketServerDeps): Server {
     if (!record) return stored;
     const day = sessionDate(now.toISOString(), record.timezone);
     let attempt = splitRefreshes.get(listingId);
-    if (attempt?.day !== day) {
-      attempt = {
-        day,
-        done: refresh(record, now).catch((error: unknown) => {
-          console.error(`split refresh failed for listing ${listingId}`, error);
-        }),
-      };
+    const retry = attempt?.failedAt !== undefined && now.getTime() - attempt.failedAt >= SPLIT_RETRY_MS;
+    if (attempt?.day !== day || retry) {
+      const next: { day: string; done: Promise<void>; failedAt?: number } = { day, done: Promise.resolve() };
+      next.done = refresh(record, now).catch((error: unknown) => {
+        next.failedAt = now.getTime();
+        console.error(`split refresh failed for listing ${listingId}`, error);
+      });
+      attempt = next;
       splitRefreshes.set(listingId, attempt);
     }
     await attempt.done;

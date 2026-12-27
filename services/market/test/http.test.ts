@@ -556,12 +556,14 @@ test("GET /v1/market/splits refreshes a history checked before today's session o
   await get(url);
   assert.deepEqual(calls, [["AAPL", FIXED_NOW.toISOString()]], "fresh after one refresh");
 
-  // A refresh that throws answers the stale history, and is not retried that day.
+  // A refresh that throws answers the stale history, and is retried only after a pause, not on every request.
   const failing = store(stale);
   let failures = 0;
+  let failingNow = FIXED_NOW;
   const failingUrl = await startServer(t, {
     ...buildDeps(),
     db: failing.db,
+    clock: () => failingNow,
     refreshSplits: async () => {
       failures += 1;
       throw new Error("polygon: HTTP 429");
@@ -572,7 +574,11 @@ test("GET /v1/market/splits refreshes a history checked before today's session o
     assert.equal(answer.status, "ok");
     assert.equal(answer.checked_at, stale.toISOString(), "the stale history, never a fresh empty one");
   }
-  assert.equal(failures, 1, "at most once per listing per day");
+  assert.equal(failures, 1, "no retry on every request");
+  // Ten minutes on, the same day: one failure (a Polygon 502 or 429 burst) does not blank the prefill until midnight.
+  failingNow = new Date(FIXED_NOW.getTime() + 10 * 60_000);
+  await get(failingUrl);
+  assert.equal(failures, 2, "a failed refresh is retried after the pause");
 
   // Never fetched: refreshed like a stale one; a failure stays a gap.
   const missing = store(null);
