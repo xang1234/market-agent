@@ -279,7 +279,7 @@ export function computeScenarioModel(
 // to the quote's split basis, and left for the user whenever that cannot be
 // done: the split history is loading, failed or a gap.
 export function extractScenarioBaseline(input: {
-  quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of'> | null
+  quote: Pick<QuoteSnapshot, 'latest_price' | 'currency' | 'as_of' | 'served_at'> | null
   income: Pick<NormalizedStatement, 'lines' | 'fiscal_year' | 'reporting_currency' | 'reported_at'> | null
   // Null while it loads or when it failed.
   splits: SplitHistory | null
@@ -298,7 +298,7 @@ export function extractScenarioBaseline(input: {
   if (baseRevenueMillions !== null) sources.baseRevenueMillions = fyLabel
 
   const shares = findLineValue(income, 'weighted_average_diluted_shares')
-  const factor = shares !== null && shares > 0 && income && input.quote ? splitFactorSinceFiling(income.reported_at, input.quote.as_of, input.splits) : null
+  const factor = shares !== null && shares > 0 && income && input.quote ? splitFactorSinceFiling(income.reported_at, input.quote, input.splits) : null
   const dilutedSharesMillions = shares !== null && factor !== null ? (shares * factor.value) / 1e6 : null
   if (factor !== null) sources.dilutedSharesMillions = factor.applied ? `${fyLabel}, split-adjusted` : fyLabel
 
@@ -314,23 +314,26 @@ export function extractScenarioBaseline(input: {
 // (services/financial-core/src/split-adjustment.ts). The period end is not the
 // boundary: WMT's 3-for-1 of 2024-02-23 came after its fiscal year ended on
 // 2024-01-31, and its 10-K, filed in March, already counts post-split shares.
-// Null when the history is missing or was checked before the quote's date, as a
-// split since then may be absent from it. Null too when a split executed after
-// the quote's date and by the check: Polygon's bar fallback can date a
-// post-split price to the session before the split, so its basis is unknown.
+// The price's basis is fixed by when it was fetched, at latest the day the
+// quote was served, which can be after its date: Polygon's bar fallback serves
+// a split-adjusted close and can date it to the session before (#983). So null
+// when the history was checked before the quote was served, as a split by then
+// may be absent from it, and null when a split executed after the quote's date
+// and by the day it was served, as the price may be on either basis.
 function splitFactorSinceFiling(
   reportedAt: string | null,
-  quoteAsOf: string,
+  quote: Pick<QuoteSnapshot, 'as_of' | 'served_at'>,
   history: SplitHistory | null,
 ): { value: number; applied: boolean } | null {
   if (reportedAt === null || history === null || history.status !== 'ok') return null
-  const reference = listingDate(quoteAsOf, history.timezone)
+  const reference = listingDate(quote.as_of, history.timezone)
   // reported_at is the filing date at midnight UTC, not an instant to re-date.
   const filedOn = reportedAt.slice(0, 10)
   if (reference === null || filedOn > reference) return null
+  const servedOn = listingDate(quote.served_at, history.timezone)
   const checkedOn = listingDate(history.checked_at, history.timezone)
-  if (checkedOn === null || checkedOn < reference) return null
-  if (history.splits.some((split) => split.execution_date > reference && split.execution_date <= checkedOn)) return null
+  if (servedOn === null || checkedOn === null || checkedOn < reference || checkedOn < servedOn) return null
+  if (history.splits.some((split) => split.execution_date > reference && split.execution_date <= servedOn)) return null
   let value = 1
   let applied = false
   for (const split of history.splits) {

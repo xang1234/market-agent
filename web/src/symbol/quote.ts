@@ -41,6 +41,10 @@ export type QuoteSnapshot = {
   percent_move: number
   currency: string
   as_of: string
+  // When the market route answered, so at or after the price was fetched. A
+  // bar-fallback price is on the split basis of its fetch, which can be after
+  // as_of (#983).
+  served_at: string
   delay_class: QuoteDelayClass
   session_state: QuoteSessionState
   source_id: string
@@ -69,6 +73,7 @@ type WireNormalizedQuote = {
 
 type WireGetQuoteResponse = {
   quote: WireNormalizedQuote
+  served_at: string
   provenance: {
     provider: string
     source_id: string
@@ -148,7 +153,7 @@ function unavailableDetail(body: unknown): string | null {
 }
 
 export function snapshotFromWire(body: WireGetQuoteResponse): QuoteSnapshot {
-  const { quote, provenance, listing_context } = body
+  const { quote, provenance, listing_context, served_at } = body
   return {
     subject_ref: { kind: 'listing', id: quote.listing.id },
     listing: { ...listing_context },
@@ -158,6 +163,7 @@ export function snapshotFromWire(body: WireGetQuoteResponse): QuoteSnapshot {
     percent_move: quote.change_pct * 100,
     currency: quote.currency,
     as_of: quote.as_of,
+    served_at,
     delay_class: quote.delay_class,
     session_state: quote.session_state,
     source_id: quote.source_id,

@@ -108,7 +108,11 @@ paths:
             format: uuid
       responses:
         '200':
-          description: Latest quote facts
+          description: >-
+            Latest quote facts, with served_at, the instant the route answered.
+            The price was fetched by then, and its as_of may be earlier: a
+            split-adjusted daily close can be dated to the session before it
+            was fetched.
           content:
             application/json:
               schema:

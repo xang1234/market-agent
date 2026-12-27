@@ -43,6 +43,10 @@ export type MarketServerDeps = {
 export type GetQuoteResponse = {
   quote: NormalizedQuote;
   provenance: MarketDataProvenance;
+  // When the route answered, so at or after the price was fetched (a cached
+  // quote earlier still). Polygon's bar fallback serves a close on the split
+  // basis of its fetch, and its as_of can date the session before (#983).
+  served_at: string;
   listing_context: {
     ticker: string;
     mic: string;
@@ -163,6 +167,7 @@ export function createMarketServer(deps: MarketServerDeps): Server {
           const response: GetQuoteResponse = {
             quote: quote.data,
             provenance: quoteProvenance(deps.adapter.providerName, quote.data),
+            served_at: clock().toISOString(),
             listing_context: listingContext(record),
           };
           respondJson(res, 200, response);
