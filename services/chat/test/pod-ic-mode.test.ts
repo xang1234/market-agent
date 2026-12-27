@@ -51,6 +51,9 @@ test("POD_IC_INSTRUCTIONS and constants: enforce institutional sections, citatio
   const described = driver as unknown as { properties: Record<string, { description?: string; items?: { properties: Record<string, { description?: string }> } }> };
   assert.match(described.properties.exit_multiple!.description!, /EV\/FCF has no peer anchor/u);
   assert.match(described.properties.segments!.items!.properties.exit_multiple!.description!, /no segment peer range/u);
+  // A declined anchored case is never laundered through a judgment multiple or by dropping the overhead.
+  assert.match(POD_IC_INSTRUCTIONS, /Never rerun a declined EV\/EBIT or EV\/EBITDA case as an EV\/FCF exit/u);
+  assert.match(POD_IC_INSTRUCTIONS, /never drop a corporate overhead/u);
   assert.doesNotMatch(described.properties.segments!.items!.properties.metric!.description!, /anchored/u);
   assert.match(POD_IC_TOOLS_EXTRA[0]!.description, /An EV\/FCF exit and SOTP segment multiples have no peer anchor/u);
 
