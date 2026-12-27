@@ -180,6 +180,10 @@ test('extractScenarioBaseline restates diluted shares by the splits after the fi
 
   // A split announced for after the quote's date has not moved today's price.
   assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10'], ['2027-01-15', '1', '2']])), [24_940, 'Reported FY2024, split-adjusted'])
+  // A split executed after the quote's date but by the check: Polygon's bar fallback can date a
+  // post-split price to the prior session, so the price's split basis cannot be told.
+  const exDate = { ...quote, as_of: '2024-06-07T20:00:00.000Z' }
+  assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2024-06-10T13:00:00.000Z'), exDate), [null, null])
   // The quote's day is the listing's: 2026-12-25 01:00 UTC is still 2026-12-24 in New York, and the history was checked that day.
   assert.deepEqual(shares(nvda, history([['2024-06-10', '1', '10']], '2026-12-24T15:00:00.000Z'), { ...quote, as_of: '2026-12-25T01:00:00.000Z' }), [24_940, 'Reported FY2024, split-adjusted'])
 

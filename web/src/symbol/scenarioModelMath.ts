@@ -315,7 +315,9 @@ export function extractScenarioBaseline(input: {
 // boundary: WMT's 3-for-1 of 2024-02-23 came after its fiscal year ended on
 // 2024-01-31, and its 10-K, filed in March, already counts post-split shares.
 // Null when the history is missing or was checked before the quote's date, as a
-// split since then may be absent from it.
+// split since then may be absent from it. Null too when a split executed after
+// the quote's date and by the check: Polygon's bar fallback can date a
+// post-split price to the session before the split, so its basis is unknown.
 function splitFactorSinceFiling(
   reportedAt: string | null,
   quoteAsOf: string,
@@ -328,6 +330,7 @@ function splitFactorSinceFiling(
   if (reference === null || filedOn > reference) return null
   const checkedOn = listingDate(history.checked_at, history.timezone)
   if (checkedOn === null || checkedOn < reference) return null
+  if (history.splits.some((split) => split.execution_date > reference && split.execution_date <= checkedOn)) return null
   let value = 1
   let applied = false
   for (const split of history.splits) {
