@@ -10,7 +10,7 @@ import { readFigure, type ReleaseMetric } from "../src/release-figures.ts";
 import { extractNonGaapReconciliations, readTables } from "../src/reader/non-gaap-reconciliation-extractor.ts";
 import { enumerateNumerals, statedFigures, type Numeral } from "../../financial-core/src/figure-numerals.ts";
 import { diffRiskFactors, extractFootnoteTopics, type ParagraphDiff } from "../src/filing-text-search.ts";
-import { tenKAnalystSections, tenKSections } from "../src/sec-10k-sections.ts";
+import { tenKAnalystSections, tenKSections, tenQSections } from "../src/sec-10k-sections.ts";
 
 const CORPUS = join(import.meta.dirname, "reader-corpus");
 const UPDATE = process.env.UPDATE_READER_CORPUS === "1";
@@ -174,9 +174,9 @@ test("the figure numeral reader reads every corpus text as the expected file say
 
 // The 10-K fixtures' sections as the analyst and the claim reader read them,
 // each with its span in the filing's text and its first and last words.
-const TEN_K_FIXTURES = join(import.meta.dirname, "fixtures", "sec-10k");
-const tenKFixtures = () => readdirSync(TEN_K_FIXTURES).filter((name) => name.endsWith(".htm")).sort()
-  .map((name) => ({ name: basename(name, ".htm"), html: readFileSync(join(TEN_K_FIXTURES, name), "utf8") }));
+const fixtures = (dir: string) => readdirSync(join(import.meta.dirname, "fixtures", dir)).filter((name) => name.endsWith(".htm")).sort()
+  .map((name) => ({ name: basename(name, ".htm"), html: readFileSync(join(import.meta.dirname, "fixtures", dir, name), "utf8") }));
+const tenKFixtures = () => fixtures("sec-10k");
 const ends = (text: string) => `${JSON.stringify(text.slice(0, 120))} ... ${JSON.stringify(text.slice(-120))}`;
 const diffLines = (want: ReadonlyArray<string>, got: ReadonlyArray<string>) => {
   const [had, has] = [new Set(want), new Set(got)];
@@ -199,6 +199,20 @@ test("the 10-K section locator reads every fixture's sections as the expected fi
   );
   const moved = diffLines(want, got);
   assert.ok(moved.length === 0, ["sec-10k-sections.ts reads the fixtures differently from test/reader-corpus/ten-k-section-readings.txt (- expected, + now):", ...moved, FIX].join("\n"));
+});
+
+// The 10-Q fixtures' sections as chat's filing text reads them (#974).
+test("the 10-Q section locator reads every fixture's sections as the expected file says", () => {
+  const got = fixtures("sec-10q").flatMap(({ name, html }) => Object.values(tenQSections(html)).map((section) => "error" in section
+    ? `${name} ${section.type} ${section.error}`
+    : `${name} ${section.type} ${section.startOffset}..${section.endOffset} ${ends(section.text)}`));
+  const want = expected(
+    "ten-q-section-readings.txt",
+    "# Each section tenQSections finds in the sec-10q fixtures (offsets in the filing's text), with its first and last 120 characters.",
+    got,
+  );
+  const moved = diffLines(want, got);
+  assert.ok(moved.length === 0, ["sec-10k-sections.ts reads the 10-Q fixtures differently from test/reader-corpus/ten-q-section-readings.txt (- expected, + now):", ...moved, FIX].join("\n"));
 });
 
 // Each fixture's footnote topics as the analyst's dossier reads its Item 8

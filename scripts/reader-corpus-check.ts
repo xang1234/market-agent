@@ -26,10 +26,12 @@ export const READER_CORPUS: Readonly<Record<string, ReadonlyArray<string>>> = {
     "services/evidence/test/reader-corpus/ten-k-sentences.txt",
     "services/evidence/test/reader-corpus/answer-lines.txt",
   ]])),
-  // The analyst's 10-K text readers: the section locator, and the footnote topics and risk-factor diff read from its sections.
+  // The analyst's 10-K text readers: the section locator (10-K sections, and 10-Q sections through tenQSections), and the footnote topics and risk-factor diff read from its sections.
   "services/evidence/src/sec-10k-sections.ts": [
     "services/evidence/test/reader-corpus/ten-k-section-readings.txt",
+    "services/evidence/test/reader-corpus/ten-q-section-readings.txt",
     "services/evidence/test/fixtures/sec-10k/",
+    "services/evidence/test/fixtures/sec-10q/",
   ],
   "services/evidence/src/filing-text-search.ts": [
     "services/evidence/test/reader-corpus/filing-text-search-readings.txt",
