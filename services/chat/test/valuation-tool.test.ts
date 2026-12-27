@@ -3,10 +3,10 @@ import test from "node:test";
 
 import { hashJsonValue } from "../../observability/src/tool-call.ts";
 import type { JsonObject } from "../../shared/src/json.ts";
-import { tagValuation } from "../src/cached-analyst.ts";
+import { tagValuation, TOOLS } from "../src/cached-analyst.ts";
 import { stableUuid } from "../src/chat-ids.ts";
 import { buildTurnDossier, decimalText, displayValue, rational, renderDossierMarkdown, type DerivedEntry, type FactRow } from "../src/dossier.ts";
-import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, impliedTerminalGrowth, reverseDcf, type DeclinedScenario, type Scenario, type ValuationInputsText } from "../src/valuation-tool.ts";
+import { baseRateTableAsOf, committedGrowthBaseRates, computeValuation, fcfBaseRate, impliedFcfMargin, impliedTerminalGrowth, REQUIRED_RETURN, reverseDcf, type DeclinedScenario, type Scenario, type ValuationInputsText } from "../src/valuation-tool.ts";
 import { growthBaseRate, growthBaseRatesAsOf } from "../../financial-core/src/growth-base-rates.ts";
 import { addRationals, compareRationals, divideRationals, multiplyRationals, rationalFromDecimal, roundRational, subtractRationals, type ExactRational } from "../../financial-core/src/rational.ts";
 import { valuePerShare } from "../../financial-core/src/valuation-model.ts";
@@ -555,4 +555,9 @@ test("an omitted share_change defaults to last fiscal year's SBC / market cap at
   assert.equal(noSbcAcme.share_change, "0.00%");
   assert.equal(noSbcAcme.share_change_from.basis, "not_on_file");
   assert.match(noSbcAcme.share_change_from.text, /stock-based compensation/u);
+});
+
+test("the valuation tool's description states the owner's required return from REQUIRED_RETURN, never a copy (#975)", () => {
+  const tool = TOOLS.find((each) => each.name === "compute_valuation")!;
+  assert.ok(tool.description.includes(`Defaults: ${Number(REQUIRED_RETURN) * 100}% required return`), tool.description);
 });

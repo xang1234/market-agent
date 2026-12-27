@@ -563,7 +563,7 @@ test("runDriverModelTool: an EV/FCF exit is the agent's judgment with no peer an
     assert.equal(run.status, "ok", JSON.stringify(run));
     const exit = run.result.inputs.find((item) => item.label === "Exit multiple (ev_to_fcf)")!;
     assert.deepEqual([exit.kind, exit.numeric_value], ["analyst_assumption", "30"]);
-    assert.equal(exit.basis, "judgment; no peer anchor: the driver FCF (NOPAT + D&A − capex) leaves out working capital, while the peers' EV / LTM FCF (operating cash flow − capex) includes it");
+    assert.equal(exit.basis, "judgment; no peer anchor: the driver FCF (NOPAT + D&A − capex, less SBC when the run deducts it) leaves out working capital, while the peers' EV / LTM FCF (operating cash flow − capex) includes it");
     assert.deepEqual(run.anchors, []);
   }
   // A missing FCF multiple declines as any missing multiple does; there is no default.
