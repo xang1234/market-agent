@@ -54,6 +54,8 @@ test("the analyst's 10-K section locator and filing text search are registered w
   assert.match(missingExpectations([SECTIONS])[0]!, /sec-10k-sections\.ts changed but its corpus did not\..*ten-k-section-readings\.txt/u);
   assert.match(missingExpectations([SEARCH])[0]!, /filing-text-search\.ts changed but its corpus did not\..*filing-text-search-readings\.txt/u);
   assert.deepEqual(missingExpectations([SECTIONS, "services/evidence/test/reader-corpus/ten-k-section-readings.txt"]), []);
+  assert.deepEqual(missingExpectations([SECTIONS, "services/evidence/test/reader-corpus/ten-q-section-readings.txt"]), [], "a 10-Q heading change moves only the 10-Q readings");
+  assert.deepEqual(missingExpectations([SECTIONS, "services/evidence/test/fixtures/sec-10q/hvt.htm"]), [], "a new 10-Q fixture is a corpus input");
   assert.deepEqual(missingExpectations([SEARCH, "services/evidence/test/fixtures/sec-10k/msft.htm"]), [], "a new 10-K fixture is a corpus input");
   assert.equal(missingExpectations([SEARCH, "services/evidence/test/reader-corpus/ten-k-section-readings.txt"]).length, 1, "the locator's file does not count for search");
 });
