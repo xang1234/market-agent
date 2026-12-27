@@ -7,6 +7,7 @@ import { fetchPolygonSplits, type PolygonFetcher } from "./adapters/polygon.ts";
 import type { ListingQueryExecutor } from "./listings.ts";
 import { POLYGON_MARKET_SOURCE_ID } from "./provider-sources.ts";
 import type { UUID } from "./subject-ref.ts";
+import { FROZEN_ISSUER_IDS } from "../../shared/src/golden-issuers.ts";
 import { withPoolClient } from "../../shared/src/pool-client.ts";
 
 // Each split_from shares before the split became split_to shares after it.
@@ -51,6 +52,24 @@ export async function syncListingSplits(
     }
   });
   return splits;
+}
+
+// The market route's refresh of a stale history (http.ts): a sync checked at
+// the server's `at`, skipping the frozen golden dataset as sync:splits does.
+export async function refreshListingSplits(
+  db: SplitSyncExecutor,
+  fetcher: PolygonFetcher,
+  listing: SplitSyncListing,
+  at: Date,
+): Promise<void> {
+  const { rows } = await db.query<{ issuer_id: string }>(
+    `select i.issuer_id::text as issuer_id
+       from listings l join instruments i on i.instrument_id = l.instrument_id
+      where l.listing_id = $1::uuid`,
+    [listing.listing_id],
+  );
+  if (rows.some((row) => FROZEN_ISSUER_IDS.has(row.issuer_id))) return;
+  await syncListingSplits(db, fetcher, listing, () => at);
 }
 
 async function replaceListingSplits(

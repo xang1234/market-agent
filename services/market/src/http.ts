@@ -5,7 +5,8 @@ import type { NormalizedBars } from "./bar.ts";
 import { ListingNotFoundError, type ListingQueryExecutor, type ListingRepository, type ListingRecord } from "./listings.ts";
 import type { NormalizedQuote } from "./quote.ts";
 import { providerNameForMarketSource } from "./provider-sources.ts";
-import { loadSubjectSplitHistory } from "./split-history.ts";
+import { loadSubjectSplitHistory, type SubjectSplitHistory } from "./split-history.ts";
+import { sessionDate } from "./ytd-window.ts";
 import { canonicalizeProviderBarRange } from "./range-canonicalization.ts";
 import {
   assertSeriesQueryContract,
@@ -25,6 +26,9 @@ export type MarketServerDeps = {
   listings: ListingRepository;
   // Read for a listing's stored split history.
   db: ListingQueryExecutor;
+  // Fetches and stores a listing's splits checked at `at` (syncListingSplits).
+  // Without it, a split history is answered as stored.
+  refreshSplits?: (listing: ListingRecord, at: Date) => Promise<void>;
   // Optional clock used when synthesizing per-listing unavailable envelopes
   // (e.g., basis mismatch, missing listing). Defaults to wall-clock; tests
   // pin a fixed clock for deterministic envelopes.
@@ -84,6 +88,39 @@ export function createMarketServer(deps: MarketServerDeps): Server {
     deps.seriesCacheMaxEntries ?? DEFAULT_SERIES_CACHE_MAX_ENTRIES;
   const seriesCacheAuditEvents: SeriesCacheAuditEvent[] = [];
   const seriesResponseCache = new Map<string, GetSeriesResponse>();
+  // The refresh of each listing's splits for the listing's current date: at
+  // most one a day, shared by concurrent requests. ponytail: one entry per
+  // listing ever asked about, which the listings table bounds.
+  const splitRefreshes = new Map<string, { day: string; done: Promise<void> }>();
+
+  // A history checked before the listing's current date may lack a split since,
+  // so it is refreshed first. A refresh that fails leaves the stored history
+  // (or gap) as the answer: only a check that ran stamps a new checked_at.
+  async function splitHistory(listingId: string): Promise<SubjectSplitHistory> {
+    const subject = { kind: "listing", id: listingId } as const;
+    const now = clock();
+    const stored = await loadSubjectSplitHistory(deps.db, subject, now.toISOString());
+    const refresh = deps.refreshSplits;
+    const stale = stored.status === "ok"
+      ? sessionDate(stored.checked_at, stored.timezone) < sessionDate(now.toISOString(), stored.timezone)
+      : stored.reason_code === "split_history_missing";
+    if (!refresh || !stale) return stored;
+    const record = await deps.listings.find(listingId);
+    if (!record) return stored;
+    const day = sessionDate(now.toISOString(), record.timezone);
+    let attempt = splitRefreshes.get(listingId);
+    if (attempt?.day !== day) {
+      attempt = {
+        day,
+        done: refresh(record, now).catch((error: unknown) => {
+          console.error(`split refresh failed for listing ${listingId}`, error);
+        }),
+      };
+      splitRefreshes.set(listingId, attempt);
+    }
+    await attempt.done;
+    return loadSubjectSplitHistory(deps.db, subject, now.toISOString());
+  }
 
   return createServer(async (req, res) => {
     try {
@@ -129,7 +166,7 @@ export function createMarketServer(deps: MarketServerDeps): Server {
         }
         case "get_splits":
           // A gap (no one common-stock listing, or no history stored) is an answer, not an error.
-          respondJson(res, 200, await loadSubjectSplitHistory(deps.db, { kind: "listing", id: route.subject_id }, clock().toISOString()));
+          respondJson(res, 200, await splitHistory(route.subject_id));
           return;
         case "get_series": {
           const body = await readJsonBody(req, { maxBytes: MAX_SERIES_BODY_BYTES });

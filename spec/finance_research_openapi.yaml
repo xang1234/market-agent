@@ -120,8 +120,11 @@ paths:
       operationId: getSplitHistory
       description: >-
         The splits of a common-stock listing active now, as last stored in full.
-        A gap means the listing is not one common-stock listing, or its splits
-        were never fetched; a failed read is an error, never an empty history.
+        A history checked before the listing's current date is first refreshed
+        from the provider, at most once per listing a day; a refresh that fails
+        leaves the stored history or gap as the answer. A gap means the listing
+        is not one common-stock listing, or its splits were never fetched; a
+        failed read is an error, never an empty history.
       parameters:
         - in: query
           name: subject_kind
