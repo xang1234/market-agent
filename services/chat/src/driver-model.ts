@@ -797,9 +797,12 @@ export type DriverModelToolOutput =
   }>
   | DriverModelDecline;
 
-// The peer multiple each exit multiple is anchored to (ADR 0007).
-const EXIT_ANCHOR: Readonly<Record<ExitMetric, PeerCompMetricKey>> = { ev_to_ebitda: "ev_to_ltm_ebitda", ev_to_ebit: "ev_to_ltm_ebit", ev_to_fcf: "ev_to_ltm_fcf" };
-const SEGMENT_ANCHOR: Readonly<Record<SotpMetric, PeerCompMetricKey>> = { revenue: "ev_to_ltm_revenue", ebit: "ev_to_ltm_ebit" };
+// The peer multiple each exit multiple is anchored to (ADR 0007), only where both sides measure the same thing (#975).
+const EXIT_ANCHOR: Readonly<Record<Exclude<ExitMetric, "ev_to_fcf">, PeerCompMetricKey>> = { ev_to_ebitda: "ev_to_ltm_ebitda", ev_to_ebit: "ev_to_ltm_ebit" };
+// The peers' EV / LTM FCF takes operating cash flow, working capital included, so it does not measure the driver FCF.
+const FCF_EXIT_BASIS = "judgment; no peer anchor: the driver FCF (NOPAT + D&A − capex) leaves out working capital, while the peers' EV / LTM FCF (operating cash flow − capex) includes it";
+// Whole-company peer multiples are not a segment's peers', and no segment peers are on file (#975).
+const SEGMENT_BASIS = "judgment; no segment peer range";
 const MIDCYCLE_ANCHOR: Readonly<Record<MidcycleMarginMetric, PeerCompMetricKey>> = { operating_margin: "ev_to_ltm_ebit", ebitda_margin: "ev_to_ltm_ebitda" };
 const MIN_ANCHOR_PEERS = 2;
 
@@ -860,6 +863,13 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
   };
   const overridden = (value: DecimalInput | undefined, filed: () => Given | undefined): Given | undefined =>
     value === undefined ? filed() : { value, kind: "analyst_assumption", basis: "judgment; overrides the figure on file" };
+
+  // The model's multiple where nothing anchors it: its judgment, with the basis saying why.
+  const unanchored = (raw: DecimalInput | undefined, appliesTo: string, basis: string): Given | DriverModelDecline => {
+    const multiple = parseExact(raw);
+    if (multiple === null || rationalSign(multiple) <= 0) return invalid("invalid_multiple", `${appliesTo} must be > 0`);
+    return { value: decimalText(multiple), kind: "analyst_assumption", basis };
+  };
 
   let sheet: PeerCompSheet | DriverModelDecline | undefined;
   // The model's multiple, anchored to the peer range of the same multiple, or a decline naming why not.
@@ -942,8 +952,12 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     const baseMargin = request.operating_margin_fade === "flat"
       ? undefined
       : overridden(request.base_operating_margin, () => onFile("base_operating_margin", annual?.values.operating_margin, "reported_fact", HUNDRED));
-    if (!Object.hasOwn(EXIT_ANCHOR, request.exit_metric)) return invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
-    const exitMultiple = anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric], `Exit multiple (${request.exit_metric})`);
+    const exitLabel = `Exit multiple (${request.exit_metric})`;
+    const exitMultiple = request.exit_metric === "ev_to_fcf"
+      ? unanchored(request.exit_multiple, exitLabel, FCF_EXIT_BASIS)
+      : Object.hasOwn(EXIT_ANCHOR, request.exit_metric)
+        ? anchored(request.exit_multiple, EXIT_ANCHOR[request.exit_metric], exitLabel)
+        : invalid("invalid_exit_metric", "exit_metric must be ev_to_ebitda, ev_to_ebit, or ev_to_fcf");
     if (isDecline(exitMultiple)) return exitMultiple;
     model = {
       ...request, ...common, base_revenue: baseRevenue, exit_multiple: exitMultiple,
@@ -955,7 +969,7 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
     if (!Array.isArray(request.segments as unknown)) return invalid("invalid_segments", "segments must be an array");
     const segments: SotpSegmentInput[] = [];
     for (const segment of request.segments) {
-      if (!Object.hasOwn(SEGMENT_ANCHOR, segment?.metric)) return invalid("invalid_segment_metric", "each segment's metric must be revenue or ebit");
+      if (segment?.metric !== "revenue" && segment?.metric !== "ebit") return invalid("invalid_segment_metric", "each segment's metric must be revenue or ebit");
       const row = segmentsOnFile.rows.find((each) => each.name.toLowerCase() === String(segment.name ?? "").trim().toLowerCase());
       if (!row) return declined("segment_not_on_file", `${String(segment.name ?? "")} is not a segment on file for ${company.company}; on file: ${segmentsOnFile.rows.map((each) => each.name).join(", ")}`);
       if (segments.some((each) => each.name === row.name)) return invalid("duplicate_segment", `${row.name} is named twice; a sum of the parts counts each segment once`);
@@ -966,7 +980,7 @@ export function runDriverModelTool(dossier: TurnDossier, request: DossierDriverM
       if (entry?.kind !== "fact" || entry.binding.period_kind !== "fiscal_y") {
         return declined("segment_not_annual", `${company.company}'s segment figures on file are for ${segmentsOnFile.period}, not a fiscal year, so there is no sum of the parts`);
       }
-      const multiple = anchored(segment.exit_multiple, SEGMENT_ANCHOR[segment.metric], `${row.name} exit multiple (EV/${segment.metric})`);
+      const multiple = unanchored(segment.exit_multiple, `${row.name} exit multiple (EV/${segment.metric})`, SEGMENT_BASIS);
       if (isDecline(multiple)) return multiple;
       segments.push({ name: row.name, metric: segment.metric, base: onFile(`segment:${row.name.trim()}`, id, "reported_fact")!, exit_multiple: multiple });
     }
