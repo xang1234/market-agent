@@ -135,7 +135,7 @@ const TEN_Q_HEADINGS = ([
   ["part1_item4", PART_I, "4", "controlsandprocedures"],
   ["part2_item1", PART_II, "1", "legalproceedings"],
   ["part2_item1a", PART_II, "1a", "riskfactors"],
-  ["part2_item2", PART_II, "2", "(?:unregisteredsalesofequitysecurities(?:anduseofproceeds)?(?:andissuerpurchasesofequitysecurities)?|issuerpurchasesofequitysecurities)"],
+  ["part2_item2", PART_II, "2", "(?:unregisteredsalesofequitysecurities(?:(?:and)?useofproceeds)?(?:andissuerpurchasesofequitysecurities)?|issuerpurchasesofequitysecurities)"],
   ["part2_item3", PART_II, "3", "defaultsuponseniorsecurities"],
   ["part2_item4", PART_II, "4", "(?:minesafetydisclosures?|removedandreserved)"],
   ["part2_item5", PART_II, "5", "otherinformation"],
