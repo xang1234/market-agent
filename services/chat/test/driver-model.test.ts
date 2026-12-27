@@ -360,7 +360,7 @@ test("computeRiskRewardSkew: computes exact upside/downside and skew ratio acros
 
 // Three companies, as the peer comp sheet tests build them. ALPHA (the subject): EV 900B; BETA:
 // EV/FCF 25x, EV/LTM revenue 10x, EV/EBIT 20x, EV/EBITDA 16.67x; GAMMA: EV/FCF 20x, EV/revenue 4x,
-// EV/EBIT 20x, no D&A so no EV/EBITDA.
+// EV/EBIT 25x, no D&A so no EV/EBITDA.
 // `currency` is the filings' currency and `priceCurrency` the price's, both USD unless given.
 type IssuerFigures = Readonly<{ fyEnd: string; revenue: string; operatingIncome: string; da?: string; ocf: string; capex?: string; shares: string; cash: string; debt: string; price: string; currency?: string; priceCurrency?: string }>;
 function issuer(ticker: string, o: IssuerFigures, segments: ReadonlyArray<SegmentFactRow> = [], more: Partial<CompanyRead> = {}, extra: ReadonlyArray<FactRow> = []): CompanyRead {
@@ -395,7 +395,7 @@ const alphaRead = (segments: ReadonlyArray<SegmentFactRow> = []) => issuer("ALPH
 
 // The peers' fiscal years end within 45 days of ALPHA's 2026-06-30, so the sheet calendarizes them with it.
 const BETA = { fyEnd: "2026-07-26", revenue: "50000000000", operatingIncome: "25000000000", da: "5000000000", ocf: "25000000000", capex: "5000000000", shares: "5000000000", cash: "50000000000", debt: "50000000000", price: "100" };
-const GAMMA = { fyEnd: "2026-06-30", revenue: "200000000000", operatingIncome: "40000000000", ocf: "50000000000", capex: "10000000000", shares: "20000000000", cash: "0", debt: "200000000000", price: "30" };
+const GAMMA = { fyEnd: "2026-06-30", revenue: "200000000000", operatingIncome: "32000000000", ocf: "50000000000", capex: "10000000000", shares: "20000000000", cash: "0", debt: "200000000000", price: "30" };
 
 function peerDossier(alphaSegments: ReadonlyArray<SegmentFactRow> = []) {
   return buildTurnDossier({
@@ -410,9 +410,10 @@ function peerDossier(alphaSegments: ReadonlyArray<SegmentFactRow> = []) {
 
 const drivers = (overrides: Partial<Extract<DossierDriverModelRequest, { mode: "operating_drivers" }>> = {}): DossierDriverModelRequest => ({
   company: "ALPHA", mode: "operating_drivers", horizon_years: 3, revenue_growth: "0.10", target_operating_margin: "0.40",
-  da_pct_revenue: "0.10", capex_pct_revenue: "0.10", cash_tax_rate: "0.15", exit_metric: "ev_to_fcf", exit_multiple: "22", ...overrides,
+  da_pct_revenue: "0.10", capex_pct_revenue: "0.10", cash_tax_rate: "0.15", exit_metric: "ev_to_ebit", exit_multiple: "22", ...overrides,
 });
 const alphaFactIds = () => new Set((alphaRead().facts as { data: ReadonlyArray<FactRow> }).data.map((row) => row.fact_id));
+const declineOf = (run: unknown) => run as { status: string; reason_code: string; text: string };
 
 test("runDriverModelTool: binds only the dossier figures it used, and anchors the exit multiple to the peer range", () => {
   const dossier = peerDossier();
@@ -422,10 +423,10 @@ test("runDriverModelTool: binds only the dossier figures it used, and anchors th
   assert.equal(input("Current share price").kind, "market_observation");
   assert.equal(input("Base revenue").kind, "reported_fact");
   assert.equal(input("Required return").kind, "owner_policy");
-  assert.equal(input("Exit multiple (ev_to_fcf)").kind, "analyst_assumption");
-  assert.equal(input("Exit multiple (ev_to_fcf)").basis, "anchored to the peer EV / LTM FCF 20.00x (GAMMA) to 25.00x (BETA) across 2 peers");
+  assert.equal(input("Exit multiple (ev_to_ebit)").kind, "analyst_assumption");
+  assert.equal(input("Exit multiple (ev_to_ebit)").basis, "anchored to the peer EV / LTM EBIT 20.00x (BETA) to 25.00x (GAMMA) across 2 peers");
   assert.equal(run.anchors.length, 1);
-  assert.deepEqual([run.anchors[0]!.low.company, run.anchors[0]!.high.company], ["GAMMA", "BETA"]);
+  assert.deepEqual([run.anchors[0]!.low.company, run.anchors[0]!.high.company], ["BETA", "GAMMA"]);
 
   // Its figures rest on ALPHA's filings alone; the peers' figures back the anchor, not the value.
   const tagged = tagDriverModel(dossier, run);
@@ -441,8 +442,8 @@ test("runDriverModelTool: binds only the dossier figures it used, and anchors th
   assert.match(vps.formula, /^driver_model\.v1 \[deterministic_result from analyst_assumption\]/u);
   const anchors = tagged.result.anchors as unknown as Array<{ low: object; low_tag: string; high_tag: string }>;
   assert.deepEqual(Object.keys(anchors[0]!.low), ["company", "value_text", "period"], "the model reads what it cites, not the provenance");
-  assert.equal(tagged.dossier.entries.get(anchors[0]!.low_tag)?.company, "GAMMA");
-  assert.equal(tagged.dossier.entries.get(anchors[0]!.high_tag)?.company, "BETA");
+  assert.equal(tagged.dossier.entries.get(anchors[0]!.low_tag)?.company, "BETA");
+  assert.equal(tagged.dossier.entries.get(anchors[0]!.high_tag)?.company, "GAMMA");
   const high = tagged.dossier.entries.get(anchors[0]!.high_tag);
   assert.ok(high?.kind === "derived" || high?.kind === "fact");
   assert.equal(high.value_text, "25.00x");
@@ -478,7 +479,7 @@ test("runDriverModelTool: anchors when the quarters on file stop before a later 
   });
   const run = runDriverModelTool(dossier, drivers());
   assert.equal(run.status, "ok", JSON.stringify(run));
-  assert.equal(run.result.inputs.find((item) => item.label === "Exit multiple (ev_to_fcf)")!.basis, "anchored to the peer EV / LTM FCF 20.00x (GAMMA) to 25.00x (BETA) across 2 peers");
+  assert.equal(run.result.inputs.find((item) => item.label === "Exit multiple (ev_to_ebit)")!.basis, "anchored to the peer EV / LTM EBIT 20.00x (BETA) to 25.00x (GAMMA) across 2 peers");
 });
 
 test("runDriverModelTool: anchors to the peers the sheet's statistics count, though the target's revenue LTM ends earlier", () => {
@@ -536,7 +537,7 @@ test("runDriverModelTool: declines an exit multiple outside the peer range, or w
   const outside = runDriverModelTool(dossier, drivers({ exit_multiple: "30" }));
   assert.equal(outside.status, "declined");
   assert.equal((outside as { reason_code: string }).reason_code, "exit_multiple_outside_anchor");
-  assert.match((outside as { text: string }).text, /30\.00x is outside the peer EV \/ LTM FCF 20\.00x \(GAMMA\) to 25\.00x \(BETA\)/u);
+  assert.match((outside as { text: string }).text, /30\.00x is outside the peer EV \/ LTM EBIT 20\.00x \(BETA\) to 25\.00x \(GAMMA\)/u);
 
   // GAMMA files no D&A, so EV/EBITDA is on file for one peer only.
   const onePeer = runDriverModelTool(dossier, drivers({ exit_metric: "ev_to_ebitda", exit_multiple: "16" }));
@@ -551,7 +552,38 @@ test("runDriverModelTool: declines an exit multiple outside the peer range, or w
   assert.equal((stale as { reason_code?: string }).reason_code, "invalid_exit_metric", "a P/E exit is gone, never anchored to EV/EBIT");
 
   const midcycle = runDriverModelTool(dossier, { company: "ALPHA", mode: "normalized_midcycle", normalized_revenue: "100000000000", margin_metric: "operating_margin", midcycle_margin: "0.3", target_multiple: "19" });
-  assert.equal((midcycle as { reason_code?: string }).reason_code, "exit_multiple_outside_anchor", "EV/EBIT peers are 20x to 20x");
+  assert.equal((midcycle as { reason_code?: string }).reason_code, "exit_multiple_outside_anchor", "EV/EBIT peers are 20x to 25x");
+});
+
+test("runDriverModelTool: an EV/FCF exit is the agent's judgment with no peer anchor, since the driver FCF leaves out working capital (#975)", () => {
+  // Peers' EV/LTM FCF is 20x to 25x; 30x would be outside it, and a lone company has no peers at all. Neither is checked.
+  const alone = buildTurnDossier({ as_of: AS_OF, companies: [alphaRead()] });
+  for (const dossier of [peerDossier(), alone]) {
+    const run = runDriverModelTool(dossier, drivers({ exit_metric: "ev_to_fcf", exit_multiple: "30" }));
+    assert.equal(run.status, "ok", JSON.stringify(run));
+    const exit = run.result.inputs.find((item) => item.label === "Exit multiple (ev_to_fcf)")!;
+    assert.deepEqual([exit.kind, exit.numeric_value], ["analyst_assumption", "30"]);
+    assert.equal(exit.basis, "judgment; no peer anchor: the driver FCF (NOPAT + D&A − capex) leaves out working capital, while the peers' EV / LTM FCF (operating cash flow − capex) includes it");
+    assert.deepEqual(run.anchors, []);
+  }
+  // A missing FCF multiple declines as any missing multiple does; there is no default.
+  const missing = declineOf(runDriverModelTool(peerDossier(), drivers({ exit_metric: "ev_to_fcf", exit_multiple: undefined as never })));
+  assert.deepEqual([missing.status, missing.reason_code], ["invalid_arguments", "invalid_multiple"]);
+});
+
+test("runDriverModelTool sotp: a segment multiple is the agent's judgment with no segment peer range, never whole-company peers' (#975)", () => {
+  const segments = [segmentRow("Data Center", "fiscal_y", "2026-06-30", "60000000000")];
+  // Whole-company peers' EV/LTM revenue is 4x to 10x; 30x is no longer checked against it, and no peers are needed.
+  for (const dossier of [peerDossier(segments), buildTurnDossier({ as_of: AS_OF, companies: [alphaRead(segments)] })]) {
+    const run = runDriverModelTool(dossier, { company: "ALPHA", mode: "sotp", segments: [{ name: "Data Center", metric: "revenue", exit_multiple: "30" }] });
+    assert.equal(run.status, "ok", JSON.stringify(run));
+    assert.equal(run.result.mode, "sotp");
+    const multiple = run.result.segments[0]!.exit_multiple;
+    assert.deepEqual([multiple.kind, multiple.numeric_value, multiple.basis], ["analyst_assumption", "30", "judgment; no segment peer range"]);
+    assert.deepEqual(run.anchors, []);
+  }
+  const missing = declineOf(runDriverModelTool(peerDossier(segments), { company: "ALPHA", mode: "sotp", segments: [{ name: "Data Center", metric: "revenue", exit_multiple: undefined as never }] }));
+  assert.deepEqual([missing.status, missing.reason_code], ["invalid_arguments", "invalid_multiple"]);
 });
 
 test("runDriverModelTool sotp: segment bases come from the dossier's annual segment rows, never the model", () => {
@@ -589,7 +621,6 @@ test("runDriverModelTool sotp: segment bases come from the dossier's annual segm
 });
 
 const midcycle: DossierDriverModelRequest = { company: "ALPHA", mode: "normalized_midcycle", normalized_revenue: "100000000000", margin_metric: "operating_margin", midcycle_margin: "0.3", target_multiple: "20" };
-const declineOf = (run: unknown) => run as { status: string; reason_code: string; text: string };
 
 test("runDriverModelTool: declines a price and filed figures in different currencies, and labels a run by the currency it read", () => {
   // TSM: a USD ADR price over TWD financials.

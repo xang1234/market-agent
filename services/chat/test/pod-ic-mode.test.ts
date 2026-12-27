@@ -47,6 +47,15 @@ test("POD_IC_INSTRUCTIONS and constants: enforce institutional sections, citatio
   for (const gone of ["hurdle_rate", "current_price", "currency"]) assert.equal(gone in driver.properties, false, gone);
   assert.deepEqual(driver.properties.exit_metric!.enum, ["ev_to_ebitda", "ev_to_ebit", "ev_to_fcf"]);
   assert.deepEqual(Object.keys(driver.properties.segments!.items!.properties), ["name", "metric", "exit_multiple"]);
+  // Only EV/EBIT and EV/EBITDA exits have a peer anchor; an EV/FCF exit and a segment multiple are judgment (#975).
+  const described = driver as unknown as { properties: Record<string, { description?: string; items?: { properties: Record<string, { description?: string }> } }> };
+  assert.match(described.properties.exit_multiple!.description!, /EV\/FCF has no peer anchor/u);
+  assert.match(described.properties.segments!.items!.properties.exit_multiple!.description!, /no segment peer range/u);
+  // A declined anchored case is never laundered through a judgment multiple or by dropping the overhead.
+  assert.match(POD_IC_INSTRUCTIONS, /Never rerun a declined EV\/EBIT or EV\/EBITDA case as an EV\/FCF exit/u);
+  assert.match(POD_IC_INSTRUCTIONS, /never drop a corporate overhead/u);
+  assert.doesNotMatch(described.properties.segments!.items!.properties.metric!.description!, /anchored/u);
+  assert.match(POD_IC_TOOLS_EXTRA[0]!.description, /An EV\/FCF exit and SOTP segment multiples have no peer anchor/u);
 
   for (const required of [
     /Executive Verdict & Position Framing/u,
@@ -55,6 +64,7 @@ test("POD_IC_INSTRUCTIONS and constants: enforce institutional sections, citatio
     /give no probability for any scenario/u,
     /owner's fixed required return, which you do not choose/u,
     /inside the peer range of the same multiple/u,
+    /An EV\/FCF exit and each sum-of-the-parts segment multiple have no peer anchor/u,
     /Variant Perception & Key Debate/u,
     /Driver-Based Bull \/ Base \/ Bear Valuation & Skew/u,
     /Calendarized Peer Comps & Relative Valuation/u,

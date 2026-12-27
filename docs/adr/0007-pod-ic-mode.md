@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted by the owner on 2026-12-25 for the Wave 2 pull request, the scope below as written. The owner chose to keep strict factual mode as the default and to add an explicit Pod IC mode beside it: long, short and pair-trade views, variant perception, risk/reward skew, EV/EBITDA exits and driver models. The scope below applies ADR 0005's separation rules and ADR 0006's fixed settings to that mode.
+Accepted by the owner on 2026-12-25 for the Wave 2 pull request, the scope below as written. Amended by the owner on 2026-12-27 (#975 items 2 and 3): an EV/FCF exit and a SOTP segment's multiple are judgment, not anchored; see "An exit multiple needs an anchor". The owner chose to keep strict factual mode as the default and to add an explicit Pod IC mode beside it: long, short and pair-trade views, variant perception, risk/reward skew, EV/EBITDA exits and driver models. The scope below applies ADR 0005's separation rules and ADR 0006's fixed settings to that mode.
 
 ## Context
 
@@ -42,14 +42,16 @@ The required return is ADR 0006's `r`, an owner policy setting, 10% to start. Th
 
 ### An exit multiple needs an anchor
 
-An exit multiple is an agent assumption. It is used only when it falls inside a cited range:
+An exit multiple is an agent assumption. An EV/EBITDA or EV/EBIT exit is used only when it falls inside a cited range:
 
-- the peer range: the lowest to the highest value of the same LTM multiple among at least two peers in the turn's calendarized peer comp sheet (EV/LTM EBITDA, EV/LTM EBIT, EV/LTM FCF, or EV/LTM revenue for a revenue-based SOTP segment), counting only the peers the sheet's statistics count (`in_statistics` on each cell): those whose figures end within 45 days of the target's own figure in that row, or, when the target has none there, of the target's end of the same column (its latest twelve months, or its fiscal year for a fiscal-year figure);
+- the peer range: the lowest to the highest value of the same LTM multiple among at least two peers in the turn's calendarized peer comp sheet (EV/LTM EBITDA or EV/LTM EBIT), counting only the peers the sheet's statistics count (`in_statistics` on each cell): those whose figures end within 45 days of the target's own figure in that row, or, when the target has none there, of the target's end of the same column (its latest twelve months, or its fiscal year for a fiscal-year figure);
 - or the company's own multiple history.
 
-The same holds for every multiple a run capitalizes with: a SOTP segment's operating income anchors to EV/LTM EBIT, capitalized corporate overhead to EV/LTM EBIT, and a normalized mid-cycle target multiple to EV/LTM EBIT or EV/LTM EBITDA by its margin. "Inside" is judged at the precision the sheet prints, two decimals, so a multiple read off the sheet is inside.
+The same holds for capitalized corporate overhead, anchored to EV/LTM EBIT, and a normalized mid-cycle target multiple, anchored to EV/LTM EBIT or EV/LTM EBITDA by its margin.
 
-Otherwise the scenario declines and names why: no peer range on file, too few peers, or the multiple outside the range. The run returns the range it checked, each end tagged so the memo can cite it. The dossier holds no multiple history of the company's own yet (ADR 0005's ten years of closes, #605, are not read by chat), so until it does only the peer range anchors.
+Two multiples are judgment, with no peer anchor (amended by the owner on 2026-12-27). An EV/FCF exit is one: the driver model's FCF (NOPAT + D&A − capex) leaves out working capital, which the peers' EV/LTM FCF (operating cash flow − capex) includes, so the peer range does not measure the same thing. Each SOTP segment's multiple is the other: the dossier holds no segment-level peers, and whole-company multiples are not a segment's range. Each is used only as an explicit input, labelled an analyst assumption with that reason as its basis, and never presented as peer-backed. "Inside" is judged at the precision the sheet prints, two decimals, so a multiple read off the sheet is inside.
+
+Otherwise an anchored multiple's scenario declines and names why: no peer range on file, too few peers, or the multiple outside the range. The run returns the range it checked, each end tagged so the memo can cite it. The dossier holds no multiple history of the company's own yet (ADR 0005's ten years of closes, #605, are not read by chat), so until it does only the peer range anchors.
 
 In Pod IC, `compute_valuation` is not offered, since its grid capitalizes at multiples nothing anchors. Its reverse DCF is already in the dossier.
 
@@ -82,7 +84,7 @@ The `pod-v1` suite in `scripts/research-quality-questions.ts` runs every questio
 ## Consequences
 
 - **The stance is the model's judgment.** Unlike ADR 0005's `callStance`, no rule engine decides Long or Short. The stance is labelled as opinion and rests on the cited rows, the anchored assumptions and the fixed hurdle.
-- **More declines.** A run with no peers loaded, or with fewer than two peers reporting the multiple, declines its exit. The memo says the valuation is not anchored rather than guess one.
+- **More declines.** A run with no peers loaded, or with fewer than two peers reporting the multiple, declines an anchored exit (EV/EBITDA, EV/EBIT). The memo says the valuation is not anchored rather than guess one.
 - **No owner settings page.** The hurdle is a constant until settings exist. A change to it is a code change and changes every later Pod IC run.
 - **Single user.** As with ADR 0005, the opinions are for the owner's own use.
 
