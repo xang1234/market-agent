@@ -289,3 +289,22 @@ test("a non-finite maxResults, contextChars or maxPassagesPerTopic reads as its 
     extractFootnoteTopics(item8.text, { blockStarts: item8.edges }),
   );
 });
+
+test("extractFootnoteTopics reads a topic with no numbered note from the section an unnumbered heading names (#974)", () => {
+  const read = (ticker: "mcd" | "mu") => {
+    const item8 = tenKAnalystSections(fixture(ticker))["8"] as FilingSection<TenKAnalystItem>;
+    return extractFootnoteTopics(item8.text, { blockStarts: item8.edges, maxPassagesPerTopic: 3 });
+  };
+  // McDonald's "Contingencies" note, not the lease note before it or the tax note's "reasonably possible".
+  const contingencies = read("mcd").filter((match) => match.topic === "contingencies_litigation");
+  assert.ok(contingencies.length > 0);
+  for (const match of contingencies) {
+    assert.match(match.quote, /^Contingencies In the ordinary course of business/);
+    assert.doesNotMatch(match.quote, /lease liability|unrecognized tax benefits/);
+  }
+  // Micron's Note 1 "Goodwill" policy, not the Financial Instruments paragraph before it.
+  const goodwill = read("mu").filter((match) => match.topic === "acquisitions_goodwill");
+  assert.ok(goodwill.length > 0);
+  for (const match of goodwill) assert.doesNotMatch(match.quote, /Financial Instruments|Cash equivalents/);
+  assert.match(goodwill[0]!.quote, /^Goodwill We perform an annual impairment assessment for goodwill/);
+});

@@ -4,6 +4,8 @@ export type SearchFilingPassagesInput = Readonly<{
   text: string;
   query: string;
   section?: string;
+  // Where the text's headings start: no passage reads across one.
+  headingStarts?: Iterable<number>;
   maxResults?: number;
   contextChars?: number;
 }>;
@@ -313,7 +315,8 @@ function minCoveringTokenSpan(
 // by BM25 over the text's `contextChars` chunks (k1 1.5, b 0.75), times one
 // plus the share of query terms it holds, plus a bonus for terms close
 // together and one for the query printed whole. Ties go to the earlier
-// passage. Every quote is text.slice(startOffset, endOffset).
+// passage. No passage reads across one of `headingStarts`. Every quote is
+// text.slice(startOffset, endOffset).
 export function searchFilingPassages(
   input: SearchFilingPassagesInput,
 ): FilingPassageMatch[] {
@@ -360,18 +363,24 @@ export function searchFilingPassages(
   }
 
   const boundaries = collectBoundaries(input.text);
+  const headingStarts = [...new Set(input.headingStarts ?? [])].sort((a, b) => a - b);
   const candidateWindows = new Map<string, { start: number; end: number }>();
 
   for (let h = 0; h < hitTokenIndices.length; h++) {
     const firstTok = tokens[hitTokenIndices[h]!]!;
+    const nextHeading = lowerBoundNumber(headingStarts, firstTok.start + 1);
+    const sectionStart = headingStarts[nextHeading - 1] ?? 0;
+    const sectionEnd = headingStarts[nextHeading] ?? input.text.length;
     let clusterEnd = firstTok.end;
     const maxClusterSpan = Math.floor(targetChars * 0.65);
     for (let k = h + 1; k < hitTokenIndices.length; k++) {
       const nextTok = tokens[hitTokenIndices[k]!]!;
-      if (nextTok.end - firstTok.start > maxClusterSpan) break;
+      if (nextTok.end - firstTok.start > maxClusterSpan || nextTok.end > sectionEnd) break;
       clusterEnd = nextTok.end;
     }
-    const win = buildPassageWindow(input.text, boundaries, firstTok.start, clusterEnd, targetChars);
+    // ponytail: a window clipped to its heading's section is not refilled, so it can run short of contextChars.
+    const built = buildPassageWindow(input.text, boundaries, firstTok.start, clusterEnd, targetChars);
+    const win = trimOffsets(input.text, Math.max(built.start, sectionStart), Math.min(built.end, sectionEnd));
     if (win.end > win.start) {
       candidateWindows.set(`${win.start}:${win.end}`, win);
     }
@@ -546,16 +555,54 @@ const MAX_NOTE_HEADING_CHARS = 120;
 
 const lineStarts = (text: string) => [...text.matchAll(/\n+/g)].map((match) => match.index + match[0].length);
 
-// The numbered notes, each from its heading block to the next note's.
-function parseNoteSpans(text: string, blockStarts: Iterable<number>): NoteSpan[] {
+type Block = Readonly<{ text: string; start: number }>;
+
+// The text's non-empty blocks, trimmed, each with where its text starts.
+function parseBlocks(text: string, blockStarts: Iterable<number>): Block[] {
   const starts = [...new Set([0, ...blockStarts])].filter((at) => at >= 0 && at < text.length).sort((a, b) => a - b);
-  const headings = starts.flatMap((start, n) => {
+  return starts.flatMap((start, n) => {
     const block = text.slice(start, starts[n + 1] ?? text.length);
-    const heading = block.trim();
-    if (heading.length > MAX_NOTE_HEADING_CHARS || !NOTE_HEADING.test(heading)) return [];
-    return [{ heading, start: start + block.length - block.trimStart().length }];
+    const trimmed = block.trim();
+    return trimmed.length === 0 ? [] : [{ text: trimmed, start: start + block.length - block.trimStart().length }];
   });
-  return headings.map((note, n) => ({ ...note, end: headings[n + 1]?.start ?? text.length }));
+}
+
+// The numbered notes, each from its heading block to the next note's.
+function parseNoteSpans(blocks: ReadonlyArray<Block>, textLength: number): NoteSpan[] {
+  const headings = blocks.filter((block) => block.text.length <= MAX_NOTE_HEADING_CHARS && NOTE_HEADING.test(block.text))
+    .map((block) => ({ heading: block.text, start: block.start }));
+  return headings.map((note, n) => ({ ...note, end: headings[n + 1]?.start ?? textLength }));
+}
+
+// Where a heading printed without a number starts (McDonald's "Contingencies",
+// Micron's "Goodwill" policy in Note 1): a run of short title blocks, with no
+// digits or closing punctuation, that a sentence follows. A table's row labels
+// are followed by figures (or a "U.S." cell), so they head nothing.
+// ponytail: a page's running header with no digits ("Table of Contents")
+// before a sentence reads as a heading too, so a passage can stop at a page break.
+const TITLE_BLOCK = /^[A-Za-z][^\d]*[^\d.:;,]$/;
+function unnumberedHeadingStarts(blocks: ReadonlyArray<Block>): number[] {
+  const isTitle = (block: string) => block.length <= MAX_NOTE_HEADING_CHARS && TITLE_BLOCK.test(block);
+  const isSentence = (block: string) => block.length > MAX_NOTE_HEADING_CHARS || /\s.*[.:]$/.test(block);
+  const starts: number[] = [];
+  for (let first = 0; first < blocks.length; first++) {
+    if (!isTitle(blocks[first]!.text)) continue;
+    let last = first;
+    while (last + 1 < blocks.length && isTitle(blocks[last + 1]!.text)) last++;
+    const next = blocks[last + 1];
+    if (next !== undefined && isSentence(next.text)) starts.push(blocks[first]!.start);
+    first = last;
+  }
+  return starts;
+}
+
+// The anchor phrases' words are one piece of evidence: "reasonably possible"
+// alone is not two terms of the query, so a fallback passage needs a query
+// term outside its anchors as well.
+function hasTermOutsideAnchors(quote: string, anchorRes: ReadonlyArray<RegExp>, query: string): boolean {
+  const rest = anchorRes.reduce((text, re) => text.replace(new RegExp(re.source, "gi"), " "), quote);
+  const queryStems = new Set(parseQueryTerms(query).map((term) => term.stem));
+  return tokenizeText(rest).some((token) => queryStems.has(token.stem));
 }
 
 // Passages of an Item 8 that disclose each footnote topic, quoted verbatim with
@@ -563,7 +610,9 @@ function parseNoteSpans(text: string, blockStarts: Iterable<number>): NoteSpan[]
 // heading names it ("Note 5 - Debt"), else from all the notes (from the first
 // note heading on, or the whole text when it has none), and a passage counts
 // only when it holds one of the topic's anchor phrases, so a topic the notes
-// never disclose is left out rather than filled with a near miss.
+// never disclose is left out rather than filled with a near miss. A passage
+// read from all the notes stays under one heading, numbered or not, and holds
+// a query term besides its anchor phrases.
 export function extractFootnoteTopics(
   item8Text: string,
   options?: ExtractFootnoteTopicsOptions,
@@ -572,8 +621,12 @@ export function extractFootnoteTopics(
 
   const maxPerTopic = Math.max(1, finiteOr(options?.maxPassagesPerTopic, 1));
   const contextChars = Math.max(MIN_CONTEXT_CHARS, finiteOr(options?.contextChars, DEFAULT_FOOTNOTE_CONTEXT_CHARS));
-  const noteSpans = parseNoteSpans(item8Text, options?.blockStarts ?? lineStarts(item8Text));
+  const blocks = parseBlocks(item8Text, options?.blockStarts ?? lineStarts(item8Text));
+  const noteSpans = parseNoteSpans(blocks, item8Text.length);
   const notesStart = noteSpans[0]?.start ?? 0;
+  // The fallback's passages stay under one heading, numbered or not.
+  const headingStarts = [...noteSpans.map((note) => note.start), ...unnumberedHeadingStarts(blocks)]
+    .filter((at) => at > notesStart).map((at) => at - notesStart);
 
   const results: FootnoteTopicMatch[] = [];
 
@@ -609,6 +662,7 @@ export function extractFootnoteTopics(
     if (candidates.length === 0) {
       const fallbackHits = searchFilingPassages({
         text: item8Text.slice(notesStart),
+        headingStarts,
         query: rule.query,
         maxResults: maxPerTopic * 3,
         contextChars,
@@ -616,6 +670,7 @@ export function extractFootnoteTopics(
       for (const hit of fallbackHits) {
         if (hit.matchedTerms.length < 2) continue;
         if (!rule.anchorRes.some((re) => re.test(hit.quote))) continue;
+        if (!hasTermOutsideAnchors(hit.quote, rule.anchorRes, rule.query)) continue;
         const absStart = notesStart + hit.startOffset;
         const absEnd = notesStart + hit.endOffset;
         const enclosingNote = noteSpans.find((n) => absStart >= n.start && absStart < n.end);
