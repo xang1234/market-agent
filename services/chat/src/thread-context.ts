@@ -130,7 +130,8 @@ export async function currentIssuerIds(db: QueryExecutor, ids: ReadonlyArray<str
   return new Map(rows.map((row) => [row.id, row.current]));
 }
 
-export type ConversationMessage = { role: string; text: string };
+// A message holding a Pod IC memo also carries its text without the memo: what a factual turn may restate as known (ADR 0007).
+export type ConversationMessage = { role: string; text: string; withoutOpinion?: string };
 
 // How a later turn reads a Pod IC memo (ADR 0007): the agent's opinion, so no answer restates its stance as a fact.
 export const AGENT_OPINION = "[Agent opinion from a Pod IC memo: its stance, skew, IRR and assumptions are judgment, not verified facts.]";
@@ -149,9 +150,15 @@ export async function loadRecentConversation(
   );
   const render = input.includeRefs ? conversationText : narrativeText;
   return rows
-    .map((row) => ({ role: row.role, text: render(row.blocks) }))
+    .map((row) => conversationMessage(row.role, row.blocks, render))
     .filter((message) => message.text.length > 0)
     .reverse();
+}
+
+export function conversationMessage(role: string, blocks: unknown, render: (blocks: unknown) => string = conversationText): ConversationMessage {
+  const text = render(blocks);
+  const opinion = Array.isArray(blocks) && blocks.some((block) => block?.agent_opinion === true);
+  return { role, text, ...(opinion ? { withoutOpinion: render((blocks as unknown[]).filter((block) => (block as { agent_opinion?: unknown })?.agent_opinion !== true)) } : {}) };
 }
 
 export function narrativeText(blocks: unknown): string {

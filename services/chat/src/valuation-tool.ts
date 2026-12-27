@@ -372,6 +372,8 @@ export type ValuationToolResult =
   | Readonly<{ tool: typeof VALUATION_TOOL; status: "invalid_arguments"; reason: string }>;
 
 const DEFAULT_EXIT_MULTIPLES = ["10", "15", "20", "25"];
+// The required return the dossier's reverse DCF, the driver model and a rerun without one use.
+export const REQUIRED_RETURN = "0.1";
 const DEFAULT_GROWTH_RATES = ["0", "0.05", "0.1", "0.15", "0.2"];
 const MAX_POINTS = 8;
 const MAX_COMPANIES = 8;
@@ -391,7 +393,7 @@ export function computeValuation(dossier: TurnDossier, request: ValuationRequest
   if (request.growth_rates !== undefined && !Array.isArray(request.growth_rates)) {
     return invalid(`growth_rates must be an array of 1 to ${MAX_POINTS} decimals above -1`);
   }
-  const requiredReturn = decimalArgument(request.required_return ?? "0.1");
+  const requiredReturn = decimalArgument(request.required_return ?? REQUIRED_RETURN);
   const shareChange = request.share_change === undefined ? null : decimalArgument(request.share_change);
   const exits = (request.exit_multiples ?? DEFAULT_EXIT_MULTIPLES).map(decimalArgument);
   const growths = (request.growth_rates ?? DEFAULT_GROWTH_RATES).map(decimalArgument);

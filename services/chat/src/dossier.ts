@@ -45,7 +45,7 @@ import { financialBridges, financialBridgesMarkdown, type FinancialBridges } fro
 import { reinvestmentProfile, reinvestmentProfileMarkdown, type ReinvestmentProfile } from "./reinvestment-profile.ts";
 import { changeGrid, changeGridMarkdown, type ChangeGrid } from "./change-grid.ts";
 import { reverseDcfCheckLines, reverseDcfChecks, type ReverseDcfChecks } from "./reverse-dcf-checks.ts";
-import { baseRateDisclosure, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
+import { baseRateDisclosure, REQUIRED_RETURN, reverseDcf, type ReverseDcf, type ValuationInputsText } from "./valuation-tool.ts";
 import { cashRange, debtRange, type CashRange, type DebtRange, type RangeLine } from "./debt-range.ts";
 import { accountingQualityMarkdown, computeAccountingQuality, type AccountingQualityData, type QualityUnit, type QualityValue } from "./accounting-quality.ts";
 import { marketStructure, marketStructureMarkdown, marketStructureSection, reactionMarket, type MarketBarsRead, type MarketStructureSection } from "./market-structure-section.ts";
@@ -105,6 +105,8 @@ export type DerivedEntry = Readonly<{
   // Exact decimal text (rounded to 10 places when the fraction does not terminate); a percent as its percent number.
   numeric_value: string;
   unit: DossierUnit;
+  // The currency an amount was booked in; absent when its rows named none.
+  currency?: string;
   formula: string;
   // The fact a chip on this value opens; null when it rests on no one filed fact (a price, a release table).
   primary_fact_id: string | null;
@@ -455,7 +457,6 @@ export type TurnDossier = Readonly<{
 
 export const QUARTERS_SHOWN = 8;
 export const YEARS_SHOWN = 5;
-export const REQUIRED_RETURN = "0.1";
 
 // ---------------------------------------------------------------------------
 // Exact arithmetic and display
@@ -631,7 +632,8 @@ function entryBook(prior: ReadonlyMap<string, DossierEntry> = new Map()) {
       add({
         kind: "derived", company: input.company.label, issuer_id: input.company.issuer_id, label: input.label, period: input.period,
         ...(input.period_end ? { period_end: input.period_end } : {}),
-        value_text: input.value_text ?? displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit, formula: input.formula,
+        value_text: input.value_text ?? displayValue(input.value, input.unit, input.currency ?? "USD"), numeric_value: decimalText(input.value), unit: input.unit,
+        ...(input.currency ? { currency: input.currency } : {}), formula: input.formula,
         primary_fact_id: input.primary?.fact_id ?? null,
         ...derivedProvenance(input.operands, input.sources),
         ...(input.label_figures ? { label_figures: input.label_figures } : {}),
@@ -1279,26 +1281,28 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
   const sbc = facts?.get("stock_based_compensation") ?? facts?.get("stock_based_compensation_expense");
   const sbcText = sbc && rational(sbc.value) !== null && rationalSign(rational(sbc.value)!) >= 0 && sameCurrency([sbc], priceCurrency) ? sbc.value : undefined;
 
+  // The fiscal year's balance sheet, read whether or not a share count is on file: a later 10-Q's net cash keeps to its debt rule.
+  const balances = latest ? balancesAt(rows, latest.end) : new Map<string, FactRow>();
+  const cashSum: BalanceSumResult = latest ? balanceSum(balances, "cash", rows, latest.end, read.balance_presence) : { status: "missing" };
+  const debtRow = balances.get("total_debt");
+  const debtSum: BalanceSumResult = debtRow
+    ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [], leases: [] }
+    : latest
+      ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence, read.balance_faces)
+      : { status: "missing" };
+  cash = cashSum.status === "ok" ? cashSum : null;
+  debt = debtSum.status === "ok" ? debtSum : null;
+  if (debtSum.status === "unverified" && debtSum.reason === "debt_withheld") debtWithheld = debtSum.text;
+  balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
+  // A presence read that failed may hold the proof that settles cash: missing then asserts nothing, and no range stands on it.
+  const cashMissing = cashSum.status === "unverified" && cashSum.reason === "missing" && read.balance_presence?.status !== "read_failed";
+
   if (shareRow !== null && shares !== null) {
     values.shares = book.derived({ company, label: "Shares (split-restated)", period: periodLabel(shareRow), value: shares, unit: "shares", formula: "share count restated to the cutoff's split basis", primary: shareRow, operands: [shareRow] });
     const marketCap = mul(priceValue, shares)!;
     marketCapValue = marketCap;
     values.market_cap = plain("Market cap", marketCap, "currency", "price × shares", [shareRow], period);
 
-    const balances = latest ? balancesAt(rows, latest.end) : new Map<string, FactRow>();
-    const cashSum: BalanceSumResult = latest ? balanceSum(balances, "cash", rows, latest.end, read.balance_presence) : { status: "missing" };
-    const debtRow = balances.get("total_debt");
-    const debtSum: BalanceSumResult = debtRow
-      ? { status: "ok", value: rational(debtRow.value)!, rows: [debtRow], absent: [], leases: [] }
-      : latest
-        ? balanceSum(balances, "debt", rows, latest.end, read.balance_presence, read.balance_faces)
-        : { status: "missing" };
-    cash = cashSum.status === "ok" ? cashSum : null;
-    debt = debtSum.status === "ok" ? debtSum : null;
-    if (debtSum.status === "unverified" && debtSum.reason === "debt_withheld") debtWithheld = debtSum.text;
-    balanceRows = cash && debt ? [...cash.rows, ...debt.rows] : [];
-    // A presence read that failed may hold the proof that settles cash: missing then asserts nothing, and no range stands on it.
-    const cashMissing = cashSum.status === "unverified" && cashSum.reason === "missing" && read.balance_presence?.status !== "read_failed";
     if (latest && (debtWithheld !== null || cashMissing)) {
       const presence = read.balance_presence?.status === "ok" ? read.balance_presence.data : undefined;
       const range = { end: latest.end, balances, rows, presence };
@@ -1405,41 +1409,44 @@ function valuationSection(read: CompanyRead, rows: ReadonlyArray<FactRow>, compa
         div(priceValue, ltmEps.value)!, "multiple", `price / LTM diluted EPS (split-restated); ${ltmEps.rule}`, uniqueRows(ltmEps.rows), period,
       );
     }
-    if (shareRow !== null && marketCapValue !== null) {
-      let ltmEv: Readonly<{ value: ExactRational; balanceRows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string>; balanceNote: string; balanceDate: IsoDate }> | null = null;
-      if (ltmEnd !== latest?.end) {
-        const qBalances = balancesAt(rows, ltmEnd);
-        const qDebtRow = qBalances.get("total_debt");
-        const qFace = read.balance_faces?.status === "ok" ? newestFaceRead(read.balance_faces.data, ltmEnd) : undefined;
-        const qDebtAllowed = debtWithheld === null
-          || qDebtRow !== undefined
-          || (qFace !== undefined && qFace.failure === null && (qFace.unread_debt_lines?.length ?? 0) === 0 && (qFace.off_face_debt_lines?.length ?? 0) === 0);
-        if (qDebtAllowed) {
-          const qCashSum = balanceSum(qBalances, "cash", rows, ltmEnd, read.balance_presence);
-          const qDebtSum: BalanceSumResult = qDebtRow
-            ? { status: "ok", value: rational(qDebtRow.value)!, rows: [qDebtRow], absent: [], leases: [] }
-            : balanceSum(qBalances, "debt", rows, ltmEnd, read.balance_presence, read.balance_faces);
-          if (qCashSum.status === "ok" && qDebtSum.status === "ok") {
-            const qRows = [...qCashSum.rows, ...qDebtSum.rows];
-            if (sameCurrency(qRows, priceCurrency)) {
-              const qNetCash = sub(qCashSum.value, qDebtSum.value)!;
-              const proven = provenAbsent("market cap − net cash", [qCashSum, qDebtSum]);
-              const netProven = provenAbsent("cash and investments − total debt", [qCashSum, qDebtSum]);
-              values.ltm_ev_net_cash = book.derived({
-                company, label: "Net cash", period: `balance sheet ${ltmEnd}`, period_end: ltmEnd, value: qNetCash, unit: "currency", currency: priceCurrency,
-                formula: netProven.formula, primary: qCashSum.rows[0] ?? null, operands: qRows, sources: netProven.sources,
-              });
-              ltmEv = {
-                value: sub(marketCapValue, qNetCash)!,
-                balanceRows: qRows,
-                sources: [...priceSource, ...proven.sources],
-                balanceNote: `balance sheet ${ltmEnd}`,
-                balanceDate: ltmEnd,
-              };
-            }
+    // A 10-Q newer than the fiscal year: its net cash, which the LTM EV and a driver model run take over the fiscal year's.
+    // It needs no share count, so a run that overrides a withheld one still reads it.
+    let qNet: Readonly<{ value: ExactRational; rows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string> }> | null = null;
+    if (ltmEnd !== latest?.end) {
+      const qBalances = balancesAt(rows, ltmEnd);
+      const qDebtRow = qBalances.get("total_debt");
+      const qFace = read.balance_faces?.status === "ok" ? newestFaceRead(read.balance_faces.data, ltmEnd) : undefined;
+      const qDebtAllowed = debtWithheld === null
+        || qDebtRow !== undefined
+        || (qFace !== undefined && qFace.failure === null && (qFace.unread_debt_lines?.length ?? 0) === 0 && (qFace.off_face_debt_lines?.length ?? 0) === 0);
+      if (qDebtAllowed) {
+        const qCashSum = balanceSum(qBalances, "cash", rows, ltmEnd, read.balance_presence);
+        const qDebtSum: BalanceSumResult = qDebtRow
+          ? { status: "ok", value: rational(qDebtRow.value)!, rows: [qDebtRow], absent: [], leases: [] }
+          : balanceSum(qBalances, "debt", rows, ltmEnd, read.balance_presence, read.balance_faces);
+        if (qCashSum.status === "ok" && qDebtSum.status === "ok") {
+          const qRows = [...qCashSum.rows, ...qDebtSum.rows];
+          if (sameCurrency(qRows, priceCurrency)) {
+            const qNetCash = sub(qCashSum.value, qDebtSum.value)!;
+            const proven = provenAbsent("market cap − net cash", [qCashSum, qDebtSum]);
+            const netProven = provenAbsent("cash and investments − total debt", [qCashSum, qDebtSum]);
+            values.ltm_ev_net_cash = book.derived({
+              company, label: "Net cash", period: `balance sheet ${ltmEnd}`, period_end: ltmEnd, value: qNetCash, unit: "currency", currency: priceCurrency,
+              formula: netProven.formula, primary: qCashSum.rows[0] ?? null, operands: qRows, sources: netProven.sources,
+            });
+            qNet = { value: qNetCash, rows: qRows, sources: [...priceSource, ...proven.sources] };
           }
         }
       }
+    }
+    if (shareRow !== null && marketCapValue !== null) {
+      let ltmEv: Readonly<{ value: ExactRational; balanceRows: ReadonlyArray<FactRow>; sources: ReadonlyArray<string>; balanceNote: string; balanceDate: IsoDate }> | null = qNet && {
+        value: sub(marketCapValue, qNet.value)!,
+        balanceRows: qNet.rows,
+        sources: qNet.sources,
+        balanceNote: `balance sheet ${ltmEnd}`,
+        balanceDate: ltmEnd,
+      };
       if (ltmEv === null && fyEv !== null && latest !== undefined) {
         ltmEv = {
           value: fyEv,
