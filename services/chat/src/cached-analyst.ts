@@ -62,7 +62,7 @@ import type { ChatResolvedSubjectPreResolution, ChatSubjectPreResolution } from 
 import type { ConversationMessage } from "./thread-context.ts";
 import type { TurnHydrator } from "./turn-hydration.ts";
 import { TurnDeadline, withTurnDeadline } from "./turn-deadline.ts";
-import { baseRateDisclosure, computeValuation, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
+import { baseRateDisclosure, computeValuation, REQUIRED_RETURN, VALUATION_MODEL_VERSION, VALUATION_TOOL, type DeclinedScenario, type Scenario, type ValuationRequest, type ValuationToolResult } from "./valuation-tool.ts";
 import { DRIVER_MODEL_TOOL, runDriverModelTool, tagDriverModel, type DossierDriverModelRequest } from "./driver-model.ts";
 import { buildPeerCompSheet, PEER_COMP_SHEET_TOOL, renderPeerCompSheetMarkdown, tagPeerCompSheet, type PeerCompSheetOptions } from "./peer-comp-sheet.ts";
 import { POD_IC_INSTRUCTIONS, POD_IC_MAX_STEPS, POD_IC_TOOLS_EXTRA, POD_IC_TURN_MS } from "./pod-ic-mode.ts";
@@ -493,7 +493,7 @@ const numbers = (description: string) => ({ type: "array", items: { type: "numbe
 export const TOOLS: ReadonlyArray<LlmTool> = [
   {
     name: VALUATION_TOOL,
-    description: "Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, the perpetual growth each exit implies, and value per share with margin of safety over growth rates and exit multiples. Defaults: 10% required return, exits 10x-25x, growth 0%-20%. When total debt is withheld it runs each end of the approximate range, debt at its widest first; each run says its basis and approximate_note.",
+    description: `Reruns the reverse DCF and a value-per-share grid on a company's dossier inputs: the FCF growth the price requires at each exit multiple, its base rate, the perpetual growth each exit implies, and value per share with margin of safety over growth rates and exit multiples. Defaults: ${Number(REQUIRED_RETURN) * 100}% required return (the owner's), exits 10x-25x, growth 0%-20%. When total debt is withheld it runs each end of the approximate range, debt at its widest first; each run says its basis and approximate_note.`,
     parameters: {
       type: "object",
       properties: {

@@ -800,7 +800,7 @@ export type DriverModelToolOutput =
 // The peer multiple each exit multiple is anchored to (ADR 0007), only where both sides measure the same thing (#975).
 const EXIT_ANCHOR: Readonly<Record<Exclude<ExitMetric, "ev_to_fcf">, PeerCompMetricKey>> = { ev_to_ebitda: "ev_to_ltm_ebitda", ev_to_ebit: "ev_to_ltm_ebit" };
 // The peers' EV / LTM FCF takes operating cash flow, working capital included, so it does not measure the driver FCF.
-const FCF_EXIT_BASIS = "judgment; no peer anchor: the driver FCF (NOPAT + D&A − capex) leaves out working capital, while the peers' EV / LTM FCF (operating cash flow − capex) includes it";
+const FCF_EXIT_BASIS = "judgment; no peer anchor: the driver FCF (NOPAT + D&A − capex, less SBC when the run deducts it) leaves out working capital, while the peers' EV / LTM FCF (operating cash flow − capex) includes it";
 // Whole-company peer multiples are not a segment's peers', and no segment peers are on file (#975).
 const SEGMENT_BASIS = "judgment; no segment peer range";
 const MIDCYCLE_ANCHOR: Readonly<Record<MidcycleMarginMetric, PeerCompMetricKey>> = { operating_margin: "ev_to_ltm_ebit", ebitda_margin: "ev_to_ltm_ebitda" };
